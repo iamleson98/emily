@@ -82,6 +82,30 @@ any ──error──▶ Idle (error cue, spoken short error, logged)
 
 Conversation history persists across turns and resets after `agent.session_timeout_mins` idle.
 
+## Idle memory: lazily loaded speech models
+
+The recogniser (whisper, about 600 MB with Metal buffers) and the Kokoro voice (326 MB model plus
+ONNX working memory) are only needed during a conversation, so they are not kept loaded. Each lives
+in a `javis_core::LazyModel<T>`: `get()` loads on the calling blocking thread and returns a shared
+`Lease`; concurrent callers during a load wait for that one load; a failed load is returned to its
+waiters and retried on the next use; a watcher thread drops the model once
+`[assistant] idle_unload_secs` (default 300, 0 = never unload) have passed since the last use, never
+while a lease is out (the period restarts when the lease ends). The wake-word spotter (small)
+stays loaded. `LazyStt` (javis-stt) and the Kokoro slot in `RoutedTts` (javis-tts) use it; system
+`say` and OpenAI voices need nothing.
+
+The reducer emits `Action::PrewarmModels` whenever a conversation starts (wake word, click, hotkey,
+barge-in) and when a follow-up window opens. The shell calls `Runtime::prewarm_models`, which starts
+both loads at once on background threads: whisper is ready within its 0.3 to 0.8 s long before the
+user stops talking, Kokoro (1.8 to 2.8 s) before the first reply sentence exists (STT plus first LLM
+token). If a sentence is ready before Kokoro is, `synthesize` waits for the load instead of
+switching voices and logs `tts_wait_ms`. `CachedTts` answers the fixed phrases (tool hints, error
+notices) from memory without touching the engine, so those play instantly even while Kokoro loads
+or after it was unloaded; the phrase cache (a few MB) is kept. Background `deep_work` jobs do not
+use the models; the spoken completion announcement simply loads the voice on demand. Logs:
+`models loaded` (model, load_ms) and `models unloaded` (model, idle_secs, unload_ms).
+`cargo run --release -p javis --example idle_footprint` measures footprint per step.
+
 ## Files on disk
 
 | what | where |

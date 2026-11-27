@@ -71,7 +71,9 @@ pub struct Frame {
     pub heard: Option<String>,
     /// The recogniser was unsure about `heard`.
     pub low_confidence: bool,
-    /// The main line.
+    /// The sentence spoken just before `text`, shown faded above it (reply text only).
+    pub previous: Option<String>,
+    /// The main line: in full, never shortened (the page grows and then scrolls).
     pub text: String,
     /// How to style it.
     pub kind: TextKind,
@@ -86,6 +88,7 @@ impl Frame {
             "active": self.active,
             "heard": self.heard,
             "low": self.low_confidence,
+            "prev": self.previous,
             "text": self.text,
             "kind": self.kind.as_str(),
         })
@@ -157,6 +160,7 @@ mod tests {
             active: true,
             heard: Some("what's the weather".into()),
             low_confidence: false,
+            previous: Some("Good morning.".into()),
             text: "It is sunny.".into(),
             kind: TextKind::Reply,
         }
@@ -179,6 +183,7 @@ mod tests {
             json!({
                 "orb": "speaking", "visible": true, "active": true,
                 "heard": "what's the weather", "low": false,
+                "prev": "Good morning.",
                 "text": "It is sunny.", "kind": "reply",
             })
         );
@@ -189,6 +194,13 @@ mod tests {
         let mut f = frame();
         f.heard = None;
         assert!(argument(&update_script(&f))["heard"].is_null());
+    }
+
+    #[test]
+    fn no_previous_sentence_is_null() {
+        let mut f = frame();
+        f.previous = None;
+        assert!(argument(&update_script(&f))["prev"].is_null());
     }
 
     #[test]
@@ -207,10 +219,12 @@ mod tests {
             let mut f = frame();
             f.text = nasty.to_owned();
             f.heard = Some(nasty.to_owned());
+            f.previous = Some(nasty.to_owned());
             let script = update_script(&f);
             let v = argument(&script);
             assert_eq!(v["text"], nasty, "{nasty:?}");
             assert_eq!(v["heard"], nasty, "{nasty:?}");
+            assert_eq!(v["prev"], nasty, "{nasty:?}");
             // One call, nothing after it.
             assert!(script.ends_with(')'));
             assert!(!script.contains('\u{2028}') && !script.contains('\u{2029}'));

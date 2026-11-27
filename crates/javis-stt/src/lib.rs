@@ -10,6 +10,7 @@ mod abort;
 mod audio;
 mod clean;
 mod error;
+mod lazy;
 mod logging;
 pub mod models;
 mod support;
@@ -27,6 +28,7 @@ use whisper_rs::{
 pub use audio::prepare_audio;
 pub use clean::{clean_transcript, clean_transcript_for, collapse_repeats};
 pub use error::SttError;
+pub use lazy::{LazyStt, first_load_of_process};
 pub use support::confidence;
 
 /// The rate whisper expects.
@@ -99,6 +101,15 @@ pub trait SpeechToText: Send + Sync {
         samples_16k: &[f32],
         opts: &TranscribeOptions,
     ) -> Result<Transcript, SttError>;
+
+    /// Start getting ready for a [`transcribe`](Self::transcribe) call in the background (load
+    /// the model, if it is loaded on demand). Returns at once; best effort; the default does
+    /// nothing.
+    fn prewarm(&self) {}
+
+    /// Change how long a model that is loaded on demand stays loaded without use (zero:
+    /// forever). The default does nothing.
+    fn set_idle_unload(&self, _idle: Duration) {}
 }
 
 /// whisper.cpp backed recogniser. Calls are serialised on an internal lock.

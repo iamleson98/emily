@@ -18,6 +18,8 @@ pub enum ModelKind {
     Tts,
     /// The "Hey Javis" keyword spotter.
     Wake,
+    /// Sentence embeddings for semantic memory search.
+    Embed,
 }
 
 impl ModelKind {
@@ -26,6 +28,7 @@ impl ModelKind {
             Self::Stt => "stt",
             Self::Tts => "tts",
             Self::Wake => "wake",
+            Self::Embed => "embed",
         }
     }
 }
@@ -43,7 +46,8 @@ pub struct Entry {
     pub description: &'static str,
 }
 
-/// All downloadable models: speech recognition, then synthesis, then the wake word.
+/// All downloadable models: speech recognition, synthesis, the wake word, then the memory
+/// embedding model.
 pub fn catalog() -> Vec<Entry> {
     let stt = javis_stt::models::catalog().iter().map(|m| Entry {
         kind: ModelKind::Stt,
@@ -63,7 +67,13 @@ pub fn catalog() -> Vec<Entry> {
         size_bytes: m.size_bytes,
         description: m.description,
     });
-    stt.chain(tts).chain(wake).collect()
+    let embed = std::iter::once(Entry {
+        kind: ModelKind::Embed,
+        id: javis_memory::minilm::MODEL_ID,
+        size_bytes: javis_memory::minilm::total_size(),
+        description: javis_memory::minilm::DESCRIPTION,
+    });
+    stt.chain(tts).chain(wake).chain(embed).collect()
 }
 
 /// Is the catalog entry fully present under `models_dir`?
@@ -78,6 +88,9 @@ pub fn is_installed(entry: &Entry, models_dir: &Path) -> bool {
         ModelKind::Wake => javis_wake::models::find(entry.id).is_some_and(|info| {
             javis_wake::models::missing_files(info, &models_dir.join(info.id)).is_empty()
         }),
+        ModelKind::Embed => {
+            javis_memory::minilm::missing_files(&models_dir.join(entry.id)).is_empty()
+        }
     }
 }
 
@@ -134,7 +147,7 @@ pub fn default_ids(cfg: &Config) -> Vec<String> {
 fn list(cfg: &Config, dir: &Path) {
     println!("Models directory: {}\n", dir.display());
     println!(
-        "{:<22} {:<4} {:>8}  {:<10} DESCRIPTION",
+        "{:<22} {:<5} {:>8}  {:<10} DESCRIPTION",
         "ID", "KIND", "SIZE", "STATUS"
     );
     for entry in catalog() {
@@ -149,9 +162,10 @@ fn list(cfg: &Config, dir: &Path) {
                 cfg.tts.backend == TtsBackend::Kokoro && cfg.tts.kokoro_model == entry.id
             }
             ModelKind::Wake => cfg.assistant.mode != AssistantMode::Off,
+            ModelKind::Embed => false, // optional; not part of the default download
         };
         println!(
-            "{:<22} {:<4} {:>8}  {:<10} {}{}",
+            "{:<22} {:<5} {:>8}  {:<10} {}{}",
             entry.id,
             entry.kind.label(),
             human_size(entry.size_bytes),
@@ -231,6 +245,24 @@ pub async fn download_one(id: &str, dir: &Path) -> Result<()> {
                 Err(e).with_context(|| format!("downloading {id}"))
             }
         }
+    } else if id == javis_memory::minilm::MODEL_ID {
+        let bar = progress_bar(id, javis_memory::minilm::total_size());
+        let result = javis_memory::minilm::download(dir, |done, total| {
+            bar.set_length(total);
+            bar.set_position(done);
+        })
+        .await;
+        match result {
+            Ok(path) => {
+                bar.finish_with_message(format!("{id} ready"));
+                println!("  {}", path.display());
+                Ok(())
+            }
+            Err(e) => {
+                bar.abandon();
+                Err(e).with_context(|| format!("downloading {id}"))
+            }
+        }
     } else {
         let known: Vec<&str> = catalog().iter().map(|e| e.id).collect();
         bail!("unknown model `{id}`; available: {}", known.join(", "))
@@ -272,6 +304,11 @@ mod tests {
             entries
                 .iter()
                 .any(|e| e.kind == ModelKind::Wake && e.id == "kws-en")
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.kind == ModelKind::Embed && e.id == "all-MiniLM-L6-v2")
         );
     }
 

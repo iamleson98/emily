@@ -146,6 +146,11 @@ impl Config {
                 "assistant.wake_sensitivity must be between 0 and 1".into(),
             ));
         }
+        if self.assistant.idle_unload_secs > MAX_IDLE_UNLOAD_SECS {
+            return Err(CoreError::Invalid(format!(
+                "assistant.idle_unload_secs must be between 0 (never unload) and {MAX_IDLE_UNLOAD_SECS}"
+            )));
+        }
         if self.assistant.wake_phrase.split_whitespace().count() == 0 {
             return Err(CoreError::Invalid(
                 "assistant.wake_phrase must not be empty".into(),
@@ -724,6 +729,9 @@ impl Default for MemoryConfig {
     }
 }
 
+/// Longest accepted `assistant.idle_unload_secs` (one day).
+pub const MAX_IDLE_UNLOAD_SECS: u32 = 86_400;
+
 /// How a conversation can be started.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -755,9 +763,16 @@ pub struct AssistantConfig {
     pub end_phrases: Vec<String>,
     /// Extra wake keyword token lines learned by `javis wake calibrate` from the user's own voice.
     pub wake_extra_keywords: Vec<String>,
-    /// Follow-up turns allowed without a new wake word or click (stops background speech, like a
-    /// TV, from keeping a conversation alive forever).
+    /// Follow-up turns allowed in a row without a new wake word or click (0 = no limit, the
+    /// default). What keeps background speech, like a TV, from holding a conversation open is
+    /// the follow-up window itself: speech must start within `follow_up_secs` of Javis finishing,
+    /// and empty, low-confidence or very short captures end the conversation.
     pub max_follow_ups: u32,
+    /// Unload the speech models (recogniser and Kokoro voice, about 1.7 GB together) after this
+    /// many seconds without a conversation; the next wake word, click or hotkey loads them again
+    /// while the user is still talking (0 = keep them loaded). The wake-word spotter always
+    /// stays loaded.
+    pub idle_unload_secs: u32,
 }
 
 impl Default for AssistantConfig {
@@ -766,7 +781,7 @@ impl Default for AssistantConfig {
             mode: AssistantMode::Wake,
             wake_phrase: "hey javis".into(),
             wake_sensitivity: 0.5,
-            follow_up_secs: 6,
+            follow_up_secs: 8,
             overlay: true,
             end_phrases: [
                 "stop",
@@ -788,7 +803,8 @@ impl Default for AssistantConfig {
             .map(|s| (*s).to_string())
             .collect(),
             wake_extra_keywords: Vec::new(),
-            max_follow_ups: 3,
+            max_follow_ups: 0,
+            idle_unload_secs: 300,
         }
     }
 }
@@ -796,6 +812,25 @@ impl Default for AssistantConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_unload_defaults_to_five_minutes_and_is_validated() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.assistant.idle_unload_secs, 300);
+        assert_eq!(
+            (cfg.assistant.follow_up_secs, cfg.assistant.max_follow_ups),
+            (8, 0)
+        );
+        cfg.assistant.idle_unload_secs = 0;
+        assert!(cfg.validate().is_ok(), "0 means never unload");
+        cfg.assistant.idle_unload_secs = MAX_IDLE_UNLOAD_SECS;
+        assert!(cfg.validate().is_ok());
+        cfg.assistant.idle_unload_secs = MAX_IDLE_UNLOAD_SECS + 1;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("idle_unload_secs"), "{err}");
+        let parsed = Config::from_toml("[assistant]\nidle_unload_secs = 60").unwrap();
+        assert_eq!(parsed.assistant.idle_unload_secs, 60);
+    }
 
     /// A config written when Javis still supported Vietnamese must keep loading.
     #[test]

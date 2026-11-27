@@ -46,7 +46,7 @@
 
   #hud {
     position: absolute; inset: 0;
-    display: flex; align-items: center; gap: 14px;
+    display: flex; align-items: flex-start; gap: 14px;
     padding: 0 14px 0 28px;
     opacity: 0;
     transform: translateY(-8px) scale(0.97);
@@ -57,8 +57,11 @@
   #hud.visible { opacity: 1; transform: none; }
 
   /* ---- the orb ---------------------------------------------------------------------------- */
+  /* The window is tall (it has room for a long sentence) but the orb stays where it always was:
+     centre 58 pt from the top (geometry.rs ORB_CENTRE). */
   #orb {
     --level: 0;
+    margin-top: 30px;
     position: relative;
     flex: none;
     width: 56px; height: 56px;
@@ -141,6 +144,11 @@
   }
 
   /* ---- the card --------------------------------------------------------------------------- */
+  /* A short card is centred on the orb (116 pt band); a taller one grows downward from the top. */
+  #col {
+    min-width: 0; min-height: 116px;
+    display: flex; align-items: center;
+  }
   #card {
     min-width: 0; max-width: 270px;
     padding: 11px 16px 12px;
@@ -170,7 +178,7 @@
   #heard .q {
     flex: 0 1 auto; min-width: 0;
     font-style: italic;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    word-break: break-word;
   }
   #heard .low {
     flex: none;
@@ -180,10 +188,29 @@
     font: 600 10px/15px -apple-system, system-ui, sans-serif;
     text-align: center;
   }
+  /* The sentence being spoken is never cut with an ellipsis. The box grows to 8 lines; a longer
+     sentence scrolls (smoothly, at about the pace of speech: see followText in the script). */
+  #prev {
+    font-size: 12.5px; line-height: 1.35; font-weight: 450;
+    color: var(--ink-dim);
+    opacity: 0.6;
+    max-height: calc(2 * 1.35em);
+    overflow: hidden;
+    word-break: break-word;
+    /* A long previous sentence shows its end, fading out at the top rather than ending in "…". */
+    display: none; flex-direction: column; justify-content: flex-end;
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 60%);
+            mask-image: linear-gradient(to bottom, transparent 0, #000 60%);
+    margin-bottom: 3px;
+  }
+  #prev.on { display: flex; }
+  #prev span { flex: none; }
+  #scroll {
+    max-height: calc(8 * 1.4em);
+    overflow: hidden;
+  }
   #text {
     font-size: 15px; font-weight: 500; letter-spacing: -0.005em;
-    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
-    overflow: hidden;
     word-break: break-word;
   }
   #text.status { color: var(--ink-dim); font-weight: 450; }
@@ -205,10 +232,11 @@
     <div class="core"></div>
     <div class="spin"></div>
   </div>
-  <div id="card">
+  <div id="col"><div id="card">
     <div id="heard"><span class="q"></span><span class="low" title="I wasn't sure I heard that right">?</span></div>
-    <div id="text"></div>
-  </div>
+    <div id="prev"><span></span></div>
+    <div id="scroll"><div id="text"></div></div>
+  </div></div>
 </div>
 <script>
 (function () {
@@ -220,6 +248,10 @@
   var heardQuote = heard.querySelector('.q');
   var lowBadge = heard.querySelector('.low');
   var text = document.getElementById('text');
+  var scroller = document.getElementById('scroll');
+  var prev = document.getElementById('prev');
+  var prevText = prev.querySelector('span');
+  var follow = 0;
   var state = { active: false, orb: 'idle' };
   var target = 0, shown = 0, raf = 0, lastText = '';
 
@@ -236,6 +268,24 @@
   }
   function kick() { if (!raf) raf = requestAnimationFrame(frame); }
 
+  // A sentence taller than the box scrolls while it is spoken: a steady glide from its first
+  // line to its last, over roughly the time speech takes (about 15 characters a second), so the
+  // line being read is always in view. Never starts before the first lines had been read.
+  function followText(chars) {
+    if (follow) cancelAnimationFrame(follow);
+    follow = 0;
+    scroller.scrollTop = 0;
+    var span = scroller.scrollHeight - scroller.clientHeight;
+    if (span <= 1) return;
+    var ms = Math.max(2500, Math.min(90000, chars / 15 * 1000));
+    var lead = 700, t0 = performance.now();
+    (function step(now) {
+      var k = Math.max(0, Math.min(1, (now - t0 - lead) / ms));
+      scroller.scrollTop = span * k;
+      follow = k < 1 ? requestAnimationFrame(step) : 0;
+    })(t0);
+  }
+
   window.javis = {
     // A full description of what to show; see overlay/model.rs (Frame::to_json).
     update: function (f) {
@@ -249,10 +299,15 @@
       heardQuote.textContent = hasHeard ? '“' + f.heard + '”' : '';
       lowBadge.style.display = hasHeard && f.low ? 'block' : 'none';
 
+      var hasPrev = !!f.prev && f.kind === 'reply';
+      prev.classList.toggle('on', hasPrev);
+      prevText.textContent = hasPrev ? f.prev : '';
+
       if (f.text !== lastText) {
         text.textContent = f.text;
         lastText = f.text;
         text.classList.remove('swap'); void text.offsetWidth; text.classList.add('swap');
+        followText(f.text.length);
       }
       text.classList.toggle('status', f.kind === 'status');
       card.classList.toggle('has-text', !!f.text || hasHeard);

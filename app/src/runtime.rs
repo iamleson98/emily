@@ -28,7 +28,7 @@ use javis_llm::anthropic::AnthropicProvider;
 use javis_llm::openai::OpenAiCompatProvider;
 use javis_llm::{ChatRequest, EventStream, LlmError, LlmProvider, Message};
 use javis_memory::{ConversationLog, Memory, MemoryKind, MemoryStore};
-use javis_stt::{SpeechToText, TranscribeOptions, WhisperStt};
+use javis_stt::{LazyStt, SpeechToText, TranscribeOptions};
 use javis_tts::{SystemTts, TextToSpeech, TtsError};
 use tokio::sync::Mutex;
 
@@ -531,6 +531,20 @@ pub struct Runtime {
     voice_is_new: bool,
     /// Same for the recogniser.
     stt_is_new: bool,
+    /// Loads and unloads the memory search model alongside the speech models.
+    embed: Arc<EmbedSlot>,
+}
+
+/// Lifecycle of the memory search model (sentence embeddings). It is loaded with the speech
+/// models when a conversation starts and dropped after the same idle period, so it costs
+/// nothing while Javis waits for the wake word. Without the model file, memory search simply
+/// stays keyword-only.
+#[derive(Default)]
+struct EmbedSlot {
+    /// Bumped on every use; an unload timer only fires if no use happened after it was set.
+    generation: std::sync::atomic::AtomicU64,
+    /// Held while loading or embedding in the background, so an unload never races it.
+    busy: std::sync::Mutex<()>,
 }
 
 impl Runtime {
@@ -565,6 +579,7 @@ impl Runtime {
                 if keep(|p| p.stt)
                     && let Some(stt) = old.and_then(|r| r.stt.clone())
                 {
+                    stt.set_idle_unload(idle_unload(&cfg));
                     return Some(Ok((stt, false)));
                 }
                 Some(load_stt(&cfg, &models_dir).await.map(|s| (s, true)))
@@ -576,6 +591,7 @@ impl Runtime {
                 if keep(|p| p.tts)
                     && let Some(tts) = old.and_then(|r| r.tts.clone())
                 {
+                    tts.set_idle_unload(idle_unload(&cfg));
                     return Some(Ok((tts, None, false)));
                 }
                 Some(
@@ -694,6 +710,7 @@ impl Runtime {
             tool_hints,
             voice_is_new,
             stt_is_new,
+            embed: Arc::new(EmbedSlot::default()),
         })
     }
 
@@ -774,6 +791,77 @@ impl Runtime {
         }
     }
 
+    /// Start loading the speech recogniser and the voice in the background, both at once. They
+    /// are unloaded while idle; this runs when a conversation starts so they are ready by the
+    /// time the user stops talking (recogniser) and the first sentence of the reply exists
+    /// (voice). Returns at once; a model that is already loaded just has its idle timer reset.
+    pub fn prewarm_models(&self) {
+        if let Some(stt) = &self.stt {
+            stt.prewarm();
+        }
+        if let Some(tts) = &self.tts {
+            TextToSpeech::prewarm(&**tts);
+        }
+        self.prewarm_embedder();
+    }
+
+    /// Load the memory search model in the background (if it is downloaded and not loaded),
+    /// embed any memories that have no vector yet, and schedule its unload after the idle
+    /// period. Each call pushes the unload back.
+    fn prewarm_embedder(&self) {
+        use std::sync::atomic::Ordering;
+        let Some(store) = self.memory.clone() else {
+            return;
+        };
+        let slot = Arc::clone(&self.embed);
+        let generation = slot.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let idle = idle_unload(&self.cfg);
+        let load_slot = Arc::clone(&slot);
+        let load_store = Arc::clone(&store);
+        tokio::task::spawn_blocking(move || {
+            let _busy = load_slot.busy.lock().unwrap_or_else(|e| e.into_inner());
+            if load_store.embedder().is_none() {
+                let Ok(dir) = javis_core::paths::models_dir() else {
+                    return;
+                };
+                let started = Instant::now();
+                let Some(embedder) = javis_memory::load_embedder(&dir) else {
+                    return;
+                };
+                load_store.set_embedder(Some(embedder));
+                tracing::info!(
+                    model = "memory-search",
+                    load_ms = started.elapsed().as_millis() as u64,
+                    "models loaded"
+                );
+            }
+            match load_store.embed_pending(8) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(memories = n, "embedded memories for search"),
+                Err(e) => tracing::warn!("embedding memories failed: {e}"),
+            }
+        });
+        if idle.is_zero() {
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(idle).await;
+            if slot.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                let _busy = slot.busy.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.generation.load(Ordering::SeqCst) == generation
+                    && store.embedder().is_some()
+                {
+                    store.set_embedder(None);
+                    tracing::info!(model = "memory-search", "models unloaded");
+                }
+            })
+            .await;
+        });
+    }
+
     /// Run speech recognition and synthesis once, in the background, so the first real request
     /// does not pay for shader compilation and cold caches, and synthesise the fixed phrases so
     /// they play without delay.
@@ -847,19 +935,19 @@ fn microphone_hub(cfg: &Config, previous: Option<MicHub>) -> MicHub {
     }
 }
 
-/// Load the speech recogniser.
+/// How long the speech models may sit unused before they are unloaded (zero: never).
+pub fn idle_unload(cfg: &Config) -> Duration {
+    Duration::from_secs(u64::from(cfg.assistant.idle_unload_secs))
+}
+
+/// Prepare the speech recogniser. The model itself (about 600 MB) is not loaded here: it loads
+/// on the first transcription or [`Runtime::prewarm_models`] and is unloaded after
+/// `assistant.idle_unload_secs` without use. Only the file is checked, so a missing model is
+/// still a start-up [`Problem`].
 pub async fn load_stt(cfg: &Config, models_dir: &Path) -> Result<Arc<dyn SpeechToText>, Problem> {
     let path = javis_stt::models::resolve_path(&cfg.stt.model, models_dir);
     let (threads, gpu) = (cfg.stt.threads, cfg.stt.gpu);
-    let loaded = tokio::task::spawn_blocking(move || WhisperStt::load(&path, threads, gpu))
-        .await
-        .map_err(|e| {
-            Problem::blocking(
-                "speech model",
-                format!("loading the speech model failed: {e}"),
-                errors::say(Msg::Generic),
-            )
-        })?;
+    let loaded = LazyStt::new(&path, threads, gpu, idle_unload(cfg));
     match loaded {
         Ok(stt) => Ok(Arc::new(stt)),
         Err(e @ javis_stt::SttError::ModelMissing(_)) => Err(Problem::blocking(
@@ -884,15 +972,18 @@ pub async fn load_tts(
 ) -> Result<(Arc<dyn TextToSpeech>, Option<Problem>), Problem> {
     let tts_cfg = cfg.tts.clone();
     let dir = models_dir.to_owned();
-    let built = tokio::task::spawn_blocking(move || javis_tts::from_config(&tts_cfg, &dir))
-        .await
-        .map_err(|e| {
-            Problem::blocking(
-                "voice",
-                format!("loading the voice failed: {e}"),
-                errors::say(Msg::Generic),
-            )
-        })?;
+    let idle = idle_unload(cfg);
+    // Verifies the Kokoro files but does not load the model (see `Runtime::prewarm_models`).
+    let built =
+        tokio::task::spawn_blocking(move || javis_tts::from_config_lazy(&tts_cfg, &dir, idle))
+            .await
+            .map_err(|e| {
+                Problem::blocking(
+                    "voice",
+                    format!("loading the voice failed: {e}"),
+                    errors::say(Msg::Generic),
+                )
+            })?;
     match built {
         Ok(engine) => Ok((Arc::from(engine), None)),
         Err(e) if fall_back => {

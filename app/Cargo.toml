@@ -40,6 +40,11 @@ rpassword.workspace = true
 toml_edit.workspace = true
 indicatif.workspace = true
 
+[features]
+default = ["embeddings"]
+# Real sentence embeddings for memory search (candle + all-MiniLM-L6-v2); see javis-memory.
+embeddings = ["javis-memory/embeddings"]
+
 [lints]
 workspace = true
 

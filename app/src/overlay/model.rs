@@ -87,6 +87,7 @@ impl OverlayModel {
                 active: false,
                 heard: None,
                 low_confidence: false,
+                previous: None,
                 text: String::new(),
                 kind: TextKind::Status,
             },
@@ -126,6 +127,7 @@ impl OverlayModel {
     fn status(&mut self, orb: Orb, text: impl Into<String>) {
         self.frame.orb = orb;
         self.frame.text = text.into();
+        self.frame.previous = None;
         self.frame.kind = TextKind::Status;
         self.text_is_reply = false;
     }
@@ -161,6 +163,7 @@ impl OverlayModel {
                 if !self.text_is_reply {
                     // The sentence follows in a moment; do not leave "Thinking…" up meanwhile.
                     self.frame.text.clear();
+                    self.frame.previous = None;
                     self.frame.kind = TextKind::Reply;
                 }
                 vec![cmd]
@@ -186,7 +189,14 @@ impl OverlayModel {
             UiEvent::Reply(sentence) => {
                 let cmd = self.activate();
                 self.frame.orb = Orb::Speaking;
-                self.frame.text = sentence.trim().to_owned();
+                let sentence = sentence.trim();
+                if !(self.text_is_reply && self.frame.text == sentence) {
+                    // The sentence that was playing becomes the faded one above (a status line
+                    // such as "Thinking…" never does).
+                    self.frame.previous = (self.text_is_reply && !self.frame.text.is_empty())
+                        .then(|| std::mem::take(&mut self.frame.text));
+                }
+                self.frame.text = sentence.to_owned();
                 self.frame.kind = TextKind::Reply;
                 self.text_is_reply = true;
                 vec![cmd]
@@ -258,6 +268,7 @@ impl OverlayModel {
         self.frame.heard = None;
         self.frame.low_confidence = false;
         self.frame.text = text.to_owned();
+        self.frame.previous = None;
         self.frame.kind = TextKind::Notice;
         self.text_is_reply = false;
         // The usual fade starts FADE_DELAY after `standby_at`.
@@ -351,6 +362,76 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(m.frame().text, "Done.");
+    }
+
+    #[test]
+    fn the_sentence_being_spoken_follows_playback_with_the_last_one_above_it() {
+        let now = Instant::now();
+        let mut m = OverlayModel::new();
+        m.apply(&state(AssistantState::Listening), now);
+        m.apply(&state(AssistantState::Thinking { tool: None }), now);
+        m.apply(&UiEvent::Reply("First sentence.".into()), now);
+        // A status line is never shown as the "previous" sentence.
+        assert_eq!(m.frame().previous, None);
+        assert_eq!(m.frame().text, "First sentence.");
+        m.apply(&UiEvent::Reply("  Second sentence, trimmed. ".into()), now);
+        assert_eq!(m.frame().previous.as_deref(), Some("First sentence."));
+        assert_eq!(m.frame().text, "Second sentence, trimmed.");
+        // The same sentence again changes nothing.
+        m.apply(&UiEvent::Reply("Second sentence, trimmed.".into()), now);
+        assert_eq!(m.frame().previous.as_deref(), Some("First sentence."));
+        m.apply(&UiEvent::Reply("Third.".into()), now);
+        assert_eq!(
+            m.frame().previous.as_deref(),
+            Some("Second sentence, trimmed.")
+        );
+        // Speaking between sentences keeps what is on screen.
+        m.apply(&state(AssistantState::Speaking), now);
+        assert_eq!(m.frame().text, "Third.");
+        assert_eq!(
+            m.frame().previous.as_deref(),
+            Some("Second sentence, trimmed.")
+        );
+    }
+
+    #[test]
+    fn a_long_sentence_is_kept_whole() {
+        let now = Instant::now();
+        let mut m = OverlayModel::new();
+        m.apply(&state(AssistantState::Listening), now);
+        let long = "word ".repeat(200).trim().to_owned();
+        m.apply(&UiEvent::Reply(long.clone()), now);
+        assert_eq!(m.frame().text, long);
+    }
+
+    #[test]
+    fn status_and_notices_forget_the_previous_sentence() {
+        let now = Instant::now();
+        let mut m = OverlayModel::new();
+        m.apply(&state(AssistantState::Listening), now);
+        m.apply(&UiEvent::Reply("One.".into()), now);
+        m.apply(&UiEvent::Reply("Two.".into()), now);
+        assert!(m.frame().previous.is_some());
+        m.apply(
+            &state(AssistantState::Thinking {
+                tool: Some("deep_work".into()),
+            }),
+            now,
+        );
+        assert_eq!(m.frame().previous, None);
+        m.apply(&UiEvent::Reply("Three.".into()), now);
+        assert_eq!(
+            m.frame().previous,
+            None,
+            "the status line is not a sentence"
+        );
+        m.apply(&UiEvent::Reply("Four.".into()), now);
+        m.apply(&state(AssistantState::Error("Oops".into())), now);
+        assert_eq!(m.frame().previous, None);
+        // A new turn starts clean.
+        m.apply(&state(AssistantState::Listening), now);
+        m.apply(&UiEvent::Reply("Five.".into()), now);
+        assert_eq!(m.frame().previous, None);
     }
 
     #[test]

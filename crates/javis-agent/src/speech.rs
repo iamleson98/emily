@@ -8,15 +8,22 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// Sentences longer than this (in characters) are force-split on a space.
-const MAX_CHUNK_CHARS: usize = 220;
+/// Sentences longer than this (in characters) are force-split, preferably at the last clause
+/// break, otherwise on a space. Kept high because every split costs an audible pause.
+const MAX_CHUNK_CHARS: usize = 300;
+/// A forced split prefers a clause break only if it lies at least this far into the chunk, so a
+/// comma near the start does not leave a long tail.
+const FORCE_CLAUSE_MIN_CHARS: usize = 100;
 /// Text with no whitespace at all (e.g. unpunctuated CJK) is hard-split beyond this length.
 const HARD_SPLIT_CHARS: usize = 400;
-/// The first chunk may end at a clause break (`, ; :`) once it has this many characters.
-const FIRST_CLAUSE_MIN_CHARS: usize = 30;
-/// If the first chunk has no sentence or clause boundary by this many characters, cut it at a
-/// word boundary (at least [`FIRST_CLAUSE_MIN_CHARS`] in) so speech starts sooner.
-const FIRST_SOFT_CUT_CHARS: usize = 60;
+/// The first chunk may end at a clause break (`, ; :` or a dash, followed by a space) once it has
+/// this many characters. Earlier breaks sound like a sentence end, so we wait for a full phrase.
+const FIRST_CLAUSE_MIN_CHARS: usize = 80;
+/// Same for CJK clause marks (`，；：、`), where a character carries much more speech.
+const FIRST_CJK_CLAUSE_MIN_CHARS: usize = 30;
+/// Fallback: if the first chunk has no sentence or clause boundary by this many characters, cut
+/// it at a word boundary (at least [`FIRST_CLAUSE_MIN_CHARS`] in) so speech does start.
+const FIRST_SOFT_CUT_CHARS: usize = 160;
 
 /// Words whose trailing period does not end a sentence.
 const ABBREVIATIONS: &[&str] = &[
@@ -36,11 +43,12 @@ enum Seg {
 /// Incrementally splits streamed text into speakable chunks.
 ///
 /// Chunks end at sentence boundaries and at line breaks. The first chunk may instead end at a
-/// clause break (`,` `;` `:` followed by a space) once it is at least 30 characters long, for a
-/// faster first audio. Numbers (`3.14`, `1,000`), common abbreviations (`e.g.`, `Mr.`, `U.S.`),
+/// clause break (`,` `;` `:` or a dash followed by a space) once it is at least 80 characters
+/// long, for a faster first audio without an unnatural mid-phrase cut. Numbers (`3.14`, `1,000`), common abbreviations (`e.g.`, `Mr.`, `U.S.`),
 /// list markers (`1.`), ellipses and URLs never end a chunk. Fenced code blocks are dropped, even
-/// when the fence is split across deltas. A sentence that runs past about 220 characters without
-/// punctuation is split on a space.
+/// when the fence is split across deltas. A sentence that runs past about 300 characters is
+/// split at its last clause break, or on a space if it has none. The first chunk, which has no
+/// earlier audio to hide behind, is cut on a word boundary at 160 characters instead.
 ///
 /// Chunks are returned as written (markdown included); run them through
 /// [`sanitize_for_speech`] before synthesis.
@@ -217,7 +225,9 @@ fn find_boundary(buf: &str, first: bool) -> Option<usize> {
             if run.iter().all(|c| is_cjk_terminator(*c)) || is_cjk_terminator(chars[j - 1].1) {
                 return Some(chars.get(k).map_or(buf.len(), |(p, _)| *p));
             }
-            let &(next_pos, next) = chars.get(k)?;
+            let Some(&(next_pos, next)) = chars.get(k) else {
+                return force_split(buf, &chars);
+            };
             if !next.is_whitespace() {
                 // "3.14", "file.txt", "?a=1": the terminator is inside a token.
                 i = k;
@@ -235,7 +245,7 @@ fn find_boundary(buf: &str, first: bool) -> Option<usize> {
                     m += 1;
                 }
                 match chars.get(m) {
-                    None => return None,
+                    None => return force_split(buf, &chars),
                     Some((_, nc)) if nc.is_uppercase() => return Some(next_pos),
                     Some(_) => {
                         i = m;
@@ -249,15 +259,16 @@ fn find_boundary(buf: &str, first: bool) -> Option<usize> {
             }
             return Some(next_pos);
         }
-        if first && i + 1 >= FIRST_CLAUSE_MIN_CHARS {
-            match c {
-                ',' | ';' | ':' => match chars.get(i + 1) {
-                    None => return None,
+        if first {
+            if i + 1 >= FIRST_CLAUSE_MIN_CHARS && is_clause_mark(&chars, i) {
+                match chars.get(i + 1) {
+                    None => return force_split(buf, &chars),
                     Some((p, nc)) if nc.is_whitespace() => return Some(*p),
                     Some(_) => {}
-                },
-                '，' | '；' | '：' | '、' => return Some(pos + c.len_utf8()),
-                _ => {}
+                }
+            }
+            if i + 1 >= FIRST_CJK_CLAUSE_MIN_CHARS && matches!(c, '，' | '；' | '：' | '、') {
+                return Some(pos + c.len_utf8());
             }
         }
         i += 1;
@@ -265,11 +276,29 @@ fn find_boundary(buf: &str, first: bool) -> Option<usize> {
     force_split(buf, &chars)
 }
 
-/// Split an over-long, unpunctuated run on the last space within the limit.
+/// Whether `chars[i]` is a clause mark (`, ; :`, or a dash such as ` - `, `–`, `—`). The caller
+/// checks that whitespace follows. A hyphen counts only when it stands alone between spaces.
+fn is_clause_mark(chars: &[(usize, char)], i: usize) -> bool {
+    match chars[i].1 {
+        ',' | ';' | ':' | '–' | '—' => true,
+        '-' => i > 0 && chars[i - 1].1.is_whitespace(),
+        _ => false,
+    }
+}
+
+/// Split an over-long run: at the last clause break within the limit (if far enough in), else on
+/// the last space.
 fn force_split(buf: &str, chars: &[(usize, char)]) -> Option<usize> {
     let n = chars.len();
     if n <= MAX_CHUNK_CHARS {
         return None;
+    }
+    // Clause break at index i with whitespace at i + 1: split before that whitespace.
+    if let Some(i) = (FORCE_CLAUSE_MIN_CHARS..MAX_CHUNK_CHARS - 1)
+        .rev()
+        .find(|&i| is_clause_mark(chars, i) && chars[i + 1].1.is_whitespace())
+    {
+        return Some(chars[i + 1].0);
     }
     if let Some(&(pos, _)) = chars[1..MAX_CHUNK_CHARS]
         .iter()
@@ -478,11 +507,11 @@ mod tests {
 
     #[test]
     fn first_chunk_is_cut_at_a_word_boundary_when_unpunctuated() {
-        let text = "well this is a fairly long opening without any punctuation at all so we keep going and going until the end.";
+        let text = "well this is a fairly long opening without any punctuation at all so we keep going and going and going and going and going and going and going and going and going until the very end of it.";
         let out = chunks(&[text]);
         assert!(out.len() >= 2, "{out:?}");
         let first = &out[0];
-        assert!((30..60).contains(&first.chars().count()), "{first:?}");
+        assert!((80..=160).contains(&first.chars().count()), "{first:?}");
         assert!(text.starts_with(first.as_str()));
         // Only the first chunk is cut early: the rest waits for the sentence end.
         assert_eq!(out[1], text[first.len()..].trim());
@@ -493,16 +522,16 @@ mod tests {
 
     #[test]
     fn soft_cut_never_splits_numbers_or_urls() {
-        let text = "we looked at https://example.com/a/very/long/path/that/keeps/going/and/going/forever/and 3.14159265358979 more";
+        let text = "we looked at https://example.com/a/very/long/path/that/keeps/going/and/going/forever/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on 3.14159265358979 more";
         let out = chunks(&[text]);
         assert_eq!(out.join(" "), text);
         for c in &out {
             assert!(!c.ends_with("https://example.com/a/very"), "{c:?}");
         }
-        // No whitespace inside the first 60 chars after position 30: wait for the next space.
-        let long_token = format!("{} tail words follow here.", "x".repeat(70));
+        // No whitespace inside the first 160 chars after position 80: wait for the next space.
+        let long_token = format!("{} tail words follow here.", "x".repeat(170));
         let out = chunks(&[&long_token]);
-        assert_eq!(out[0], "x".repeat(70));
+        assert_eq!(out[0], "x".repeat(170));
     }
 
     #[test]
@@ -692,11 +721,12 @@ mod tests {
     #[test]
     fn first_clause_early_flush() {
         let mut c = SentenceChunker::new();
-        let out =
-            c.push("Well, the weather in Hanoi today is quite pleasant, with sun and clouds. ");
+        let out = c.push(
+            "Well, the weather in Hanoi today is quite pleasant and mild across the whole city, with sun and clouds. ",
+        );
         assert_eq!(
             out[0],
-            "Well, the weather in Hanoi today is quite pleasant,"
+            "Well, the weather in Hanoi today is quite pleasant and mild across the whole city,"
         );
         assert_eq!(out[1], "with sun and clouds.");
         // Only the first chunk is eligible.
@@ -709,29 +739,93 @@ mod tests {
     }
 
     #[test]
-    fn early_flush_needs_30_chars_and_following_space() {
+    fn early_flush_needs_80_chars_and_following_space() {
         assert_eq!(
             chunks(&["Yes, of course. Sure."]),
             ["Yes, of course.", "Sure."]
         );
-        // 30+ chars but the colon is in a time, not followed by a space.
+        // 80+ chars but the colon is in a time, not followed by a space.
         assert_eq!(
-            chunks(&["The meeting is at exactly 12:30 tomorrow. Ok."]),
-            ["The meeting is at exactly 12:30 tomorrow.", "Ok."]
+            chunks(&[
+                "The meeting about the quarterly planning for all teams is at exactly 12:30 tomorrow. Ok."
+            ]),
+            [
+                "The meeting about the quarterly planning for all teams is at exactly 12:30 tomorrow.",
+                "Ok."
+            ]
         );
+        let lead = "The three things you really need to know before the big trip next month with the family are";
         let mut c = SentenceChunker::new();
         assert!(
-            c.push("The three things you need to know are:").is_empty(),
+            c.push(&format!("{lead} these:")).is_empty(),
             "waits for the space"
         );
-        assert_eq!(c.push(" first"), ["The three things you need to know are:"]);
+        assert_eq!(c.push(" first"), [format!("{lead} these:")]);
+    }
+
+    #[test]
+    fn short_first_clause_does_not_split() {
+        // Under 80 chars a comma, semicolon, colon or dash is not a break.
+        let text = "Well, it is sunny; clear skies - and warm: perfect for a walk, I think, today.";
+        assert_eq!(chunks(&[text]), [text]);
+    }
+
+    #[test]
+    fn first_chunk_breaks_at_a_dash_after_80_chars() {
+        let head =
+            "The forecast for the whole week across the northern region looks calm and bright";
+        for dash in [" -", "—", "–"] {
+            let text = format!("{head}{dash} with a light breeze from the east.");
+            let out = chunks(&[&text]);
+            assert_eq!(out.len(), 2, "{out:?}");
+            assert!(out[0].ends_with(dash.trim()), "{out:?}");
+        }
+        // A hyphen inside a word is not a clause mark.
+        let text = format!(
+            "{head} and well-known sunny spots stay warm all the way through the evening hours."
+        );
+        assert_eq!(chunks(&[&text]).len(), 1);
+    }
+
+    #[test]
+    fn later_chunks_ignore_clause_marks() {
+        let mut c = SentenceChunker::new();
+        assert_eq!(c.push("First one. "), ["First one."]);
+        let out = c.push("Second, with a comma and more words after it, and still more to say here, until done. ");
+        assert_eq!(
+            out,
+            [
+                "Second, with a comma and more words after it, and still more to say here, until done."
+            ]
+        );
+    }
+
+    #[test]
+    fn forced_split_prefers_last_clause_break() {
+        let a = "alpha ".repeat(25); // 150 chars
+        let b = "beta ".repeat(40); // 200 chars
+        let text = format!("{}one, {}end.", a, b);
+        // Later chunk: prefix with a sentence so `first` is false.
+        let out = chunks(&[&format!("Hi there. {text}")]);
+        assert_eq!(out[0], "Hi there.");
+        assert!(out[1].ends_with("one,"), "{out:?}");
+        assert!(out[1].chars().count() <= MAX_CHUNK_CHARS);
+        assert_eq!(out[1..].join(" "), text);
+    }
+
+    #[test]
+    fn text_up_to_300_chars_stays_in_one_chunk() {
+        let text = format!("Intro. {}", "word ".repeat(55).trim_end());
+        let out = chunks(&[&text]);
+        assert_eq!(out.len(), 2, "{out:?}");
     }
 
     #[test]
     fn long_run_without_punctuation_is_split_on_space() {
-        let text = "word ".repeat(80); // 400 chars, no punctuation
+        let text = "word ".repeat(120); // 600 chars, no punctuation; first chunk cut at 160
         let out = chunks(&[text.trim_end()]);
         assert!(out.len() >= 2, "{out:?}");
+        assert!(out[0].chars().count() <= FIRST_SOFT_CUT_CHARS, "{out:?}");
         for chunk in &out[..out.len() - 1] {
             assert!(
                 chunk.chars().count() <= MAX_CHUNK_CHARS,
@@ -747,6 +841,10 @@ mod tests {
     fn long_run_streamed_matches_one_shot() {
         let text = "lorem ipsum ".repeat(60);
         assert_eq!(chunks_streamed(&text, 3), chunks(&[&text]));
+        let text = format!("Hi there. {}", "lorem, ipsum dolor ".repeat(40));
+        for size in [1, 2, 5] {
+            assert_eq!(chunks_streamed(&text, size), chunks(&[&text]));
+        }
     }
 
     #[test]

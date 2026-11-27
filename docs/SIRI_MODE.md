@@ -22,7 +22,7 @@ detector is paused (the conversation capture owns the mic).
 Standby ──wake word / click / hotkey──▶ Listening(first)
 Listening ──VAD end (end_silence_ms) or max──▶ Transcribing ──▶ Thinking ──▶ Speaking
 Speaking ──playback done──▶ FollowUp
-FollowUp: mic open, waiting up to `follow_up_secs` (default 6 s) for speech to START
+FollowUp: mic open, waiting up to `follow_up_secs` (default 8 s) for speech to START
    ├─ speech starts ──▶ Listening(follow-up)  (same session; no wake word needed)
    └─ no speech in time ──▶ Standby  (soft "done" earcon, overlay fades)
 Any state ──click orb / tray "Stop" / hotkey tap while not listening──▶ cancel ──▶ Standby
@@ -89,7 +89,9 @@ no API key opens a small "setup needed" notice in the overlay with the exact com
 mode = "wake"            # wake | click | off
 wake_phrase = "hey javis"
 wake_sensitivity = 0.5   # 0..1 (higher = triggers more easily)
-follow_up_secs = 6
+follow_up_secs = 8
+max_follow_ups = 0       # follow-up turns in a row (0 = unlimited)
+idle_unload_secs = 300   # unload whisper + Kokoro after this long idle (0 = never)
 overlay = true
 end_phrases = ["stop", "cancel", "never mind", "that's all", "thank you", "thanks", "goodbye", "bye"]
 ```

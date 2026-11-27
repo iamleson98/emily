@@ -47,6 +47,12 @@ html2text = "0.17.4"
 # memory index (derived cache next to the markdown files)
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+# sentence embeddings (javis-memory `embeddings` feature): CPU inference, pure-Rust tokenizer
+candle-core = { version = "0.11.1", default-features = false }
+candle-nn = { version = "0.11.1", default-features = false }
+candle-transformers = { version = "0.11.1", default-features = false }
+tokenizers = { version = "0.23.2", default-features = false }
+
 # audio / ML
 cpal = "0.18.2"
 rodio = "0.23.0"

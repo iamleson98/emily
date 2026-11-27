@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use javis_core::config::{TtsBackend, TtsConfig};
+use javis_core::{LazyModel, Lease};
 
 use crate::error::TtsError;
 use crate::lang::split_spans;
 use crate::mix;
+use crate::polish;
 use crate::system::strip_say_commands;
 use crate::{
     KokoroTts, OpenAiTts, Speech, SystemTts, TextToSpeech, looks_like_kokoro_voice, models,
@@ -125,9 +127,11 @@ pub(crate) fn pick_system_voice(
 
 /// Backends created on first use, shared by all routes.
 struct Backends {
-    models_dir: PathBuf,
     cfg: TtsConfig,
-    kokoro: Mutex<Option<Arc<KokoroTts>>>,
+    /// The Kokoro engine (326 MB model plus ONNX working memory): loaded on first use or
+    /// [`TextToSpeech::prewarm`] and unloaded after the idle period. Calls that arrive while it
+    /// loads wait for the load.
+    kokoro: LazyModel<KokoroTts, TtsError>,
     system: Mutex<HashMap<String, Arc<SystemTts>>>,
     openai: Mutex<HashMap<String, Arc<OpenAiTts>>>,
     /// Backends that failed to set up, with the time and message of the failure.
@@ -139,6 +143,54 @@ struct Backends {
 enum BackendKey {
     Kokoro,
     OpenAi(String),
+}
+
+/// A copy of a load error, for every caller that waited for the same load.
+fn clone_error(e: &TtsError) -> TtsError {
+    match e {
+        TtsError::ModelMissing { dir, missing, id } => TtsError::ModelMissing {
+            dir: dir.clone(),
+            missing: missing.clone(),
+            id: id.clone(),
+        },
+        TtsError::UnknownModel(m) => TtsError::UnknownModel(m.clone()),
+        TtsError::UnknownVoice { voice, available } => TtsError::UnknownVoice {
+            voice: voice.clone(),
+            available: available.clone(),
+        },
+        other => TtsError::Synthesis(other.to_string()),
+    }
+}
+
+/// The directory and default voice of the configured Kokoro model, after checking that its
+/// files exist and the voice resolves. Loads nothing.
+fn kokoro_setup(cfg: &TtsConfig, models_dir: &Path) -> Result<(PathBuf, String), TtsError> {
+    let dir = models::resolve_dir(&cfg.kokoro_model, models_dir);
+    let info = match models::find(&cfg.kokoro_model) {
+        Some(info) => info,
+        None if dir.is_absolute() && dir.is_dir() => models::infer(&dir),
+        None => return Err(TtsError::UnknownModel(cfg.kokoro_model.clone())),
+    };
+    let missing = models::missing_files(info, &dir);
+    if !missing.is_empty() {
+        return Err(TtsError::ModelMissing {
+            dir,
+            missing: missing.join(", "),
+            id: info.id.to_owned(),
+        });
+    }
+    let voice = if looks_like_kokoro_voice(&cfg.voice) {
+        cfg.voice.as_str()
+    } else {
+        "af_heart"
+    };
+    crate::kokoro::resolve_voice(info.voices, voice)?;
+    Ok((dir, voice.to_owned()))
+}
+
+fn load_kokoro(cfg: &TtsConfig, models_dir: &Path) -> Result<KokoroTts, TtsError> {
+    let (dir, voice) = kokoro_setup(cfg, models_dir)?;
+    KokoroTts::load(&dir, &voice, cfg.speed, 0)
 }
 
 fn poisoned() -> TtsError {
@@ -177,42 +229,23 @@ impl Backends {
         })
     }
 
-    fn kokoro(&self) -> Result<Arc<KokoroTts>, TtsError> {
-        let mut slot = self.kokoro.lock().map_err(|_| poisoned())?;
-        if let Some(k) = slot.as_ref() {
-            return Ok(Arc::clone(k));
+    /// The Kokoro engine, waiting for it to load if necessary. Failures are remembered for
+    /// [`FAILURE_TTL`] like for the other backends, so a broken model costs one attempt per
+    /// pause, not one per sentence.
+    fn kokoro(&self) -> Result<Lease<KokoroTts>, TtsError> {
+        if let Some(e) = self.recent_failure(&BackendKey::Kokoro) {
+            return Err(e);
         }
-        let engine = self.guarded(BackendKey::Kokoro, || self.load_kokoro())?;
-        *slot = Some(Arc::clone(&engine));
-        Ok(engine)
-    }
-
-    fn load_kokoro(&self) -> Result<Arc<KokoroTts>, TtsError> {
-        let dir = models::resolve_dir(&self.cfg.kokoro_model, &self.models_dir);
-        let info = match models::find(&self.cfg.kokoro_model) {
-            Some(info) => info,
-            None if dir.is_absolute() && dir.is_dir() => models::infer(&dir),
-            None => return Err(TtsError::UnknownModel(self.cfg.kokoro_model.clone())),
-        };
-        let missing = models::missing_files(info, &dir);
-        if !missing.is_empty() {
-            return Err(TtsError::ModelMissing {
-                dir,
-                missing: missing.join(", "),
-                id: info.id.to_owned(),
-            });
+        match self.kokoro.get() {
+            Ok(lease) => Ok(lease),
+            Err(e) => {
+                let err = clone_error(&e);
+                if let Ok(mut failed) = self.failed.lock() {
+                    failed.insert(BackendKey::Kokoro, (Instant::now(), err.to_string()));
+                }
+                Err(err)
+            }
         }
-        let default_voice = if looks_like_kokoro_voice(&self.cfg.voice) {
-            self.cfg.voice.as_str()
-        } else {
-            "af_heart"
-        };
-        Ok(Arc::new(KokoroTts::load(
-            &dir,
-            default_voice,
-            self.cfg.speed,
-            0,
-        )?))
     }
 
     fn system(&self, voice: &str) -> Result<Arc<SystemTts>, TtsError> {
@@ -248,6 +281,14 @@ impl Backends {
         match target.backend {
             TtsBackend::Kokoro => {
                 let engine = self.kokoro()?;
+                let waited = engine.waited();
+                if !waited.is_zero() {
+                    // The voice was still loading (or unloaded) when the sentence was ready.
+                    tracing::info!(
+                        tts_wait_ms = waited.as_millis() as u64,
+                        "speech waited for the voice to load"
+                    );
+                }
                 if target.voice.is_empty() {
                     engine.synthesize(text)
                 } else {
@@ -282,12 +323,24 @@ impl RoutedTts {
     /// Build from config. Nothing is loaded except the default backend when it is Kokoro (so a
     /// missing model is reported at startup, with the `javis models download` hint).
     pub fn new(cfg: &TtsConfig, models_dir: &Path) -> Result<Self, TtsError> {
-        Self::build(cfg, models_dir, installed_say_voices)
+        Self::with_idle_unload(cfg, models_dir, Duration::ZERO)
+    }
+
+    /// Like [`RoutedTts::new`], unloading the Kokoro engine after `idle` without use (zero:
+    /// never). The model's files are still verified now (a missing model is reported at
+    /// start-up), but it is only loaded by the first sentence or [`TextToSpeech::prewarm`].
+    pub fn with_idle_unload(
+        cfg: &TtsConfig,
+        models_dir: &Path,
+        idle: Duration,
+    ) -> Result<Self, TtsError> {
+        Self::build(cfg, models_dir, idle, installed_say_voices)
     }
 
     fn build(
         cfg: &TtsConfig,
         models_dir: &Path,
+        idle: Duration,
         list_installed: fn() -> Vec<InstalledVoice>,
     ) -> Result<Self, TtsError> {
         let default = default_target(cfg);
@@ -316,9 +369,11 @@ impl RoutedTts {
             }
         }
         let backends = Backends {
-            models_dir: models_dir.to_path_buf(),
             cfg: cfg.clone(),
-            kokoro: Mutex::new(None),
+            kokoro: {
+                let (cfg, dir) = (cfg.clone(), models_dir.to_path_buf());
+                LazyModel::new("tts", idle, move || load_kokoro(&cfg, &dir))
+            },
             system: Mutex::new(HashMap::new()),
             openai: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
@@ -326,7 +381,7 @@ impl RoutedTts {
         };
         match default.backend {
             TtsBackend::Kokoro => {
-                backends.kokoro()?;
+                kokoro_setup(cfg, models_dir)?;
             }
             TtsBackend::Openai => {
                 backends.openai(&default.voice)?;
@@ -440,11 +495,10 @@ impl RoutedTts {
     }
 }
 
-impl TextToSpeech for RoutedTts {
-    fn synthesize(&self, text: &str) -> Result<Speech, TtsError> {
-        // `say` embedded commands could otherwise be split across spans and slip through.
-        let text = strip_say_commands(text);
-        let plan = self.plan(&text);
+impl RoutedTts {
+    /// Synthesise `text` (already stripped of `say` commands) per language span, unpolished.
+    fn synthesize_planned(&self, text: &str) -> Result<Speech, TtsError> {
+        let plan = self.plan(text);
         match plan.as_slice() {
             [] => self.speak_chunk(&self.default, ""),
             [(target, _)] => self.speak_chunk(target, text.trim()),
@@ -455,6 +509,42 @@ impl TextToSpeech for RoutedTts {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(mix::concat(parts))
             }
+        }
+    }
+}
+
+impl TextToSpeech for RoutedTts {
+    fn synthesize(&self, text: &str) -> Result<Speech, TtsError> {
+        // `say` embedded commands could otherwise be split across spans and slip through.
+        let text = strip_say_commands(text);
+        let started = Instant::now();
+        let raw = self.synthesize_planned(&text)?;
+        let synth = started.elapsed();
+        let audio_secs = raw.samples.len() as f32 / raw.sample_rate.max(1) as f32;
+        // The one place every engine's chunk is trimmed and given its end-of-chunk pause.
+        let speech = polish::finish_chunk(raw, &text);
+        tracing::debug!(
+            chars = text.chars().count(),
+            synth_ms = synth.as_millis() as u64,
+            raw_audio_ms = (audio_secs * 1000.0) as u64,
+            rtf = synth.as_secs_f32() / audio_secs.max(0.001),
+            "chunk synthesised"
+        );
+        Ok(speech)
+    }
+
+    fn set_idle_unload(&self, idle: Duration) {
+        self.backends.kokoro.set_idle(idle);
+    }
+
+    fn prewarm(&self) {
+        let uses_kokoro = self.default.backend == TtsBackend::Kokoro
+            || self
+                .voices
+                .values()
+                .any(|t| t.backend == TtsBackend::Kokoro);
+        if uses_kokoro {
+            self.backends.kokoro.prewarm();
         }
     }
 
@@ -575,7 +665,7 @@ garbage line without locale
     }
 
     fn router(cfg: &TtsConfig, installed: fn() -> Vec<InstalledVoice>) -> RoutedTts {
-        RoutedTts::build(cfg, Path::new("/nonexistent"), installed).unwrap()
+        RoutedTts::build(cfg, Path::new("/nonexistent"), Duration::ZERO, installed).unwrap()
     }
 
     fn system_cfg() -> TtsConfig {
@@ -661,7 +751,7 @@ garbage line without locale
     }
 
     #[test]
-    fn kokoro_default_loads_eagerly_and_reports_missing_model() {
+    fn kokoro_default_reports_a_missing_model_at_construction() {
         let dir = tempfile::tempdir().unwrap();
         let err = RoutedTts::new(&TtsConfig::default(), dir.path())
             .err()
@@ -768,9 +858,10 @@ garbage line without locale
 
     fn failing_backends(ttl: Duration) -> Backends {
         Backends {
-            models_dir: PathBuf::from("/nonexistent"),
             cfg: TtsConfig::default(),
-            kokoro: Mutex::new(None),
+            kokoro: LazyModel::new("tts", Duration::ZERO, || {
+                load_kokoro(&TtsConfig::default(), Path::new("/nonexistent"))
+            }),
             system: Mutex::new(HashMap::new()),
             openai: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),

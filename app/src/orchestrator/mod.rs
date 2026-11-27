@@ -1286,11 +1286,18 @@ impl Orchestrator {
                     tokio::spawn(async move { provider.warm().await });
                 }
             }
+            Action::PrewarmModels => self.prewarm_models(),
             Action::Reload => self.start_reload(),
             Action::Notify(text) => self.ui.emit(UiEvent::Notice(text)),
             Action::Shutdown => self.shutdown_requested = true,
         }
         None
+    }
+
+    /// Load the recogniser and the voice in the background (both at once) so they are ready by
+    /// the time they are needed.
+    fn prewarm_models(&self) {
+        self.rt.prewarm_models();
     }
 
     fn expire_session(&mut self) {
@@ -1531,10 +1538,13 @@ impl Orchestrator {
                 }
                 Ok(Err(e)) => {
                     tracing::warn!("transcription failed: {e}");
-                    TaskMsg::TranscribeFailed {
-                        job,
-                        spoken: errors::say(Msg::SttFailure),
-                    }
+                    // The model is loaded on demand, so a missing or broken file shows up here.
+                    let spoken = match e {
+                        SttError::ModelMissing(_) => errors::say(Msg::SttMissing),
+                        SttError::Load { .. } => errors::say(Msg::SttLoadFailed),
+                        _ => errors::say(Msg::SttFailure),
+                    };
+                    TaskMsg::TranscribeFailed { job, spoken }
                 }
                 Err(e) => {
                     tracing::error!("transcription task failed: {e}");
@@ -2369,6 +2379,69 @@ mod tests {
             vec![vec!["en".to_owned(), "ja".to_owned()]; 2],
             "no last-language hint reorders the set"
         );
+    }
+
+    /// Counts `prewarm` calls (the models are loaded on demand in the real app).
+    #[derive(Default)]
+    struct CountsPrewarms {
+        stt: std::sync::atomic::AtomicUsize,
+        tts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SpeechToText for CountsPrewarms {
+        fn transcribe(
+            &self,
+            _samples_16k: &[f32],
+            _opts: &TranscribeOptions,
+        ) -> Result<Transcript, SttError> {
+            Err(SttError::Cancelled)
+        }
+
+        fn prewarm(&self) {
+            self.stt.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl javis_tts::TextToSpeech for CountsPrewarms {
+        fn synthesize(&self, _text: &str) -> Result<javis_tts::Speech, javis_tts::TtsError> {
+            Err(javis_tts::TtsError::Synthesis("unused".into()))
+        }
+
+        fn prewarm(&self) {
+            self.tts.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wake_word_click_or_hotkey_starts_loading_both_models() {
+        for first in [
+            Event::Wake {
+                kind: WakeKind::Wake,
+                own_name: false,
+                at: Instant::now(),
+            },
+            Event::Input(Input::HotkeyDown),
+            Event::Input(Input::Toggle),
+        ] {
+            let (mut o, _ui) = orchestrator().await;
+            let counts = Arc::new(CountsPrewarms::default());
+            o.rt.stt = Some(counts.clone());
+            o.rt.tts = Some(Arc::new(crate::phrases::CachedTts::new(counts.clone())));
+            assert_eq!(o.machine.phase, Phase::Idle);
+            o.step(first.clone(), Instant::now()).await;
+            assert_eq!(counts.stt.load(Ordering::SeqCst), 1, "{first:?}");
+            assert_eq!(counts.tts.load(Ordering::SeqCst), 1, "{first:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_model_does_not_stop_prewarming_the_other() {
+        let (mut o, _ui) = orchestrator().await;
+        let counts = Arc::new(CountsPrewarms::default());
+        o.rt.tts = Some(Arc::new(crate::phrases::CachedTts::new(counts.clone())));
+        o.perform(Action::PrewarmModels).await;
+        assert_eq!(counts.tts.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.stt.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

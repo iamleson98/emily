@@ -12,6 +12,7 @@ mod lang;
 mod mix;
 pub mod models;
 mod openai;
+pub mod polish;
 mod routed;
 mod system;
 
@@ -44,6 +45,15 @@ pub trait TextToSpeech: Send + Sync {
     /// backends) so it does not pay for it. Best effort and never fails; the default does
     /// nothing.
     fn warm(&self) {}
+
+    /// Start loading whatever [`synthesize`](Self::synthesize) needs in the background (the
+    /// Kokoro model, which is unloaded when idle). Returns at once and never fails; the default
+    /// does nothing. A `synthesize` that arrives while the load runs waits for it.
+    fn prewarm(&self) {}
+
+    /// Change how long a model that is loaded on demand stays loaded without use (zero:
+    /// forever). The default does nothing.
+    fn set_idle_unload(&self, _idle: std::time::Duration) {}
 }
 
 /// Does `voice` look like a Kokoro voice id (`af_heart`)? Used to ignore the default Kokoro voice
@@ -64,6 +74,19 @@ fn looks_like_kokoro_voice(voice: &str) -> bool {
 /// default (`say`'s system voice / OpenAI `alloy`).
 pub fn from_config(cfg: &TtsConfig, models_dir: &Path) -> Result<Box<dyn TextToSpeech>, TtsError> {
     Ok(Box::new(RoutedTts::new(cfg, models_dir)?))
+}
+
+/// Like [`from_config`], but the Kokoro model is only loaded when it is first needed (or on
+/// [`TextToSpeech::prewarm`]) and unloaded after `idle` without use (zero: never). Its files are
+/// still verified now.
+pub fn from_config_lazy(
+    cfg: &TtsConfig,
+    models_dir: &Path,
+    idle: std::time::Duration,
+) -> Result<Box<dyn TextToSpeech>, TtsError> {
+    Ok(Box::new(RoutedTts::with_idle_unload(
+        cfg, models_dir, idle,
+    )?))
 }
 
 #[cfg(test)]

@@ -38,8 +38,8 @@ use self::protocol::{PageMessage, level_script, parse_page_message, pulse_script
 use crate::orchestrator::{Input, InputSender};
 use crate::ui::UiEvent;
 
-/// Window size in points.
-const WINDOW: (f64, f64) = (400.0, 116.0);
+/// Window size in points: [`geometry::WINDOW_SIZE`].
+const WINDOW: (f64, f64) = geometry::WINDOW_SIZE;
 /// How often the pointer is checked while the overlay is on screen.
 const POINTER_POLL: Duration = Duration::from_millis(50);
 /// The page, compiled in.

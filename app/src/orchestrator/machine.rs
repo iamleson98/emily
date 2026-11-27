@@ -217,6 +217,10 @@ pub enum Action {
     CancelJob,
     /// Pre-open the model connection while the user is still talking.
     WarmProvider,
+    /// Start loading the speech models (recogniser and voice) in the background: they are
+    /// unloaded while idle, and a conversation has just begun or may carry on. Cheap when they
+    /// are already loaded.
+    PrewarmModels,
     /// Reload the configuration.
     Reload,
     /// Start learning the user's pronunciation of the wake word.
@@ -248,7 +252,7 @@ pub struct Policy {
     pub min_confidence: f32,
     /// The same, for what is said inside a follow-up window.
     pub follow_up_min_confidence: f32,
-    /// Follow-up turns allowed in a row without a new wake word or click.
+    /// Follow-up turns allowed in a row without a new wake word or click (0: no limit).
     pub max_follow_ups: u32,
     /// When set, a press speaks this hint instead of listening (a component is missing).
     pub setup_hint: Option<String>,
@@ -557,13 +561,14 @@ impl Machine {
         !self.policy.follow_up.is_zero()
             && self.policy.assistant != AssistantMode::Off
             && self.policy.setup_hint.is_none()
-            && self.follow_ups < self.policy.max_follow_ups
+            && (self.policy.max_follow_ups == 0 || self.follow_ups < self.policy.max_follow_ups)
     }
 
     /// Open the microphone and wait for the user to carry on.
     fn enter_follow_up(&mut self, out: &mut Vec<Action>) {
         self.phase = Phase::FollowUp { opened: false };
         self.after_reply = After::Standby;
+        out.push(Action::PrewarmModels);
         out.push(Action::StartCapture { preroll_from: None });
         out.push(Action::ArmFollowUpTimeout);
         out.push(Action::ShowFollowUp);
@@ -619,6 +624,9 @@ impl Machine {
         if from_idle {
             out.push(Action::ExpireSession);
         }
+        // Whisper has to be ready when the user stops talking (a second or more from now) and
+        // the voice when the first sentence of the reply is: load both now, in parallel.
+        out.push(Action::PrewarmModels);
         if self.quiet_start {
             // No earcon over the first words: the orb pulses instead.
             out.push(Action::WakeAck);
@@ -1210,6 +1218,7 @@ mod tests {
             a,
             vec![
                 Action::ExpireSession,
+                Action::PrewarmModels,
                 Action::StartCapture { preroll_from: None }
             ]
         );
@@ -1284,6 +1293,7 @@ mod tests {
             a,
             vec![
                 Action::ExpireSession,
+                Action::PrewarmModels,
                 Action::StartCapture { preroll_from: None },
                 Action::ArmNoSpeechTimeout
             ]
@@ -1652,6 +1662,7 @@ mod tests {
             a,
             vec![
                 Action::CancelJob,
+                Action::PrewarmModels,
                 Action::StartCapture { preroll_from: None }
             ]
         );
@@ -1694,6 +1705,7 @@ mod tests {
             a,
             vec![
                 Action::CancelJob,
+                Action::PrewarmModels,
                 Action::StartCapture { preroll_from: None },
                 Action::ArmNoSpeechTimeout
             ]
@@ -1975,11 +1987,60 @@ mod tests {
         }
     }
 
-    const FOLLOW_UP_OPEN: [Action; 3] = [
+    const FOLLOW_UP_OPEN: [Action; 4] = [
+        Action::PrewarmModels,
         Action::StartCapture { preroll_from: None },
         Action::ArmFollowUpTimeout,
         Action::ShowFollowUp,
     ];
+
+    #[test]
+    fn every_way_of_starting_a_conversation_prewarms_the_models_once() {
+        let prewarms = |a: &[Action]| a.iter().filter(|x| **x == Action::PrewarmModels).count();
+        // Wake word.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        assert_eq!(prewarms(&s.wake(0)), 1);
+        // Hotkey (hold and toggle) and the menu's Talk item.
+        let mut s = Sim::new(HotkeyMode::Hold);
+        assert_eq!(prewarms(&s.input(0, Input::HotkeyDown)), 1);
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        assert_eq!(prewarms(&s.input(0, Input::HotkeyDown)), 1);
+        let mut s = Sim::new(HotkeyMode::Hold);
+        assert_eq!(prewarms(&s.input(0, Input::Toggle)), 1);
+        // Interrupting a reply starts a listen and keeps the models warm.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        assert_eq!(prewarms(&s.wake(3000)), 1);
+    }
+
+    #[test]
+    fn the_follow_up_window_prewarms_the_models_before_the_user_answers() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let job = s.through_a_reply();
+        let a = s.at(5000, Event::JobFinished { job });
+        assert!(a.contains(&Action::PrewarmModels), "{a:?}");
+    }
+
+    #[test]
+    fn nothing_is_loaded_when_no_conversation_starts() {
+        // Off: a press only explains itself.
+        let mut s = Sim::siri(AssistantMode::Off);
+        assert!(
+            !s.input(0, Input::HotkeyDown)
+                .contains(&Action::PrewarmModels)
+        );
+        // A component is missing: the hotkey speaks the hint instead of listening.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.m.policy.setup_hint = Some("Setup needed.".into());
+        assert!(
+            !s.input(0, Input::HotkeyDown)
+                .contains(&Action::PrewarmModels)
+        );
+        // A finished background task is announced with the cached or on-demand voice only.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let a = s.at(0, task_done("chess program", "I wrote chess dot py."));
+        assert!(!a.contains(&Action::PrewarmModels), "{a:?}");
+    }
 
     #[test]
     fn the_wake_word_starts_a_hands_free_conversation() {
@@ -1989,6 +2050,7 @@ mod tests {
             a,
             vec![
                 Action::ExpireSession,
+                Action::PrewarmModels,
                 Action::WakeAck,
                 Action::StartCapture {
                     preroll_from: Some(s.t(0))
@@ -2112,6 +2174,7 @@ mod tests {
             a,
             vec![
                 Action::CancelJob,
+                Action::PrewarmModels,
                 Action::WakeAck,
                 Action::StartCapture {
                     preroll_from: Some(s.t(2000))
@@ -2975,9 +3038,30 @@ mod tests {
     }
 
     #[test]
-    fn no_follow_up_window_at_all_when_the_limit_is_zero() {
+    fn a_limit_of_zero_means_follow_ups_never_run_out() {
         let mut s = Sim::siri(AssistantMode::Wake);
         s.m.policy.max_follow_ups = 0;
+        s.through_a_reply();
+        let mut ms = 5000;
+        for turn in 1..=10 {
+            s.open_follow_up(ms);
+            assert!(matches!(s.m.phase, Phase::FollowUp { .. }), "window {turn}");
+            let a = s.follow_up_says(ms + 500, "and another thing", 0.9);
+            assert!(a.iter().any(|x| matches!(x, Action::StartTurn { .. })));
+            ms += 5000;
+        }
+        let job = s.job();
+        let a = s.at(ms, Event::JobFinished { job });
+        assert!(
+            a.iter().any(|x| matches!(x, Action::StartCapture { .. })),
+            "a window after the tenth follow-up too: {a:?}"
+        );
+    }
+
+    #[test]
+    fn no_follow_up_window_at_all_when_follow_up_secs_is_zero() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.m.policy.follow_up = Duration::ZERO;
         let job = s.through_a_reply();
         let a = s.at(5000, Event::JobFinished { job });
         assert_eq!(a, vec![Action::Publish(AssistantState::Idle)]);

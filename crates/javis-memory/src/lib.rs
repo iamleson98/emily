@@ -12,6 +12,7 @@ pub mod eval;
 pub mod frontmatter;
 pub mod index;
 pub mod log;
+pub mod minilm;
 pub mod model;
 pub mod retrieval;
 pub mod store;
@@ -25,6 +26,9 @@ pub use consolidate::{ConsolidationReport, consolidate};
 pub use embed::{EmbedKind, Embedder, HashedNgramEmbedder};
 pub use error::MemoryError;
 pub use log::{ConversationLog, TurnRecord};
+#[cfg(feature = "embeddings")]
+pub use minilm::MiniLmEmbedder;
+pub use minilm::load_embedder;
 pub use model::{Lifecycle, Memory, MemoryDraft, MemoryKind};
 pub use retrieval::{Hit, RecallOptions};
 pub use store::{MemoryStore, Outcome};

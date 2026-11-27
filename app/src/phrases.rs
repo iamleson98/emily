@@ -139,6 +139,16 @@ impl TextToSpeech for CachedTts {
     fn warm(&self) {
         self.inner.warm();
     }
+
+    /// Start loading the real voice. Cached phrases do not need it, so they stay instant while
+    /// it loads.
+    fn prewarm(&self) {
+        self.inner.prewarm();
+    }
+
+    fn set_idle_unload(&self, idle: std::time::Duration) {
+        self.inner.set_idle_unload(idle);
+    }
 }
 
 #[cfg(test)]

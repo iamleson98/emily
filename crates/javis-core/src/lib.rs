@@ -4,10 +4,12 @@
 
 pub mod config;
 pub mod error;
+pub mod lazy;
 pub mod paths;
 pub mod secrets;
 pub mod state;
 
 pub use config::Config;
 pub use error::CoreError;
+pub use lazy::{LazyModel, Lease};
 pub use state::AssistantState;

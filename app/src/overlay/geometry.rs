@@ -26,6 +26,12 @@ pub const RIGHT_MARGIN: f64 = 10.0;
 /// little air.
 pub const TOP_INSET: f64 = 40.0;
 
+/// Window size. The card can show up to eight lines of the sentence being spoken plus the
+/// transcript and the faded previous sentence, so the window is tall; it stays transparent and
+/// click-through everywhere except the orb (see [`over_orb`]), and the page keeps the orb at the
+/// same place at the top whatever the card's height.
+pub const WINDOW_SIZE: (f64, f64) = (400.0, 292.0);
+
 /// The orb's centre inside the window, and how far from it a click still counts. The page lays
 /// the orb out at the same place (28 pt padding left of it to leave room for the glow, 56 pt wide, vertically centred).
 const ORB_CENTRE: (f64, f64) = (56.0, 58.0);
@@ -56,7 +62,7 @@ mod tests {
             origin: (0.0, 0.0),
             size: (1512.0, 982.0),
         };
-        assert_eq!(top_right(&display, (400.0, 116.0)), (1102.0, 40.0));
+        assert_eq!(top_right(&display, WINDOW_SIZE), (1102.0, 40.0));
     }
 
     #[test]
@@ -65,7 +71,7 @@ mod tests {
             origin: (-1920.0, 0.0),
             size: (1920.0, 1080.0),
         };
-        assert_eq!(top_right(&display, (400.0, 116.0)), (-410.0, 40.0));
+        assert_eq!(top_right(&display, WINDOW_SIZE), (-410.0, 40.0));
     }
 
     #[test]
@@ -74,7 +80,15 @@ mod tests {
             origin: (0.0, 0.0),
             size: (300.0, 200.0),
         };
-        assert_eq!(top_right(&display, (400.0, 116.0)).0, 0.0);
+        assert_eq!(top_right(&display, WINDOW_SIZE).0, 0.0);
+    }
+
+    #[test]
+    fn the_orb_stays_inside_the_window_and_the_window_fits_the_display() {
+        assert!(ORB_CENTRE.0 + ORB_RADIUS < WINDOW_SIZE.0);
+        assert!(ORB_CENTRE.1 + ORB_RADIUS < WINDOW_SIZE.1);
+        // A 13" MacBook display is 800+ pt tall.
+        assert!(TOP_INSET + WINDOW_SIZE.1 < 700.0);
     }
 
     #[test]
