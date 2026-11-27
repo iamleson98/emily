@@ -58,12 +58,27 @@ pub struct ToolContext {
     /// The raw text the user said or typed this turn (not the wrapped transcript). Tools that
     /// need the user's own confirmation (`run_command`) check it instead of trusting the model.
     pub user_text: Arc<str>,
+    /// Number of this user turn: counts up by one for every utterance of the session, so a
+    /// tool that asked for confirmation in turn `n` can require the answer in turn `n + 1`.
+    /// Sub-agents and tests use 0.
+    pub user_turn: u64,
+    /// The speech recogniser's confidence (0 to 1) for this turn; `None` for typed input and
+    /// for sub-agents. Spoken confirmations below the configured low-confidence threshold are
+    /// not accepted (see [`ToolContext::heard_clearly`]).
+    pub stt_confidence: Option<f32>,
     /// Where tools may report progress of long work ("Wrote parser.py"); `None` when nobody
     /// listens. Sending never blocks and a closed receiver is fine.
     pub progress: Option<tokio::sync::mpsc::UnboundedSender<ToolProgress>>,
 }
 
 impl ToolContext {
+    /// Was this turn typed, or heard with at least the configured low-confidence threshold? A
+    /// confirmation (`send_message`, `run_command`) from a poorly heard turn is not accepted.
+    pub fn heard_clearly(&self) -> bool {
+        self.stt_confidence
+            .is_none_or(|c| c >= self.config.stt.low_confidence)
+    }
+
     /// Report progress of a long-running tool, if anyone is listening.
     pub fn report_progress(&self, tool: &str, message: impl Into<String>) {
         if let Some(tx) = &self.progress {
@@ -322,7 +337,9 @@ impl ToolRegistry {
                 profile,
             )));
         }
-        if cfg.tools.timers {
+        // Only with a registry that rings: a timer in a one-shot `chat` / `ask` would be
+        // accepted and never announced.
+        if cfg.tools.timers && timers.rings() {
             for tool in timers::timer_tools(&timers) {
                 reg.register(tool);
             }
@@ -547,10 +564,8 @@ mod tests {
                 "task_status",
                 "cancel_task",
                 "ask_expert",
-                "set_timer",
-                "list_timers",
-                "cancel_timer",
                 "system_status",
+                "reminders_list",
                 "reminders",
                 "calendar_events",
                 "calendar_add",
@@ -589,18 +604,45 @@ mod tests {
         cfg.agent.coding_agent_command = vec!["claude".into(), "-p".into()];
         assert_eq!(
             builtin_names(&cfg),
-            [
-                "get_time",
-                "web_search",
-                "ask_expert",
-                "set_timer",
-                "list_timers",
-                "cancel_timer",
-                "coding_agent"
-            ]
+            ["get_time", "web_search", "ask_expert", "coding_agent"]
         );
-        cfg.tools.timers = false;
-        assert!(!builtin_names(&cfg).contains(&"set_timer".to_string()));
+    }
+
+    fn names_with_timers(cfg: &Config, timers: TimerRegistry) -> Vec<String> {
+        let provider = crate::testutil::ScriptedProvider::new(|_, _| unreachable!("not called"));
+        ToolRegistry::with_builtins_jobs_and_timers(
+            cfg,
+            provider,
+            None,
+            None,
+            JobRegistry::new(),
+            timers,
+        )
+        .specs()
+        .into_iter()
+        .map(|s| s.name)
+        .collect()
+    }
+
+    #[test]
+    fn timer_tools_need_a_registry_that_rings() {
+        let cfg = Config::default();
+        let timer_tools = ["set_timer", "list_timers", "cancel_timer"];
+        // `chat` / `ask`: an in-memory registry nobody listens to.
+        let names = names_with_timers(&cfg, TimerRegistry::in_memory());
+        assert!(timer_tools.iter().all(|t| !names.iter().any(|n| n == t)));
+        // With a listener (the voice app's orchestrator) they are offered.
+        let live = TimerRegistry::in_memory();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        live.set_listener(tx);
+        assert!(live.rings());
+        let names = names_with_timers(&cfg, live.clone());
+        assert!(timer_tools.iter().all(|t| names.iter().any(|n| n == t)));
+        // ... unless the config switches them off.
+        let mut off = Config::default();
+        off.tools.timers = false;
+        let names = names_with_timers(&off, live);
+        assert!(!names.contains(&"set_timer".to_string()));
     }
 
     #[test]
@@ -666,7 +708,7 @@ mod tests {
         let tmp = crate::testutil::TempDir::new("builtins");
         let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
         let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
-        assert_eq!(reg.len(), 44);
+        assert_eq!(reg.len(), 42);
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(

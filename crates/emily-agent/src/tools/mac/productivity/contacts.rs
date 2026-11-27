@@ -23,6 +23,7 @@ function run(argv) {
   var app = Application('Contacts');
   var found = app.people.whose({ name: { _contains: argv[0] } })();
   var out = [];
+  // `total` is how many people match; only the first few are returned.
   for (var i = 0; i < found.length && i < 5; i++) {
     var p = found[i], phones = [], emails = [];
     var ps = p.phones();
@@ -33,9 +34,9 @@ function run(argv) {
     for (var k = 0; k < es.length; k++) {
       emails.push({ l: clean(es[k].label()), v: es[k].value() });
     }
-    out.push({ n: p.name(), p: phones, e: emails });
+    out.push({ n: p.name(), o: String(p.organization() || ''), p: phones, e: emails });
   }
-  return JSON.stringify(out);
+  return JSON.stringify({ total: found.length, people: out });
 }
 "#;
 
@@ -53,19 +54,39 @@ pub(super) struct Entry {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(super) struct Person {
     pub n: String,
+    /// Organisation (company), if any. Deliberately the only field besides name, phones and
+    /// emails: notes and the like can hold text from other people.
+    #[serde(default)]
+    pub o: String,
     pub p: Vec<Entry>,
     pub e: Vec<Entry>,
 }
 
-/// Look people up by (part of) their name: up to [`MAX_PEOPLE`].
-pub(super) async fn lookup(name: &str) -> Result<Vec<Person>, AgentError> {
-    let out = osa::run(Lang::JavaScript, &script(FIND_JS), &[name], SCRIPT_TIMEOUT).await?;
-    let mut people: Vec<Person> = parse_json(&out)?;
-    people.truncate(MAX_PEOPLE);
-    Ok(people)
+/// The result of a lookup: the first [`MAX_PEOPLE`] matches and how many there are in all.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(super) struct Lookup {
+    pub total: usize,
+    pub people: Vec<Person>,
 }
 
-fn format_people(people: &[Person], query: &str) -> String {
+impl Lookup {
+    /// Were some matches left out?
+    pub fn truncated(&self) -> bool {
+        self.total > self.people.len()
+    }
+}
+
+/// Look people up by (part of) their name: up to [`MAX_PEOPLE`] of them, and the total count.
+pub(super) async fn lookup(name: &str) -> Result<Lookup, AgentError> {
+    let out = osa::run(Lang::JavaScript, &script(FIND_JS), &[name], SCRIPT_TIMEOUT).await?;
+    let mut found: Lookup = parse_json(&out)?;
+    found.people.truncate(MAX_PEOPLE);
+    found.total = found.total.max(found.people.len());
+    Ok(found)
+}
+
+fn format_people(found: &Lookup, query: &str) -> String {
+    let people = &found.people;
     if people.is_empty() {
         return format!("No contact matches \"{}\".", clip(query, 60));
     }
@@ -84,11 +105,21 @@ fn format_people(people: &[Person], query: &str) -> String {
     };
     let mut out = format!(
         "{} contact{} found:",
-        people.len(),
-        if people.len() == 1 { "" } else { "s" }
+        found.total,
+        if found.total == 1 { "" } else { "s" }
     );
+    if found.truncated() {
+        out = format!(
+            "{} contacts match; showing the first {} (use a fuller name to narrow it down):",
+            found.total,
+            people.len()
+        );
+    }
     for p in people {
         out.push_str(&format!("\n- {}", clip(&p.n, 80)));
+        if !p.o.trim().is_empty() {
+            out.push_str(&format!(" ({})", clip(p.o.trim(), 60)));
+        }
         if !p.p.is_empty() {
             out.push_str(&format!("; phone: {}", list(&p.p)));
         }
@@ -156,27 +187,53 @@ mod tests {
         let people = vec![
             Person {
                 n: "Ann Lee".into(),
+                o: String::new(),
                 p: vec![entry("Mobile", "+1 415 555 0100")],
                 e: vec![entry("", "ann@example.com")],
             },
             Person {
                 n: "Anna".into(),
+                o: "Acme".into(),
                 p: vec![],
                 e: vec![],
             },
         ];
+        let found = Lookup {
+            total: people.len(),
+            people,
+        };
         assert_eq!(
-            format_people(&people, "ann"),
-            "2 contacts found:\n- Ann Lee; phone: mobile +1 415 555 0100; email: ann@example.com\n- Anna; no phone or email on file"
+            format_people(&found, "ann"),
+            "2 contacts found:\n- Ann Lee; phone: mobile +1 415 555 0100; email: ann@example.com\n- Anna (Acme); no phone or email on file"
         );
-        assert_eq!(format_people(&[], "zed"), "No contact matches \"zed\".");
+        let empty = Lookup {
+            total: 0,
+            people: vec![],
+        };
+        assert_eq!(format_people(&empty, "zed"), "No contact matches \"zed\".");
+        let cut = Lookup {
+            total: 9,
+            people: found.people.clone(),
+        };
+        let text = format_people(&cut, "a");
+        assert!(
+            text.starts_with("9 contacts match; showing the first 2"),
+            "{text}"
+        );
     }
 
     #[test]
     fn parses_script_output() {
-        let p: Vec<Person> =
-            parse_json(r#"[{"n":"A","p":[{"l":"home","v":"1"}],"e":[]}]"#).unwrap();
-        assert_eq!(p[0].p[0], entry("home", "1"));
+        let found: Lookup = parse_json(
+            r#"{"total":7,"people":[{"n":"A","o":"Acme","p":[{"l":"home","v":"1"}],"e":[]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(found.people[0].p[0], entry("home", "1"));
+        assert!(found.truncated());
+        // The organisation is optional.
+        let found: Lookup =
+            parse_json(r#"{"total":1,"people":[{"n":"A","p":[],"e":[]}]}"#).unwrap();
+        assert_eq!(found.people[0].o, "");
     }
 
     #[tokio::test]

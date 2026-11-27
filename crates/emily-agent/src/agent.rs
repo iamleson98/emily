@@ -612,6 +612,8 @@ pub struct Agent {
     session_id: String,
     last_activity: Option<Instant>,
     progress: Option<UnboundedSender<ToolProgress>>,
+    /// User turns so far (never reset: a confirmation must come from the very next turn).
+    user_turns: u64,
 }
 
 /// Spoken when the model ends a turn without any final text after tools ran or failed.
@@ -646,6 +648,7 @@ impl Agent {
             session_id: new_session_id(),
             last_activity: None,
             progress: None,
+            user_turns: 0,
         }
     }
 
@@ -780,6 +783,7 @@ impl Agent {
         self.history.push(Message::user_text(wrapped));
         self.last_activity = Some(Instant::now());
 
+        self.user_turns += 1;
         let ctx = ToolContext {
             workspace: self.cfg.workspace_dir(),
             http: self.http.clone(),
@@ -787,6 +791,8 @@ impl Agent {
             cancel,
             recent_history: Arc::new(Vec::new()),
             user_text: Arc::from(turn.text.as_str()),
+            user_turn: self.user_turns,
+            stt_confidence: turn.stt_confidence,
             progress: self.progress.clone(),
         };
         let loop_cfg = LoopConfig {

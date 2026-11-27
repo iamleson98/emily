@@ -262,6 +262,14 @@ impl TimerRegistry {
         )
     }
 
+    /// Will a timer set in this registry actually ring? Only when it is saved on disk (the
+    /// voice assistant's registry, which the voice app's listener announces) or someone
+    /// listens. A plain in-memory registry (`emily chat` / `ask`, tests) would accept a timer
+    /// and then never announce it, so the timer tools are not offered with it.
+    pub fn rings(&self) -> bool {
+        self.0.path.is_some() || self.0.state().listener.is_some()
+    }
+
     /// The current time as this registry sees it.
     pub fn now(&self) -> DateTime<Utc> {
         self.0.clock.now()

@@ -61,25 +61,38 @@ pub(crate) enum NameMatch {
     Close(Vec<String>),
 }
 
-/// Match `query` case-insensitively; a single partial match also counts as found.
+/// The shortest query that may match part of a name.
+const MIN_PARTIAL_CHARS: usize = 3;
+
+/// Match `query` against the shortcut names: an exact match (ignoring case) first; otherwise a
+/// partial match counts only when the *name contains the query* (never the reverse: "good night
+/// routine" must not run "Night"), the query has at least [`MIN_PARTIAL_CHARS`] characters and
+/// exactly one shortcut matches. Anything else is a list of suggestions.
 pub(crate) fn match_name(query: &str, names: &[String]) -> NameMatch {
     let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return NameMatch::Close(Vec::new());
+    }
     if let Some(n) = names.iter().find(|n| n.trim().to_lowercase() == q) {
         return NameMatch::Found(n.clone());
     }
-    let partial: Vec<&String> = names
-        .iter()
-        .filter(|n| {
-            let l = n.to_lowercase();
-            l.contains(&q) || q.contains(&l)
-        })
-        .collect();
+    let partial: Vec<&String> = if q.chars().count() >= MIN_PARTIAL_CHARS {
+        names
+            .iter()
+            .filter(|n| n.to_lowercase().contains(&q))
+            .collect()
+    } else {
+        Vec::new()
+    };
     if let [only] = partial.as_slice() {
         return NameMatch::Found((*only).clone());
     }
     let mut close: Vec<String> = partial.into_iter().cloned().collect();
     if close.is_empty() {
-        let words: Vec<&str> = q.split_whitespace().filter(|w| w.len() > 2).collect();
+        let words: Vec<&str> = q
+            .split_whitespace()
+            .filter(|w| w.chars().count() >= MIN_PARTIAL_CHARS)
+            .collect();
         close = names
             .iter()
             .filter(|n| {
@@ -197,6 +210,11 @@ impl Tool for ShortcutsRun {
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
         let query = str_field(&input, "name")?;
+        if query.trim().is_empty() {
+            return Err(AgentError::tool(
+                "the shortcut name is empty; use `shortcuts_list` to see what exists",
+            ));
+        }
         let text = input.get("input").and_then(Value::as_str);
         if text.is_some_and(|t| t.len() > MAX_INPUT_BYTES) {
             return Err(AgentError::tool("`input` is too long"));
@@ -294,6 +312,46 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(match_name("zzz", &n), NameMatch::Close(vec![]));
+    }
+
+    #[test]
+    fn a_longer_request_does_not_match_a_shorter_name() {
+        let n: Vec<String> = ["Night", "Good Morning"].map(String::from).to_vec();
+        // The query contains "Night", but the name does not contain the query.
+        match match_name("good night routine", &n) {
+            NameMatch::Close(c) => assert_eq!(c, vec!["Night", "Good Morning"]),
+            other => panic!("{other:?}"),
+        }
+        // Exact still wins, ignoring case and padding.
+        assert_eq!(match_name("  NIGHT ", &n), NameMatch::Found("Night".into()));
+    }
+
+    #[test]
+    fn short_or_ambiguous_partial_queries_do_not_match() {
+        let n = names();
+        // Two characters are too few for a partial match.
+        assert_eq!(match_name("wo", &n), NameMatch::Close(vec![]));
+        // Three are enough, when only one name contains them.
+        assert_eq!(match_name("wor", &n), NameMatch::Found("Work Mode".into()));
+        // Two names contain it: suggestions, not a guess.
+        assert!(matches!(match_name("goo", &n), NameMatch::Close(c) if c.len() == 2));
+        // Empty queries match nothing.
+        assert_eq!(match_name("", &n), NameMatch::Close(vec![]));
+        assert_eq!(match_name("   ", &n), NameMatch::Close(vec![]));
+    }
+
+    #[tokio::test]
+    async fn an_empty_name_is_an_error() {
+        let ctx = crate::testutil::test_ctx(&std::env::temp_dir());
+        for name in ["", "  "] {
+            assert!(
+                ShortcutsRun
+                    .call(json!({"name": name}), &ctx)
+                    .await
+                    .is_err(),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]

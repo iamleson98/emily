@@ -172,6 +172,14 @@ fn spawn_line_reader(inputs: InputSender) {
 
 /// Run terminal voice mode until quit.
 pub async fn run(ctx: &Ctx) -> Result<()> {
+    // The same lock as `emily run`: two processes must never both open the microphone and the
+    // timer file.
+    let _only_one = match crate::instance::claim(&crate::instance::lock_path()?)? {
+        crate::instance::Claim::Acquired(guard) => guard,
+        crate::instance::Claim::AlreadyRunning => anyhow::bail!(
+            "Emily is already running (look for its icon in the menu bar); quit it before using `emily listen`."
+        ),
+    };
     let cfg = Arc::new(ctx.load_config()?);
     let rt = Runtime::build(cfg, Needs::VOICE).await?;
     let (inputs, receiver) = input_channel();

@@ -1246,6 +1246,8 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             recent_history: std::sync::Arc::new(Vec::new()),
             user_text: "".into(),
+            user_turn: 0,
+            stt_confidence: None,
             progress: None,
         };
         let r = Calculate

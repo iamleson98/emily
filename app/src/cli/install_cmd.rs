@@ -12,7 +12,7 @@ use emily_core::legacy;
 
 use super::InstallArgs;
 use super::login_item::{self, BUNDLE_NAME, LEGACY_BUNDLE_EXE, LEGACY_BUNDLE_NAME};
-use crate::instance::{self, STOP_TIMEOUT, Stopped};
+use crate::instance::{self, STOP_TIMEOUT};
 
 /// Where the bundle is looked for when `--bundle` is not given: the bundle this binary runs
 /// from, then `dist/Emily.app` under the working directory.
@@ -174,12 +174,12 @@ pub fn run(args: InstallArgs) -> Result<()> {
 
     // A running Emily holds the old bundle open and the microphone and the lock: ask it to quit
     // (it saves its memories first) before anything is replaced.
-    // A copy started under the old name holds the lock file of the old name.
-    for lock in [instance::lock_path()?, instance::legacy_lock_path()?] {
-        match instance::stop_holder(&lock, STOP_TIMEOUT, instance::sigterm)? {
-            Stopped::Quit { pid } => println!("Asked the running Emily (pid {pid}) to quit."),
-            Stopped::NotRunning => {}
-        }
+    // A copy started under the old name holds the lock file of the old name (in the old or the
+    // new data folder). All of them are stopped before `copy_bundle` replaces any bundle.
+    let mut locks = vec![instance::lock_path()?];
+    locks.extend(instance::legacy_lock_paths());
+    for pid in instance::stop_all(&locks, STOP_TIMEOUT, instance::sigterm)? {
+        println!("Asked the running Emily (pid {pid}) to quit.");
     }
 
     let dest = destination(is_writable(Path::new("/Applications")), &home);

@@ -135,6 +135,44 @@ fn installed_apps() -> Vec<(String, PathBuf)> {
     apps
 }
 
+/// The installed app that `name` refers to (display name and path), or an error that lists the
+/// close matches (names sharing a word with the request) for the model to offer.
+fn resolve_installed(
+    name: &str,
+    installed: &[(String, PathBuf)],
+) -> Result<(String, PathBuf), String> {
+    let names: Vec<String> = installed.iter().map(|(n, _)| n.clone()).collect();
+    if let Some(best) = best_match(name, &names)
+        && let Some((n, path)) = installed.iter().find(|(n, _)| n == best)
+    {
+        return Ok((n.clone(), path.clone()));
+    }
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(str::to_lowercase)
+        .collect();
+    let mut close: Vec<&str> = names
+        .iter()
+        .filter(|n| {
+            let l = n.to_lowercase();
+            words.iter().any(|w| l.contains(w.as_str()))
+        })
+        .map(String::as_str)
+        .collect();
+    close.sort_unstable();
+    close.dedup();
+    close.truncate(8);
+    Err(if close.is_empty() {
+        format!("no installed app is called \"{name}\". Ask the user which app they mean.")
+    } else {
+        format!(
+            "no installed app is called \"{name}\". Close matches: {}. Ask the user which one.",
+            close.join("; ")
+        )
+    })
+}
+
 fn name_arg(input: &Value) -> Result<&str, AgentError> {
     let name = str_field(input, "name")?;
     if name.chars().count() > 100 || name.chars().any(char::is_control) {
@@ -198,19 +236,11 @@ impl Tool for Apps {
             "open" => {
                 let name = name_arg(&input)?;
                 let installed = installed_apps();
-                let names: Vec<String> = installed.iter().map(|(n, _)| n.clone()).collect();
-                let (label, target): (String, std::ffi::OsString) = match best_match(name, &names) {
-                    Some(best) => {
-                        let path = installed
-                            .iter()
-                            .find(|(n, _)| n == best)
-                            .map(|(_, p)| p.clone())
-                            .unwrap_or_default();
-                        (best.clone(), path.into_os_string())
-                    }
-                    // Not in the usual folders: let LaunchServices try the name as given.
-                    None => (name.to_owned(), name.into()),
-                };
+                // Only an app that is really installed is opened: handing an arbitrary name
+                // to LaunchServices could start something the user never meant.
+                let (label, path) =
+                    resolve_installed(name, &installed).map_err(AgentError::tool)?;
+                let target = path.into_os_string();
                 let out = run_program(
                     "/usr/bin/open",
                     &[OsStr::new("-a"), &target],
@@ -309,6 +339,31 @@ mod tests {
         );
         assert!(best_match("photoshop", &apps).is_none());
         assert!(best_match("   ", &apps).is_none());
+    }
+
+    #[test]
+    fn only_installed_apps_are_opened() {
+        let installed: Vec<(String, PathBuf)> = fake()
+            .into_iter()
+            .map(|n| {
+                let p = PathBuf::from(format!("/Applications/{n}.app"));
+                (n, p)
+            })
+            .collect();
+        let (label, path) = resolve_installed("chrome", &installed).unwrap();
+        assert_eq!(label, "Google Chrome");
+        assert_eq!(path, Path::new("/Applications/Google Chrome.app"));
+        // Not installed: an error, with the apps that share a word as suggestions.
+        let err = resolve_installed("Google Docs", &installed).unwrap_err();
+        assert!(err.contains("Close matches: Google Chrome"), "{err}");
+        let err = resolve_installed("photoshop", &installed).unwrap_err();
+        assert!(
+            err.contains("no installed app") && !err.contains("Close"),
+            "{err}"
+        );
+        // A path or flag is just a name that matches nothing.
+        assert!(resolve_installed("/usr/bin/true", &installed).is_err());
+        assert!(resolve_installed("--help", &installed).is_err());
     }
 
     #[test]

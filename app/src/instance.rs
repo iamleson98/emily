@@ -74,10 +74,93 @@ pub fn lock_path() -> Result<std::path::PathBuf> {
     Ok(emily_core::paths::data_dir()?.join("emily.lock"))
 }
 
-/// Where the lock file of the old name lives: a copy started before the rename holds it.
-pub fn legacy_lock_path() -> Result<std::path::PathBuf> {
-    Ok(emily_core::paths::data_dir()?.join(emily_core::legacy::OLD_LOCK_FILE))
+/// Where a copy started before the rename may hold its lock: `javis.lock` in the old data
+/// folder and in the new one (a folder renamed under a running copy keeps the file open by its
+/// old name), whatever `EMILY_DATA_DIR` says, plus the configured data folder.
+pub fn legacy_lock_paths() -> Vec<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from);
+    legacy_lock_paths_in(home.as_deref(), emily_core::paths::data_dir().ok())
 }
+
+/// [`legacy_lock_paths`] for a given home and configured data folder.
+fn legacy_lock_paths_in(
+    home: Option<&Path>,
+    data_dir: Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = home {
+        paths.extend(emily_core::legacy::old_lock_files(home));
+    }
+    if let Some(dir) = data_dir {
+        paths.push(dir.join(emily_core::legacy::OLD_LOCK_FILE));
+    }
+    let mut unique = Vec::new();
+    for p in paths {
+        if !unique.contains(&p) {
+            unique.push(p);
+        }
+    }
+    unique
+}
+
+/// Is any of the locks held by a running copy?
+pub fn any_held(paths: &[std::path::PathBuf]) -> Result<bool> {
+    for p in paths {
+        if is_held(p)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Ask every holder of the `paths` locks to quit and wait for each (see [`stop_holder`]).
+/// Returns the pids that quit.
+pub fn stop_all(
+    paths: &[std::path::PathBuf],
+    timeout: Duration,
+    terminate: impl Fn(u32) -> Result<()>,
+) -> Result<Vec<u32>> {
+    let mut quit = Vec::new();
+    for p in paths {
+        if let Stopped::Quit { pid } = stop_holder(p, timeout, &terminate)? {
+            quit.push(pid);
+        }
+    }
+    Ok(quit)
+}
+
+/// What to do about the migration from the old name, given a possibly running old copy.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Upgrade {
+    /// Nobody holds an old lock (or it was stopped): migrate the folders now.
+    Migrate,
+    /// An older copy is still running and was not stopped: leave its folders where they are.
+    SkipRunning,
+}
+
+/// Decide whether to migrate. With `stop_old` (`install`, `run`) a running old copy is asked
+/// to quit first; otherwise it is left alone and the migration is skipped this time.
+pub fn plan_upgrade(
+    paths: &[std::path::PathBuf],
+    stop_old: bool,
+    timeout: Duration,
+    terminate: impl Fn(u32) -> Result<()>,
+) -> Result<Upgrade> {
+    if !any_held(paths)? {
+        return Ok(Upgrade::Migrate);
+    }
+    if !stop_old {
+        return Ok(Upgrade::SkipRunning);
+    }
+    stop_all(paths, timeout, terminate)?;
+    Ok(Upgrade::Migrate)
+}
+
+/// The line printed when the migration is skipped because an older copy is running.
+pub const OLD_STILL_RUNNING: &str =
+    "An older Emily is still running; quit it or run `emily install` to finish the upgrade.";
 
 /// The process id the lock holder recorded, if the file holds a plausible one.
 pub fn read_pid(path: &Path) -> Option<u32> {
@@ -140,7 +223,7 @@ pub fn stop_holder(
 
 /// Is the lock held by someone else? (Takes it for an instant to find out, without writing a
 /// pid.)
-fn is_held(path: &Path) -> Result<bool> {
+pub fn is_held(path: &Path) -> Result<bool> {
     let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
         // No lock file: nobody has ever run Emily here.
         return Ok(false);
@@ -173,6 +256,53 @@ pub fn sigterm(pid: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_locks_are_looked_for_in_both_folders_whatever_the_data_dir_override() {
+        let paths = legacy_lock_paths_in(
+            Some(Path::new("/h")),
+            Some(std::path::PathBuf::from("/custom")),
+        );
+        assert_eq!(paths.len(), 3);
+        assert!(paths[0].ends_with("Application Support/javis/javis.lock"));
+        assert!(paths[1].ends_with("Application Support/emily/javis.lock"));
+        assert_eq!(paths[2], Path::new("/custom/javis.lock"));
+        // The default folder is not listed twice.
+        let same = legacy_lock_paths_in(
+            Some(Path::new("/h")),
+            Some(std::path::PathBuf::from(
+                "/h/Library/Application Support/emily",
+            )),
+        );
+        assert_eq!(same.len(), 2);
+    }
+
+    #[test]
+    fn a_running_old_copy_is_stopped_for_install_and_run_and_skipped_otherwise() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("javis.lock");
+        let paths = vec![dir.path().join("missing.lock"), path.clone()];
+        let never = |_: u32| -> Result<()> { panic!("must not signal anybody") };
+        assert_eq!(
+            plan_upgrade(&paths[..1], false, Duration::from_millis(100), never).expect("plan"),
+            Upgrade::Migrate
+        );
+        let fake = FakeEmily::start(&path, "424242\n");
+        assert_eq!(
+            plan_upgrade(&paths, false, Duration::from_millis(100), never).expect("plan"),
+            Upgrade::SkipRunning
+        );
+        let asked = std::cell::Cell::new(0u32);
+        let outcome = plan_upgrade(&paths, true, Duration::from_secs(5), |pid| {
+            asked.set(pid);
+            fake.quit_after(Duration::from_millis(100));
+            Ok(())
+        })
+        .expect("plan");
+        assert_eq!(outcome, Upgrade::Migrate);
+        assert_eq!(asked.get(), 424_242);
+        fake.finish();
+    }
 
     #[test]
     fn the_second_copy_is_turned_away_until_the_first_is_gone() {

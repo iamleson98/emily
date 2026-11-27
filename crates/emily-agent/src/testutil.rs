@@ -47,6 +47,8 @@ pub(crate) fn test_ctx(workspace: &Path) -> ToolContext {
         cancel: CancellationToken::new(),
         recent_history: Arc::new(Vec::new()),
         user_text: Arc::from(""),
+        user_turn: 0,
+        stt_confidence: None,
         progress: None,
     }
 }

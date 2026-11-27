@@ -139,11 +139,42 @@ fn launch_args() -> Vec<std::ffi::OsString> {
         .collect()
 }
 
+/// Migrate the folders of the old name. A copy of the old app may still be running and have
+/// them open: `install` and `run` stop it first (and `run` also removes its login item so it
+/// cannot come back at the next login); every other command leaves the folders alone this time
+/// (`None`).
+fn upgrade_from_old_name(command: &Command) -> Result<Option<Vec<emily_core::legacy::Outcome>>> {
+    let stops_old = matches!(command, Command::Install(_) | Command::Run(_));
+    let locks = instance::legacy_lock_paths();
+    match instance::plan_upgrade(&locks, stops_old, instance::STOP_TIMEOUT, instance::sigterm)? {
+        instance::Upgrade::SkipRunning => Ok(None),
+        instance::Upgrade::Migrate => {
+            if matches!(command, Command::Run(_))
+                && let Some(home) = std::env::var_os("HOME")
+                    .filter(|h| !h.is_empty())
+                    .map(std::path::PathBuf::from)
+                && cli::login_item::remove_legacy(&home)
+            {
+                eprintln!("Removed the old login item (it is now registered under the new name).");
+            }
+            Ok(Some(emily_core::legacy::migrate_all()))
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse_from(launch_args());
     let command = cli.resolved_command();
-    // Before anything reads the config or opens the log: carry an old installation over.
-    let migrated = emily_core::legacy::migrate_all();
+    // Before anything reads the config or opens the log: carry an old installation over, unless
+    // an older copy still has its folders open.
+    let (migrated, skipped) = match upgrade_from_old_name(&command) {
+        Ok(Some(outcomes)) => (outcomes, false),
+        Ok(None) => (Vec::new(), true),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     let _log = logging::init(cli.verbose, sinks_for(&command));
     for outcome in &migrated {
         if let Some(msg) = outcome.message() {
@@ -153,6 +184,10 @@ fn main() -> ExitCode {
                 tracing::info!("migrating from the old name: {msg}");
             }
         }
+    }
+    if skipped {
+        eprintln!("{}", instance::OLD_STILL_RUNNING);
+        tracing::warn!("{}", instance::OLD_STILL_RUNNING);
     }
     let result = Ctx::new(&cli).and_then(|ctx| execute(command, ctx));
     match result {

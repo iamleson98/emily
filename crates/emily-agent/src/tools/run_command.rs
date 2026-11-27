@@ -53,8 +53,9 @@ struct Pending {
     command: String,
     cwd: PathBuf,
     created: Instant,
-    /// The user text of the turn that created it; confirmation must come from a later turn.
-    turn: Arc<str>,
+    /// The user turn that created it (or last asked again): the confirmation must come from the
+    /// very next one.
+    turn: u64,
 }
 
 impl RunCommand {
@@ -468,18 +469,30 @@ impl Tool for RunCommand {
                     ));
                 }
             }
-            if !self.take_confirmation(command, &cwd, ctx) {
-                let why = if reason.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (reason: {reason})")
-                };
-                return Ok(format!(
-                    "NEEDS_CONFIRMATION: `{command}` is not read-only{why}. Do not run it yet. \
-                     Ask the user, in one short sentence, whether to run it and why, then wait. \
-                     If they agree, call run_command again in their next message with exactly \
-                     the same command."
-                ));
+            match self.take_confirmation(command, &cwd, ctx) {
+                Confirmation::Confirmed => {}
+                Confirmation::NotHeard => {
+                    return Ok(format!(
+                        "NEEDS_CONFIRMATION: I did not hear a clear yes (the speech recogniser was \
+                         not sure what was said). `{command}` has NOT been run. Ask the user to \
+                         say it again, in one short sentence, then wait. If they clearly agree, \
+                         call run_command again in their next message with exactly the same \
+                         command."
+                    ));
+                }
+                Confirmation::Needed => {
+                    let why = if reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (reason: {reason})")
+                    };
+                    return Ok(format!(
+                        "NEEDS_CONFIRMATION: `{command}` is not read-only{why}. Do not run it \
+                         yet. Ask the user, in one short sentence, whether to run it and why, \
+                         then wait. If they agree, call run_command again in their next message \
+                         with exactly the same command."
+                    ));
+                }
             }
         }
         tracing::info!(
@@ -492,30 +505,44 @@ impl Tool for RunCommand {
     }
 }
 
+/// What [`RunCommand::take_confirmation`] decided.
+enum Confirmation {
+    /// The user said yes in the very next turn: run it.
+    Confirmed,
+    /// Not confirmed; the command is now pending (ask the user).
+    Needed,
+    /// A yes that the speech recogniser was not sure about; the command stays pending.
+    NotHeard,
+}
+
 impl RunCommand {
     /// Decide whether `command` has been confirmed by the user; if not, store it as pending.
-    /// A confirmation is consumed when it is used.
-    fn take_confirmation(&self, command: &str, cwd: &Path, ctx: &ToolContext) -> bool {
+    /// A confirmation is consumed when it is used. It must come from the very next user turn:
+    /// a pending command that any other turn went by is dropped and treated as a fresh request.
+    fn take_confirmation(&self, command: &str, cwd: &Path, ctx: &ToolContext) -> Confirmation {
         let mut pending = self.pending();
-        let confirmed = pending.as_ref().is_some_and(|p| {
-            p.command == command
-                && p.cwd == cwd
-                && p.created.elapsed() < CONFIRMATION_TTL
-                // The request and the answer must be different user turns.
-                && !Arc::ptr_eq(&p.turn, &ctx.user_text)
-                && is_affirmation(&ctx.user_text)
-        });
-        if confirmed {
-            *pending = None;
-            return true;
+        if let Some(p) = pending.as_mut()
+            && p.command == command
+            && p.cwd == cwd
+            && p.created.elapsed() < CONFIRMATION_TTL
+            && ctx.user_turn == p.turn.wrapping_add(1)
+            && is_affirmation(&ctx.user_text)
+        {
+            if ctx.heard_clearly() {
+                *pending = None;
+                return Confirmation::Confirmed;
+            }
+            // Keep it, and let the answer to the repeated question count as the next turn.
+            p.turn = ctx.user_turn;
+            return Confirmation::NotHeard;
         }
         *pending = Some(Pending {
             command: command.to_owned(),
             cwd: cwd.to_path_buf(),
             created: Instant::now(),
-            turn: Arc::clone(&ctx.user_text),
+            turn: ctx.user_turn,
         });
-        false
+        Confirmation::Needed
     }
 }
 
@@ -524,9 +551,23 @@ mod tests {
     use super::*;
     use crate::testutil::{TempDir, test_ctx};
 
+    thread_local! {
+        static TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A context for the next user turn of this test (each call is a new turn).
     fn ctx_with(tmp: &TempDir, user_text: &str) -> ToolContext {
+        let turn = TURN.with(|t| {
+            t.set(t.get() + 1);
+            t.get()
+        });
+        ctx_turn(tmp, user_text, turn)
+    }
+
+    fn ctx_turn(tmp: &TempDir, user_text: &str, turn: u64) -> ToolContext {
         ToolContext {
             user_text: Arc::from(user_text),
+            user_turn: turn,
             ..test_ctx(&tmp.path().join("ws"))
         }
     }
@@ -632,6 +673,69 @@ mod tests {
         let out = tool.call(call_input(cmd), &turn3).await.unwrap();
         assert!(out.starts_with("NEEDS_CONFIRMATION:"), "{out}");
         assert!(!ws.join("made_by_emily").exists());
+    }
+
+    #[tokio::test]
+    async fn a_yes_after_an_intervening_turn_does_not_run_it() {
+        let tmp = TempDir::new("rc-between");
+        let tool = RunCommand::new(CommandMode::Confirm);
+        let cmd = "touch between.txt";
+        let ask = ctx_turn(&tmp, "make between.txt", 10);
+        let out = tool.call(call_input(cmd), &ask).await.unwrap();
+        assert!(out.starts_with("NEEDS_CONFIRMATION:"), "{out}");
+        // Turn 11: "no, don't" (the model does not call the tool, or calls it again).
+        let no = ctx_turn(&tmp, "no, don't", 11);
+        let out = tool.call(call_input(cmd), &no).await.unwrap();
+        assert!(out.starts_with("NEEDS_CONFIRMATION:"), "{out}");
+        // Turn 13 (a turn went by in between): a late yes is a fresh request, not a go-ahead.
+        let late = ctx_turn(&tmp, "yes", 13);
+        let out = tool.call(call_input(cmd), &late).await.unwrap();
+        assert!(out.starts_with("NEEDS_CONFIRMATION:"), "{out}");
+        assert!(!tmp.path().join("ws/between.txt").exists());
+        // The very next turn after that asking does confirm.
+        let yes = ctx_turn(&tmp, "yes", 14);
+        let out = tool.call(call_input(cmd), &yes).await.unwrap();
+        assert!(out.contains("exit status 0"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_poorly_heard_yes_is_not_accepted_but_keeps_the_pending_command() {
+        let tmp = TempDir::new("rc-conf");
+        let tool = RunCommand::new(CommandMode::Confirm);
+        let cmd = "touch heard.txt";
+        let with_conf = |text: &str, turn: u64, conf: Option<f32>| ToolContext {
+            stt_confidence: conf,
+            ..ctx_turn(&tmp, text, turn)
+        };
+        tool.call(call_input(cmd), &with_conf("make heard.txt", 1, Some(0.95)))
+            .await
+            .unwrap();
+        // Mumbled "yes" (the default threshold is above 0.1).
+        let out = tool
+            .call(call_input(cmd), &with_conf("yes", 2, Some(0.1)))
+            .await
+            .unwrap();
+        assert!(out.contains("did not hear a clear yes"), "{out}");
+        assert!(!tmp.path().join("ws/heard.txt").exists());
+        // The model asks again; a clear yes in the following turn runs it.
+        let out = tool
+            .call(call_input(cmd), &with_conf("yes", 3, Some(0.95)))
+            .await
+            .unwrap();
+        assert!(out.contains("exit status 0"), "{out}");
+        // Typed input (no confidence) is always clear.
+        let tmp2 = TempDir::new("rc-conf2");
+        tool.call(
+            call_input("touch typed.txt"),
+            &ctx_turn(&tmp2, "make it", 1),
+        )
+        .await
+        .unwrap();
+        let out = tool
+            .call(call_input("touch typed.txt"), &ctx_turn(&tmp2, "yes", 2))
+            .await
+            .unwrap();
+        assert!(out.contains("exit status 0"), "{out}");
     }
 
     #[tokio::test]
@@ -913,7 +1017,7 @@ mod tests {
         );
 
         // A grandchild holding the output pipe is killed with the group.
-        tool.call(call_input("sleep 30 & wait"), &ctx)
+        tool.call(call_input("sleep 30 & wait"), &ctx_with(&tmp, "x"))
             .await
             .unwrap();
         let started = std::time::Instant::now();

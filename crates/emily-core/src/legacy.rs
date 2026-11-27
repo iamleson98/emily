@@ -134,15 +134,21 @@ pub fn migrate_in(home: &Path, config_overridden: bool, data_overridden: bool) -
     let old = locations(home, OLD_NAME);
     let new = locations(home, NEW_NAME);
     let mut out = Vec::new();
+    // Which of config / data / logs actually moved (the config's paths are only rewritten for
+    // those: a folder that was left alone still has its old name).
+    let mut moved = [false; 3];
     for (i, (old, new)) in old.iter().zip(&new).enumerate() {
         let skip = (i == 0 && config_overridden) || (i == 1 && data_overridden);
         if !skip {
             let outcome = migrate_path(old, new);
-            if i == 0 && matches!(outcome, Outcome::Moved { .. }) {
-                out.extend(rewrite_config_paths(&new.join("config.toml")));
-            }
+            moved[i] = matches!(outcome, Outcome::Moved { .. });
             out.push(outcome);
         }
+    }
+    // Only after every move was attempted, so the file is rewritten once and a failed move
+    // cannot leave it pointing at a folder that is not there.
+    if moved[0] {
+        out.extend(rewrite_config_paths(&new[0].join("config.toml"), moved));
     }
     if !data_overridden {
         out.extend(migrate_index_files(&new[1].join("memory")));
@@ -154,23 +160,25 @@ pub fn migrate_in(home: &Path, config_overridden: bool, data_overridden: bool) -
 }
 
 /// Point the paths in a migrated config file at the renamed folders (a `python = "~/Library/
-/// Application Support/javis/..."` would otherwise lead nowhere). The file is kept as
-/// `config.toml.before-rename` first. Returns a note when the file was rewritten.
-fn rewrite_config_paths(file: &Path) -> Option<Outcome> {
+/// Application Support/javis/..."` would otherwise lead nowhere). `moved` says which of the
+/// config, data and log folders was renamed; only the prefixes of those are rewritten. The file
+/// is kept as `config.toml.before-rename` first. Returns a note when the file was rewritten.
+fn rewrite_config_paths(file: &Path, moved: [bool; 3]) -> Option<Outcome> {
     let text = std::fs::read_to_string(file).ok()?;
-    let fixed = text
-        .replace(
-            &format!("Application Support/{OLD_NAME}"),
-            &format!("Application Support/{NEW_NAME}"),
-        )
-        .replace(
-            &format!(".config/{OLD_NAME}"),
-            &format!(".config/{NEW_NAME}"),
-        )
-        .replace(
-            &format!("Library/Logs/{OLD_NAME}"),
-            &format!("Library/Logs/{NEW_NAME}"),
-        );
+    let mut fixed = text.clone();
+    let prefixes = [
+        (moved[0], ".config"),
+        (moved[1], "Application Support"),
+        (moved[2], "Library/Logs"),
+    ];
+    for (did_move, prefix) in prefixes {
+        if did_move {
+            fixed = fixed.replace(
+                &format!("{prefix}/{OLD_NAME}"),
+                &format!("{prefix}/{NEW_NAME}"),
+            );
+        }
+    }
     if fixed == text {
         return None;
     }
@@ -186,6 +194,16 @@ fn rewrite_config_paths(file: &Path) -> Option<Outcome> {
             reason: format!("could not update the folder names inside the config: {e}"),
         },
     })
+}
+
+/// The lock files an Emily of the old name may hold under `home`: in the old data folder, and
+/// in the new one (a copy that kept running while the folder was renamed under it still holds
+/// the file by its old name, now inside the new folder).
+pub fn old_lock_files(home: &Path) -> [PathBuf; 2] {
+    [
+        locations(home, OLD_NAME)[1].join(OLD_LOCK_FILE),
+        locations(home, NEW_NAME)[1].join(OLD_LOCK_FILE),
+    ]
 }
 
 /// Rename `.javis-index.sqlite` (and its `-wal` / `-shm` siblings) in `dir` to the new name,
@@ -451,11 +469,12 @@ mod tests {
     #[test]
     fn paths_inside_a_moved_config_follow_the_renamed_folders() {
         let home = tmp("cfgpaths");
-        let [oc, _, _] = locations(&home, OLD_NAME);
+        let [oc, od, _] = locations(&home, OLD_NAME);
         put(
             &oc.join("config.toml"),
             "python = \"~/Library/Application Support/javis/vieneu/bin/python\"\n",
         );
+        put(&od.join("vieneu/bin/python"), "py");
         migrate_in(&home, false, false);
         let [nc, _, _] = locations(&home, NEW_NAME);
         assert_eq!(
@@ -464,6 +483,39 @@ mod tests {
         );
         assert!(nc.join("config.toml.before-rename").exists());
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn only_the_prefixes_of_folders_that_moved_are_rewritten() {
+        let home = tmp("cfgprefix");
+        let [oc, od, _] = locations(&home, OLD_NAME);
+        let [_, nd, _] = locations(&home, NEW_NAME);
+        let text = "a = \"~/Library/Application Support/javis/x\"\nb = \"~/.config/javis/y\"\n";
+        put(&oc.join("config.toml"), text);
+        // The data folder exists under both names: it is left alone, so its prefix stays.
+        put(&od.join("x"), "old data");
+        put(&nd.join("x"), "new data");
+        let out = migrate_in(&home, false, false);
+        assert!(out.iter().any(|o| matches!(o, Outcome::BothExist { .. })));
+        let [nc, _, _] = locations(&home, NEW_NAME);
+        assert_eq!(
+            std::fs::read_to_string(nc.join("config.toml")).unwrap(),
+            "a = \"~/Library/Application Support/javis/x\"\nb = \"~/.config/emily/y\"\n"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_old_lock_files_are_looked_for_in_both_data_folders() {
+        let [a, b] = old_lock_files(Path::new("/h"));
+        assert_eq!(
+            a,
+            Path::new("/h/Library/Application Support/javis/javis.lock")
+        );
+        assert_eq!(
+            b,
+            Path::new("/h/Library/Application Support/emily/javis.lock")
+        );
     }
 
     #[test]

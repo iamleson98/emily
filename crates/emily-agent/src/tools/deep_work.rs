@@ -389,6 +389,8 @@ async fn run_job(
         progress: Some(progress_tx),
         recent_history: Arc::new(Vec::new()),
         user_text: Arc::from(""),
+        user_turn: 0,
+        stt_confidence: None,
         ..ctx
     };
     let (outcome, summary) = worker

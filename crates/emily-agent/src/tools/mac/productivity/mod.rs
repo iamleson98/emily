@@ -22,6 +22,7 @@ mod reminders;
 /// The tools of this group.
 pub fn tools() -> Vec<Arc<dyn Tool>> {
     vec![
+        Arc::new(reminders::RemindersList),
         Arc::new(reminders::Reminders),
         Arc::new(calendar::CalendarEvents),
         Arc::new(calendar::CalendarAdd),
