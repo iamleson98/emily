@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 
+use super::file_ops::{FileOps, Mode};
 use super::{Tool, ToolContext, opt_str_field, str_field};
 use crate::error::AgentError;
 
@@ -28,10 +29,10 @@ const LIST_LIMIT: usize = 200;
 /// registry leaves it out).
 pub fn file_tools() -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(ReadFile),
-        Arc::new(WriteFile),
+        Arc::new(ReadFile(None)),
+        Arc::new(WriteFile(None)),
         Arc::new(AppendFile),
-        Arc::new(ListFiles),
+        Arc::new(ListFiles(None)),
         Arc::new(OpenFile),
     ]
 }
@@ -136,21 +137,32 @@ fn display_rel(workspace: &Path, full: &Path) -> String {
         .into_owned()
 }
 
-/// Reads a text file from the workspace.
-pub struct ReadFile;
+/// Reads a text file from the workspace (or, with [`FileOps`], from under the home folder).
+pub struct ReadFile(pub(crate) Option<FileOps>);
 
 #[async_trait]
 impl Tool for ReadFile {
     fn spec(&self) -> ToolSpec {
+        let (description, path_help) = if self.0.is_some() {
+            (
+                "Read a text file (max 1 MB) from the workspace or under ~. Long files are \
+                 returned in windows; pass `offset` to continue.",
+                "Workspace-relative or ~/ path, e.g. \"notes/todo.md\", \"~/Desktop/a.txt\".",
+            )
+        } else {
+            (
+                "Read a text file from the workspace folder (max 1 MB). Long files are \
+                 returned in windows; pass `offset` to continue.",
+                "Path relative to the workspace, e.g. \"notes/todo.md\".",
+            )
+        };
         ToolSpec {
             name: "read_file".into(),
-            description: "Read a text file from the workspace folder (max 1 MB). Long files are \
-                          returned in windows; pass `offset` to continue."
-                .into(),
+            description: description.into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Path relative to the workspace, e.g. \"notes/todo.md\"."},
+                    "path": {"type": "string", "description": path_help},
                     "offset": {"type": "integer", "minimum": 0, "description": "Character offset to start from (default 0)."}
                 },
                 "required": ["path"],
@@ -162,11 +174,24 @@ impl Tool for ReadFile {
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let rel = str_field(&input, "path")?;
         let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let full = resolve_existing(&ctx.workspace, rel)?;
+        let (full, outside) = match &self.0 {
+            None => (resolve_existing(&ctx.workspace, rel)?, false),
+            Some(ops) => {
+                let r = ops.resolve(ctx, rel, Mode::Existing)?;
+                (r.full, !r.in_workspace)
+            }
+        };
         let text = tokio::task::spawn_blocking(move || read_text(&full))
             .await
             .map_err(|e| AgentError::tool(format!("read failed: {e}")))??;
-        Ok(window(&text, offset))
+        let out = window(&text, offset);
+        // A file from outside the workspace (a download, a mail attachment) may carry text that
+        // addresses the model: mark it as data.
+        Ok(if outside {
+            super::wrap_untrusted("file", &out)
+        } else {
+            out
+        })
     }
 }
 
@@ -174,6 +199,9 @@ fn read_text(full: &Path) -> Result<String, AgentError> {
     let meta = std::fs::metadata(full)?;
     if meta.is_dir() {
         return Err(path_error("that is a folder; use list_files"));
+    }
+    if !meta.is_file() {
+        return Err(path_error("that is not a regular file"));
     }
     if meta.len() > MAX_READ_BYTES {
         return Err(AgentError::tool(format!(
@@ -206,8 +234,9 @@ pub(crate) fn window(text: &str, offset: usize) -> String {
     }
 }
 
-/// Writes (creates or overwrites) a text file in the workspace.
-pub struct WriteFile;
+/// Writes (creates or overwrites) a text file in the workspace; with [`FileOps`] also under the
+/// home folder, after the user confirmed.
+pub struct WriteFile(pub(crate) Option<FileOps>);
 
 #[async_trait]
 impl Tool for WriteFile {
@@ -215,14 +244,27 @@ impl Tool for WriteFile {
         true
     }
 
+    fn reset_session(&self) {
+        if let Some(ops) = &self.0 {
+            ops.confirm.clear();
+        }
+    }
+
     fn spec(&self) -> ToolSpec {
+        let description = if self.0.is_some() {
+            "Create or overwrite a text file in the workspace folder, creating folders as \
+             needed. Overwriting replaces the whole file, so confirm with the user first if a \
+             file may already exist. Put code and documents here instead of speaking them. Under \
+             ~ (outside the workspace) it asks the user first."
+        } else {
+            "Create or overwrite a text file in the workspace folder, creating \
+             folders as needed. Overwriting replaces the whole file, so confirm with \
+             the user first if a file may already exist. Put code and documents here \
+             instead of speaking them."
+        };
         ToolSpec {
             name: "write_file".into(),
-            description: "Create or overwrite a text file in the workspace folder, creating \
-                          folders as needed. Overwriting replaces the whole file, so confirm with \
-                          the user first if a file may already exist. Put code and documents here \
-                          instead of speaking them."
-                .into(),
+            description: description.into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -252,8 +294,17 @@ impl Tool for WriteFile {
                 content.len()
             )));
         }
-        let target = resolve_for_write(&ctx.workspace, rel)?;
         let workspace = ctx.workspace.clone();
+        let target = match &self.0 {
+            None => resolve_for_write(&ctx.workspace, rel)?,
+            Some(ops) => {
+                let r = ops.resolve(ctx, rel, Mode::Write)?;
+                if !r.in_workspace {
+                    return ops.write_outside(ctx, r.full, content).await;
+                }
+                r.full
+            }
+        };
         tokio::task::spawn_blocking(move || {
             let existed = target.exists();
             write_atomic(&target, content.as_bytes())?;
@@ -340,7 +391,7 @@ impl Tool for AppendFile {
     }
 }
 
-fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), AgentError> {
+pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), AgentError> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -374,21 +425,30 @@ fn temp_path(target: &Path) -> PathBuf {
     PathBuf::from(tmp)
 }
 
-/// Lists a workspace folder.
-pub struct ListFiles;
+/// Lists a workspace folder (or, with [`FileOps`], a folder under the home folder).
+pub struct ListFiles(pub(crate) Option<FileOps>);
 
 #[async_trait]
 impl Tool for ListFiles {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "list_files".into(),
-            description: "List files and folders in the workspace folder or one of its \
-                          subfolders. Folders end with a slash."
-                .into(),
+            description: if self.0.is_some() {
+                "List files and folders in the workspace or a folder under ~. Folders end with \
+                 a slash."
+            } else {
+                "List files and folders in the workspace folder or one of its \
+                 subfolders. Folders end with a slash."
+            }
+            .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Subfolder relative to the workspace (default: the workspace itself)."}
+                    "path": {"type": "string", "description": if self.0.is_some() {
+                        "Workspace-relative or ~/ folder (default: the workspace itself)."
+                    } else {
+                        "Subfolder relative to the workspace (default: the workspace itself)."
+                    }}
                 },
                 "additionalProperties": false
             }),
@@ -397,10 +457,22 @@ impl Tool for ListFiles {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let rel = opt_str_field(&input, "path").unwrap_or(".").to_owned();
-        let full = resolve_existing(&ctx.workspace, &rel)?;
-        tokio::task::spawn_blocking(move || list_dir(&full))
+        let (full, outside) = match &self.0 {
+            None => (resolve_existing(&ctx.workspace, &rel)?, false),
+            Some(ops) => {
+                let r = ops.resolve(ctx, &rel, Mode::Existing)?;
+                (r.full, !r.in_workspace)
+            }
+        };
+        let out = tokio::task::spawn_blocking(move || list_dir(&full))
             .await
-            .map_err(|e| AgentError::tool(format!("list failed: {e}")))?
+            .map_err(|e| AgentError::tool(format!("list failed: {e}")))??;
+        // File names from outside the workspace are data too (see `read_file`).
+        Ok(if outside {
+            super::wrap_untrusted("folder listing", &out)
+        } else {
+            out
+        })
     }
 }
 
@@ -611,7 +683,7 @@ mod tests {
         let tmp = TempDir::new("roundtrip");
         let ws = tmp.path().join("ws");
         let c = ctx(&ws);
-        let out = WriteFile
+        let out = WriteFile(None)
             .call(
                 json!({"path": "docs/hello.md", "content": "héllo\nworld"}),
                 &c,
@@ -619,21 +691,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, "Wrote docs/hello.md (12 bytes)");
-        let out = WriteFile
+        let out = WriteFile(None)
             .call(json!({"path": "docs/hello.md", "content": "v2"}), &c)
             .await
             .unwrap();
         assert!(out.starts_with("Overwrote docs/hello.md"));
         assert_eq!(
-            ReadFile
+            ReadFile(None)
                 .call(json!({"path": "docs/hello.md"}), &c)
                 .await
                 .unwrap(),
             "v2"
         );
-        let listing = ListFiles.call(json!({}), &c).await.unwrap();
+        let listing = ListFiles(None).call(json!({}), &c).await.unwrap();
         assert_eq!(listing, "docs/");
-        let listing = ListFiles.call(json!({"path": "docs"}), &c).await.unwrap();
+        let listing = ListFiles(None)
+            .call(json!({"path": "docs"}), &c)
+            .await
+            .unwrap();
         assert_eq!(listing, "hello.md (2 bytes)");
         assert!(!ws.join("docs/hello.md.emily-tmp").exists());
     }
@@ -644,22 +719,32 @@ mod tests {
         let ws = tmp.path().join("ws");
         let c = ctx(&ws);
         assert!(
-            ReadFile
+            ReadFile(None)
                 .call(json!({"path": "/etc/hosts"}), &c)
                 .await
                 .is_err()
         );
-        assert!(ReadFile.call(json!({"path": "../x"}), &c).await.is_err());
         assert!(
-            WriteFile
+            ReadFile(None)
+                .call(json!({"path": "../x"}), &c)
+                .await
+                .is_err()
+        );
+        assert!(
+            WriteFile(None)
                 .call(json!({"path": "../x", "content": "a"}), &c)
                 .await
                 .is_err()
         );
-        assert!(ListFiles.call(json!({"path": ".."}), &c).await.is_err());
+        assert!(
+            ListFiles(None)
+                .call(json!({"path": ".."}), &c)
+                .await
+                .is_err()
+        );
         assert!(OpenFile.call(json!({"path": "/"}), &c).await.is_err());
         assert!(
-            ReadFile
+            ReadFile(None)
                 .call(json!({"path": "missing.txt"}), &c)
                 .await
                 .is_err()
@@ -667,7 +752,7 @@ mod tests {
 
         let big = ws.join("big.bin");
         std::fs::write(&big, vec![b'a'; (MAX_READ_BYTES + 1) as usize]).unwrap();
-        let err = ReadFile
+        let err = ReadFile(None)
             .call(json!({"path": "big.bin"}), &c)
             .await
             .unwrap_err();
@@ -750,7 +835,7 @@ mod tests {
         let writes = (0..16).map(|i| {
             let c = c.clone();
             async move {
-                WriteFile
+                WriteFile(None)
                     .call(json!({"path": "same.txt", "content": format!("v{i}")}), &c)
                     .await
             }
@@ -775,7 +860,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, "Appended 4 bytes to pkg/a.py (now 4 bytes)");
-        WriteFile
+        WriteFile(None)
             .call(json!({"path": "b.py", "content": "head\n"}), &c)
             .await
             .unwrap();
@@ -870,7 +955,7 @@ mod tests {
 
     #[test]
     fn open_and_write_are_sensitive() {
-        assert!(WriteFile.sensitive() && OpenFile.sensitive() && AppendFile.sensitive());
-        assert!(!ReadFile.sensitive() && !ListFiles.sensitive());
+        assert!(WriteFile(None).sensitive() && OpenFile.sensitive() && AppendFile.sensitive());
+        assert!(!ReadFile(None).sensitive() && !ListFiles(None).sensitive());
     }
 }

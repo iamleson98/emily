@@ -224,10 +224,23 @@ names). Use `cancel_task` when they want it stopped. Answer in a sentence or two
         }
     }
     if files {
+        let scope = if has(tools, "edit_file") {
+            "Relative paths are inside it"
+        } else {
+            "File tools only work inside it"
+        };
         p.push_str(&format!(
-            "- The workspace folder is {}. File tools only work inside it.\n",
+            "- The workspace folder is {}. {scope}.\n",
             cfg.workspace_dir().display()
         ));
+        if has(tools, "edit_file") {
+            p.push_str(
+                "- Files: paths may be workspace-relative or under ~ (e.g. ~/Desktop/x.txt). Use\n  \
+edit_file for small changes instead of rewriting. delete_file moves to the Trash. Changes outside\n  \
+the workspace and all deletes ask the user first (the tool handles it: read the question back and\n  \
+wait).\n",
+            );
+        }
     }
     p.push('\n');
 
