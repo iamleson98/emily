@@ -14,18 +14,22 @@ use crate::error::AgentError;
 use crate::jobs::JobRegistry;
 
 pub mod ask_expert;
+pub mod calculate;
 pub mod coding_agent;
 pub mod command_policy;
 pub mod deep_work;
+pub mod exchange_rate;
 pub mod fetch_url;
 pub mod files;
 pub mod get_time;
+pub mod mac;
 pub mod memory;
 pub mod recall;
 pub mod run_command;
 pub mod stock;
 pub mod system_status;
 pub mod task;
+pub mod timers;
 pub mod weather;
 pub mod web_search;
 

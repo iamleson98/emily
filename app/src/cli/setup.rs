@@ -318,13 +318,15 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
 
     // 3. Optional web search.
     println!("\n3. Web search (optional)");
-    let search_options = ["none", "tavily", "brave"];
+    let search_options = ["duckduckgo (free, no key)", "tavily", "brave", "none"];
     let search_default = match cfg.tools.web_search {
-        SearchProvider::None => 0,
+        SearchProvider::DuckDuckGo => 0,
         SearchProvider::Tavily => 1,
         SearchProvider::Brave => 2,
+        SearchProvider::None => 3,
     };
     let web_search = match prompter.choose("Search provider", &search_options, search_default)? {
+        0 => SearchProvider::DuckDuckGo,
         1 => SearchProvider::Tavily,
         2 => SearchProvider::Brave,
         _ => SearchProvider::None,
@@ -336,7 +338,7 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
         SearchProvider::Brave => {
             ensure_key("brave", None, "Brave Search")?;
         }
-        SearchProvider::None => {}
+        SearchProvider::DuckDuckGo | SearchProvider::None => {}
     }
 
     // 4. Optional stock prices.

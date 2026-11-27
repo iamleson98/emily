@@ -671,6 +671,9 @@ pub enum SearchProvider {
     Tavily,
     /// Brave Search (`brave` key).
     Brave,
+    /// DuckDuckGo's public results page: free, no key (unofficial, so it may be rate-limited).
+    #[serde(alias = "ddg")]
+    DuckDuckGo,
 }
 
 /// Built-in tool switches.
@@ -692,6 +695,16 @@ pub struct ToolsConfig {
     /// `run_command`: shell commands. `confirm` runs read-only commands at once and asks the
     /// user before anything else; `read_only` refuses everything else; `off` hides the tool.
     pub run_command: CommandMode,
+    /// Mac apps through AppleScript: Reminders, Calendar, Notes, Contacts, Mail drafts,
+    /// Messages (after the user confirms), Music, apps, volume, clipboard, Shortcuts, and what
+    /// is on screen (front app, browser tab).
+    pub mac_apps: bool,
+    /// Timers and alarms that Emily announces aloud.
+    pub timers: bool,
+    /// Exact arithmetic and unit conversion.
+    pub calculator: bool,
+    /// Currency exchange rates (open.er-api.com, free, no key).
+    pub exchange_rates: bool,
 }
 
 /// How the `run_command` tool treats commands outside its read-only allowlist.
@@ -713,10 +726,14 @@ impl Default for ToolsConfig {
             weather: true,
             stocks: true,
             fetch_url: true,
-            web_search: SearchProvider::None,
+            web_search: SearchProvider::DuckDuckGo,
             files: true,
             system_status: true,
             run_command: CommandMode::Confirm,
+            mac_apps: true,
+            timers: true,
+            calculator: true,
+            exchange_rates: true,
         }
     }
 }

@@ -115,6 +115,8 @@ $icon_key
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>$MIC_REASON</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Emily controls apps such as Reminders, Calendar, Notes and Music when you ask her to.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

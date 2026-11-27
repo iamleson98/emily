@@ -572,8 +572,11 @@ fn check_search_key(cfg: &Config) -> Check {
             return Check::info(
                 "web search",
                 "disabled",
-                Some("`javis setup` can enable Tavily or Brave search".into()),
+                Some("`javis setup` can enable DuckDuckGo, Tavily or Brave search".into()),
             );
+        }
+        SearchProvider::DuckDuckGo => {
+            return Check::pass("web search (DuckDuckGo)", "free, no key needed");
         }
         SearchProvider::Tavily => ("web search (Tavily)", "tavily"),
         SearchProvider::Brave => ("web search (Brave)", "brave"),
