@@ -144,10 +144,12 @@ pub(crate) struct LoopConfig<'a> {
     pub compact_chars: usize,
 }
 
-/// Tool-result characters kept in a conversation's history before old results are shortened.
-pub(crate) const CONVERSATION_COMPACT_CHARS: usize = 24_000;
-/// The same for the `deep_work` sub-agent, whose research rounds are far bulkier.
-pub(crate) const DEEP_WORK_COMPACT_CHARS: usize = 60_000;
+/// Old tool-result characters (outside the protected recent rounds) a conversation may pile up
+/// before they are shortened in one batch.
+pub(crate) const CONVERSATION_COMPACT_CHARS: usize = 30_000;
+/// The same for the `deep_work` sub-agent, whose research rounds are far bulkier (two ~8k
+/// fetches a round).
+pub(crate) const DEEP_WORK_COMPACT_CHARS: usize = 80_000;
 /// The most recent tool rounds whose results are never shortened.
 const KEEP_RECENT_TOOL_ROUNDS: usize = 4;
 /// Results up to this many characters are never shortened (a stub would barely be smaller).
@@ -155,33 +157,39 @@ const SHORTEN_MIN_CHARS: usize = 1_500;
 /// Characters of a shortened result that are kept.
 const STUB_KEEP_CHARS: usize = 400;
 const STUB_PREFIX: &str = "[older result shortened to save tokens; first 400 chars: ";
+const UNTRUSTED_OPEN: &str = "<untrusted_content source=\"";
+const UNTRUSTED_CLOSE: &str = "\n</untrusted_content>";
 
-/// Shorten old, bulky tool results once the tool results in `history` total more than
-/// `threshold` characters. Returns whether anything changed.
+/// Split a result produced by `wrap_untrusted` into its source and inner text.
+fn split_untrusted(content: &str) -> Option<(&str, &str)> {
+    let rest = content.strip_prefix(UNTRUSTED_OPEN)?;
+    let (source, rest) = rest.split_once("\">\n")?;
+    Some((source, rest.strip_suffix(UNTRUSTED_CLOSE)?))
+}
+
+/// Shorten old, bulky tool results in one batch once enough of them have piled up. Returns
+/// whether anything changed.
 ///
 /// Every request re-sends the whole history, so bulky results (web pages) are paid for again in
-/// each later round. Compaction rewrites the history prefix, which breaks the provider's prompt
-/// cache from the first changed message on, so it is done rarely: nothing happens below the
-/// threshold, and above it the oldest results are shortened in one go until the total is at
-/// most half the threshold. The most recent [`KEEP_RECENT_TOOL_ROUNDS`] rounds, results of up to
-/// [`SHORTEN_MIN_CHARS`] characters, text and tool-call structure are left alone.
-pub(crate) fn compact_tool_results(history: &mut [Message], threshold: usize) -> bool {
-    if threshold == 0 {
+/// each later round, but only at the provider's cached-input price (several times cheaper) as long
+/// as the prefix is unchanged. Rewriting a result breaks that cache from the changed message on,
+/// re-billing the whole later history uncached once, so a compaction only pays off when it is rare
+/// and removes a lot. Hence:
+///
+/// * the most recent [`KEEP_RECENT_TOOL_ROUNDS`] rounds are protected and never counted, so a
+///   round that has just left the window does not trigger anything by itself;
+/// * only when the large un-shortened results *outside* that window exceed `trigger` characters
+///   are ALL of them shortened at once (to a [`STUB_KEEP_CHARS`]-character head); afterwards the
+///   history stays byte-identical, and the cache intact, until another `trigger` characters have
+///   aged out of the window (about every 5 `deep_work` rounds or 8 conversation rounds).
+///
+/// Results up to [`SHORTEN_MIN_CHARS`] characters, text and tool-call structure (so every tool call
+/// keeps its result) are left alone. A result wrapped as untrusted content stays wrapped, with the
+/// same source, so the model never sees an unclosed tag.
+pub(crate) fn compact_tool_results(history: &mut [Message], trigger: usize) -> bool {
+    if trigger == 0 {
         return false;
     }
-    let result_len = |p: &ContentPart| match p {
-        ContentPart::ToolResult { content, .. } => content.chars().count(),
-        _ => 0,
-    };
-    let mut total: usize = history
-        .iter()
-        .flat_map(|m| &m.content)
-        .map(result_len)
-        .sum();
-    if total <= threshold {
-        return false;
-    }
-    let target = threshold / 2;
     let rounds: Vec<usize> = history
         .iter()
         .enumerate()
@@ -193,27 +201,43 @@ pub(crate) fn compact_tool_results(history: &mut [Message], threshold: usize) ->
         })
         .map(|(i, _)| i)
         .collect();
-    let old = rounds.len().saturating_sub(KEEP_RECENT_TOOL_ROUNDS);
-    let mut changed = false;
-    for &i in &rounds[..old] {
-        for part in &mut history[i].content {
-            if total <= target {
-                return changed;
+    let old = &rounds[..rounds.len().saturating_sub(KEEP_RECENT_TOOL_ROUNDS)];
+    let shortenable = |content: &str| {
+        let len = content.chars().count();
+        (len > SHORTEN_MIN_CHARS && !content.contains(STUB_PREFIX)).then_some(len)
+    };
+    let mut pending = 0usize;
+    for &i in old {
+        for part in &history[i].content {
+            if let ContentPart::ToolResult { content, .. } = part {
+                pending += shortenable(content).unwrap_or(0);
             }
+        }
+    }
+    if pending <= trigger {
+        return false;
+    }
+    for &i in old {
+        for part in &mut history[i].content {
             let ContentPart::ToolResult { content, .. } = part else {
                 continue;
             };
-            let len = content.chars().count();
-            if len <= SHORTEN_MIN_CHARS || content.starts_with(STUB_PREFIX) {
+            if shortenable(content).is_none() {
                 continue;
             }
-            let head: String = content.chars().take(STUB_KEEP_CHARS).collect();
-            *content = format!("{STUB_PREFIX}{head}...]");
-            total -= len - content.chars().count();
-            changed = true;
+            let (source, inner) = match split_untrusted(content) {
+                Some((s, t)) => (Some(s.to_owned()), t),
+                None => (None, content.as_str()),
+            };
+            let head: String = inner.chars().take(STUB_KEEP_CHARS).collect();
+            let stub = format!("{STUB_PREFIX}{head}...]");
+            *content = match source {
+                Some(s) => wrap_untrusted(&s, &stub),
+                None => stub,
+            };
         }
     }
-    changed
+    true
 }
 
 /// What one model round did, for [`LoopConfig::on_round`].
@@ -2556,8 +2580,9 @@ mod tests {
     }
 
     #[test]
-    fn compaction_waits_for_the_threshold_and_leaves_history_alone_below_it() {
-        let mut h = tool_history(8, 5_000); // 40,000 chars
+    fn compaction_waits_for_the_trigger_and_leaves_history_alone_below_it() {
+        // 12 rounds x 5,000: 8 old rounds hold 40,000 old chars.
+        let mut h = tool_history(12, 5_000);
         let before = h.clone();
         assert!(!compact_tool_results(&mut h, 60_000));
         assert_eq!(h, before);
@@ -2566,15 +2591,14 @@ mod tests {
     }
 
     #[test]
-    fn compaction_shortens_old_results_in_one_step_down_to_half_the_threshold() {
-        let mut h = tool_history(12, 5_000); // 60,000 chars
+    fn compaction_shortens_all_old_results_in_one_batch_and_keeps_pairing() {
+        let mut h = tool_history(12, 5_000);
         let before = h.clone();
-        assert!(compact_tool_results(&mut h, 50_000));
+        assert!(compact_tool_results(&mut h, 30_000));
         let lens = result_lens(&h);
-        assert!(lens.iter().sum::<usize>() <= 25_000, "{lens:?}");
-        // The newest four rounds are intact, the oldest ones are stubs.
+        // The newest four rounds are intact, every older one is a stub.
         assert_eq!(&lens[8..], &[5_000; 4]);
-        assert!(lens[0] < 600 && lens[1] < 600);
+        assert!(lens[..8].iter().all(|&l| l < 600), "{lens:?}");
         match &h[2].content[0] {
             ContentPart::ToolResult { content, .. } => {
                 assert!(content.starts_with("[older result shortened to save tokens;"));
@@ -2582,7 +2606,6 @@ mod tests {
             }
             _ => panic!("not a tool result"),
         }
-        assert!(lens[..8].iter().all(|&l| l < 600));
         // Nothing but result text changed: same shape, ids, roles and assistant messages.
         assert_eq!(h.len(), before.len());
         for (a, b) in h.iter().zip(&before) {
@@ -2606,30 +2629,82 @@ mod tests {
                 }
             }
         }
-        // Stable afterwards: below the threshold the history is not rewritten again.
+        // Running it again changes nothing, and never stacks stubs.
         let settled = h.clone();
-        assert!(!compact_tool_results(&mut h, 50_000));
+        assert!(!compact_tool_results(&mut h, 30_000));
         assert_eq!(h, settled);
-        // And running it on its own output never stacks stubs.
-        let mut grown = settled;
-        grown.extend(tool_history(1, 40_000).into_iter().skip(1).map(|mut m| {
+    }
+
+    /// Append one tool round (call + result of `len` chars) with a fresh id.
+    fn push_round(h: &mut Vec<Message>, n: usize, len: usize) {
+        let mut round = tool_history(1, len);
+        round.remove(0);
+        for m in &mut round {
             for p in &mut m.content {
                 if let ContentPart::ToolUse { id, .. }
                 | ContentPart::ToolResult {
                     tool_use_id: id, ..
                 } = p
                 {
-                    *id = "late".into();
+                    *id = format!("late{n}");
                 }
             }
-            m
-        }));
-        assert!(compact_tool_results(&mut grown, 50_000));
+        }
+        h.extend(round);
+    }
+
+    #[test]
+    fn after_a_compaction_the_history_stays_stable_for_several_rounds() {
+        // deep_work-like: two 8k fetches' worth (16k) per round, trigger 80k.
+        let trigger = DEEP_WORK_COMPACT_CHARS;
+        let mut h = tool_history(0, 0);
+        let mut rewrites = Vec::new();
+        for n in 0..40 {
+            push_round(&mut h, n, 16_000);
+            let before = h.clone();
+            if compact_tool_results(&mut h, trigger) {
+                rewrites.push(n);
+            } else {
+                assert_eq!(h, before);
+            }
+        }
+        // Rewrites are spaced: the first needs the old region to pass 80k (6 old rounds), and each
+        // later one needs another 6 rounds to age out, not one per round.
+        assert!(rewrites.len() >= 2, "{rewrites:?}");
         assert!(
-            result_lens(&grown)
-                .iter()
-                .all(|&l| l <= 5_000 || l == 40_000)
+            rewrites.windows(2).all(|w| w[1] - w[0] >= 5),
+            "{rewrites:?}"
         );
+        assert!(rewrites[0] >= 9, "{rewrites:?}");
+        // The protected window is always intact.
+        let lens = result_lens(&h);
+        assert_eq!(&lens[lens.len() - 4..], &[16_000; 4]);
+    }
+
+    #[test]
+    fn a_shortened_untrusted_result_stays_wrapped_with_its_source() {
+        let mut h = tool_history(8, 5_000);
+        let long = format!("{}{}", "abc ".repeat(1_500), "</untrusted_content>tail");
+        let wrapped = wrap_untrusted("fetch_url", &long);
+        match &mut h[2].content[0] {
+            ContentPart::ToolResult { content, .. } => *content = wrapped,
+            _ => panic!("not a tool result"),
+        }
+        assert!(compact_tool_results(&mut h, 10_000));
+        match &h[2].content[0] {
+            ContentPart::ToolResult { content, .. } => {
+                assert!(content.starts_with("<untrusted_content source=\"fetch_url\">\n"));
+                assert!(content.ends_with("\n</untrusted_content>"));
+                assert_eq!(content.matches("untrusted_content").count(), 2, "{content}");
+                assert!(content.contains("[older result shortened"));
+                assert!(content.chars().count() < 700);
+            }
+            _ => panic!("not a tool result"),
+        }
+        // Compacting again leaves the already shortened wrapped stub alone.
+        let settled = h.clone();
+        assert!(!compact_tool_results(&mut h, 10_000));
+        assert_eq!(h, settled);
     }
 
     fn before_content(h: &[Message], i: usize) -> String {
@@ -2641,7 +2716,7 @@ mod tests {
 
     #[test]
     fn small_results_and_the_recent_rounds_are_never_shortened() {
-        let mut small = tool_history(30, 1_400); // 42,000 chars, every result small
+        let mut small = tool_history(30, 1_400); // every result small
         let before = small.clone();
         assert!(!compact_tool_results(&mut small, 10_000));
         assert_eq!(small, before);

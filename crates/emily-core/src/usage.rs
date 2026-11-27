@@ -82,30 +82,50 @@ pub fn record(source: &str, model: &str, input: u32, cached: u32, output: u32, r
 }
 
 /// Append `rec` to `path`, first trimming the file when it is over `max_bytes`.
+///
+/// The menu-bar app and `emily chat`/`ask` are separate processes appending to the same file, so
+/// append and trim run under an advisory lock on a sidecar `usage.jsonl.lock` (the data file
+/// itself is renamed by a trim, so locking it would lock a stale inode). The line goes out in one
+/// `write_all` on an `O_APPEND` handle.
 pub fn append(path: &Path, rec: &UsageRecord, max_bytes: u64) -> std::io::Result<()> {
-    let line = serde_json::to_string(rec).map_err(std::io::Error::other)?;
+    let mut line = serde_json::to_string(rec).map_err(std::io::Error::other)?;
+    line.push('\n');
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > max_bytes) {
+    // Best effort: if the lock cannot be had, still append (a single O_APPEND write is atomic
+    // enough); only the trim is skipped.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path.with_extension("jsonl.lock"))
+        .ok();
+    let locked = lock.as_ref().is_some_and(|f| f.lock().is_ok());
+    if locked && std::fs::metadata(path).is_ok_and(|m| m.len() > max_bytes) {
         trim(path)?;
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
-    file.write_all(format!("{line}\n").as_bytes())
+    let res = file.write_all(line.as_bytes());
+    if locked && let Some(f) = &lock {
+        let _ = f.unlock();
+    }
+    res
 }
 
-/// Drop the oldest half of the lines.
+/// Drop the oldest half of the lines. The caller holds the file lock.
 fn trim(path: &Path) -> std::io::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let lines: Vec<&str> = text.lines().collect();
     let kept = &lines[lines.len() / 2..];
-    let tmp = path.with_extension("jsonl.tmp");
+    let tmp = path.with_extension(format!("jsonl.{}.tmp", std::process::id()));
     std::fs::write(&tmp, format!("{}\n", kept.join("\n")))?;
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Read every parsable record; a missing file is an empty log and bad lines are skipped.
@@ -352,6 +372,62 @@ mod tests {
         assert_eq!(w[2].total.input, 1210);
         assert_eq!(w[2].total.cached, 650);
         assert!(w[0].total.requests <= 2);
+    }
+
+    #[test]
+    fn concurrent_appends_with_trims_lose_no_lines_and_leave_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let handles: Vec<_> = (0..4u64)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..60u64 {
+                        let r = rec(Local::now(), "conversation", t * 1000 + i, 0, 1);
+                        // A tiny cap forces frequent trims.
+                        append(&path, &r, 2_000).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed = read_records(&path);
+        assert_eq!(
+            parsed.len(),
+            text.lines().count(),
+            "every line is whole JSON"
+        );
+        // A later append lands after the trims and survives.
+        append(
+            &path,
+            &rec(Local::now(), "conversation", 9_999, 0, 1),
+            2_000,
+        )
+        .unwrap();
+        assert!(read_records(&path).iter().any(|r| r.input == 9_999));
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn a_trim_uses_a_per_process_temp_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        for i in 0..20 {
+            append(&path, &rec(Local::now(), "a", i, 0, 1), MAX_LOG_BYTES).unwrap();
+        }
+        trim(&path).unwrap();
+        assert_eq!(read_records(&path).len(), 10);
+        let tmp = path.with_extension(format!("jsonl.{}.tmp", std::process::id()));
+        assert!(!tmp.exists(), "the temp file was renamed away");
     }
 
     #[test]

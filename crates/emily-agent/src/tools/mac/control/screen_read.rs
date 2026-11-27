@@ -52,6 +52,17 @@ pub(super) const OCR_SCRIPT: &str = r#"function run(argv) {
   const request = $.VNRecognizeTextRequest.alloc.init;
   request.recognitionLevel = 0;
   request.usesLanguageCorrection = true;
+  // Vision defaults to English, which mangles Vietnamese. Prefer Vietnamese + English (Apple's
+  // code for Vietnamese is "vi-VT") and let newer systems detect the language; every step is
+  // guarded so an older macOS without these properties still reads text.
+  try {
+    const supported = [];
+    const sl = request.supportedRecognitionLanguagesAndReturnError(null);
+    for (let i = 0; sl && i < sl.count; i++) { supported.push(ObjC.unwrap(sl.objectAtIndex(i))); }
+    const langs = ['vi-VT', 'en-US'].filter(function (l) { return supported.indexOf(l) >= 0; });
+    if (langs.length) { request.recognitionLanguages = $(langs); }
+  } catch (e) {}
+  try { request.automaticallyDetectsLanguage = true; } catch (e) {}
   const ok = handler.performRequestsError($([request]), null);
   if (!ok) { throw new Error('text recognition failed'); }
   const out = [];

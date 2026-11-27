@@ -278,8 +278,48 @@ struct Row {
     text: String,
 }
 
+/// How well `text` (already folded) matches the folded query: 0 = exactly, 1 = as whole words
+/// (every query word is a word of `text`), 2 = as a substring; `None` = no match.
+fn text_rank(text: &str, qfold: &str) -> Option<u8> {
+    if qfold.is_empty() || !text.contains(qfold) {
+        return None;
+    }
+    if text == qfold {
+        return Some(0);
+    }
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
+    let whole = qfold
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .all(|w| words.contains(&w));
+    Some(if whole { 1 } else { 2 })
+}
+
+/// Do two phone numbers denote the same line? Compares the last 9 digits when both have that
+/// many ("0912 345 678" matches "+84912345678"); a shorter query is matched as a fragment.
+fn phone_matches(handle_digits: &str, query_digits: &str) -> bool {
+    if query_digits.len() >= 9 && handle_digits.len() >= 9 {
+        last9(handle_digits) == last9(query_digits)
+    } else {
+        handle_digits.contains(query_digits)
+    }
+}
+
+/// Keep only the best-ranked entries of `hits` (rank, person, handle rowid), grouped by person.
+fn best_people(hits: Vec<(u8, String, i64)>) -> BTreeMap<String, Vec<i64>> {
+    let best = hits.iter().map(|h| h.0).min();
+    let mut people: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for (rank, key, rowid) in hits {
+        if Some(rank) == best {
+            people.entry(key).or_default().push(rowid);
+        }
+    }
+    people
+}
+
 /// People (by display name, or the raw handle) among the handles that match `from`, with their
-/// handle rowids.
+/// handle rowids. A match on the whole name beats whole-word matches, which beat substrings, so
+/// "Lan" picks the contact "Lan" over "Lan Anh" and "Ngoc Lan"; only the best rank is returned.
 fn match_handles(
     conn: &Connection,
     contacts: &Contacts,
@@ -294,20 +334,22 @@ fn match_handles(
     let rows = st
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
         .map_err(|e| db_error(&e))?;
-    let mut people: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut hits: Vec<(u8, String, i64)> = Vec::new();
     for (rowid, id) in rows.flatten() {
         let name = contacts.name_for(&id);
-        let hit = if is_numeric {
-            digits(&id).contains(&qdigits)
+        let rank = if is_numeric {
+            phone_matches(&digits(&id), &qdigits).then_some(0)
         } else {
-            name.is_some_and(|n| fold(n).contains(&qfold)) || fold(&id).contains(&qfold)
+            let by_name = name.and_then(|n| text_rank(&fold(n), &qfold));
+            let by_id = text_rank(&fold(&id), &qfold);
+            by_name.into_iter().chain(by_id).min()
         };
-        if hit {
+        if let Some(rank) = rank {
             let key = name.map_or_else(|| id.clone(), str::to_owned);
-            people.entry(key).or_default().push(rowid);
+            hits.push((rank, key, rowid));
         }
     }
-    Ok(people)
+    Ok(best_people(hits))
 }
 
 fn read_messages(
@@ -958,6 +1000,83 @@ mod tests {
             fmt_when(apple_to_unix(ns(2026, 11, 24, 12, 0)), now()),
             "Tue 12:00"
         );
+    }
+
+    #[test]
+    fn contact_matching_prefers_exact_names_then_whole_words_then_substrings() {
+        let lan = fold("Lan");
+        assert_eq!(text_rank(&fold("Lan"), &lan), Some(0));
+        assert_eq!(text_rank(&fold("Lan Anh"), &lan), Some(1));
+        assert_eq!(text_rank(&fold("Ngọc Lan"), &lan), Some(1));
+        assert_eq!(text_rank(&fold("Lanh"), &lan), Some(2));
+        assert_eq!(text_rank(&fold("Minh"), &lan), None);
+        assert_eq!(text_rank(&fold("Ngọc Lan"), &fold("ngoc lan")), Some(0));
+        assert_eq!(text_rank(&fold("Ngọc Lan Anh"), &fold("ngoc lan")), Some(1));
+
+        let hit = |r: u8, n: &str, id: i64| (r, n.to_owned(), id);
+        // An exact match wins alone, even next to whole-word matches.
+        let p = best_people(vec![
+            hit(1, "Lan Anh", 1),
+            hit(0, "Lan", 2),
+            hit(1, "Ngọc Lan", 3),
+        ]);
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["Lan"]);
+        // Equal best ranks stay ambiguous; a person's several handles are one person.
+        let p = best_people(vec![
+            hit(1, "Lan Anh", 1),
+            hit(1, "Ngọc Lan", 3),
+            hit(1, "Lan Anh", 4),
+            hit(2, "Lanh", 5),
+        ]);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p["Lan Anh"], vec![1, 4]);
+        assert!(best_people(vec![]).is_empty());
+    }
+
+    #[test]
+    fn contact_matching_end_to_end_resolves_the_exact_name() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE handle(ROWID INTEGER PRIMARY KEY, id TEXT)",
+            [],
+        )
+        .unwrap();
+        for (i, id) in ["+84911111111", "+84922222222", "+84933333333"]
+            .iter()
+            .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO handle VALUES (?1, ?2)",
+                params![i as i64 + 1, id],
+            )
+            .unwrap();
+        }
+        let mut contacts = Contacts::default();
+        for (ph, n) in [
+            ("911111111", "Lan"),
+            ("922222222", "Lan Anh"),
+            ("933333333", "Ngọc Lan"),
+        ] {
+            contacts.phones.insert(ph.into(), n.into());
+        }
+        let one = match_handles(&conn, &contacts, "lan").unwrap();
+        assert_eq!(one.keys().collect::<Vec<_>>(), ["Lan"]);
+        let anh = match_handles(&conn, &contacts, "anh").unwrap();
+        assert_eq!(anh.keys().collect::<Vec<_>>(), ["Lan Anh"]);
+        contacts.phones.remove("911111111");
+        let ambiguous = match_handles(&conn, &contacts, "lan").unwrap();
+        assert_eq!(ambiguous.len(), 2);
+        // A phone query in national format finds the +84 handle.
+        let by_phone = match_handles(&conn, &contacts, "0922 222 222").unwrap();
+        assert_eq!(by_phone.keys().collect::<Vec<_>>(), ["Lan Anh"]);
+    }
+
+    #[test]
+    fn phone_queries_compare_the_last_nine_digits() {
+        assert!(phone_matches("84912345678", &digits("0912 345 678")));
+        assert!(phone_matches("0912345678", &digits("+84 912 345 678")));
+        assert!(!phone_matches("84912345679", &digits("0912 345 678")));
+        assert!(phone_matches("84912345678", "2345"));
     }
 
     #[test]
