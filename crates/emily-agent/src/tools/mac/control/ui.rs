@@ -2774,6 +2774,8 @@ mod tests {
     }
 
     async fn yes(reg: &ConfirmRegistry, turn: u64) -> Resolution {
+        // The user heard the whole question before answering.
+        reg.hear_question();
         reg.resolve(turn, "yes", None, 0.6, &CancellationToken::new())
             .await
     }
@@ -2801,7 +2803,7 @@ mod tests {
         assert_eq!(osa.runs(), 0, "nothing ran yet");
         assert_eq!(
             reg.question().unwrap(),
-            "Before I do this, please confirm: Click “Delete” in Finder. Say yes to go ahead, or no."
+            "Emily needs your OK: Click “Delete” in Finder. Say yes to go ahead, or no."
         );
         match yes(&reg, 2).await {
             Resolution::Ran(text) => assert_eq!(text, "Done: clicked “Delete” in Finder."),
