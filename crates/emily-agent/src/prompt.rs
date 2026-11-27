@@ -371,6 +371,7 @@ const MAC_APP_TOOLS: &[&str] = &[
     "contacts_find",
     "mail_draft",
     "send_message",
+    "messages_read",
     "media",
     "volume",
     "apps",
@@ -413,6 +414,12 @@ front app and browser tab, then `fetch_url` the tab's address if you need its te
 in one sentence and ask whether to send it. Only if the user says yes in their next message, call\n  \
 it again with exactly the same recipient and text. Mail is never sent: `mail_draft` opens a\n  \
 draft for the user to check and send.\n",
+        );
+    }
+    if has(tools, "messages_read") {
+        p.push_str(
+            "- \"Any new messages?\" / \"What did Lan say?\" → `messages_read`. To reply, use `send_message`;\n  \
+it reads the reply back and waits for a yes.\n",
         );
     }
     if has(tools, "shortcuts_run") {

@@ -58,12 +58,15 @@ that renames my photos by date."*
 | Timers | *"Set a 10 minute pasta timer"* · *"Wake me at 7"* · *"How long is left?"* (spoken aloud when they ring, kept across restarts) |
 | Reminders and calendar | *"Remind me tomorrow at 9 to call the bank"* · *"What's on my calendar Friday?"* · *"Add lunch with Lan at noon"* |
 | Notes, contacts, mail | *"Make a note: …"* · *"Find my note about the trip"* · *"What's Lan's number?"* · *"Draft an email to …"* (a draft you send yourself) |
-| Messages | *"Text Lan I'm running late"*: Emily reads it back and sends only after you say yes |
+| Messages | *"Any new messages?"* · *"What did Lan say?"* · *"Text Lan I'm running late"*: Emily reads it back and sends only after you say yes |
 | Your Mac | *"Play some jazz"* · *"Volume to 30"* · *"Open Safari"* · *"Dark mode"* · *"Lock the screen"* · *"Copy that"* · *"What does this error say?"* (reads the text on your screen, on-device) |
 | Anything else | *"Run my Good Night shortcut"*: any Shortcut you made (smart home, Focus, …) |
 | Big tasks | *"Research Vietnamese index funds"* · *"Write a chess program in Python"*: works in the background with live web data |
 
-The first time Emily uses an app, macOS asks whether Emily may control it: choose **OK**. To read the screen, turn on **Emily** under System Settings → Privacy & Security → Screen & System Audio Recording.
+The first time Emily uses an app, macOS asks whether Emily may control it: choose **OK**. Some abilities need a switch in System Settings → Privacy & Security (turn on **Emily**, then restart her):
+
+- **Full Disk Access**: to read your messages.
+- **Screen & System Audio Recording**: to read the text on your screen.
 
 ## Configuration
 
