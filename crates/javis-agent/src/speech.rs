@@ -1,0 +1,941 @@
+//! Shaping model text for speech: incremental sentence chunking and markdown stripping.
+//!
+//! [`SentenceChunker`] turns streamed deltas into sentence-sized pieces as soon as they are
+//! complete so TTS can start on the first sentence while the model is still writing the second.
+//! [`sanitize_for_speech`] then removes markup from each piece.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+/// Sentences longer than this (in characters) are force-split on a space.
+const MAX_CHUNK_CHARS: usize = 220;
+/// Text with no whitespace at all (e.g. unpunctuated CJK) is hard-split beyond this length.
+const HARD_SPLIT_CHARS: usize = 400;
+/// The first chunk may end at a clause break (`, ; :`) once it has this many characters.
+const FIRST_CLAUSE_MIN_CHARS: usize = 30;
+/// If the first chunk has no sentence or clause boundary by this many characters, cut it at a
+/// word boundary (at least [`FIRST_CLAUSE_MIN_CHARS`] in) so speech starts sooner.
+const FIRST_SOFT_CUT_CHARS: usize = 60;
+
+/// Words whose trailing period does not end a sentence.
+const ABBREVIATIONS: &[&str] = &[
+    "mr", "mrs", "ms", "mx", "dr", "prof", "sr", "jr", "st", "mt", "vs", "etc", "inc", "ltd", "co",
+    "corp", "approx", "dept", "est", "fig", "gen", "gov", "hon", "lt", "col", "sgt", "rev", "ave",
+    "blvd", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+];
+
+/// A piece of the filtered stream.
+enum Seg {
+    /// Ordinary (non-code) text.
+    Text(String),
+    /// A fenced code block started or ended: flush pending text so it is not glued to what follows.
+    Break,
+}
+
+/// Incrementally splits streamed text into speakable chunks.
+///
+/// Chunks end at sentence boundaries and at line breaks. The first chunk may instead end at a
+/// clause break (`,` `;` `:` followed by a space) once it is at least 30 characters long, for a
+/// faster first audio. Numbers (`3.14`, `1,000`), common abbreviations (`e.g.`, `Mr.`, `U.S.`),
+/// list markers (`1.`), ellipses and URLs never end a chunk. Fenced code blocks are dropped, even
+/// when the fence is split across deltas. A sentence that runs past about 220 characters without
+/// punctuation is split on a space.
+///
+/// Chunks are returned as written (markdown included); run them through
+/// [`sanitize_for_speech`] before synthesis.
+#[derive(Debug)]
+pub struct SentenceChunker {
+    buf: String,
+    held: String,
+    in_code: bool,
+    first: bool,
+}
+
+impl Default for SentenceChunker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SentenceChunker {
+    /// A fresh chunker.
+    pub fn new() -> Self {
+        Self {
+            buf: String::new(),
+            held: String::new(),
+            in_code: false,
+            first: true,
+        }
+    }
+
+    /// Feed a streamed delta; returns the chunks completed by it (possibly none).
+    pub fn push(&mut self, delta: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for seg in self.filter_code(delta) {
+            match seg {
+                Seg::Text(t) => {
+                    self.buf.push_str(&t);
+                    self.drain(&mut out);
+                }
+                Seg::Break => {
+                    let rest = std::mem::take(&mut self.buf);
+                    self.emit(&rest, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Flush whatever remains and reset for reuse.
+    pub fn finish(&mut self) -> Option<String> {
+        if !self.in_code {
+            let held = std::mem::take(&mut self.held);
+            self.buf.push_str(&held);
+        }
+        let rest = std::mem::take(&mut self.buf);
+        *self = Self::new();
+        let rest = rest.trim();
+        has_content(rest).then(|| rest.to_owned())
+    }
+
+    fn emit(&mut self, text: &str, out: &mut Vec<String>) {
+        let text = text.trim();
+        if has_content(text) {
+            out.push(text.to_owned());
+            self.first = false;
+        }
+    }
+
+    fn drain(&mut self, out: &mut Vec<String>) {
+        loop {
+            let start = self.buf.len() - self.buf.trim_start().len();
+            self.buf.drain(..start);
+            let Some(end) = find_boundary(&self.buf, self.first) else {
+                return;
+            };
+            let chunk: String = self.buf.drain(..end).collect();
+            self.emit(&chunk, out);
+        }
+    }
+
+    /// Remove fenced code blocks from the stream, holding back a possible partial fence.
+    fn filter_code(&mut self, delta: &str) -> Vec<Seg> {
+        let mut input = std::mem::take(&mut self.held);
+        input.push_str(delta);
+        let mut segs = Vec::new();
+        let mut rest = input.as_str();
+        loop {
+            match rest.find("```") {
+                Some(p) => {
+                    if !self.in_code && p > 0 {
+                        segs.push(Seg::Text(rest[..p].to_owned()));
+                    }
+                    segs.push(Seg::Break);
+                    self.in_code = !self.in_code;
+                    rest = &rest[p + 3..];
+                }
+                None => {
+                    let ticks = rest
+                        .bytes()
+                        .rev()
+                        .take(2)
+                        .take_while(|b| *b == b'`')
+                        .count();
+                    let (body, tail) = rest.split_at(rest.len() - ticks);
+                    if !self.in_code && !body.is_empty() {
+                        segs.push(Seg::Text(body.to_owned()));
+                    }
+                    self.held = tail.to_owned();
+                    return segs;
+                }
+            }
+        }
+    }
+}
+
+fn has_content(s: &str) -> bool {
+    s.chars().any(char::is_alphanumeric)
+}
+
+fn is_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '.' | '!' | '?' | '…' | '。' | '！' | '？' | '।' | '؟' | '‽'
+    )
+}
+
+fn is_cjk_terminator(c: char) -> bool {
+    matches!(c, '。' | '！' | '？')
+}
+
+fn is_closer(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\'' | '”' | '’' | ')' | ']' | '}' | '»' | '*' | '_' | '`' | '~'
+    )
+}
+
+/// Find the end (byte offset, exclusive) of the first complete chunk in `buf`, if any.
+/// `buf` has no leading whitespace.
+fn find_boundary(buf: &str, first: bool) -> Option<usize> {
+    let chars: Vec<(usize, char)> = buf.char_indices().collect();
+    let n = chars.len();
+    let mut i = 0;
+    // First chunk only: no boundary by FIRST_SOFT_CUT_CHARS and no usable space before it, so
+    // cut at the next space instead. Decided from the text seen so far at each position, so the
+    // result does not depend on how the stream was split into deltas.
+    let mut soft_cut_pending = false;
+    while i < n {
+        let (pos, c) = chars[i];
+        if c == '\n' {
+            return Some(pos);
+        }
+        if first && i == FIRST_SOFT_CUT_CHARS {
+            if let Some(&(p, _)) = chars[FIRST_CLAUSE_MIN_CHARS..i]
+                .iter()
+                .rev()
+                .find(|(_, ch)| ch.is_whitespace())
+            {
+                return Some(p);
+            }
+            soft_cut_pending = true;
+        }
+        if soft_cut_pending && c.is_whitespace() {
+            return Some(pos);
+        }
+        if is_terminator(c) {
+            let mut j = i;
+            while j < n && is_terminator(chars[j].1) {
+                j += 1;
+            }
+            let run: Vec<char> = chars[i..j].iter().map(|(_, c)| *c).collect();
+            let mut k = j;
+            while k < n && is_closer(chars[k].1) {
+                k += 1;
+            }
+            if run.iter().all(|c| is_cjk_terminator(*c)) || is_cjk_terminator(chars[j - 1].1) {
+                return Some(chars.get(k).map_or(buf.len(), |(p, _)| *p));
+            }
+            let &(next_pos, next) = chars.get(k)?;
+            if !next.is_whitespace() {
+                // "3.14", "file.txt", "?a=1": the terminator is inside a token.
+                i = k;
+                continue;
+            }
+            let is_strong = run.iter().any(|c| matches!(c, '!' | '?' | '‽' | '؟'));
+            let is_ellipsis = !is_strong && (run.len() >= 2 || run[0] == '…');
+            if is_strong {
+                return Some(next_pos);
+            }
+            if is_ellipsis {
+                // Only an ellipsis followed by a capital starts a new sentence.
+                let mut m = k;
+                while m < n && chars[m].1.is_whitespace() {
+                    m += 1;
+                }
+                match chars.get(m) {
+                    None => return None,
+                    Some((_, nc)) if nc.is_uppercase() => return Some(next_pos),
+                    Some(_) => {
+                        i = m;
+                        continue;
+                    }
+                }
+            }
+            if run[0] == '.' && !period_ends_sentence(&buf[..pos]) {
+                i = k;
+                continue;
+            }
+            return Some(next_pos);
+        }
+        if first && i + 1 >= FIRST_CLAUSE_MIN_CHARS {
+            match c {
+                ',' | ';' | ':' => match chars.get(i + 1) {
+                    None => return None,
+                    Some((p, nc)) if nc.is_whitespace() => return Some(*p),
+                    Some(_) => {}
+                },
+                '，' | '；' | '：' | '、' => return Some(pos + c.len_utf8()),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    force_split(buf, &chars)
+}
+
+/// Split an over-long, unpunctuated run on the last space within the limit.
+fn force_split(buf: &str, chars: &[(usize, char)]) -> Option<usize> {
+    let n = chars.len();
+    if n <= MAX_CHUNK_CHARS {
+        return None;
+    }
+    if let Some(&(pos, _)) = chars[1..MAX_CHUNK_CHARS]
+        .iter()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+    {
+        return Some(pos);
+    }
+    (n > HARD_SPLIT_CHARS).then(|| chars.get(MAX_CHUNK_CHARS).map_or(buf.len(), |(p, _)| *p))
+}
+
+/// Whether the `.` that directly follows `before` ends a sentence (as opposed to ending an
+/// abbreviation, an initial or a list number).
+fn period_ends_sentence(before: &str) -> bool {
+    let raw = before.rsplit(char::is_whitespace).next().unwrap_or("");
+    let word = raw.trim_start_matches(['(', '[', '"', '\'', '“', '‘', '*', '_']);
+    if word.is_empty() {
+        return true;
+    }
+    // "1." / "a." at the very start of a chunk is a list marker.
+    let at_start = before[..before.len() - raw.len()].trim().is_empty();
+    let single_alpha = word.chars().count() == 1 && word.chars().all(char::is_alphabetic);
+    if at_start && (single_alpha || (word.len() <= 3 && word.bytes().all(|b| b.is_ascii_digit()))) {
+        return false;
+    }
+    let lower = word.to_lowercase();
+    if ABBREVIATIONS.contains(&lower.as_str()) {
+        return false;
+    }
+    // Dotted initialisms: "U.S", "e.g", "p.m".
+    let segments: Vec<&str> = word.split('.').collect();
+    if segments.len() >= 2
+        && segments
+            .iter()
+            .all(|s| s.chars().count() == 1 && s.chars().all(char::is_alphabetic))
+    {
+        return false;
+    }
+    // A lone capital initial ("J. Smith") but not the words "I" or "A".
+    if single_alpha && word.chars().all(char::is_uppercase) && word != "I" && word != "A" {
+        return false;
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Markdown stripping
+// ---------------------------------------------------------------------------------------------
+
+#[allow(clippy::expect_used)] // patterns are literals checked by the tests
+fn re(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("valid regex literal")
+}
+
+static FENCED: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)```.*?```"));
+static UNCLOSED_FENCE: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)```.*$"));
+static IMAGE: LazyLock<Regex> = LazyLock::new(|| re(r"!\[([^\]]*)\]\([^)]*\)"));
+static LINK: LazyLock<Regex> = LazyLock::new(|| re(r"\[([^\]]+)\]\([^)]*\)"));
+static REF_LINK: LazyLock<Regex> = LazyLock::new(|| re(r"\[([^\]]+)\]\[[^\]]*\]"));
+static AUTOLINK: LazyLock<Regex> = LazyLock::new(|| re(r"<(?:https?://|www\.)[^>\s]+>"));
+static URL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?:https?://|www\.)[^\s<>"'`]+"#));
+static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| re(r"</?[A-Za-z][^>]*>"));
+static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| re(r"`([^`]*)`"));
+static BOLD: LazyLock<Regex> = LazyLock::new(|| re(r"\*\*([^*]+)\*\*"));
+static ITALIC: LazyLock<Regex> = LazyLock::new(|| re(r"\*([^*\s][^*]*)\*"));
+static STRIKE: LazyLock<Regex> = LazyLock::new(|| re(r"~~([^~]+)~~"));
+static UNDERSCORE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(^|[^\w])_{1,2}([^_\s](?:[^_]*[^_\s])?)_{1,2}($|[^\w])"));
+static HEADER: LazyLock<Regex> = LazyLock::new(|| re(r"^\s{0,3}#{1,6}\s+"));
+static QUOTE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*>+\s?"));
+static BULLET: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[-*+•]\s+(?:\[[ xX]\]\s+)?"));
+static NUMBERED: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*\d{1,3}[.)]\s+"));
+
+fn is_emoji_or_joiner(c: char) -> bool {
+    matches!(c as u32,
+        0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE00..=0xFE0F | 0x200D | 0x20E3)
+}
+
+fn is_rule_line(line: &str) -> bool {
+    let t = line.trim();
+    let marks = t.chars().filter(|c| !c.is_whitespace()).count();
+    marks >= 3 && t.chars().all(|c| matches!(c, '-' | '*' | '_' | '=' | ' '))
+}
+
+/// Turn a markdown table row into comma-separated cells; separator rows become empty.
+fn table_row(line: &str) -> String {
+    let t = line.trim();
+    if t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
+        return String::new();
+    }
+    t.split('|')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn strip_inline(line: &str) -> String {
+    let mut s = IMAGE.replace_all(line, "$1").into_owned();
+    s = LINK.replace_all(&s, "$1").into_owned();
+    s = REF_LINK.replace_all(&s, "$1").into_owned();
+    s = AUTOLINK.replace_all(&s, "a link").into_owned();
+    s = URL
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let m = &caps[0];
+            let trimmed = m.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+            format!("a link{}", &m[trimmed.len()..])
+        })
+        .into_owned();
+    s = HTML_TAG.replace_all(&s, "").into_owned();
+    s = INLINE_CODE.replace_all(&s, "$1").into_owned();
+    s = BOLD.replace_all(&s, "$1").into_owned();
+    s = ITALIC.replace_all(&s, "$1").into_owned();
+    s = STRIKE.replace_all(&s, "$1").into_owned();
+    for _ in 0..3 {
+        let next = UNDERSCORE.replace_all(&s, "$1$2$3").into_owned();
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    s.retain(|c| !matches!(c, '*' | '`' | '~') && !is_emoji_or_joiner(c));
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Strip markdown for speech: headers, emphasis, bullets and numbering, links (to their text),
+/// inline code (to its content), tables, fenced code (dropped), HTML tags and emoji; bare URLs
+/// become "a link"; whitespace is collapsed. Returns an empty string if nothing speakable is left.
+pub fn sanitize_for_speech(text: &str) -> String {
+    let text = FENCED.replace_all(
+        text,
+        |caps: &regex::Captures<'_>| {
+            if caps[0].contains('\n') { "\n" } else { " " }
+        },
+    );
+    let text = UNCLOSED_FENCE.replace_all(&text, "");
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        if is_rule_line(raw) {
+            continue;
+        }
+        let mut line = raw.to_owned();
+        if raw.trim_start().starts_with('|') {
+            line = table_row(raw);
+        } else {
+            for re in [&*HEADER, &*QUOTE, &*BULLET, &*NUMBERED] {
+                line = re.replace(&line, "").into_owned();
+            }
+        }
+        let line = strip_inline(&line);
+        if has_content(&line) {
+            lines.push(line);
+        }
+    }
+    let last = lines.len().saturating_sub(1);
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+        let ends_with_punct =
+            line.ends_with(|c: char| is_terminator(c) || matches!(c, ':' | ';' | ',' | '，'));
+        if i != last && !ends_with_punct {
+            out.push('.');
+        }
+    }
+    if has_content(&out) {
+        out
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Push `deltas`, then finish; return all chunks in order.
+    fn chunks(deltas: &[&str]) -> Vec<String> {
+        let mut c = SentenceChunker::new();
+        let mut out: Vec<String> = deltas.iter().flat_map(|d| c.push(d)).collect();
+        out.extend(c.finish());
+        out
+    }
+
+    /// Split `text` into 1-3 char deltas to simulate token streaming.
+    fn char_stream(text: &str, size: usize) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        chars.chunks(size).map(|c| c.iter().collect()).collect()
+    }
+
+    fn chunks_streamed(text: &str, size: usize) -> Vec<String> {
+        let deltas = char_stream(text, size);
+        let refs: Vec<&str> = deltas.iter().map(String::as_str).collect();
+        chunks(&refs)
+    }
+
+    #[test]
+    fn basic_sentences() {
+        assert_eq!(
+            chunks(&["Hello there. How are you? I am fine!"]),
+            ["Hello there.", "How are you?", "I am fine!"]
+        );
+    }
+
+    #[test]
+    fn first_chunk_is_cut_at_a_word_boundary_when_unpunctuated() {
+        let text = "well this is a fairly long opening without any punctuation at all so we keep going and going until the end.";
+        let out = chunks(&[text]);
+        assert!(out.len() >= 2, "{out:?}");
+        let first = &out[0];
+        assert!((30..60).contains(&first.chars().count()), "{first:?}");
+        assert!(text.starts_with(first.as_str()));
+        // Only the first chunk is cut early: the rest waits for the sentence end.
+        assert_eq!(out[1], text[first.len()..].trim());
+        for size in 1..=9 {
+            assert_eq!(chunks_streamed(text, size), out, "delta size {size}");
+        }
+    }
+
+    #[test]
+    fn soft_cut_never_splits_numbers_or_urls() {
+        let text = "we looked at https://example.com/a/very/long/path/that/keeps/going/and/going/forever/and 3.14159265358979 more";
+        let out = chunks(&[text]);
+        assert_eq!(out.join(" "), text);
+        for c in &out {
+            assert!(!c.ends_with("https://example.com/a/very"), "{c:?}");
+        }
+        // No whitespace inside the first 60 chars after position 30: wait for the next space.
+        let long_token = format!("{} tail words follow here.", "x".repeat(70));
+        let out = chunks(&[&long_token]);
+        assert_eq!(out[0], "x".repeat(70));
+    }
+
+    #[test]
+    fn short_or_punctuated_first_chunks_are_unaffected() {
+        assert_eq!(chunks(&["Short opening here"]), ["Short opening here"]);
+        assert_eq!(
+            chunks(&[
+                "Hello there, my friend. And then a much longer second sentence that has no clause break in it at all."
+            ]),
+            [
+                "Hello there, my friend.",
+                "And then a much longer second sentence that has no clause break in it at all."
+            ]
+        );
+    }
+
+    #[test]
+    fn same_result_regardless_of_delta_size() {
+        let text = "It is 3.14 today. The U.S. team won, e.g. in Paris! Want more? Yes... Okay.";
+        let expected = chunks(&[text]);
+        for size in 1..=7 {
+            assert_eq!(chunks_streamed(text, size), expected, "delta size {size}");
+        }
+    }
+
+    #[test]
+    fn emits_as_soon_as_boundary_is_known() {
+        let mut c = SentenceChunker::new();
+        assert!(
+            c.push("Hello there.").is_empty(),
+            "needs lookahead past the period"
+        );
+        assert_eq!(c.push(" How"), ["Hello there."]);
+        assert!(c.push(" are you").is_empty());
+        assert_eq!(c.finish().as_deref(), Some("How are you"));
+        assert_eq!(c.finish(), None);
+    }
+
+    #[test]
+    fn decimals_and_thousands() {
+        assert_eq!(
+            chunks(&["Pi is about 3.14 and the pool holds 1,000 liters. Nice."]),
+            ["Pi is about 3.14 and the pool holds 1,000 liters.", "Nice."]
+        );
+        assert_eq!(
+            chunks(&["It costs $2.50 today."]),
+            ["It costs $2.50 today."]
+        );
+        assert_eq!(
+            chunks(&["Up 2.4% since 10:30. Good."]),
+            ["Up 2.4% since 10:30.", "Good."]
+        );
+    }
+
+    #[test]
+    fn abbreviations_do_not_split() {
+        assert_eq!(
+            chunks(&["Use fruit, e.g. apples. Done."]),
+            ["Use fruit, e.g. apples.", "Done."]
+        );
+        assert_eq!(
+            chunks(&["Ask Mr. Smith about it. Okay."]),
+            ["Ask Mr. Smith about it.", "Okay."]
+        );
+        assert_eq!(
+            chunks(&["Dr. Lee met Mrs. Tran at 5 p.m. today. Fine."]),
+            ["Dr. Lee met Mrs. Tran at 5 p.m. today.", "Fine."]
+        );
+        assert_eq!(
+            chunks(&["He moved to the U.S. last year. Cool."]),
+            ["He moved to the U.S. last year.", "Cool."]
+        );
+        assert_eq!(
+            chunks(&["That is i.e. a test. Yes."]),
+            ["That is i.e. a test.", "Yes."]
+        );
+        assert_eq!(
+            chunks(&["Ask J. Smith. Then go."]),
+            ["Ask J. Smith.", "Then go."]
+        );
+        // "I." and "A." are real words.
+        assert_eq!(
+            chunks(&["So do I. Then we go."]),
+            ["So do I.", "Then we go."]
+        );
+    }
+
+    #[test]
+    fn ellipsis_and_interrobang() {
+        assert_eq!(
+            chunks(&["Well... let me think. Okay."]),
+            ["Well... let me think.", "Okay."]
+        );
+        assert_eq!(
+            chunks(&["I wonder… Maybe tomorrow."]),
+            ["I wonder…", "Maybe tomorrow."]
+        );
+        assert_eq!(
+            chunks(&["I don't know... Let me check."]),
+            ["I don't know...", "Let me check."]
+        );
+        assert_eq!(
+            chunks(&["Really?! Yes!! Wow."]),
+            ["Really?!", "Yes!!", "Wow."]
+        );
+        assert_eq!(chunks(&["Is it?! No"]), ["Is it?!", "No"]);
+        assert_eq!(
+            chunks(&["He said \"Stop!\" Then left."]),
+            ["He said \"Stop!\"", "Then left."]
+        );
+    }
+
+    #[test]
+    fn urls_are_not_split() {
+        assert_eq!(
+            chunks(&["See https://example.com/a.b?x=1&y=2 now. Bye."]),
+            ["See https://example.com/a.b?x=1&y=2 now.", "Bye."]
+        );
+        assert_eq!(
+            chunks(&["Visit www.example.com or example.org/path."]),
+            ["Visit www.example.com or example.org/path."]
+        );
+        assert_eq!(
+            chunks(&["Open file.txt then run main.rs. Done."]),
+            ["Open file.txt then run main.rs.", "Done."]
+        );
+    }
+
+    #[test]
+    fn numbered_lists_and_bullets() {
+        assert_eq!(
+            chunks(&["1. First item\n2. Second item\n10. Tenth item\n"]),
+            ["1. First item", "2. Second item", "10. Tenth item"]
+        );
+        assert_eq!(
+            chunks(&["- apples\n- pears\n* plums\n"]),
+            ["- apples", "- pears", "* plums"]
+        );
+        assert_eq!(
+            chunks(&["# Title\nBody text here."]),
+            ["# Title", "Body text here."]
+        );
+        assert_eq!(chunks(&["a. Alpha\nb. Beta"]), ["a. Alpha", "b. Beta"]);
+        // list markers also survive char-by-char streaming
+        assert_eq!(
+            chunks_streamed("1. First item\n2. Second item\n", 1),
+            ["1. First item", "2. Second item"]
+        );
+    }
+
+    #[test]
+    fn fenced_code_is_skipped() {
+        assert_eq!(
+            chunks(&["Here is code.\n```python\nprint('hi. there')\n```\nThat is all."]),
+            ["Here is code.", "That is all."]
+        );
+        // Unterminated fence: everything after is dropped.
+        assert_eq!(chunks(&["Before.\n```\nx = 1.\ny = 2."]), ["Before."]);
+    }
+
+    #[test]
+    fn fence_split_across_deltas() {
+        assert_eq!(
+            chunks(&[
+                "Look: ",
+                "``",
+                "`rust\nfn main() {}\n",
+                "``",
+                "` Done",
+                " now."
+            ]),
+            ["Look:", "Done now."]
+        );
+        for size in 1..=5 {
+            assert_eq!(
+                chunks_streamed("Intro text.\n```js\nlet a = 1.5;\n```\nOutro.", size),
+                ["Intro text.", "Outro."],
+                "size {size}"
+            );
+        }
+        assert_eq!(
+            chunks(&["Run ", "`", "ls", "`", " now."]),
+            ["Run `ls` now."]
+        );
+    }
+
+    #[test]
+    fn first_clause_early_flush() {
+        let mut c = SentenceChunker::new();
+        let out =
+            c.push("Well, the weather in Hanoi today is quite pleasant, with sun and clouds. ");
+        assert_eq!(
+            out[0],
+            "Well, the weather in Hanoi today is quite pleasant,"
+        );
+        assert_eq!(out[1], "with sun and clouds.");
+        // Only the first chunk is eligible.
+        let out =
+            c.push("Tomorrow will be warm and dry, and the evening will stay mild, then cool. ");
+        assert_eq!(
+            out,
+            ["Tomorrow will be warm and dry, and the evening will stay mild, then cool."]
+        );
+    }
+
+    #[test]
+    fn early_flush_needs_30_chars_and_following_space() {
+        assert_eq!(
+            chunks(&["Yes, of course. Sure."]),
+            ["Yes, of course.", "Sure."]
+        );
+        // 30+ chars but the colon is in a time, not followed by a space.
+        assert_eq!(
+            chunks(&["The meeting is at exactly 12:30 tomorrow. Ok."]),
+            ["The meeting is at exactly 12:30 tomorrow.", "Ok."]
+        );
+        let mut c = SentenceChunker::new();
+        assert!(
+            c.push("The three things you need to know are:").is_empty(),
+            "waits for the space"
+        );
+        assert_eq!(c.push(" first"), ["The three things you need to know are:"]);
+    }
+
+    #[test]
+    fn long_run_without_punctuation_is_split_on_space() {
+        let text = "word ".repeat(80); // 400 chars, no punctuation
+        let out = chunks(&[text.trim_end()]);
+        assert!(out.len() >= 2, "{out:?}");
+        for chunk in &out[..out.len() - 1] {
+            assert!(
+                chunk.chars().count() <= MAX_CHUNK_CHARS,
+                "{}",
+                chunk.chars().count()
+            );
+            assert!(chunk.ends_with("word"), "split on a space, not mid-word");
+        }
+        assert_eq!(out.join(" "), text.trim_end());
+    }
+
+    #[test]
+    fn long_run_streamed_matches_one_shot() {
+        let text = "lorem ipsum ".repeat(60);
+        assert_eq!(chunks_streamed(&text, 3), chunks(&[&text]));
+    }
+
+    #[test]
+    fn unspaced_text_hard_splits_late() {
+        let blob = "あ".repeat(450);
+        let out = chunks(&[&blob]);
+        assert!(out.len() >= 2);
+        assert_eq!(out.concat(), blob);
+    }
+
+    #[test]
+    fn multilanguage() {
+        assert_eq!(
+            chunks(&["今日は晴れです。明日は雨です！傘を持って行ってください。"]),
+            [
+                "今日は晴れです。",
+                "明日は雨です！",
+                "傘を持って行ってください。"
+            ]
+        );
+        assert_eq!(
+            chunks(&["Hôm nay trời đẹp. Ngày mai sẽ mưa?"]),
+            ["Hôm nay trời đẹp.", "Ngày mai sẽ mưa?"]
+        );
+        assert_eq!(
+            chunks(&["Es ist schön. Möchten Sie mehr? Ça va très bien."]),
+            ["Es ist schön.", "Möchten Sie mehr?", "Ça va très bien."]
+        );
+        assert_eq!(
+            chunks(&["¿Cómo estás? Estoy bien."]),
+            ["¿Cómo estás?", "Estoy bien."]
+        );
+        assert_eq!(chunks(&["Привет. Как дела?"]), ["Привет.", "Как дела?"]);
+    }
+
+    #[test]
+    fn finish_flushes_remainder_and_resets() {
+        let mut c = SentenceChunker::new();
+        assert!(c.push("No final punctuation").is_empty());
+        assert_eq!(c.finish().as_deref(), Some("No final punctuation"));
+        assert_eq!(c.finish(), None);
+        // Reusable, and the early-flush allowance is restored.
+        assert_eq!(c.push("Hello. ").len(), 1);
+        assert_eq!(c.finish(), None);
+    }
+
+    #[test]
+    fn markup_only_chunks_are_dropped() {
+        assert_eq!(chunks(&["Intro.\n---\n***\nOutro."]), ["Intro.", "Outro."]);
+        assert_eq!(chunks(&["   \n\n  "]), Vec::<String>::new());
+        assert_eq!(chunks(&["Wait ... "]), ["Wait ..."]);
+    }
+
+    #[test]
+    fn sanitize_headers_bullets_and_numbering() {
+        assert_eq!(sanitize_for_speech("## Weather today"), "Weather today");
+        assert_eq!(sanitize_for_speech("- apples"), "apples");
+        assert_eq!(sanitize_for_speech("* apples"), "apples");
+        assert_eq!(sanitize_for_speech("+ apples"), "apples");
+        assert_eq!(sanitize_for_speech("1. First item"), "First item");
+        assert_eq!(sanitize_for_speech("12) Twelfth"), "Twelfth");
+        assert_eq!(sanitize_for_speech("> quoted words"), "quoted words");
+        assert_eq!(sanitize_for_speech("- [x] done task"), "done task");
+        assert_eq!(sanitize_for_speech("3.14 is pi"), "3.14 is pi");
+        assert_eq!(sanitize_for_speech("-5 degrees"), "-5 degrees");
+    }
+
+    #[test]
+    fn sanitize_emphasis_and_code() {
+        assert_eq!(
+            sanitize_for_speech("This is **very** important."),
+            "This is very important."
+        );
+        assert_eq!(
+            sanitize_for_speech("This is *quite* good and _nice_ and __great__."),
+            "This is quite good and nice and great."
+        );
+        assert_eq!(sanitize_for_speech("~~old~~ new"), "old new");
+        assert_eq!(
+            sanitize_for_speech("***bold italic*** text"),
+            "bold italic text"
+        );
+        assert_eq!(
+            sanitize_for_speech("Run `cargo test` now."),
+            "Run cargo test now."
+        );
+        assert_eq!(
+            sanitize_for_speech("Set my_var_name to 5"),
+            "Set my_var_name to 5"
+        );
+        assert_eq!(sanitize_for_speech("**Done.**"), "Done.");
+        assert_eq!(sanitize_for_speech("5 * 3 is 15"), "5 3 is 15");
+    }
+
+    #[test]
+    fn sanitize_links_and_urls() {
+        assert_eq!(
+            sanitize_for_speech("See [the docs](https://x.dev/docs) for more."),
+            "See the docs for more."
+        );
+        assert_eq!(
+            sanitize_for_speech("![a cat](https://x.dev/c.png)"),
+            "a cat"
+        );
+        assert_eq!(
+            sanitize_for_speech("Go to https://example.com/path?q=1."),
+            "Go to a link."
+        );
+        assert_eq!(
+            sanitize_for_speech("Go to www.example.com, then stop"),
+            "Go to a link, then stop"
+        );
+        assert_eq!(
+            sanitize_for_speech("Mail <https://x.dev> now"),
+            "Mail a link now"
+        );
+        assert_eq!(sanitize_for_speech("(see https://x.dev/a)"), "(see a link)");
+        assert_eq!(sanitize_for_speech("[ref][1] text"), "ref text");
+    }
+
+    #[test]
+    fn sanitize_code_tables_rules_html_emoji() {
+        assert_eq!(
+            sanitize_for_speech("Before\n```py\nprint(1)\n```\nAfter"),
+            "Before. After"
+        );
+        assert_eq!(sanitize_for_speech("Text ```inline``` more"), "Text more");
+        assert_eq!(sanitize_for_speech("Start\n```\nunclosed code"), "Start");
+        assert_eq!(
+            sanitize_for_speech("| Name | Age |\n|---|---|\n| Bo | 5 |"),
+            "Name, Age. Bo, 5"
+        );
+        assert_eq!(sanitize_for_speech("---"), "");
+        assert_eq!(
+            sanitize_for_speech("Line<br>break <b>bold</b>"),
+            "Linebreak bold"
+        );
+        assert_eq!(
+            sanitize_for_speech("Great job 🎉👍 team ✨"),
+            "Great job team"
+        );
+    }
+
+    #[test]
+    fn sanitize_whitespace_and_empty() {
+        assert_eq!(
+            sanitize_for_speech("  lots   of \t space \n\n here  "),
+            "lots of space. here"
+        );
+        assert_eq!(sanitize_for_speech(""), "");
+        assert_eq!(sanitize_for_speech("   "), "");
+        assert_eq!(sanitize_for_speech("**"), "");
+        assert_eq!(sanitize_for_speech("```\ncode only\n```"), "");
+        assert_eq!(sanitize_for_speech("…"), "");
+        assert_eq!(
+            sanitize_for_speech("Hôm nay **trời** đẹp"),
+            "Hôm nay trời đẹp"
+        );
+        assert_eq!(
+            sanitize_for_speech("今日は**晴れ**です。"),
+            "今日は晴れです。"
+        );
+    }
+
+    #[test]
+    fn sanitize_multi_line_adds_pauses() {
+        assert_eq!(
+            sanitize_for_speech("# Plan\n- Wake up\n- Eat."),
+            "Plan. Wake up. Eat."
+        );
+        assert_eq!(sanitize_for_speech("Items:\n- a\n- b"), "Items: a. b");
+    }
+
+    #[test]
+    fn chunker_then_sanitize_pipeline() {
+        let text = "## Summary\nYou have **three** tasks: see [docs](https://x.dev).\n- Write code\n- Test it\n";
+        let spoken: Vec<String> = chunks(&[text])
+            .iter()
+            .map(|c| sanitize_for_speech(c))
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(
+            spoken,
+            [
+                "Summary",
+                "You have three tasks: see docs.",
+                "Write code",
+                "Test it"
+            ]
+        );
+    }
+}

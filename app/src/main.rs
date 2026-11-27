@@ -1,0 +1,177 @@
+//! Javis: a voice-first local AI agent for macOS.
+//!
+//! This is the application crate: the command-line interface, the menu-bar shell and the voice
+//! orchestrator that ties the `javis-*` library crates together.
+#![warn(missing_docs)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+mod app_icon;
+mod calibrate;
+mod cli;
+mod errors;
+mod icon;
+mod instance;
+mod lang;
+mod listen;
+mod logging;
+mod mode_store;
+mod orchestrator;
+mod overlay;
+mod phrases;
+mod runtime;
+mod speak;
+#[cfg(test)]
+mod testkit;
+mod text_mode;
+mod tray;
+mod ui;
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+
+use cli::{Cli, Command, Ctx};
+use logging::Sinks;
+
+/// How long to wait for background threads (a blocked stdin read, say) when exiting.
+const RUNTIME_EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// Where each command's logs should go.
+fn sinks_for(command: &Command) -> Sinks {
+    match command {
+        Command::Run(args) if args.no_tray => Sinks::FileAndStderr,
+        Command::Run(_) | Command::Listen => Sinks::FileAndConsole,
+        Command::Chat(_)
+        | Command::Ask(_)
+        | Command::Say(_)
+        | Command::Transcribe(_)
+        | Command::Wake { .. }
+        | Command::Setup
+        | Command::Doctor => Sinks::FileQuietConsole,
+        Command::Keys { .. }
+        | Command::Models { .. }
+        | Command::Config { .. }
+        | Command::Memory { .. }
+        | Command::Install(_)
+        | Command::IconSet { .. }
+        | Command::InstallLoginItem
+        | Command::UninstallLoginItem => Sinks::ConsoleOnly,
+    }
+}
+
+/// The tokio runtime: two workers are plenty (the heavy work runs on the blocking pool).
+fn build_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("javis-rt")
+        .enable_all()
+        .build()
+        .context("could not start the async runtime")
+}
+
+async fn run_async(command: Command, ctx: &Ctx) -> Result<ExitCode> {
+    match command {
+        Command::Listen => listen::run(ctx).await?,
+        Command::Chat(args) => text_mode::chat(ctx, args).await?,
+        Command::Ask(args) => text_mode::ask(ctx, args).await?,
+        Command::Say(args) => cli::voice_cmd::say(ctx, args).await?,
+        Command::Transcribe(args) => cli::voice_cmd::transcribe(ctx, args).await?,
+        Command::Setup => cli::setup::run(ctx).await?,
+        Command::Models { cmd } => cli::models::run(cmd, ctx).await?,
+        Command::Wake { cmd } => cli::wake_cmd::run(cmd, ctx).await?,
+        Command::Doctor => {
+            if !cli::doctor::run(ctx).await? {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        // Handled before the runtime is built.
+        Command::Run(_)
+        | Command::Keys { .. }
+        | Command::Config { .. }
+        | Command::Memory { .. }
+        | Command::Install(_)
+        | Command::IconSet { .. }
+        | Command::InstallLoginItem
+        | Command::UninstallLoginItem => {}
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn execute(command: Command, ctx: Ctx) -> Result<ExitCode> {
+    match command {
+        Command::Run(args) => {
+            let _only_one = match instance::claim(&instance::lock_path()?)? {
+                instance::Claim::Acquired(guard) => guard,
+                instance::Claim::AlreadyRunning => {
+                    eprintln!("Javis is already running (look for its icon in the menu bar).");
+                    return Ok(ExitCode::SUCCESS);
+                }
+            };
+            // The tao event loop must own the main thread; it exits the process itself.
+            tray::run(build_runtime()?, ctx, args)?;
+        }
+        Command::Keys { cmd } => cli::keys::run(cmd, &ctx)?,
+        Command::Config { cmd } => cli::config_cmd::run(cmd, &ctx)?,
+        Command::Memory { cmd } => cli::memory_cmd::run(cmd, &ctx)?,
+        Command::Install(args) => cli::install_cmd::run(args)?,
+        Command::IconSet { dir } => app_icon::write_iconset(&dir)?,
+        Command::InstallLoginItem => cli::login_item::install()?,
+        Command::UninstallLoginItem => cli::login_item::uninstall()?,
+        other => {
+            let rt = build_runtime()?;
+            let code = rt.block_on(run_async(other, &ctx));
+            rt.shutdown_timeout(RUNTIME_EXIT_GRACE);
+            return code;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The command line without the `-psn_...` argument that older versions of macOS add when an
+/// app is opened from the Finder (it would be rejected as an unknown flag).
+fn launch_args() -> Vec<std::ffi::OsString> {
+    std::env::args_os()
+        .filter(|a| !a.to_string_lossy().starts_with("-psn_"))
+        .collect()
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse_from(launch_args());
+    let command = cli.resolved_command();
+    let _log = logging::init(cli.verbose, sinks_for(&command));
+    let result = Ctx::new(&cli).and_then(|ctx| execute(command, ctx));
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_map_to_sensible_log_sinks() {
+        let run = Cli::try_parse_from(["javis", "run", "--no-tray"])
+            .expect("parse")
+            .resolved_command();
+        assert_eq!(sinks_for(&run), Sinks::FileAndStderr);
+        let chat = Cli::try_parse_from(["javis", "chat"])
+            .expect("parse")
+            .resolved_command();
+        assert_eq!(sinks_for(&chat), Sinks::FileQuietConsole);
+        let keys = Cli::try_parse_from(["javis", "keys", "list"])
+            .expect("parse")
+            .resolved_command();
+        assert_eq!(sinks_for(&keys), Sinks::ConsoleOnly);
+        let default = Cli::try_parse_from(["javis"])
+            .expect("parse")
+            .resolved_command();
+        assert_eq!(sinks_for(&default), Sinks::FileAndConsole);
+    }
+}

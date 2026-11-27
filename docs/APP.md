@@ -1,0 +1,164 @@
+# App crate (`javis` binary) — specification
+
+## CLI (clap derive)
+
+```
+javis                      # = javis run (this is what Javis.app does when opened)
+javis run [--no-tray]      # menu-bar app: wake word, click, global hotkey (default). --no-tray: no menu-bar icon, logs to stderr
+javis install [--bundle P] # copy Javis.app to /Applications (else ~/Applications) and start it at every login
+javis listen               # terminal voice mode: press Enter to start/stop talking (no hotkey, no tray). For debugging and first-run testing.
+javis chat [--speak]       # text REPL through the same agent (memory, tools). --speak also plays the answer.
+javis ask <TEXT>... [--speak]   # one-shot text question; streams answer to stdout
+javis say <TEXT>...        # TTS test
+javis transcribe <WAV>     # STT test; prints transcript + timing
+javis setup                # interactive first-run wizard (see below)
+javis doctor               # health checks (see below), exit code 1 on any failure
+javis keys set <ID>        # prompt (hidden input) and store in Keychain
+javis keys list            # show every known id (providers + tavily/brave) with source: env / keychain / missing (never print values; masked only with --show-masked)
+javis keys remove <ID>
+javis models list          # catalog (stt + tts) with installed/missing + size
+javis models download [ID]... # default: the configured stt model + configured kokoro model + the wake-word model (kws-en, 17 MB)
+javis config path|show|edit   # edit opens $EDITOR (fallback `open -t`)
+javis memory list|show <ID>|forget <ID>|search <QUERY>|open   # open = reveal memory dir in Finder
+javis install-login-item / uninstall-login-item   # LaunchAgent in ~/Library/LaunchAgents/dev.javis.agent.plist
+javis icon-set <DIR>       # hidden: writes the app icon as an .iconset folder (used by scripts/bundle.sh)
+```
+Global flags: `-v/--verbose` (repeatable), `--config <PATH>`.
+
+## Startup (`run`, `listen`)
+
+1. Load config (error → clear message with path and line).
+2. Init tracing: file appender `~/Library/Logs/javis/javis.log` (daily rotation, keep 7) + stderr when attached to a TTY. Default filter `javis=info,warn`; `-v` → debug, `-vv` → trace. `RUST_LOG` overrides.
+3. Build components **concurrently** where independent: STT load (spawn_blocking; ~1 s for turbo), TTS load, Player, LLM providers (fast, smart, extract), MemoryStore + ConversationLog, ToolRegistry with builtins + MCP servers (MCP connect has a 10 s timeout per server, failures logged and skipped).
+4. Warm-up (background, after ready): run STT on 0.5 s of silence once (Metal shader compile happens on first use) and synthesize one short word with TTS, discarding output. This removes first-use latency.
+5. Missing API key / model → don't crash: the tray shows "Setup needed" and speaking the hotkey plays the error cue + `say`-based spoken hint ("I need an API key. Run javis setup."). `doctor` and `setup` explain.
+
+## Threads & runtime
+
+- Main thread: tao event loop (required on macOS) owning TrayIcon, Menu, GlobalHotKeyManager.
+- A multi-thread tokio runtime (worker_threads = 2 is enough; blocking pool for STT/TTS) runs the Orchestrator.
+- Main → orchestrator: `tokio::sync::mpsc::UnboundedSender<Input>`; orchestrator → main: `EventLoopProxy<UiEvent>` (`UiEvent::State(AssistantState)`, `FollowUp`, `Mode`, `Wake(WakeStatus)`, `Level`, `Transcript`, `Reply`, `LastExchange{user, assistant}`, `Notice`, `Quit`).
+- `--no-tray` and `listen` skip tao entirely and run on tokio only (`listen` reads stdin lines as toggle).
+
+## Siri-style operation
+
+Javis is meant to live in the menu bar with no terminal. Spec and rationale: `docs/SIRI_MODE.md`.
+This section is what the app crate does.
+
+**Modes** (`[assistant] mode`, changed from the tray's Mode menu, which writes the choice back to the
+config file; the TOML writer drops comments, which is logged):
+
+| mode | mic | starts a conversation |
+|---|---|---|
+| `wake` (default) | wake-word detector only | "Hey Javis", tray-icon click, orb click, hotkey |
+| `click` | closed until triggered | tray-icon click, orb click, hotkey |
+| `off` | closed | nothing (the menu still works); a press shows "Javis is off" |
+
+In wake mode the keyword model (`kws-en`, 17 MB) is downloaded in the background at start-up if it is
+missing; the status line says "Setting up wake word…" and Javis works as in click mode until it is
+ready (the same fallback applies if the detector cannot start; it is retried every 30 s, so granting
+microphone access recovers without a restart). A second `javis run` exits at once (file lock on
+`<data dir>/javis.lock`).
+
+**Conversation** (`orchestrator/machine.rs`, still one pure reducer):
+
+```
+Idle(standby) ──wake / click / hotkey──▶ Listening ──▶ Finishing ──▶ Transcribing ──▶ Responding(thinking, speaking)
+Responding ──job finished──▶ FollowUp  (mic open up to follow_up_secs, waiting for speech to START)
+FollowUp ──speech starts──▶ Listening (same capture, same session)      ──timeout──▶ Idle (soft "done" cue)
+Responding ──wake word (not Javis's own name)──▶ barge-in: CancelJob, Listening
+any ──click orb / tray icon / Cancel──▶ Idle        any ──SetMode(off)──▶ Idle (silent)
+```
+
+* New events: `Wake { own_name }`, `FollowUpTimeout`, `Transcribed.text`; new input `SetMode`.
+  New actions: `ShowFollowUp`, `ArmFollowUpTimeout`/`DisarmFollowUpTimeout`, `EndSession`, `SetMode`.
+  New phase `FollowUp { opened }`. The wake-word detector is not driven by actions: the shell
+  derives what it should do from the machine with `machine::wake_desire` (active when standing by,
+  thinking, speaking or in the follow-up window; paused while the user is being recorded or
+  transcribed; off outside wake mode or when setup is incomplete).
+* **Self-name guard**: the shell computes `own_name` from the `PlayGate` (the sentence playing, or one
+  that ended less than 1.5 s ago, contains "javis" or the last word of the wake phrase) and passes it
+  in; the reducer ignores such a detection while Responding.
+* **End phrases** (`orchestrator/intent.rs`): the transcript is normalised (lower case, punctuation
+  and apostrophes removed, a leading "hey javis"/"okay" and a trailing "javis"/"please" ignored) and
+  must equal a configured phrase of at most 4 words. "stop the timer" still reaches the model. Thank-you
+  variants get "You're welcome." (from the phrase cache); the others only the soft done cue. Either way
+  the agent session ends (`EndSession`, memories consolidated) and no LLM call is made.
+* **False starts**: a cough in the follow-up window (too little speech, or an empty transcript) is
+  ignored once silently; after that, or after a first request that was not understood, Javis
+  apologises and listens again; two misses in a row end the conversation.
+* Errors, notices and the setup hint never open a follow-up window.
+
+**Overlay** (`app/src/overlay/`): a 400 × 116 pt `wry` web view in a borderless, transparent,
+always-on-top, all-Spaces, non-focusable `tao` window at the top right under the menu bar.
+`model.rs` (pure) decides what to show and when; `protocol.rs` encodes the frames (JSON, never
+spliced into script by hand) and decodes the page's messages (`ready`, `stop`, `start`);
+`geometry.rs` places the window and hit-tests the orb; `mod.rs` owns the window. Rust feeds it the
+`UiEvent`s (`State`, `FollowUp`, `Transcript`, `Reply`, `Level`, notices) and polls it from the tray's
+event loop. The window ignores the mouse except while the pointer is over the orb (a window that
+ignores the mouse gets no events, so the pointer is polled at 20 Hz while the overlay is on screen).
+It appears when a conversation starts, fades 1.5 s after standby and is destroyed after 60 s hidden.
+`assistant.overlay = false` turns it off. The card is translucent but not truly blurred (the web view
+cannot blur the desktop behind it).
+
+Mic level: the orchestrator reports `Capture::level()` about 15 times a second while the microphone
+is open. Reply sentences are shown when they start playing (the `PlayGate` tells the shell when each
+queued sentence begins). Long tools: after 20 s the turn says "Still working on it." (at most once per
+30 s, never over other speech) and the overlay shows "Working: <tool>".
+
+## Orchestrator (app/src/orchestrator.rs)
+
+```rust
+pub enum Input { HotkeyDown, HotkeyUp, Toggle /* listen-mode Enter, Talk now, tray click */, Cancel /* orb or tray click while active */, ReloadConfig, SetMode(AssistantMode), Shutdown }
+```
+
+Owns: Agent, Arc<dyn SpeechToText>, Arc<dyn TextToSpeech>, Player, config, current `Option<Capture>`,
+current turn `Option<TurnHandle { cancel: CancellationToken, join: JoinHandle<()> }>`.
+
+State transitions (single task, `tokio::select!` over input channel, capture events, turn completion, idle tick every 30 s):
+
+- **HotkeyDown / Toggle while Idle**: `agent.expire_if_idle()` (if it returns history → spawn consolidation), start Capture, cue ListenStart, state Listening, and fire-and-forget `fast_provider.warm()` (TLS handshake overlaps with the user speaking).
+- **HotkeyDown / Toggle while Thinking or Speaking (barge-in)**: cancel turn token, `player.stop()`, await the turn task (it finishes quickly once cancelled), then start listening as above.
+- **HotkeyUp in Hold mode while Listening**: finish capture → process utterance.
+- **Toggle mode**: second HotkeyDown, `CaptureEvent::SpeechEnded`, or `MaxDurationReached` → finish capture → process. In Hold mode `MaxDurationReached` also finishes. HotkeyUp ignored in Toggle mode.
+- **A press shorter than 250 ms in Hold mode** (tap) → treat as Toggle for that turn (hands-free one-off). Document this.
+- **Process utterance**: cue ListenStop; if `speech_ms < min_speech_ms` → state Idle, cue Cancelled, done (an accidental tap stays silent). Else state Transcribing: `javis_stt::prepare_audio`, then STT in spawn_blocking with `TranscribeOptions { languages: cfg.stt.languages, vocabulary: cfg.stt.vocabulary + titles of pinned/profile memories (names, projects — capped), previous_text: last user utterance this session, beam_size: cfg.stt.beam_size }`.
+  - Empty transcript after real speech (speech_ms ≥ min) or confidence < 0.25 → speak "Sorry, I didn't catch that." (no LLM call), state Idle.
+  - Otherwise spawn the **turn task** with `UserTurn { text, stt_confidence: Some(confidence), language }`. Show the transcript immediately in the tray ("You: …") so the user can see misrecognitions, and log it with its confidence.
+- **Turn task** (owns its CancellationToken):
+  - state Thinking. Create `SentenceChunker`. Spawn **TTS worker**: receives sentences over an mpsc, synthesizes each in spawn_blocking in order, `player.enqueue`; on first enqueue emits state Speaking. Worker exits on channel close or cancel.
+  - Run `agent.run_turn(text, events_tx, cancel)`; for each `AgentEvent::TextDelta` → `chunker.push` → sanitize → send non-empty sentences to TTS worker. `ToolStarted{hint: Some(h)}` → if nothing spoken yet this turn, send `h` to TTS worker; state Thinking{tool}. 
+  - On completion: `chunker.finish()` → send; close channel; await worker; `player.wait_idle()` (select with cancel); state Idle. UiEvent::LastExchange.
+  - On error: log; speak a short, human error ("Sorry, I couldn't reach DeepSeek." / "Your API key was rejected." / "I hit a network error.") — map LlmError variants; cue Error; state Idle.
+  - The agent is shared between orchestrator and turn task via `Arc<tokio::sync::Mutex<Agent>>`; only one turn runs at a time.
+- **Idle tick**: `expire_if_idle` → background `consolidate` with extract profile (errors logged only).
+- **Shutdown**: cancel turn, stop player, end_session → consolidate with a 15 s timeout, then exit.
+
+Latency logging (info): per turn log `speech_ms`, `stt_ms`, `stt_confidence`, `language`, `first_token_ms`, `first_audio_ms` (from end of speech), `total_ms`, tool names. This is how we verify "fast".
+
+## Tray (app/src/tray.rs)
+
+- Icon: 22×22 template-style RGBA generated in code: a small filled circle; color/state: Idle = template (monochrome), Listening = red, Transcribing/Thinking = amber, Speaking = green, Error = grey with ! (use `icon_as_template(true)` only for idle).
+- Left-click on the icon talks (or ends the conversation in progress); right-click opens the menu. `TrayModel` (pure, tested) decides the status line, icon and checkmarks.
+- Menu: status line (disabled: `Listening for “Hey Javis”`, `Setting up wake word…`, `Javis is off`, the state while active, notices), "Talk now (⌥Space)" (becomes "Stop" while active), **Mode ▸** (radio-style checkmarks: Wake word (“Hey Javis”) / Click or hotkey only / Off), separator, `Last: “…”` (disabled, 60 chars), separator, "Open Workspace", "Open Memory", "Edit Config", "Reload Config", "Start at Login" (checked when the LaunchAgent file exists; toggling only writes or removes the file, it never loads or unloads it), separator, "Quit Javis".
+- Icons: dot (idle), ring (off), red dot (listening and follow-up), amber ring (busy), green ring (speaking), grey ! (error).
+- Hotkey: parse `config.hotkey.key` with global-hotkey's `HotKey::from_str`; on failure fall back to Alt+Space with a warn and a notification in the status line.
+
+## setup wizard
+
+Plain terminal prompts (stdin), no TUI crate:
+1. Choose fast provider (numbered list of builtins; default deepseek) → model (suggested default per provider: deepseek→deepseek-flash, anthropic→claude-haiku-5-5, openai→gpt-5-mini, gemini→gemini-flash-latest, groq→openai/gpt-oss-120b, openrouter→openrouter/free, meta→muse-spark-1.3, ollama→qwen3:8b) → key (hidden) unless ollama/present.
+2. Choose smart provider/model (default same provider; deepseek→deepseek-v4-pro).
+3. Optional web search key (tavily/brave) → sets tools.web_search.
+4. Home location (for weather) and language (`auto`/`en`/…).
+5. Write config (preserving an existing file: load → modify → save, after confirming overwrite), download models with progress bars (indicatif), run a quick `doctor`.
+
+## doctor
+
+Checks, each printed `✓`/`✗` with a fix hint: config parses; fast/smart/extract providers have keys; a 1-token test request to the fast profile (latency printed); STT model present (size check); TTS model present (if kokoro); microphone: open capture for 300 ms and verify non-zero signal (hint about Privacy settings); output device opens; MCP servers connect; workspace writable; memory dir writable; `say` available.
+
+## Packaging (scripts/)
+
+- `scripts/bundle.sh [--skip-build] [--out DIR]`: `cargo build --release`, create `dist/Javis.app/Contents/{MacOS,Resources}`, Info.plist (CFBundleIdentifier `dev.javis.agent`, LSUIElement true, NSMicrophoneUsageDescription "Javis listens for “Hey Javis” and to your requests. Audio stays on this Mac.", LSMinimumSystemVersion 13.0), copy the binary (everything is statically linked), draw the icon (`javis icon-set` + `iconutil` → `Javis.icns`), sign. Identity: `$JAVIS_SIGN_ID` (`-` = ad-hoc), else the first "Apple Development" identity, else ad-hoc (same logic as `install-dev.sh`; a stable identity keeps the microphone permission across rebuilds). The bundle's binary with no arguments behaves like `javis run`.
+- `javis install` copies the bundle with `ditto` to `/Applications` (or `~/Applications` if that is not writable), then writes the LaunchAgent for the *bundle's* binary and loads it (which starts it). The tray's "Start at Login" only writes/removes the plist.
+- `install-login-item` writes a LaunchAgent that runs the bundle you are running from, else an installed bundle, else the current exe; `KeepAlive` false, `RunAtLoad` true; then `launchctl bootstrap gui/$UID <plist>`.

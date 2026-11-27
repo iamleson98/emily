@@ -1,0 +1,359 @@
+//! One Javis at a time.
+//!
+//! Two copies would each put an icon in the menu bar and each open the microphone for the wake
+//! word, which happens easily: `javis install` starts the app while an old copy is running, or
+//! the bundle is double-clicked twice. The first copy holds an exclusive lock on a file in the
+//! data directory for as long as it lives; the operating system releases it when the process
+//! ends, however it ends, so a crash never leaves Javis locked out.
+//!
+//! The holder also writes its process id into the file, so that `javis install` can ask the
+//! running copy to quit before it replaces the app (see [`stop_holder`]).
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::Write;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+/// How long `javis install` waits for the running copy to let go of the lock.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the lock is tried while waiting.
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// Holds the lock; dropping it (or exiting) releases it.
+#[derive(Debug)]
+pub struct Instance {
+    _file: File,
+}
+
+/// The outcome of trying to become the running instance.
+#[derive(Debug)]
+pub enum Claim {
+    /// This process is the only Javis.
+    Acquired(Instance),
+    /// Another Javis holds the lock.
+    AlreadyRunning,
+}
+
+/// Try to take the lock at `path` (created if needed, along with its folder). On success the
+/// file holds this process's id.
+pub fn claim(path: &Path) -> Result<Claim> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {
+            // Best effort: a lock without a pid only means `javis install` cannot ask this copy
+            // to quit.
+            let write = file
+                .set_len(0)
+                .and_then(|()| file.write_all(format!("{}\n", std::process::id()).as_bytes()))
+                .and_then(|()| file.flush());
+            if let Err(e) = write {
+                tracing::warn!("could not record the process id in {}: {e}", path.display());
+            }
+            Ok(Claim::Acquired(Instance { _file: file }))
+        }
+        Err(TryLockError::WouldBlock) => Ok(Claim::AlreadyRunning),
+        Err(TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("could not lock {}", path.display()))
+        }
+    }
+}
+
+/// Where the lock file lives.
+pub fn lock_path() -> Result<std::path::PathBuf> {
+    Ok(javis_core::paths::data_dir()?.join("javis.lock"))
+}
+
+/// The process id the lock holder recorded, if the file holds a plausible one.
+pub fn read_pid(path: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let pid: u32 = text.trim().parse().ok()?;
+    // 0 and 1 are never Javis (and `kill 0` would signal a whole process group).
+    (pid > 1).then_some(pid)
+}
+
+/// What [`stop_holder`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// No Javis was running.
+    NotRunning,
+    /// The running Javis was asked to quit and has let go of the lock.
+    Quit {
+        /// Its process id.
+        pid: u32,
+    },
+}
+
+/// Ask the running Javis (the holder of the lock at `path`) to quit and wait up to `timeout`
+/// until the lock is free.
+///
+/// `terminate` delivers the request for the pid (a SIGTERM; see [`sigterm`]). It is a
+/// parameter so the waiting logic can be tested without killing anything. Fails when the lock
+/// is held but no pid is recorded (an old copy of Javis), when the request cannot be
+/// delivered, or when the holder is still there after `timeout`.
+pub fn stop_holder(
+    path: &Path,
+    timeout: Duration,
+    terminate: impl Fn(u32) -> Result<()>,
+) -> Result<Stopped> {
+    if !is_held(path)? {
+        return Ok(Stopped::NotRunning);
+    }
+    let Some(pid) = read_pid(path) else {
+        bail!(
+            "Javis is running but did not record its process id (an old version). Quit it from the menu bar, then run `javis install` again."
+        );
+    };
+    if pid == std::process::id() {
+        bail!("refusing to stop myself (pid {pid})");
+    }
+    terminate(pid).with_context(|| format!("could not ask Javis (pid {pid}) to quit"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !is_held(path)? {
+            return Ok(Stopped::Quit { pid });
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "Javis (pid {pid}) did not quit within {} seconds. Quit it from the menu bar, then run `javis install` again.",
+                timeout.as_secs()
+            );
+        }
+        std::thread::sleep(STOP_POLL);
+    }
+}
+
+/// Is the lock held by someone else? (Takes it for an instant to find out, without writing a
+/// pid.)
+fn is_held(path: &Path) -> Result<bool> {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+        // No lock file: nobody has ever run Javis here.
+        return Ok(false);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("could not lock {}", path.display()))
+        }
+    }
+}
+
+/// Send SIGTERM to `pid` with `/bin/kill` (Javis shuts down gracefully on it, saving memories,
+/// and exits with status 0).
+pub fn sigterm(pid: u32) -> Result<()> {
+    let output = std::process::Command::new("/bin/kill")
+        .args(["-TERM", &pid.to_string()])
+        .output()
+        .context("could not run /bin/kill")?;
+    if !output.status.success() {
+        bail!(
+            "/bin/kill failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_second_copy_is_turned_away_until_the_first_is_gone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("javis.lock");
+        let first = claim(&path).expect("claim");
+        let Claim::Acquired(guard) = first else {
+            panic!("the first claim must succeed");
+        };
+        assert!(matches!(
+            claim(&path).expect("claim"),
+            Claim::AlreadyRunning
+        ));
+        drop(guard);
+        assert!(matches!(claim(&path).expect("claim"), Claim::Acquired(_)));
+    }
+
+    #[test]
+    fn different_files_do_not_interfere() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = claim(&dir.path().join("a.lock")).expect("a");
+        let b = claim(&dir.path().join("b.lock")).expect("b");
+        assert!(matches!(a, Claim::Acquired(_)) && matches!(b, Claim::Acquired(_)));
+    }
+
+    #[test]
+    fn the_holder_records_its_pid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("javis.lock");
+        assert_eq!(read_pid(&path), None, "no file");
+        let Claim::Acquired(_guard) = claim(&path).expect("claim") else {
+            panic!("first claim");
+        };
+        assert_eq!(read_pid(&path), Some(std::process::id()));
+        // A failed second claim does not disturb it.
+        assert!(matches!(
+            claim(&path).expect("claim"),
+            Claim::AlreadyRunning
+        ));
+        assert_eq!(read_pid(&path), Some(std::process::id()));
+    }
+
+    #[test]
+    fn implausible_pids_are_not_believed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("javis.lock");
+        for text in ["", "abc", "0", "1", "-5", "12 34", "99999999999999999999"] {
+            std::fs::write(&path, text).expect("write");
+            assert_eq!(read_pid(&path), None, "{text:?}");
+        }
+        std::fs::write(&path, " 4242\n").expect("write");
+        assert_eq!(read_pid(&path), Some(4242));
+    }
+
+    #[test]
+    fn a_shorter_pid_replaces_a_longer_one_completely() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("javis.lock");
+        std::fs::write(&path, "1234567890\n").expect("write");
+        let Claim::Acquired(_guard) = claim(&path).expect("claim") else {
+            panic!("claim");
+        };
+        assert_eq!(read_pid(&path), Some(std::process::id()));
+    }
+
+    #[test]
+    fn nothing_to_stop_when_javis_is_not_running() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("javis.lock");
+        let never = |_: u32| -> Result<()> { panic!("must not signal anybody") };
+        assert_eq!(
+            stop_holder(&path, Duration::from_millis(200), never).expect("stop"),
+            Stopped::NotRunning
+        );
+        // A stale lock file left by a crashed copy is not "running" either.
+        std::fs::write(&path, "4242\n").expect("write");
+        assert_eq!(
+            stop_holder(&path, Duration::from_millis(200), never).expect("stop"),
+            Stopped::NotRunning
+        );
+    }
+
+    /// A "running Javis": a thread that holds the lock until it is told to let go (or 5 s pass).
+    struct FakeJavis {
+        release: std::sync::mpsc::Sender<()>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl FakeJavis {
+        /// Running, with `pid` recorded in the lock file instead of this test's own (which
+        /// `stop_holder` would refuse to signal).
+        fn start(path: &Path, pid: &str) -> Self {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+            let lock = path.to_path_buf();
+            let thread = std::thread::spawn(move || {
+                let Claim::Acquired(guard) = claim(&lock).expect("claim") else {
+                    panic!("the fake must get the lock");
+                };
+                ready_tx.send(()).expect("ready");
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                drop(guard);
+            });
+            ready_rx.recv().expect("running");
+            std::fs::write(path, pid).expect("record a foreign pid");
+            Self { release, thread }
+        }
+
+        /// What `terminate` does for it: shut down after `delay`.
+        fn quit_after(&self, delay: Duration) {
+            let release = self.release.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                let _ = release.send(());
+            });
+        }
+
+        fn finish(self) {
+            let _ = self.release.send(());
+            self.thread.join().expect("join");
+        }
+    }
+
+    #[test]
+    fn a_running_javis_is_asked_to_quit_and_waited_for() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("javis.lock");
+        let fake = FakeJavis::start(&path, "424242\n");
+        let started = Instant::now();
+        let asked = std::cell::Cell::new(0u32);
+        let outcome = stop_holder(&path, Duration::from_secs(5), |pid| {
+            asked.set(pid);
+            fake.quit_after(Duration::from_millis(400));
+            Ok(())
+        })
+        .expect("stopped");
+        assert_eq!(outcome, Stopped::Quit { pid: 424_242 });
+        assert_eq!(asked.get(), 424_242, "the pid from the lock file");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(300) && waited < Duration::from_secs(4),
+            "waited {waited:?} for the release"
+        );
+        fake.finish();
+        // And now the lock is free for the new copy.
+        assert!(matches!(claim(&path).expect("claim"), Claim::Acquired(_)));
+    }
+
+    #[test]
+    fn a_holder_that_ignores_the_request_is_an_error_after_the_timeout_not_a_hang() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("javis.lock");
+        let fake = FakeJavis::start(&path, "424242\n");
+        let started = Instant::now();
+        let err =
+            stop_holder(&path, Duration::from_millis(400), |_| Ok(())).expect_err("times out");
+        assert!(err.to_string().contains("did not quit"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        fake.finish();
+    }
+
+    #[test]
+    fn this_process_is_never_signalled_and_a_lock_without_a_pid_asks_for_a_manual_quit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("javis.lock");
+        let never = |_: u32| -> Result<()> { panic!("must not signal anybody") };
+        let fake = FakeJavis::start(&path, &std::process::id().to_string());
+        let err = stop_holder(&path, Duration::from_millis(100), never).expect_err("self");
+        assert!(err.to_string().contains("refusing"), "{err:#}");
+
+        std::fs::write(&path, "").expect("an old version recorded nothing");
+        let err = stop_holder(&path, Duration::from_millis(100), never).expect_err("no pid");
+        assert!(err.to_string().contains("menu bar"), "{err:#}");
+        fake.finish();
+    }
+
+    #[test]
+    fn a_signal_that_cannot_be_delivered_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("javis.lock");
+        let fake = FakeJavis::start(&path, "424242\n");
+        let err = stop_holder(&path, Duration::from_millis(100), |_| {
+            bail!("no such process")
+        })
+        .expect_err("signal fails");
+        assert!(format!("{err:#}").contains("no such process"), "{err:#}");
+        fake.finish();
+    }
+}

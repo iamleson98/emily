@@ -1,0 +1,948 @@
+//! User configuration, loaded from `~/.config/javis/config.toml`.
+//!
+//! Every field has a default so a missing or partial file is valid. Unknown keys are rejected
+//! (`deny_unknown_fields`) so typos surface as errors instead of being silently ignored.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::paths;
+
+/// Root configuration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// How the conversation is triggered.
+    pub hotkey: HotkeyConfig,
+    /// Microphone and speaker settings.
+    pub audio: AudioConfig,
+    /// Speech-to-text settings.
+    pub stt: SttConfig,
+    /// Text-to-speech settings.
+    pub tts: TtsConfig,
+    /// LLM profiles and providers.
+    pub llm: LlmConfig,
+    /// Agent behaviour.
+    pub agent: AgentConfig,
+    /// Built-in tools.
+    pub tools: ToolsConfig,
+    /// External MCP tool servers.
+    pub mcp: McpConfig,
+    /// Long-term memory.
+    pub memory: MemoryConfig,
+    /// Siri-style behaviour: modes, wake word, follow-up, overlay.
+    pub assistant: AssistantConfig,
+}
+
+impl Config {
+    /// Load from the default location ([`paths::config_file`]). A missing file yields defaults.
+    pub fn load() -> Result<Self, CoreError> {
+        Self::load_from(&paths::config_file()?)
+    }
+
+    /// Load from an explicit path. A missing file yields defaults.
+    pub fn load_from(path: &Path) -> Result<Self, CoreError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_toml(&text).map_err(|e| match e {
+                CoreError::ConfigParse { message, .. } => CoreError::ConfigParse {
+                    path: path.to_path_buf(),
+                    message,
+                },
+                other => other,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(source) => Err(CoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+
+    /// Parse and validate TOML text.
+    pub fn from_toml(text: &str) -> Result<Self, CoreError> {
+        let cfg: Config = toml::from_str(text).map_err(|e| CoreError::ConfigParse {
+            path: PathBuf::new(),
+            message: e.to_string(),
+        })?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Serialize to pretty TOML.
+    pub fn to_toml(&self) -> Result<String, CoreError> {
+        toml::to_string_pretty(self).map_err(|e| CoreError::Invalid(e.to_string()))
+    }
+
+    /// Write to `path`, creating parent directories.
+    pub fn save_to(&self, path: &Path) -> Result<(), CoreError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| CoreError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        std::fs::write(path, self.to_toml()?).map_err(|source| CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Check cross-field invariants.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        for name in [
+            &self.llm.fast_profile,
+            &self.llm.smart_profile,
+            &self.memory.extract_profile,
+        ] {
+            let profile = self.llm.profiles.get(name).ok_or_else(|| {
+                CoreError::Invalid(format!(
+                    "llm profile `{name}` is not defined in [llm.profiles]"
+                ))
+            })?;
+            self.llm.resolve_provider(&profile.provider)?;
+        }
+        if !(1..=8).contains(&self.stt.beam_size) {
+            return Err(CoreError::Invalid(
+                "stt.beam_size must be between 1 and 8".into(),
+            ));
+        }
+        if let Some(bad) = self
+            .stt
+            .languages
+            .iter()
+            .find(|l| l.len() != 2 || !l.chars().all(|c| c.is_ascii_lowercase()))
+        {
+            return Err(CoreError::Invalid(format!(
+                "stt.languages entry `{bad}` must be a 2-letter lowercase ISO-639-1 code"
+            )));
+        }
+        if !(0.0..=1.0).contains(&self.assistant.wake_sensitivity) {
+            return Err(CoreError::Invalid(
+                "assistant.wake_sensitivity must be between 0 and 1".into(),
+            ));
+        }
+        if self.assistant.wake_phrase.split_whitespace().count() == 0 {
+            return Err(CoreError::Invalid(
+                "assistant.wake_phrase must not be empty".into(),
+            ));
+        }
+        for (lang, spec) in &self.tts.voices {
+            let ok = spec.split_once(':').is_some_and(|(b, v)| {
+                matches!(b, "kokoro" | "system" | "openai" | "vieneu") && !v.is_empty()
+            });
+            if !ok {
+                return Err(CoreError::Invalid(format!(
+                    "tts.voices.{lang} = `{spec}` must look like \"system:Linh\" (backend kokoro|system|openai|vieneu)"
+                )));
+            }
+        }
+        if self.tts.vieneu.port == 0 {
+            return Err(CoreError::Invalid("tts.vieneu.port must be > 0".into()));
+        }
+        if !(0.8..=1.6).contains(&self.tts.vieneu.speed) {
+            return Err(CoreError::Invalid(
+                "tts.vieneu.speed must be between 0.8 and 1.6".into(),
+            ));
+        }
+        if !(0.5..=2.0).contains(&self.tts.speed) {
+            return Err(CoreError::Invalid(
+                "tts.speed must be between 0.5 and 2.0".into(),
+            ));
+        }
+        if self.audio.max_utterance_secs == 0 {
+            return Err(CoreError::Invalid(
+                "audio.max_utterance_secs must be > 0".into(),
+            ));
+        }
+        for server in &self.mcp.servers {
+            if server.name.is_empty()
+                || !server
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err(CoreError::Invalid(format!(
+                    "mcp server name `{}` must be non-empty and use only [A-Za-z0-9_-]",
+                    server.name
+                )));
+            }
+            if server.command.is_none() == server.url.is_none() {
+                return Err(CoreError::Invalid(format!(
+                    "mcp server `{}` needs exactly one of `command` or `url`",
+                    server.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The agent workspace with `~` expanded.
+    pub fn workspace_dir(&self) -> PathBuf {
+        paths::expand_tilde(&self.agent.workspace)
+    }
+}
+
+/// Push-to-talk behaviour.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyMode {
+    /// Hold the hotkey while speaking; release to send.
+    #[default]
+    Hold,
+    /// Press once to start; Javis stops when you go quiet (or press again).
+    Toggle,
+}
+
+/// Hotkey configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HotkeyConfig {
+    /// Accelerator string understood by `global-hotkey`, e.g. `"Alt+Space"`, `"Cmd+Shift+K"`.
+    pub key: String,
+    /// Hold or toggle.
+    pub mode: HotkeyMode,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            key: "Alt+Space".into(),
+            mode: HotkeyMode::Hold,
+        }
+    }
+}
+
+/// Audio devices and endpointing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AudioConfig {
+    /// Input device name; empty = system default.
+    pub input_device: String,
+    /// Output device name; empty = system default.
+    pub output_device: String,
+    /// Hard cap on a single utterance.
+    pub max_utterance_secs: u32,
+    /// Trailing silence that ends an utterance in toggle mode.
+    pub end_silence_ms: u32,
+    /// Utterances with less detected speech than this are discarded.
+    pub min_speech_ms: u32,
+    /// Play short start/stop/error sounds.
+    pub earcons: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            input_device: String::new(),
+            output_device: String::new(),
+            max_utterance_secs: 120,
+            end_silence_ms: 900,
+            min_speech_ms: 250,
+            earcons: true,
+        }
+    }
+}
+
+/// Speech-to-text settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SttConfig {
+    /// Model id from the catalog (see `javis models list`) or an absolute path to a ggml file.
+    pub model: String,
+    /// Languages you speak, as ISO-639-1 codes (`["en"]`, `["en", "vi"]`). One entry forces that
+    /// language; several restrict auto-detection to that set (prevents accented English from being
+    /// mis-detected as another language). Empty = unrestricted auto-detect.
+    pub languages: Vec<String>,
+    /// Beam search width; 1 = greedy (fastest). 5 is noticeably more robust for accented speech.
+    pub beam_size: u32,
+    /// Below this confidence (0–1) a transcript is flagged as uncertain to the model.
+    pub low_confidence: f32,
+    /// Words/names to bias recognition toward (tickers, product names, jargon).
+    pub vocabulary: Vec<String>,
+    /// CPU threads; 0 = auto.
+    pub threads: u32,
+    /// Use the GPU (Metal) when available.
+    pub gpu: bool,
+}
+
+impl Default for SttConfig {
+    fn default() -> Self {
+        Self {
+            model: "large-v3-turbo-q5_0".into(),
+            languages: vec!["en".into()],
+            beam_size: 5,
+            low_confidence: 0.6,
+            vocabulary: Vec::new(),
+            threads: 0,
+            gpu: true,
+        }
+    }
+}
+
+/// Which TTS engine to use.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsBackend {
+    /// Local Kokoro-82M (best quality per CPU).
+    #[default]
+    Kokoro,
+    /// macOS built-in `say` (zero setup).
+    System,
+    /// OpenAI cloud TTS (needs `openai` key).
+    Openai,
+    /// Local VieNeu-TTS Vietnamese voice, run as a sidecar process (see [`VieneuConfig`]).
+    Vieneu,
+}
+
+/// Text-to-speech settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TtsConfig {
+    /// Engine.
+    pub backend: TtsBackend,
+    /// Voice name. Kokoro: e.g. `af_heart`; system: e.g. `Samantha`; openai: e.g. `alloy`.
+    pub voice: String,
+    /// Speaking rate multiplier, 0.5–2.0.
+    pub speed: f32,
+    /// Kokoro model id from the catalog (see `javis models list`).
+    pub kokoro_model: String,
+    /// OpenAI TTS model, used when backend = "openai".
+    pub openai_model: String,
+    /// Per-language voices as `"backend:voice"`, used when a sentence is detected to be in that
+    /// language (ISO-639-1 key). Backends: `kokoro`, `system` (macOS `say`), `openai`.
+    /// Languages not listed use `backend`/`voice` above.
+    pub voices: BTreeMap<String, String>,
+    /// The VieNeu-TTS sidecar (`vieneu:<voice>` entries).
+    pub vieneu: VieneuConfig,
+}
+
+/// Settings of the VieNeu-TTS sidecar, `[tts.vieneu]`.
+///
+/// Javis starts `<python> <script> --port <port>` on first use and stops it after
+/// `idle_shutdown_mins` without requests to free its ~1.5 GB of memory. Until it is up,
+/// Vietnamese is spoken by the macOS system voice, so a reply never waits for the model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct VieneuConfig {
+    /// Python of the private venv that has `vieneu` installed (`~` is expanded).
+    pub python: String,
+    /// Path of `vieneu_server.py`. Empty = next to the app (`Contents/Resources`), else the
+    /// repository's `scripts/` directory during development.
+    pub script: String,
+    /// Loopback port of the sidecar.
+    pub port: u16,
+    /// Stop the sidecar after this many idle minutes (0 = never).
+    pub idle_shutdown_mins: u32,
+    /// Speaking rate sent with every request (0.8-1.6, pitch-preserving). 1.0 = the model's
+    /// natural pace.
+    pub speed: f32,
+}
+
+/// Default VieNeu speaking rate (daily-speech pace). One constant so it is easy to retune.
+pub const VIENEU_DEFAULT_SPEED: f32 = 1.35;
+
+impl Default for VieneuConfig {
+    fn default() -> Self {
+        Self {
+            python: "~/Library/Application Support/javis/vieneu/venv/bin/python".into(),
+            script: String::new(),
+            port: 8771,
+            idle_shutdown_mins: 15,
+            speed: VIENEU_DEFAULT_SPEED,
+        }
+    }
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            backend: TtsBackend::Kokoro,
+            voice: "af_heart".into(),
+            speed: 1.0,
+            kokoro_model: "kokoro-multi-lang".into(),
+            openai_model: "gpt-4o-mini-tts".into(),
+            voices: BTreeMap::from([
+                // Falls back to the macOS voice Linh while VieNeu is not installed or still loading.
+                ("vi".to_string(), "vieneu:Kim Thanh".to_string()),
+                ("ja".to_string(), "system:Kyoko".to_string()),
+                ("zh".to_string(), "kokoro:zf_xiaoxiao".to_string()),
+            ]),
+            vieneu: VieneuConfig::default(),
+        }
+    }
+}
+
+/// Wire protocol spoken by a provider.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// Anthropic Messages API.
+    Anthropic,
+    /// OpenAI Chat Completions (and compatible servers).
+    OpenaiCompatible,
+}
+
+/// A fully resolved provider endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    /// Protocol.
+    pub kind: ProviderKind,
+    /// Base URL, e.g. `https://api.openai.com/v1`.
+    pub base_url: String,
+    /// Keychain account / secret id holding the API key. `None` = no key (e.g. local Ollama).
+    #[serde(default)]
+    pub key_id: Option<String>,
+    /// Env var that overrides the stored key, e.g. `OPENAI_API_KEY`.
+    #[serde(default)]
+    pub key_env: Option<String>,
+    /// Extra HTTP headers.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+/// One model choice: provider id + model + generation limits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConfig {
+    /// Provider id: a built-in preset (see [`builtin_provider`]) or a key of `[llm.providers]`.
+    pub provider: String,
+    /// Model id as the provider names it.
+    pub model: String,
+    /// Output token cap.
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    /// Sampling temperature; `None` = provider default.
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    /// Whether this model supports function/tool calling. Set `false` for free models that
+    /// reject `tools`; the agent then runs as plain chat (memory is still injected).
+    #[serde(default = "default_true")]
+    pub tools: bool,
+}
+
+fn default_max_tokens() -> u32 {
+    1024
+}
+
+/// LLM configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmConfig {
+    /// Profile used for conversation (latency-sensitive).
+    pub fast_profile: String,
+    /// Profile used by `deep_work` for code, documents and hard reasoning.
+    pub smart_profile: String,
+    /// Named profiles. User entries are merged over the built-in `fast` and `smart` defaults.
+    #[serde(deserialize_with = "merge_default_profiles")]
+    pub profiles: BTreeMap<String, ProfileConfig>,
+    /// Custom providers or overrides of built-in presets.
+    pub providers: BTreeMap<String, ProviderConfig>,
+    /// Per-request timeout for the first byte, seconds.
+    pub connect_timeout_secs: u64,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "fast".to_string(),
+            ProfileConfig {
+                provider: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                max_tokens: 1024,
+                temperature: None,
+                tools: true,
+            },
+        );
+        profiles.insert(
+            "smart".to_string(),
+            ProfileConfig {
+                provider: "deepseek".into(),
+                model: "deepseek-v4-pro".into(),
+                max_tokens: 16000,
+                temperature: None,
+                tools: true,
+            },
+        );
+        Self {
+            fast_profile: "fast".into(),
+            smart_profile: "smart".into(),
+            profiles,
+            providers: BTreeMap::new(),
+            connect_timeout_secs: 20,
+        }
+    }
+}
+
+fn merge_default_profiles<'de, D>(de: D) -> Result<BTreeMap<String, ProfileConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let user = BTreeMap::<String, ProfileConfig>::deserialize(de)?;
+    let mut merged = LlmConfig::default().profiles;
+    merged.extend(user);
+    Ok(merged)
+}
+
+impl LlmConfig {
+    /// Resolve a provider id: user-defined `[llm.providers.<id>]` wins over a built-in preset.
+    pub fn resolve_provider(&self, id: &str) -> Result<ProviderConfig, CoreError> {
+        if let Some(p) = self.providers.get(id) {
+            return Ok(p.clone());
+        }
+        builtin_provider(id).ok_or_else(|| {
+            CoreError::Invalid(format!(
+                "unknown provider `{id}`; use one of {} or define [llm.providers.{id}]",
+                BUILTIN_PROVIDERS.join(", ")
+            ))
+        })
+    }
+
+    /// Look up a profile by name.
+    pub fn profile(&self, name: &str) -> Result<&ProfileConfig, CoreError> {
+        self.profiles
+            .get(name)
+            .ok_or_else(|| CoreError::Invalid(format!("llm profile `{name}` is not defined")))
+    }
+}
+
+/// Ids of the built-in provider presets.
+pub const BUILTIN_PROVIDERS: &[&str] = &[
+    "anthropic",
+    "openai",
+    "gemini",
+    "groq",
+    "openrouter",
+    "deepseek",
+    "meta",
+    "xai",
+    "mistral",
+    "ollama",
+];
+
+/// Built-in provider presets.
+pub fn builtin_provider(id: &str) -> Option<ProviderConfig> {
+    let (kind, base_url, env) = match id {
+        "anthropic" => (
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            "ANTHROPIC_API_KEY",
+        ),
+        "openai" => (
+            ProviderKind::OpenaiCompatible,
+            "https://api.openai.com/v1",
+            "OPENAI_API_KEY",
+        ),
+        "gemini" => (
+            ProviderKind::OpenaiCompatible,
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "GEMINI_API_KEY",
+        ),
+        "groq" => (
+            ProviderKind::OpenaiCompatible,
+            "https://api.groq.com/openai/v1",
+            "GROQ_API_KEY",
+        ),
+        "openrouter" => (
+            ProviderKind::OpenaiCompatible,
+            "https://openrouter.ai/api/v1",
+            "OPENROUTER_API_KEY",
+        ),
+        "deepseek" => (
+            ProviderKind::OpenaiCompatible,
+            "https://api.deepseek.com",
+            "DEEPSEEK_API_KEY",
+        ),
+        // Meta Model API (Muse Spark). Base URL from Meta's launch blog; override in
+        // [llm.providers.meta] if Meta changes it.
+        "meta" => (
+            ProviderKind::OpenaiCompatible,
+            "https://api.meta.ai/v1",
+            "META_API_KEY",
+        ),
+        "xai" => (
+            ProviderKind::OpenaiCompatible,
+            "https://api.x.ai/v1",
+            "XAI_API_KEY",
+        ),
+        "mistral" => (
+            ProviderKind::OpenaiCompatible,
+            "https://api.mistral.ai/v1",
+            "MISTRAL_API_KEY",
+        ),
+        "ollama" => {
+            return Some(ProviderConfig {
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: "http://localhost:11434/v1".into(),
+                key_id: None,
+                key_env: None,
+                headers: BTreeMap::new(),
+            });
+        }
+        _ => return None,
+    };
+    Some(ProviderConfig {
+        kind,
+        base_url: base_url.into(),
+        key_id: Some(id.into()),
+        key_env: Some(env.into()),
+        headers: BTreeMap::new(),
+    })
+}
+
+/// Agent behaviour.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    /// Name the assistant uses for itself.
+    pub name: String,
+    /// Folder the agent may read and write (supports `~`).
+    pub workspace: String,
+    /// Your location for weather/time defaults, e.g. `"Ho Chi Minh City"`. Empty = ask/IP-free.
+    pub home_location: String,
+    /// Extra instructions appended to the system prompt.
+    pub extra_instructions: String,
+    /// Keep at most this many messages of history.
+    pub max_history_messages: usize,
+    /// Reset the conversation after this many idle minutes.
+    pub session_timeout_mins: u64,
+    /// Max model↔tool round trips per user turn.
+    pub max_tool_rounds: u32,
+    /// Optional external coding agent, e.g. `["claude", "-p"]`. The task is appended as the last arg.
+    pub coding_agent_command: Vec<String>,
+    /// Timeout for the coding agent, seconds.
+    pub coding_agent_timeout_secs: u64,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            name: "Javis".into(),
+            workspace: "~/Documents/Javis".into(),
+            home_location: String::new(),
+            extra_instructions: String::new(),
+            max_history_messages: 40,
+            session_timeout_mins: 10,
+            max_tool_rounds: 8,
+            coding_agent_command: Vec::new(),
+            coding_agent_timeout_secs: 900,
+        }
+    }
+}
+
+/// Web search backend.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchProvider {
+    /// Disabled.
+    #[default]
+    None,
+    /// Tavily (`tavily` key).
+    Tavily,
+    /// Brave Search (`brave` key).
+    Brave,
+}
+
+/// Built-in tool switches.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolsConfig {
+    /// Open-Meteo weather (no key).
+    pub weather: bool,
+    /// Stock quotes.
+    pub stocks: bool,
+    /// Fetch a URL and return readable text.
+    pub fetch_url: bool,
+    /// Web search backend.
+    pub web_search: SearchProvider,
+    /// Workspace file tools (read/write/list/open).
+    pub files: bool,
+    /// `system_status`: CPU, memory, disk, battery and top processes (read-only).
+    pub system_status: bool,
+    /// `run_command`: shell commands. `confirm` runs read-only commands at once and asks the
+    /// user before anything else; `read_only` refuses everything else; `off` hides the tool.
+    pub run_command: CommandMode,
+}
+
+/// How the `run_command` tool treats commands outside its read-only allowlist.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandMode {
+    /// Read-only commands run immediately; others need the user's spoken confirmation.
+    #[default]
+    Confirm,
+    /// Only read-only commands run; everything else is refused.
+    ReadOnly,
+    /// The tool is not offered.
+    Off,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            weather: true,
+            stocks: true,
+            fetch_url: true,
+            web_search: SearchProvider::None,
+            files: true,
+            system_status: true,
+            run_command: CommandMode::Confirm,
+        }
+    }
+}
+
+/// MCP servers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    /// Servers to start/connect at launch.
+    pub servers: Vec<McpServerConfig>,
+}
+
+/// One MCP server. Exactly one of `command` (stdio) or `url` (streamable HTTP).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    /// Short id; tools are exposed as `<name>__<tool>`.
+    pub name: String,
+    /// Executable for stdio servers.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Arguments for `command`.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Extra environment for `command`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// URL for streamable-HTTP servers.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Disabled servers are skipped.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Long-term memory settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryConfig {
+    /// Master switch.
+    pub enabled: bool,
+    /// After a conversation ends, let a model extract durable facts into memory.
+    pub auto_extract: bool,
+    /// Profile used for extraction/consolidation (a cheap model is fine).
+    pub extract_profile: String,
+    /// Character budget for the memory block injected into the system prompt.
+    pub prompt_budget_chars: usize,
+    /// Keep a searchable log of past conversations.
+    pub conversation_log: bool,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_extract: true,
+            extract_profile: "fast".into(),
+            prompt_budget_chars: 4000,
+            conversation_log: true,
+        }
+    }
+}
+
+/// How a conversation can be started.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMode {
+    /// Listen for the wake phrase (mic open, local keyword spotter only) plus click/hotkey.
+    #[default]
+    Wake,
+    /// Only the menu-bar icon, the overlay orb or the hotkey start a conversation; mic closed.
+    Click,
+    /// Disabled: mic closed, triggers ignored except the tray's mode menu.
+    Off,
+}
+
+/// Siri-style behaviour.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AssistantConfig {
+    /// Startup mode (also switchable from the tray; the choice is saved back here).
+    pub mode: AssistantMode,
+    /// Wake phrase, lowercase words.
+    pub wake_phrase: String,
+    /// 0–1; higher triggers more easily (more false wakes).
+    pub wake_sensitivity: f32,
+    /// After Javis finishes speaking, keep listening this long for a follow-up (0 = off).
+    pub follow_up_secs: u32,
+    /// Show the floating orb/transcript overlay.
+    pub overlay: bool,
+    /// Whole-utterance phrases that end the conversation without calling the model.
+    pub end_phrases: Vec<String>,
+    /// Extra wake keyword token lines learned by `javis wake calibrate` from the user's own voice.
+    pub wake_extra_keywords: Vec<String>,
+    /// Follow-up turns allowed without a new wake word or click (stops background speech, like a
+    /// TV, from keeping a conversation alive forever).
+    pub max_follow_ups: u32,
+}
+
+impl Default for AssistantConfig {
+    fn default() -> Self {
+        Self {
+            mode: AssistantMode::Wake,
+            wake_phrase: "hey javis".into(),
+            wake_sensitivity: 0.5,
+            follow_up_secs: 6,
+            overlay: true,
+            end_phrases: [
+                "stop",
+                "cancel",
+                "never mind",
+                "nevermind",
+                "that's all",
+                "that is all",
+                "thank you",
+                "thanks",
+                "thanks javis",
+                "thank you javis",
+                "goodbye",
+                "bye",
+                "stop listening",
+                "go to sleep",
+                // Vietnamese, with and without tone marks (whisper sometimes drops them).
+                "thôi",
+                "thoi",
+                "dừng lại",
+                "dung lai",
+                "dừng",
+                "cảm ơn",
+                "cám ơn",
+                "cam on",
+                "cảm ơn javis",
+                "tạm biệt",
+                "tam biet",
+                "thôi được rồi",
+                "được rồi",
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+            wake_extra_keywords: Vec::new(),
+            max_follow_ups: 3,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vietnamese_end_phrases_present() {
+        let cfg = Config::default();
+        assert!(cfg.assistant.end_phrases.iter().any(|p| p == "dừng lại"));
+        assert!(cfg.assistant.end_phrases.iter().any(|p| p == "cảm ơn"));
+    }
+
+    #[test]
+    fn tools_system_and_command_defaults() {
+        let cfg = Config::default();
+        assert!(cfg.tools.system_status);
+        assert_eq!(cfg.tools.run_command, CommandMode::Confirm);
+    }
+
+    #[test]
+    fn run_command_modes_parse_in_snake_case() {
+        for (text, mode) in [
+            ("confirm", CommandMode::Confirm),
+            ("read_only", CommandMode::ReadOnly),
+            ("off", CommandMode::Off),
+        ] {
+            let cfg = Config::from_toml(&format!("[tools]\nrun_command = \"{text}\"\n")).unwrap();
+            assert_eq!(cfg.tools.run_command, mode);
+            let again = Config::from_toml(&cfg.to_toml().unwrap()).unwrap();
+            assert_eq!(again.tools.run_command, mode);
+        }
+        assert!(Config::from_toml("[tools]\nrun_command = \"readonly\"\n").is_err());
+        let cfg = Config::from_toml("[tools]\nsystem_status = false\n").unwrap();
+        assert!(!cfg.tools.system_status);
+        assert_eq!(cfg.tools.run_command, CommandMode::Confirm);
+    }
+
+    #[test]
+    fn empty_file_is_default() {
+        let cfg = Config::from_toml("").unwrap();
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn default_roundtrips_through_toml() {
+        let text = Config::default().to_toml().unwrap();
+        assert_eq!(Config::from_toml(&text).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn partial_override() {
+        let cfg = Config::from_toml(
+            r#"
+            [hotkey]
+            mode = "toggle"
+            [llm.profiles.fast]
+            provider = "groq"
+            model = "llama-3.3-70b-versatile"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.hotkey.mode, HotkeyMode::Toggle);
+        assert_eq!(cfg.hotkey.key, "Alt+Space");
+        assert_eq!(cfg.llm.profiles["fast"].provider, "groq");
+        assert_eq!(cfg.llm.profiles["fast"].max_tokens, 1024);
+    }
+
+    #[test]
+    fn unknown_key_rejected() {
+        assert!(Config::from_toml("[audio]\nbogus = 1").is_err());
+    }
+
+    #[test]
+    fn unknown_provider_rejected() {
+        let err = Config::from_toml("[llm.profiles.fast]\nprovider = \"nope\"\nmodel = \"m\"")
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown provider"));
+    }
+
+    #[test]
+    fn custom_provider_resolves() {
+        let cfg = Config::from_toml(
+            r#"
+            [llm.providers.lmstudio]
+            kind = "openai_compatible"
+            base_url = "http://localhost:1234/v1"
+            [llm.profiles.fast]
+            provider = "lmstudio"
+            model = "qwen"
+            "#,
+        )
+        .unwrap();
+        let p = cfg.llm.resolve_provider("lmstudio").unwrap();
+        assert_eq!(p.base_url, "http://localhost:1234/v1");
+        assert!(p.key_id.is_none());
+    }
+
+    #[test]
+    fn mcp_server_needs_one_transport() {
+        assert!(Config::from_toml("[[mcp.servers]]\nname = \"x\"").is_err());
+        assert!(Config::from_toml("[[mcp.servers]]\nname = \"x\"\ncommand = \"npx\"").is_ok());
+        assert!(
+            Config::from_toml("[[mcp.servers]]\nname = \"bad name\"\ncommand = \"npx\"").is_err()
+        );
+    }
+}

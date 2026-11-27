@@ -1,0 +1,323 @@
+//! macOS `say` backend: zero setup, decent quality.
+
+use std::process::Command;
+
+use crate::error::TtsError;
+use crate::{Speech, TextToSpeech};
+
+/// Output rate requested from `say`.
+const SAY_SAMPLE_RATE: u32 = 22_050;
+/// Approximate words per minute of `say` at its default rate.
+const BASE_WPM: f32 = 175.0;
+
+/// Speech from macOS's built-in `say` command.
+#[derive(Debug, Clone)]
+pub struct SystemTts {
+    voice: Option<String>,
+    speed: f32,
+}
+
+impl SystemTts {
+    /// `voice` is a macOS voice name such as `Samantha` (`None` = system default). `speed` is a
+    /// multiplier of the default speaking rate.
+    pub fn new(voice: Option<String>, speed: f32) -> Self {
+        let voice = voice.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        Self { voice, speed }
+    }
+
+    /// Words per minute passed to `say -r`, clamped to a sane range.
+    fn wpm(&self) -> u32 {
+        let speed = if self.speed.is_finite() {
+            self.speed
+        } else {
+            1.0
+        };
+        (BASE_WPM * speed).round().clamp(80.0, 500.0) as u32
+    }
+
+    /// The argument vector for `say` (no shell is involved, so nothing needs escaping).
+    /// `--` stops option parsing so text beginning with `-` is spoken, not interpreted.
+    fn args(&self, out: &std::path::Path, text: &str) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = Vec::new();
+        if let Some(v) = &self.voice {
+            args.push("-v".into());
+            args.push(v.into());
+        }
+        // Only override the rate when the user changed the speed: each voice has its own
+        // natural default, and a fixed words-per-minute value is wrong for syllabic languages
+        // (Vietnamese counts every syllable as a word, so 175 wpm sounds very slow).
+        if (self.speed - 1.0).abs() > 0.01 {
+            args.push("-r".into());
+            args.push(self.wpm().to_string().into());
+        }
+        args.push("-o".into());
+        args.push(out.into());
+        args.push(format!("--data-format=LEI16@{SAY_SAMPLE_RATE}").into());
+        args.push("--".into());
+        args.push(text.into());
+        args
+    }
+}
+
+/// Remove `say` embedded commands (`[[rate 300]]`, `[[slnc 5000]]`, `[[ ... ]]`) from `text`, so
+/// text from a model or a web page cannot steer the synthesiser. A `[[` with no closing `]]` is
+/// dropped on its own.
+pub(crate) fn strip_say_commands(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("[[") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        rest = match after.find("]]") {
+            Some(close) => &after[close + 2..],
+            None => after,
+        };
+        // Keep the words on both sides apart.
+        if !out.is_empty()
+            && !out.ends_with(char::is_whitespace)
+            && !rest.starts_with(char::is_whitespace)
+        {
+            out.push(' ');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Decode a WAV stream to mono f32. Integer PCM is scaled to -1..1; multi-channel audio is
+/// averaged down to mono.
+pub(crate) fn wav_to_speech<R: std::io::Read>(reader: R) -> Result<Speech, TtsError> {
+    let mut wav = hound::WavReader::new(reader).map_err(|e| TtsError::Audio(e.to_string()))?;
+    let spec = wav.spec();
+    let audio_err = |e: hound::Error| TtsError::Audio(e.to_string());
+    let interleaved: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, _) => wav
+            .samples::<f32>()
+            .collect::<Result<_, _>>()
+            .map_err(audio_err)?,
+        (hound::SampleFormat::Int, bits @ 1..=32) => {
+            let scale = 1.0 / (1u64 << (bits - 1)) as f32;
+            wav.samples::<i32>()
+                .map(|s| s.map(|v| v as f32 * scale))
+                .collect::<Result<_, _>>()
+                .map_err(audio_err)?
+        }
+        (_, bits) => return Err(TtsError::Audio(format!("unsupported bit depth {bits}"))),
+    };
+    let channels = usize::from(spec.channels.max(1));
+    let samples = if channels == 1 {
+        interleaved
+    } else {
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+            .collect()
+    };
+    Ok(Speech {
+        samples,
+        sample_rate: spec.sample_rate,
+    })
+}
+
+impl TextToSpeech for SystemTts {
+    fn synthesize(&self, text: &str) -> Result<Speech, TtsError> {
+        let text = strip_say_commands(text);
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Speech {
+                samples: Vec::new(),
+                sample_rate: SAY_SAMPLE_RATE,
+            });
+        }
+        // Unique temp file, deleted when `tmp` drops (including on error paths).
+        let tmp = tempfile::Builder::new()
+            .prefix("javis-say-")
+            .suffix(".wav")
+            .tempfile()
+            .map_err(|source| TtsError::Io { path: None, source })?;
+        let output = Command::new("say")
+            .args(self.args(tmp.path(), text))
+            .output()
+            .map_err(|source| TtsError::Io { path: None, source })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(TtsError::Synthesis(format!(
+                "`say` exited with {}: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+        let file = std::fs::File::open(tmp.path()).map_err(TtsError::io(tmp.path()))?;
+        wav_to_speech(std::io::BufReader::new(file))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::io::Cursor;
+
+    fn wav_bytes(
+        spec: hound::WavSpec,
+        write: impl FnOnce(&mut hound::WavWriter<&mut Cursor<Vec<u8>>>),
+    ) -> Vec<u8> {
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut w = hound::WavWriter::new(&mut cur, spec).expect("writer");
+            write(&mut w);
+            w.finalize().expect("finalize");
+        }
+        cur.into_inner()
+    }
+
+    #[test]
+    fn rate_mapping() {
+        assert_eq!(SystemTts::new(None, 1.0).wpm(), 175);
+        assert_eq!(SystemTts::new(None, 1.5).wpm(), 263);
+        assert_eq!(SystemTts::new(None, 0.1).wpm(), 80);
+        assert_eq!(SystemTts::new(None, f32::NAN).wpm(), 175);
+    }
+
+    #[test]
+    fn args_pass_text_verbatim_after_double_dash() {
+        let tts = SystemTts::new(Some("Samantha".into()), 1.0);
+        let args = tts.args(
+            std::path::Path::new("/tmp/x.wav"),
+            "-v rm -rf; $(echo hi) \"q\"",
+        );
+        let strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(strs[..2], ["-v", "Samantha"]);
+        assert!(strs.contains(&"--data-format=LEI16@22050".to_owned()));
+        let dd = strs.iter().position(|a| a == "--").expect("--");
+        assert_eq!(strs[dd + 1], "-v rm -rf; $(echo hi) \"q\"");
+        assert_eq!(dd + 2, strs.len());
+        let no_voice = SystemTts::new(Some("  ".into()), 1.0).args(std::path::Path::new("o"), "hi");
+        assert_ne!(no_voice[0], OsString::from("-v"));
+    }
+
+    #[test]
+    fn decodes_i16_mono() {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 22_050,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let bytes = wav_bytes(spec, |w| {
+            for s in [0i16, 16_384, -16_384, i16::MAX, i16::MIN] {
+                w.write_sample(s).expect("sample");
+            }
+        });
+        let speech = wav_to_speech(Cursor::new(bytes)).expect("decode");
+        assert_eq!(speech.sample_rate, 22_050);
+        assert_eq!(speech.samples.len(), 5);
+        assert!((speech.samples[1] - 0.5).abs() < 1e-6);
+        assert!((speech.samples[2] + 0.5).abs() < 1e-6);
+        assert!(speech.samples[3] < 1.0 && speech.samples[3] > 0.999);
+        assert_eq!(speech.samples[4], -1.0);
+    }
+
+    #[test]
+    fn downmixes_stereo() {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 8_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let bytes = wav_bytes(spec, |w| {
+            for s in [16_384i16, 0, 16_384, -16_384] {
+                w.write_sample(s).expect("sample");
+            }
+        });
+        let speech = wav_to_speech(Cursor::new(bytes)).expect("decode");
+        assert_eq!(speech.samples.len(), 2);
+        assert!((speech.samples[0] - 0.25).abs() < 1e-6);
+        assert!(speech.samples[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn decodes_float_and_rejects_garbage() {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let bytes = wav_bytes(spec, |w| w.write_sample(0.25f32).expect("sample"));
+        assert_eq!(
+            wav_to_speech(Cursor::new(bytes)).expect("decode").samples,
+            vec![0.25]
+        );
+        assert!(matches!(
+            wav_to_speech(Cursor::new(b"nope".to_vec())),
+            Err(TtsError::Audio(_))
+        ));
+    }
+
+    #[test]
+    fn say_commands_are_stripped() {
+        assert_eq!(strip_say_commands("plain text"), "plain text");
+        assert_eq!(strip_say_commands("a [[rate 300]] b"), "a  b");
+        assert_eq!(strip_say_commands("a[[slnc 5000]]b"), "a b");
+        assert_eq!(strip_say_commands("[[ volm 0 ]]hello"), "hello");
+        assert_eq!(strip_say_commands("x [[a]] y [[b]] z"), "x  y  z");
+        // Lone openers are dropped; a stray closer is harmless text.
+        assert_eq!(
+            strip_say_commands("open [[ never closed"),
+            "open  never closed"
+        );
+        assert_eq!(strip_say_commands("[["), "");
+        assert_eq!(strip_say_commands("a ]] b"), "a ]] b");
+        assert_eq!(strip_say_commands("[[[[x]]"), "");
+        // Single brackets are ordinary text.
+        assert_eq!(strip_say_commands("array[0] [1]"), "array[0] [1]");
+    }
+
+    #[test]
+    fn command_only_text_does_not_spawn() {
+        let speech = SystemTts::new(None, 1.0)
+            .synthesize("[[slnc 5000]]")
+            .expect("empty");
+        assert!(speech.samples.is_empty());
+    }
+
+    #[test]
+    fn empty_text_does_not_spawn() {
+        let speech = SystemTts::new(None, 1.0).synthesize("   ").expect("empty");
+        assert!(speech.samples.is_empty());
+        assert_eq!(speech.sample_rate, 22_050);
+    }
+
+    /// Runs the real macOS `say` binary.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn say_synthesizes_real_audio() {
+        let speech = SystemTts::new(None, 1.0)
+            .synthesize("Hello from Javis.")
+            .expect("say");
+        assert_eq!(speech.sample_rate, 22_050);
+        assert!(
+            speech.samples.len() > 4_000,
+            "only {} samples",
+            speech.samples.len()
+        );
+        assert!(
+            speech.samples.iter().any(|s| s.abs() > 0.01),
+            "audio is silent"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn say_handles_text_starting_with_dash() {
+        let speech = SystemTts::new(None, 1.5)
+            .synthesize("-v is not an option here")
+            .expect("say");
+        assert!(!speech.samples.is_empty());
+    }
+}

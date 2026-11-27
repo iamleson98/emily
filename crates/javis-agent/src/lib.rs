@@ -1,0 +1,21 @@
+//! The Javis agent: conversation state, the model↔tool loop, tools, and speech shaping.
+//!
+//! Entry point: [`Agent::run_turn`]. The caller (the voice orchestrator or the text CLI) feeds a
+//! user utterance and receives [`AgentEvent`]s as the model streams; speakable sentences are
+//! produced by [`speech::SentenceChunker`] + [`speech::sanitize_for_speech`].
+#![warn(missing_docs)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod agent;
+pub mod error;
+pub mod mcp;
+pub mod prompt;
+pub mod speech;
+pub mod tools;
+
+#[cfg(test)]
+mod testutil;
+
+pub use agent::{Agent, AgentEvent, TurnOutcome, UserTurn};
+pub use error::AgentError;
+pub use tools::{Tool, ToolContext, ToolProgress, ToolRegistry};

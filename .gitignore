@@ -1,0 +1,7 @@
+/target
+*.part
+.DS_Store
+/dist
+*.wav
+/evals/recordings/
+__pycache__/

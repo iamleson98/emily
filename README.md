@@ -1,0 +1,131 @@
+# Javis
+
+A voice assistant for macOS that lives in your menu bar. Say **"Hey Javis"** (or click the
+icon), talk naturally, and hear the answer. Speech recognition, the wake word and the voice all
+run **locally on your Mac**; only the text of your request goes to the AI provider you choose.
+
+- **Fast:** about 2–3 s from the end of your sentence to the start of the answer. It speaks
+  the first sentence while the model is still writing the rest.
+- **Light:** a single 30 MB Rust binary; ~3% of one CPU core while waiting for "Hey Javis".
+- **Smart:** a fast model chats with you and hands hard questions to a stronger one
+  (`ask_expert`) and code or documents to it (`deep_work`, which writes files to `~/Documents/Javis`).
+- **Remembers you:** long-term memory in plain markdown files you can read and edit.
+- **Multilingual:** understands English and Vietnamese (more languages are configurable), and
+  answers in your language with a matching voice.
+- **Your providers:** DeepSeek (default), OpenRouter (including free models), Anthropic, OpenAI,
+  Gemini, Groq, Meta (Muse Spark), xAI, Mistral, Ollama, or any OpenAI-compatible server.
+
+## Quick start
+
+```bash
+./scripts/bundle.sh          # builds dist/Javis.app
+javis install                # copies it to Applications and starts it at login
+javis keys set deepseek      # paste your API key (stored in the macOS Keychain)
+javis models download        # speech, voice and wake-word models (~950 MB, once)
+```
+
+Then open **Javis** from Applications (or log out and in). A dot appears in the menu bar.
+
+> The first time, macOS asks for microphone access and, when Javis first reads your API key,
+> for your password: choose **Always Allow**. Javis is signed with a stable identity, so this
+> doesn't come back after updates.
+
+## Talking to Javis
+
+| To… | Do this |
+|---|---|
+| Start | Say **"Hey Javis"**, click the menu-bar icon, or hold **⌥ Space** |
+| Follow up | Just keep talking within ~6 s after it answers. No wake word needed |
+| Interrupt | Say **"Javis, stop"** or "Hey Javis" while it speaks, click the orb, or press ⌥ Space |
+| Finish | Say **"stop"**, **"thanks"**, **"that's all"** (or **"thôi"**, **"dừng lại"**, **"cảm ơn"**), click the orb, or stay quiet |
+| Wake word misses you? | Menu bar → **Train Wake Word for My Voice…** (or `javis wake calibrate`): say "Hey Javis" 3 times |
+| Pause listening | Menu bar → Mode → **Click / hotkey only** or **Off** (the mic fully closes) |
+
+The floating orb in the top-right corner shows what Javis **heard**. If it misheard you, you'll
+see it immediately. Low-confidence transcripts get a small "?" and Javis double-checks before
+doing anything costly.
+
+Examples: *"What's the weather today?"* · *"How is Nvidia's stock doing?"* · *"Remember that
+my sister's name is Lan."* · *"Think harder: should I rent or buy?"* · *"Write a Python script
+that renames my photos by date."* · *"Thời tiết hôm nay thế nào?"*
+
+## Configuration
+
+`~/.config/javis/config.toml` (open it from the menu: **Edit Config**, then **Reload Config**).
+Everything has a sensible default; only set what you want to change.
+
+```toml
+[llm]
+fast_profile = "fast"          # deepseek-flash: conversation
+smart_profile = "smart"        # deepseek-v4-pro: ask_expert / deep_work
+
+[llm.profiles.free_fast]       # example: a free model on OpenRouter
+provider = "openrouter"
+model = "google/gemma-4-31b-it:free"
+
+[stt]
+languages = ["en", "vi"]       # first = primary; others are tried when it sounds wrong
+vocabulary = ["Nvidia", "Saigon"]
+
+[tts.voices]                   # per-language voices: "kokoro:<voice>", "system:<macOS voice>", "vieneu:<voice>"
+vi = "vieneu:Kim Thanh"        # falls back to the macOS voice Linh until VieNeu is installed/loaded
+ja = "system:Kyoko"
+
+[tts.vieneu]                   # Vietnamese voice sidecar (private venv, see docs/research/vieneu.md)
+python = "~/Library/Application Support/javis/vieneu/venv/bin/python"
+script = ""                    # empty = Javis.app/Contents/Resources, else <repo>/scripts
+port = 8771
+idle_shutdown_mins = 15        # frees ~1.5 GB when idle; 0 = never
+speed = 1.35                   # 0.8-1.6, pitch-preserving
+
+[assistant]
+mode = "wake"                  # wake | click | off
+wake_sensitivity = 0.5         # higher = wakes more easily
+follow_up_secs = 6
+
+[agent]
+home_location = "Hanoi"
+```
+
+For better Vietnamese/Japanese voices, download the **Enhanced** versions in System Settings →
+Accessibility → Spoken Content → System Voice → Manage Voices.
+
+Optional keys: `javis keys set finnhub` (free, for reliable stock prices), `javis keys set
+tavily` or `brave` (web search), then set `[tools] web_search = "tavily"`.
+
+## Commands
+
+```
+javis run            menu-bar app (what Javis.app runs)
+javis listen         voice mode in the terminal (press Enter to talk), handy for debugging
+javis chat | ask     text mode through the same agent
+javis doctor         check keys, models, microphone, provider latency
+javis setup          interactive first-run wizard
+javis keys …         set / list / remove API keys (Keychain)
+javis models …       list / download models
+javis memory …       list / show / search / forget memories, or open the folder
+javis wake calibrate teach the wake word your pronunciation (3 takes, ~10 s)
+javis install        copy Javis.app to Applications and start it at login
+javis say | transcribe   test the voice or speech recognition
+```
+
+## Privacy
+
+- Audio never leaves your Mac. Wake word, recognition and voice are all local.
+- Only the transcribed text (plus relevant memories) is sent to your LLM provider.
+- API keys live in the macOS Keychain, never in files or logs.
+- Web pages and tool results are treated as untrusted. Instructions inside them are ignored, and
+  file writes or memory changes need your confirmation in a later turn.
+- Memories: `~/Library/Application Support/javis/memory/` (one markdown file each).
+  Logs: `~/Library/Logs/javis/`.
+
+## Development
+
+Rust workspace: `crates/javis-{core,audio,stt,tts,llm,memory,agent,wake}` plus `app/`.
+See `docs/ARCHITECTURE.md` (design), `docs/CONTRACTS.md` (module APIs), `docs/APP.md`,
+`docs/SIRI_MODE.md`, `docs/PROMPT.md`.
+
+```bash
+cargo test --release --workspace
+./scripts/install-dev.sh      # build, sign with a stable identity, install to ~/.local/bin
+```

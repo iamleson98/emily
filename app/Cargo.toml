@@ -1,0 +1,47 @@
+[package]
+name = "javis"
+description = "Voice-first local AI agent for macOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "javis"
+path = "src/main.rs"
+
+[dependencies]
+javis-core.workspace = true
+javis-audio.workspace = true
+javis-stt.workspace = true
+javis-tts.workspace = true
+javis-llm.workspace = true
+javis-memory.workspace = true
+javis-agent.workspace = true
+javis-wake.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+clap.workspace = true
+tao.workspace = true
+wry.workspace = true
+tray-icon.workspace = true
+global-hotkey.workspace = true
+rpassword.workspace = true
+toml_edit.workspace = true
+indicatif.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+async-trait.workspace = true
+reqwest.workspace = true
