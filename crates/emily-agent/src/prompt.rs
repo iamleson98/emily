@@ -351,7 +351,9 @@ per write_file call.\n\
 append_file, again in pieces under about 250 lines, in order, one call at a time.\n\
 4. Write the modules that others depend on first and the entry point and README last; keep\n\
 imports and names consistent across files.\n\
-5. If a call comes back cut off or failed, write a smaller piece. Never repeat the same large call.\n\n\
+5. If a call comes back cut off or failed, write a smaller piece. Never repeat the same large call.\n\
+6. Older tool results (page contents, search output) get shortened to save tokens as the work\n\
+grows, so write key facts with their sources into your notes or output file as you go.\n\n\
 {research}\
 When finished, reply with a two to four sentence plain-text summary for a voice assistant to\n\
 read aloud: what you created, the file names, and anything the user must do next.\n\

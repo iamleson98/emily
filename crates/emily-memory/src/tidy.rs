@@ -379,10 +379,10 @@ async fn llm_merge(
         temperature: Some(0.1),
         reasoning_effort: None,
     };
-    let text = emily_llm::complete(step.provider, request)
-        .await?
-        .message
-        .text();
+    let model = request.model.clone();
+    let completion = emily_llm::complete(step.provider, request).await?;
+    emily_llm::log_usage("memory", &model, &completion.usage);
+    let text = completion.message.text();
     let value = parse_json_object(&text)
         .ok_or_else(|| MemoryError::InvalidResponse(text.chars().take(200).collect()))?;
     if value.get("merge").and_then(Value::as_bool) != Some(true) {

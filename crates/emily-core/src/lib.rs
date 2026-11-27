@@ -9,6 +9,7 @@ pub mod legacy;
 pub mod paths;
 pub mod secrets;
 pub mod state;
+pub mod usage;
 
 pub use config::Config;
 pub use error::CoreError;

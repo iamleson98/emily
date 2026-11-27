@@ -137,6 +137,83 @@ pub(crate) struct LoopConfig<'a> {
     pub events: Option<&'a UnboundedSender<AgentEvent>>,
     /// Called after every model round (and the tools it triggered) for logging.
     pub on_round: Option<&'a (dyn Fn(&RoundReport) + Sync)>,
+    /// Label of this loop in the token usage log (`conversation`, `deep_work`).
+    pub usage_source: &'static str,
+    /// Tool-result characters in the history above which old results are shortened
+    /// ([`compact_tool_results`]). 0 = never.
+    pub compact_chars: usize,
+}
+
+/// Tool-result characters kept in a conversation's history before old results are shortened.
+pub(crate) const CONVERSATION_COMPACT_CHARS: usize = 24_000;
+/// The same for the `deep_work` sub-agent, whose research rounds are far bulkier.
+pub(crate) const DEEP_WORK_COMPACT_CHARS: usize = 60_000;
+/// The most recent tool rounds whose results are never shortened.
+const KEEP_RECENT_TOOL_ROUNDS: usize = 4;
+/// Results up to this many characters are never shortened (a stub would barely be smaller).
+const SHORTEN_MIN_CHARS: usize = 1_500;
+/// Characters of a shortened result that are kept.
+const STUB_KEEP_CHARS: usize = 400;
+const STUB_PREFIX: &str = "[older result shortened to save tokens; first 400 chars: ";
+
+/// Shorten old, bulky tool results once the tool results in `history` total more than
+/// `threshold` characters. Returns whether anything changed.
+///
+/// Every request re-sends the whole history, so bulky results (web pages) are paid for again in
+/// each later round. Compaction rewrites the history prefix, which breaks the provider's prompt
+/// cache from the first changed message on, so it is done rarely: nothing happens below the
+/// threshold, and above it the oldest results are shortened in one go until the total is at
+/// most half the threshold. The most recent [`KEEP_RECENT_TOOL_ROUNDS`] rounds, results of up to
+/// [`SHORTEN_MIN_CHARS`] characters, text and tool-call structure are left alone.
+pub(crate) fn compact_tool_results(history: &mut [Message], threshold: usize) -> bool {
+    if threshold == 0 {
+        return false;
+    }
+    let result_len = |p: &ContentPart| match p {
+        ContentPart::ToolResult { content, .. } => content.chars().count(),
+        _ => 0,
+    };
+    let mut total: usize = history
+        .iter()
+        .flat_map(|m| &m.content)
+        .map(result_len)
+        .sum();
+    if total <= threshold {
+        return false;
+    }
+    let target = threshold / 2;
+    let rounds: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.role == Role::User
+                && m.content
+                    .iter()
+                    .any(|p| matches!(p, ContentPart::ToolResult { .. }))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let old = rounds.len().saturating_sub(KEEP_RECENT_TOOL_ROUNDS);
+    let mut changed = false;
+    for &i in &rounds[..old] {
+        for part in &mut history[i].content {
+            if total <= target {
+                return changed;
+            }
+            let ContentPart::ToolResult { content, .. } = part else {
+                continue;
+            };
+            let len = content.chars().count();
+            if len <= SHORTEN_MIN_CHARS || content.starts_with(STUB_PREFIX) {
+                continue;
+            }
+            let head: String = content.chars().take(STUB_KEEP_CHARS).collect();
+            *content = format!("{STUB_PREFIX}{head}...]");
+            total -= len - content.chars().count();
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// What one model round did, for [`LoopConfig::on_round`].
@@ -150,16 +227,22 @@ pub(crate) struct RoundReport {
     pub output_tokens: u32,
     /// Of `output_tokens`, the part spent on reasoning (0 when the provider does not say).
     pub reasoning_tokens: u32,
+    /// Prompt tokens of this round's request (cached included).
+    pub input_tokens: u32,
+    /// Of `input_tokens`, those served from the provider's cache.
+    pub cached_tokens: u32,
 }
 
 impl LoopConfig<'_> {
-    fn round_done(&self, round: u32, round_usage: (u32, u32), calls: &[PendingCall]) {
+    fn round_done(&self, round: u32, round_usage: (u32, u32, u32, u32), calls: &[PendingCall]) {
         if let Some(f) = self.on_round {
             f(&RoundReport {
                 round,
                 tool_names: calls.iter().map(|c| c.name.clone()).collect(),
                 output_tokens: round_usage.0,
                 reasoning_tokens: round_usage.1,
+                input_tokens: round_usage.2,
+                cached_tokens: round_usage.3,
             });
         }
     }
@@ -195,6 +278,8 @@ struct PendingCall {
 
 struct Round {
     parts: Vec<ContentPart>,
+    input_tokens: u32,
+    cached_tokens: u32,
     text: String,
     calls: Vec<PendingCall>,
     stop: StopReason,
@@ -218,6 +303,37 @@ pub(crate) async fn run_loop(
     history: &mut Vec<Message>,
     ctx: &ToolContext,
 ) -> Result<LoopEnd, AgentError> {
+    let mut totals = TokenTotals::default();
+    let result = run_loop_counting(cfg, history, ctx, &mut totals).await;
+    if cfg.usage_source == "conversation" && totals.requests > 0 {
+        tracing::info!(
+            requests = totals.requests,
+            input_tokens = totals.input,
+            cached_tokens = totals.cached,
+            output_tokens = totals.output,
+            reasoning_tokens = totals.reasoning,
+            "turn token usage"
+        );
+    }
+    result
+}
+
+/// Tokens the provider reported over one run of the loop.
+#[derive(Default)]
+struct TokenTotals {
+    requests: u32,
+    input: u64,
+    cached: u64,
+    output: u64,
+    reasoning: u64,
+}
+
+async fn run_loop_counting(
+    cfg: &LoopConfig<'_>,
+    history: &mut Vec<Message>,
+    ctx: &ToolContext,
+    totals: &mut TokenTotals,
+) -> Result<LoopEnd, AgentError> {
     let rounds = cfg.max_rounds.max(1);
     let specs = if cfg.offer_tools {
         cfg.registry.specs()
@@ -232,6 +348,9 @@ pub(crate) async fn run_loop(
 
     for round_no in 1..=rounds {
         let last = round_no == rounds;
+        if compact_tool_results(history, cfg.compact_chars) {
+            tracing::debug!(round = round_no, "older tool results shortened");
+        }
         let request = ChatRequest {
             tool_choice: if last && !specs.is_empty() {
                 emily_llm::ToolChoice::None
@@ -259,7 +378,17 @@ pub(crate) async fn run_loop(
                 "model hit max_tokens; keeping the text it produced"
             );
         }
-        let usage = (round.output_tokens, round.reasoning_tokens);
+        let usage = (
+            round.output_tokens,
+            round.reasoning_tokens,
+            round.input_tokens,
+            round.cached_tokens,
+        );
+        totals.requests += 1;
+        totals.input += u64::from(round.input_tokens);
+        totals.cached += u64::from(round.cached_tokens);
+        totals.output += u64::from(round.output_tokens);
+        totals.reasoning += u64::from(round.reasoning_tokens);
         if round.stop == StopReason::MaxTokens
             && round.calls.is_empty()
             && round.text.trim().is_empty()
@@ -436,8 +565,11 @@ async fn stream_round(
             }
             Some(Ok(StreamEvent::Done { stop_reason, usage })) => {
                 flush_text(&mut text, &mut parts);
+                emily_llm::log_usage(cfg.usage_source, cfg.model, &usage);
                 return Ok(RoundEnd::Finished(Round {
                     parts,
+                    input_tokens: usage.input_tokens,
+                    cached_tokens: usage.cache_read_tokens,
                     text: all_text,
                     calls,
                     stop: stop_reason,
@@ -808,6 +940,8 @@ impl Agent {
             max_rounds: self.cfg.agent.max_tool_rounds,
             events: Some(&events),
             on_round: None,
+            usage_source: "conversation",
+            compact_chars: CONVERSATION_COMPACT_CHARS,
         };
         let result = run_loop(&loop_cfg, &mut self.history, &ctx).await;
         self.last_activity = Some(Instant::now());
@@ -2360,6 +2494,8 @@ mod tests {
             max_rounds: 5,
             events: None,
             on_round: Some(&on_round),
+            usage_source: "test",
+            compact_chars: 0,
         };
         let ctx = crate::testutil::test_ctx(std::path::Path::new("/tmp"));
         let mut history = vec![Message::user_text("go")];
@@ -2378,5 +2514,140 @@ mod tests {
         assert_eq!(reports[0].tool_names, ["echo", "echo"]);
         assert_eq!((reports[1].round, reports[1].output_tokens), (2, 7));
         assert!(reports[1].tool_names.is_empty());
+    }
+
+    /// user task, then `rounds` x (assistant tool call, user tool result of `len` chars).
+    fn tool_history(rounds: usize, len: usize) -> Vec<Message> {
+        let mut h = vec![Message::user_text("task")];
+        for i in 0..rounds {
+            h.push(Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentPart::Text {
+                        text: format!("thinking {i}"),
+                    },
+                    ContentPart::ToolUse {
+                        id: format!("c{i}"),
+                        name: "fetch_url".into(),
+                        input: json!({"url": "u"}),
+                    },
+                ],
+            });
+            h.push(Message {
+                role: Role::User,
+                content: vec![ContentPart::ToolResult {
+                    tool_use_id: format!("c{i}"),
+                    content: format!("{:02}{}", i % 100, "x".repeat(len - 2)),
+                    is_error: false,
+                }],
+            });
+        }
+        h
+    }
+
+    fn result_lens(h: &[Message]) -> Vec<usize> {
+        h.iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|p| match p {
+                ContentPart::ToolResult { content, .. } => Some(content.chars().count()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compaction_waits_for_the_threshold_and_leaves_history_alone_below_it() {
+        let mut h = tool_history(8, 5_000); // 40,000 chars
+        let before = h.clone();
+        assert!(!compact_tool_results(&mut h, 60_000));
+        assert_eq!(h, before);
+        assert!(!compact_tool_results(&mut h, 0), "0 disables compaction");
+        assert_eq!(h, before);
+    }
+
+    #[test]
+    fn compaction_shortens_old_results_in_one_step_down_to_half_the_threshold() {
+        let mut h = tool_history(12, 5_000); // 60,000 chars
+        let before = h.clone();
+        assert!(compact_tool_results(&mut h, 50_000));
+        let lens = result_lens(&h);
+        assert!(lens.iter().sum::<usize>() <= 25_000, "{lens:?}");
+        // The newest four rounds are intact, the oldest ones are stubs.
+        assert_eq!(&lens[8..], &[5_000; 4]);
+        assert!(lens[0] < 600 && lens[1] < 600);
+        match &h[2].content[0] {
+            ContentPart::ToolResult { content, .. } => {
+                assert!(content.starts_with("[older result shortened to save tokens;"));
+                assert!(content.contains(&before_content(&before, 2)[..400]));
+            }
+            _ => panic!("not a tool result"),
+        }
+        assert!(lens[..8].iter().all(|&l| l < 600));
+        // Nothing but result text changed: same shape, ids, roles and assistant messages.
+        assert_eq!(h.len(), before.len());
+        for (a, b) in h.iter().zip(&before) {
+            assert_eq!(a.role, b.role);
+            assert_eq!(a.content.len(), b.content.len());
+            for (x, y) in a.content.iter().zip(&b.content) {
+                match (x, y) {
+                    (
+                        ContentPart::ToolResult {
+                            tool_use_id: i,
+                            is_error: e,
+                            ..
+                        },
+                        ContentPart::ToolResult {
+                            tool_use_id: j,
+                            is_error: f,
+                            ..
+                        },
+                    ) => assert_eq!((i, e), (j, f)),
+                    _ => assert_eq!(x, y),
+                }
+            }
+        }
+        // Stable afterwards: below the threshold the history is not rewritten again.
+        let settled = h.clone();
+        assert!(!compact_tool_results(&mut h, 50_000));
+        assert_eq!(h, settled);
+        // And running it on its own output never stacks stubs.
+        let mut grown = settled;
+        grown.extend(tool_history(1, 40_000).into_iter().skip(1).map(|mut m| {
+            for p in &mut m.content {
+                if let ContentPart::ToolUse { id, .. }
+                | ContentPart::ToolResult {
+                    tool_use_id: id, ..
+                } = p
+                {
+                    *id = "late".into();
+                }
+            }
+            m
+        }));
+        assert!(compact_tool_results(&mut grown, 50_000));
+        assert!(
+            result_lens(&grown)
+                .iter()
+                .all(|&l| l <= 5_000 || l == 40_000)
+        );
+    }
+
+    fn before_content(h: &[Message], i: usize) -> String {
+        match &h[i].content[0] {
+            ContentPart::ToolResult { content, .. } => content.clone(),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn small_results_and_the_recent_rounds_are_never_shortened() {
+        let mut small = tool_history(30, 1_400); // 42,000 chars, every result small
+        let before = small.clone();
+        assert!(!compact_tool_results(&mut small, 10_000));
+        assert_eq!(small, before);
+        let mut few = tool_history(4, 20_000); // all within the recent four rounds
+        let before = few.clone();
+        assert!(!compact_tool_results(&mut few, 10_000));
+        assert_eq!(few, before);
     }
 }

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::files::{file_tools, resolve_existing};
 use super::{Tool, ToolContext, ToolProgress, ToolRegistry, str_field};
-use crate::agent::{LoopConfig, LoopEnd, RoundReport, run_loop};
+use crate::agent::{DEEP_WORK_COMPACT_CHARS, LoopConfig, LoopEnd, RoundReport, run_loop};
 use crate::error::AgentError;
 use crate::jobs::{JobHandle, JobOutcome, JobRegistry, JobReporter};
 use crate::prompt;
@@ -282,6 +282,8 @@ impl Worker {
                 files_written = written.list().len(),
                 output_tokens = r.output_tokens,
                 reasoning_tokens = r.reasoning_tokens,
+                input_tokens = r.input_tokens,
+                cached_tokens = r.cached_tokens,
                 "deep_work round finished"
             );
             reporter.progress(Some(written.list()), None);
@@ -299,6 +301,8 @@ impl Worker {
             max_rounds: MAX_ROUNDS,
             events: None,
             on_round: Some(&log_round),
+            usage_source: "deep_work",
+            compact_chars: DEEP_WORK_COMPACT_CHARS,
         };
         // The sub-agent works on its own history and does not see the conversation.
         let mut history = vec![Message::user_text(task)];

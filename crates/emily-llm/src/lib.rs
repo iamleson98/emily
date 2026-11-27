@@ -129,3 +129,16 @@ pub fn provider_from_config(
         )?),
     })
 }
+
+/// Add one finished request to the token usage log (`emily usage`). Best effort; a no-op until
+/// the app has started the log.
+pub fn log_usage(source: &str, model: &str, usage: &Usage) {
+    emily_core::usage::record(
+        source,
+        model,
+        usage.input_tokens,
+        usage.cache_read_tokens,
+        usage.output_tokens,
+        usage.reasoning_tokens,
+    );
+}

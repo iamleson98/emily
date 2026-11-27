@@ -14,6 +14,7 @@ pub mod login_item;
 pub mod memory_cmd;
 pub mod models;
 pub mod setup;
+pub mod usage_cmd;
 pub mod voice_cmd;
 pub mod wake_cmd;
 
@@ -80,6 +81,8 @@ pub enum Command {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
+    /// Show token usage (and estimated cost, once prices are set) for today, 7 and 30 days.
+    Usage,
     /// Inspect and edit long-term memory.
     Memory {
         /// Subcommand.

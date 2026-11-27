@@ -35,6 +35,21 @@ pub struct Config {
     pub memory: MemoryConfig,
     /// Siri-style behaviour: modes, wake word, follow-up, overlay.
     pub assistant: AssistantConfig,
+    /// Token usage reporting (`emily usage`).
+    pub usage: UsageConfig,
+}
+
+/// Prices used by `emily usage` to estimate cost. Currency-neutral: whatever unit you enter
+/// is the unit shown. Nothing is assumed; with no prices set only token counts are shown.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UsageConfig {
+    /// Price of one million uncached input tokens.
+    pub price_input_per_million: Option<f64>,
+    /// Price of one million cached input tokens (cache hits). Defaults to the input price.
+    pub price_cached_per_million: Option<f64>,
+    /// Price of one million output tokens (reasoning tokens count as output).
+    pub price_output_per_million: Option<f64>,
 }
 
 /// Old configs may carry a `[tts.vieneu]` table (the removed Vietnamese voice). Drop it and warn
@@ -131,6 +146,34 @@ impl Config {
                 return Err(CoreError::Invalid(format!(
                     "llm profile `{name}`: reasoning_effort `{effort}` must be one of {}",
                     REASONING_EFFORTS.join(", ")
+                )));
+            }
+        }
+        if let Some(effort) = self.tools.deep_work_effort.as_deref()
+            && !REASONING_EFFORTS.contains(&effort)
+        {
+            return Err(CoreError::Invalid(format!(
+                "tools.deep_work_effort `{effort}` must be one of {}",
+                REASONING_EFFORTS.join(", ")
+            )));
+        }
+        for (key, price) in [
+            (
+                "price_input_per_million",
+                self.usage.price_input_per_million,
+            ),
+            (
+                "price_cached_per_million",
+                self.usage.price_cached_per_million,
+            ),
+            (
+                "price_output_per_million",
+                self.usage.price_output_per_million,
+            ),
+        ] {
+            if price.is_some_and(|p| !p.is_finite() || p < 0.0) {
+                return Err(CoreError::Invalid(format!(
+                    "usage.{key} must be a number of at least 0"
                 )));
             }
         }
@@ -705,6 +748,11 @@ pub struct ToolsConfig {
     pub calculator: bool,
     /// Currency exchange rates (open.er-api.com, free, no key).
     pub exchange_rates: bool,
+    /// Reasoning effort for the `deep_work` sub-agent (`none`, `low`, `high` or `max`). Unset
+    /// (the default) uses the smart profile's own `reasoning_effort`. Note that DeepSeek maps
+    /// `low` to `high`; only `none` (thinking off) really saves tokens there, at the price of
+    /// weaker planning on hard tasks. `ask_expert` always uses the smart profile's effort.
+    pub deep_work_effort: Option<String>,
 }
 
 /// How the `run_command` tool treats commands outside its read-only allowlist.
@@ -734,6 +782,7 @@ impl Default for ToolsConfig {
             timers: true,
             calculator: true,
             exchange_rates: true,
+            deep_work_effort: None,
         }
     }
 }
@@ -1049,6 +1098,25 @@ mod tests {
         assert_eq!(cfg.hotkey.key, "Alt+Space");
         assert_eq!(cfg.llm.profiles["fast"].provider, "groq");
         assert_eq!(cfg.llm.profiles["fast"].max_tokens, 1024);
+    }
+
+    #[test]
+    fn usage_prices_and_deep_work_effort_parse_and_validate() {
+        let d = Config::default();
+        assert_eq!(d.usage, UsageConfig::default());
+        assert_eq!(d.tools.deep_work_effort, None);
+        let cfg = Config::from_toml(
+            "[usage]\nprice_input_per_million = 0.27\nprice_output_per_million = 1.1\n\
+             [tools]\ndeep_work_effort = \"none\"",
+        )
+        .unwrap();
+        assert_eq!(cfg.usage.price_input_per_million, Some(0.27));
+        assert_eq!(cfg.usage.price_cached_per_million, None);
+        assert_eq!(cfg.tools.deep_work_effort.as_deref(), Some("none"));
+        let bad = Config::from_toml("[tools]\ndeep_work_effort = \"turbo\"").unwrap_err();
+        assert!(bad.to_string().contains("deep_work_effort"));
+        let neg = Config::from_toml("[usage]\nprice_output_per_million = -1.0").unwrap_err();
+        assert!(neg.to_string().contains("price_output_per_million"));
     }
 
     #[test]
