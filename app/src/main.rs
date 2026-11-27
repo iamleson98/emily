@@ -55,6 +55,7 @@ fn sinks_for(command: &Command) -> Sinks {
         | Command::Models { .. }
         | Command::Config { .. }
         | Command::Memory { .. }
+        | Command::Usage
         | Command::Install(_)
         | Command::IconSet { .. }
         | Command::InstallLoginItem
@@ -93,6 +94,7 @@ async fn run_async(command: Command, ctx: &Ctx) -> Result<ExitCode> {
         | Command::Keys { .. }
         | Command::Config { .. }
         | Command::Memory { .. }
+        | Command::Usage
         | Command::Install(_)
         | Command::IconSet { .. }
         | Command::InstallLoginItem
@@ -117,6 +119,7 @@ fn execute(command: Command, ctx: Ctx) -> Result<ExitCode> {
         Command::Keys { cmd } => cli::keys::run(cmd, &ctx)?,
         Command::Config { cmd } => cli::config_cmd::run(cmd, &ctx)?,
         Command::Memory { cmd } => cli::memory_cmd::run(cmd, &ctx)?,
+        Command::Usage => cli::usage_cmd::run(&ctx)?,
         Command::Install(args) => cli::install_cmd::run(args)?,
         Command::IconSet { dir } => app_icon::write_iconset(&dir)?,
         Command::InstallLoginItem => cli::login_item::install()?,
@@ -176,6 +179,7 @@ fn main() -> ExitCode {
         }
     };
     let _log = logging::init(cli.verbose, sinks_for(&command));
+    emily_core::usage::init_default();
     for outcome in &migrated {
         if let Some(msg) = outcome.message() {
             if outcome.is_warning() {

@@ -159,7 +159,9 @@ pub async fn consolidate(
         temperature: Some(0.2),
         reasoning_effort: None,
     };
+    let model = request.model.clone();
     let completion = emily_llm::complete(provider, request).await?;
+    emily_llm::log_usage("memory", &model, &completion.usage);
     let text = completion.message.text();
     let (ops, episode) = parse_response(&text)
         .ok_or_else(|| MemoryError::InvalidResponse(text.chars().take(200).collect::<String>()))?;

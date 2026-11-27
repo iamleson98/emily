@@ -173,7 +173,8 @@ impl Tool for AskExpert {
             temperature: self.temperature,
             reasoning_effort: self.reasoning_effort.clone(),
         };
-        let text = collect_text(self.provider.as_ref(), request, &ctx.cancel).await?;
+        let model = request.model.clone();
+        let text = collect_text(self.provider.as_ref(), request, &model, &ctx.cancel).await?;
         let text = text.trim();
         if text.is_empty() {
             return Err(AgentError::tool("the expert returned no answer"));
@@ -186,6 +187,7 @@ impl Tool for AskExpert {
 async fn collect_text(
     provider: &dyn LlmProvider,
     request: ChatRequest,
+    model: &str,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String, AgentError> {
     let mut stream = tokio::select! {
@@ -209,7 +211,10 @@ async fn collect_text(
             }
             Some(Err(e)) => return Err(e.into()),
             Some(Ok(StreamEvent::TextDelta(delta))) => text.push_str(&delta),
-            Some(Ok(StreamEvent::Done { .. })) => return Ok(text),
+            Some(Ok(StreamEvent::Done { usage, .. })) => {
+                emily_llm::log_usage("ask_expert", model, &usage);
+                return Ok(text);
+            }
             Some(Ok(_)) => {} // reasoning and (unexpected) tool calls are ignored
         }
     }

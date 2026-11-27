@@ -331,9 +331,13 @@ impl ToolRegistry {
                 reg.register(tool);
             }
             if let Some(profile) = deep {
+                let mut profile = profile.clone();
+                if let Some(effort) = &cfg.tools.deep_work_effort {
+                    profile.reasoning_effort = Some(effort.clone());
+                }
                 reg.register(Arc::new(deep_work::DeepWork::new(
                     smart,
-                    profile,
+                    &profile,
                     jobs.clone(),
                     research,
                 )));
