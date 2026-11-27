@@ -424,6 +424,14 @@ fn strip_inline(line: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Text for the code-built confirmation question: whitespace is normalised and *nothing else*
+/// is changed. The markdown sanitiser would drop `<...>` as an HTML tag, turn URLs into "a
+/// link" and remove code fences, which is how a staged command could be shown and spoken as
+/// something else than what runs. (Descriptions are made speech-safe, once, when staged.)
+pub fn verbatim_for_speech(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Strip markdown for speech: headers, emphasis, bullets and numbering, links (to their text),
 /// inline code (to its content), tables, fenced code (dropped), HTML tags and emoji; bare URLs
 /// become "a link"; whitespace is collapsed. Returns an empty string if nothing speakable is left.

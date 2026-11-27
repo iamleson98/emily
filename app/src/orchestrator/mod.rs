@@ -44,7 +44,7 @@ use crate::mode_store;
 use crate::runtime::{Needs, Runtime, stt_vocabulary};
 use crate::speak::{
     AudioOut, PlayGate, Rearm, SayHandle, SpeechSink, TurnObserver, drive_turn, interrupted_prefix,
-    speak_once,
+    question_heard_completely, speak_notice_then_question, speak_once,
 };
 use crate::ui::{UiEvent, UiSink, WakeStatus, truncate_chars};
 
@@ -1682,6 +1682,17 @@ impl Orchestrator {
             return;
         };
         tracing::info!(job, %text, "speaking notice");
+        // Something is about to be said between a pending confirmation question and the user's
+        // answer (a timer, a finished task). The question no longer counts as the latest thing
+        // heard: the whole of it is spoken again right after the notice (never before: alarms
+        // are not delayed), and a yes only counts after that.
+        let agent = self.rt.agent.clone();
+        let question = agent.as_ref().and_then(|a| {
+            a.try_lock()
+                .ok()
+                .filter(|a| a.has_pending_confirmation())
+                .and_then(|a| a.reask_confirmation())
+        });
         let cancel = CancellationToken::new();
         let gate = PlayGate::new(Arc::new(player) as Arc<dyn AudioOut>);
         self.job = Some(JobHandle {
@@ -1692,7 +1703,14 @@ impl Orchestrator {
         });
         self.tasks.spawn(async move {
             let _guard = guard;
-            speak_once(tts, gate, cancel, &text, || {}).await;
+            let Some(question) = question else {
+                speak_once(tts, gate, cancel, &text, || {}).await;
+                return;
+            };
+            let heard = speak_notice_then_question(tts, gate, cancel, &text, &question).await;
+            if let Some(agent) = agent {
+                agent.lock().await.confirmation_played(heard);
+            }
         });
     }
 
@@ -2174,6 +2192,17 @@ async fn run_turn_job(ctx: TurnCtx) {
     }
     let report = sink.finish().await;
     let cancelled = cancel.is_cancelled();
+    // A confirmation question only counts once the user has heard all of it: not cut off by a
+    // barge-in, no sentence skipped by a failing voice. Otherwise the next "yes" asks again.
+    if run.confirmation.is_some() {
+        let complete = question_heard_completely(&report, &gate, run.reply_sentences, cancelled);
+        if !complete {
+            tracing::warn!(
+                "the confirmation question was not heard completely; it will be asked again"
+            );
+        }
+        agent.confirmation_played(complete);
+    }
     if report.spoken == 0 && report.failures > 0 && !cancelled && earcons {
         // The voice is broken: at least make some noise.
         gate.cue(Cue::Error);

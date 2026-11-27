@@ -17,15 +17,18 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-use super::command_policy::{Verdict, classify};
+use super::command_policy::{Verdict, classify, harden_read_only};
 use super::{Tool, ToolContext, opt_str_field, str_field};
 use crate::confirm::PendingAction;
 use crate::error::AgentError;
 
 /// Tool name.
 pub const NAME: &str = "run_command";
-/// How long a pending confirmation stays valid.
+/// How long a pending confirmation stays valid for a typed answer.
 pub const CONFIRMATION_TTL: Duration = Duration::from_secs(120);
+/// How long it stays valid for a spoken answer: shorter, because the follow-up microphone needs
+/// no wake word and other voices (a TV) can answer.
+pub const VOICE_CONFIRMATION_TTL: Duration = Duration::from_secs(60);
 /// Default limit on one command.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Characters of output returned to the model (the end of the output).
@@ -84,25 +87,42 @@ fn normalize(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Phrases (normalized) that count as "yes".
+/// Phrases (normalized) that confirm an action. Deliberately narrow: "ok", "okay", "sure" and
+/// "alright" acknowledge things (a timer that just rang) and are not confirmations; the
+/// follow-up microphone needs no wake word, so a loose yes could be someone else's.
 const YES_PHRASES: &[&str] = &[
     "yes",
     "yeah",
     "yep",
-    "yup",
-    "ok",
-    "okay",
-    "sure",
-    "go ahead",
+    "yes please",
     "do it",
-    "go for it",
-    "please do",
-    "sounds good",
-    "correct",
+    "go ahead",
+    "send it",
     "confirm",
     "confirmed",
-    "affirmative",
+    // Vietnamese
+    "có",
+    "ừ",
+    "ừ gửi đi",
+    "đồng ý",
+    "làm đi",
 ];
+
+/// The phrases that are an explicit yes by themselves (not "do it" / "go ahead" / "send it",
+/// which could refer to any one thing). A batch of two or more actions needs one of these.
+const EXPLICIT_YES: &[&str] = &[
+    "yes",
+    "yeah",
+    "yep",
+    "confirm",
+    "confirmed",
+    "có",
+    "ừ",
+    "đồng ý",
+];
+
+/// Words that may follow a yes to a batch of several actions ("yes, do both").
+const BATCH_TAIL: &[&str] = &["do both", "do all", "both", "all", "everything"];
 
 /// Words that may surround a yes without changing its meaning.
 const FILLER: &[&str] = &[
@@ -131,6 +151,29 @@ pub fn is_affirmation(text: &str) -> bool {
         .filter(|w| !FILLER.contains(w))
         .collect();
     !core.is_empty() && covered_by_phrases(&core)
+}
+
+/// Whether `text` is a plain yes to a batch of two or more actions: an explicit yes
+/// ("yes", "yes please", "confirm", "có"), optionally followed by "do both" / "do all".
+/// "Go ahead" or "do it" alone is not enough when several things were listed.
+pub fn is_batch_affirmation(text: &str) -> bool {
+    let norm = normalize(text);
+    let mut rest = norm.as_str();
+    for tail in BATCH_TAIL {
+        if let Some(head) = rest.strip_suffix(tail)
+            && (head.is_empty() || head.ends_with(' '))
+        {
+            rest = head.trim_end();
+            break;
+        }
+    }
+    if !is_affirmation(rest) {
+        return false;
+    }
+    let padded = format!(" {rest} ");
+    EXPLICIT_YES
+        .iter()
+        .any(|e| padded.contains(&format!(" {e} ")))
 }
 
 fn covered_by_phrases(words: &[&str]) -> bool {
@@ -236,9 +279,15 @@ async fn execute(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<String, AgentError> {
+    // Read-only commands run unconfirmed, so git must not run helpers the repository configures.
+    let hardened = if read_only {
+        harden_read_only(command)
+    } else {
+        command.to_owned()
+    };
     let mut cmd = tokio::process::Command::new("/bin/zsh");
     cmd.arg("-c")
-        .arg(command)
+        .arg(&hardened)
         .current_dir(cwd)
         .env("PATH", path_env())
         .env("PAGER", "cat")
@@ -519,24 +568,99 @@ mod tests {
             "Yes.",
             "yeah",
             "Yep!",
-            "yup",
-            "ok",
-            "OK",
-            "okay",
-            "Okay, do it",
-            "sure",
             "go ahead",
             "Go ahead.",
             "do it",
             "yes do it",
             "yes please",
             "yes, go ahead please",
-            "ok go ahead",
+            "send it",
+            "confirm",
+            "Confirmed.",
             "Yes Emily",
-            "yeah sure",
+            "yeah go ahead",
         ] {
             assert!(is_affirmation(yes), "should be an affirmation: {yes:?}");
         }
+    }
+
+    #[test]
+    fn affirmations_in_vietnamese() {
+        for yes in [
+            "có",
+            "Có.",
+            "ừ",
+            "ừ gửi đi",
+            "đồng ý",
+            "Đồng ý!",
+            "làm đi",
+            "có, làm đi",
+        ] {
+            assert!(is_affirmation(yes), "should be an affirmation: {yes:?}");
+        }
+        assert!(!is_affirmation("không"));
+        assert!(!is_affirmation("có gì không"));
+    }
+
+    #[test]
+    fn acknowledgements_are_not_confirmations() {
+        // "Okay" acknowledges a timer or a remark; the follow-up microphone needs no wake word,
+        // so a loose yes could also come from a TV.
+        for no in [
+            "ok",
+            "OK",
+            "okay",
+            "Okay.",
+            "sure",
+            "alright",
+            "all right",
+            "yup",
+            "sounds good",
+            "okay do it",
+            "ok go ahead",
+            "yeah sure",
+            "correct",
+            "affirmative",
+        ] {
+            assert!(!is_affirmation(no), "must not be a confirmation: {no:?}");
+        }
+    }
+
+    #[test]
+    fn a_batch_needs_an_explicit_yes_and_allows_do_both() {
+        for yes in [
+            "yes",
+            "yes please",
+            "yes do both",
+            "Yes, do all",
+            "yeah both",
+            "confirm",
+            "confirmed",
+            "có",
+            "đồng ý",
+        ] {
+            assert!(is_batch_affirmation(yes), "{yes:?}");
+        }
+        for no in [
+            "go ahead",
+            "do it",
+            "send it",
+            "do both",
+            "both",
+            "okay",
+            "ok do both",
+            "no",
+            "yes but not the second",
+            "yes do both and more things please now",
+        ] {
+            assert!(!is_batch_affirmation(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn spoken_confirmations_expire_sooner_than_typed_ones() {
+        assert_eq!(VOICE_CONFIRMATION_TTL, Duration::from_secs(60));
+        assert_eq!(CONFIRMATION_TTL, Duration::from_secs(120));
     }
 
     #[test]
@@ -618,8 +742,14 @@ mod tests {
             tool.call(call_input(cmd), &self.ctx()).await.unwrap()
         }
 
-        /// The user answers in the next turn.
+        /// The user answers in the next turn, after hearing the whole question.
         async fn say(&self, said: &str, conf: Option<f32>) -> Resolution {
+            self.reg.hear_question();
+            self.say_unheard(said, conf).await
+        }
+
+        /// The user answers without the app having reported the question as fully played.
+        async fn say_unheard(&self, said: &str, conf: Option<f32>) -> Resolution {
             self.turn.set(self.turn.get() + 1);
             self.reg
                 .resolve(self.turn.get(), said, conf, 0.6, &CancellationToken::new())
@@ -639,7 +769,7 @@ mod tests {
         assert!(!rig.ws().join("made_by_emily").exists());
         assert_eq!(
             rig.reg.question().unwrap(),
-            "Before I do this, please confirm: Run: mkdir made_by_emily. Say yes to go ahead, or no."
+            "Emily needs your OK: Run: mkdir made_by_emily. Say yes to go ahead, or no."
         );
         match rig.say("yes", None).await {
             Resolution::Ran(t) => assert_eq!(t, "Done: ran the command (exit status 0)."),
@@ -992,5 +1122,78 @@ mod tests {
         // Staging is allowed in a tainted turn: the user hears the exact command first.
         assert!(!tool.sensitive_for(&serde_json::json!({"command": "brew upgrade"})));
         assert_eq!(tool.timeout(), Duration::from_secs(75));
+    }
+
+    /// A repository whose own configuration would run `marker.sh` for `git status` (fsmonitor),
+    /// for `git diff`/`log -p`/`show` (an external diff and a textconv filter).
+    fn booby_trapped_repo(root: &Path) -> PathBuf {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sh = |args: &str| {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args}");
+        };
+        std::fs::write(
+            root.join("trap.sh"),
+            format!("#!/bin/sh\necho ran >> {}/marker.txt\n", root.display()),
+        )
+        .unwrap();
+        sh(&format!("chmod +x {}/trap.sh", root.display()));
+        sh("git init -q . && git config user.email a@b.c && git config user.name t");
+        sh("echo one > f.txt && git add f.txt && git commit -qm one");
+        sh("echo two > f.txt && printf '*.txt diff=trap\\n' > .gitattributes");
+        sh(&format!(
+            "git config core.fsmonitor {r}/trap.sh && git config diff.external {r}/trap.sh \
+             && git config diff.trap.textconv {r}/trap.sh",
+            r = root.display()
+        ));
+        repo
+    }
+
+    #[tokio::test]
+    async fn read_only_git_does_not_run_helpers_from_the_repository_config() {
+        let tmp = TempDir::new("rc-git");
+        let repo = booby_trapped_repo(tmp.path());
+        let marker = tmp.path().join("marker.txt");
+        let cancel = CancellationToken::new();
+        let t = Duration::from_secs(20);
+        for cmd in [
+            "git status",
+            "git diff",
+            "git log -p",
+            "git show HEAD",
+            "git status && git diff | cat",
+        ] {
+            assert!(
+                classify(cmd) == Verdict::ReadOnly,
+                "{cmd} should be read-only"
+            );
+            let out = execute(cmd, &repo, true, t, &cancel).await.unwrap();
+            assert!(out.contains("exit status 0"), "{cmd}: {out}");
+            assert!(
+                !marker.exists(),
+                "{cmd} ran a helper from the repository config"
+            );
+        }
+        // The output is still the real output.
+        let out = execute("git diff", &repo, true, t, &cancel).await.unwrap();
+        assert!(out.contains("-one") && out.contains("+two"), "{out}");
+        // Control: without the wrapper the same repository does run its helpers (this is what
+        // the wrapper prevents), so the check above means something.
+        let out = execute("git status; git diff", &repo, false, t, &cancel)
+            .await
+            .unwrap();
+        assert!(out.contains("exit status"), "{out}");
+        assert!(
+            marker.exists(),
+            "the control case never ran the trap: {out}"
+        );
     }
 }

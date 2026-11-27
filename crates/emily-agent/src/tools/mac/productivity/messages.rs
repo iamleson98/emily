@@ -425,6 +425,8 @@ mod tests {
         }
 
         async fn say(&self, said: &str, conf: Option<f32>) -> Resolution {
+            // The whole question was heard.
+            self.reg.hear_question();
             self.turn.set(self.turn.get() + 1);
             self.reg
                 .resolve(self.turn.get(), said, conf, 0.6, &CancellationToken::new())
@@ -629,7 +631,7 @@ mod tests {
         );
         assert_eq!(
             rig.reg.question().unwrap(),
-            "Before I do this, please confirm: Send “running late” to Ann (+14155550100). \
+            "Emily needs your OK: Send “running late” to Ann (+14155550100). \
              Say yes to go ahead, or no."
         );
         assert_eq!(sent.load(Ordering::SeqCst), 0);
@@ -704,6 +706,7 @@ mod tests {
         let (t, sent) = tool();
         let rig = Rig::new();
         t.call(args("Ann", "hi"), &rig.ctx()).await.unwrap();
+        rig.reg.hear_question();
         rig.reg
             .age(crate::tools::run_command::CONFIRMATION_TTL + Duration::from_secs(1));
         assert!(matches!(rig.say("yes", None).await, Resolution::Expired(_)));

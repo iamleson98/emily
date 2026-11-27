@@ -16,12 +16,23 @@ use crate::cli::{AskArgs, Ctx, SpeakArgs, join_words};
 use crate::errors;
 use crate::orchestrator::SHUTDOWN_BUDGET;
 use crate::runtime::{Needs, Runtime};
-use crate::speak::{AudioOut, PlayGate, SpeechSink, TurnObserver, drive_turn};
+use crate::speak::{
+    AudioOut, PlayGate, SpeechSink, TurnObserver, drive_turn, question_heard_completely,
+};
 
 /// Streams the reply to stdout as it arrives; tool activity goes to stderr.
 struct StdoutObserver;
 
 impl TurnObserver for StdoutObserver {
+    /// The confirmation question is printed exactly as written (no markdown handling) on its own
+    /// line, after whatever the model streamed before it.
+    fn confirmation(&mut self, question: &str) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out);
+        let _ = out.write_all(question.as_bytes());
+        let _ = out.flush();
+    }
+
     fn text_delta(&mut self, delta: &str) {
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(delta.as_bytes());
@@ -88,8 +99,17 @@ async fn run_one(
             }
         }
     }
-    if let Some((sink, _)) = sink {
-        sink.finish().await;
+    // The question counts as heard when it was printed (typed output is always complete) and,
+    // if answers are spoken, all of it was played: otherwise a yes asks again instead of acting.
+    let complete = match sink {
+        Some((sink, gate)) => {
+            let report = sink.finish().await;
+            question_heard_completely(&report, &gate, run.reply_sentences, cancel.is_cancelled())
+        }
+        None => true,
+    };
+    if run.confirmation.is_some() {
+        agent.lock().await.confirmation_played(complete);
     }
     outcome
 }

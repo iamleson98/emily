@@ -217,3 +217,57 @@ pub fn agent_with(provider: Arc<ScriptedProvider>, tool_time: Option<Duration>) 
     }
     Agent::new(Arc::new(Config::default()), provider, tools, None, None)
 }
+
+/// A model reply that says `preamble` and then calls `stage_it` with the description `desc`.
+pub fn stage_round(preamble: &[&str], desc: &str) -> Vec<StreamEvent> {
+    let mut events: Vec<StreamEvent> = preamble
+        .iter()
+        .map(|d| StreamEvent::TextDelta((*d).to_owned()))
+        .collect();
+    events.push(StreamEvent::ToolCall {
+        id: "s1".into(),
+        name: "stage_it".into(),
+        input: json!({"desc": desc}),
+    });
+    events.push(StreamEvent::Done {
+        stop_reason: StopReason::ToolUse,
+        usage: Usage::default(),
+    });
+    events
+}
+
+/// A tool that stages an action described by its `desc` argument; running it bumps the counter.
+pub struct StageTool(pub Arc<AtomicUsize>);
+
+#[async_trait]
+impl Tool for StageTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "stage_it".into(),
+            description: "stages an action".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
+        let desc = input["desc"].as_str().unwrap_or("Do it").to_owned();
+        let ran = Arc::clone(&self.0);
+        ctx.stage(emily_agent::PendingAction::new(
+            "stage_it",
+            desc,
+            move |_| async move {
+                ran.fetch_add(1, Ordering::SeqCst);
+                Ok("did it".to_owned())
+            },
+        ))
+    }
+}
+
+/// An agent on the scripted provider with the staging tool; the counter says how often a
+/// confirmed action ran.
+pub fn staging_agent(provider: Arc<ScriptedProvider>) -> (Agent, Arc<AtomicUsize>) {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(StageTool(Arc::clone(&ran))));
+    let agent = Agent::new(Arc::new(Config::default()), provider, tools, None, None);
+    (agent, ran)
+}

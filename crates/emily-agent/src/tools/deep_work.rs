@@ -398,6 +398,7 @@ async fn run_job(
         // A sub-agent can never ask the user anything, so nothing it does may be staged.
         confirm: None,
         taint: Arc::default(),
+        prior_taint: Arc::default(),
         ..ctx
     };
     let (outcome, summary) = worker

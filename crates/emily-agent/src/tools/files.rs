@@ -306,7 +306,10 @@ impl Tool for WriteFile {
             None => resolve_for_write(&ctx.workspace, rel)?,
             Some(ops) => {
                 let r = ops.resolve(ctx, rel, Mode::Write)?;
-                if !r.in_workspace {
+                // Written at once only when the *input* is workspace-relative and lands in the
+                // workspace. A `~/…` or absolute path that happens to resolve inside it is
+                // exempt from nothing: it is staged (and counts as outside for taint).
+                if !r.in_workspace || !is_workspace_relative(rel) {
                     return ops.write_outside(ctx, r.full, content).await;
                 }
                 r.full

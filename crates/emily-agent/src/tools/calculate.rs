@@ -1251,6 +1251,7 @@ mod tests {
             progress: None,
             confirm: None,
             taint: Default::default(),
+            prior_taint: Default::default(),
         };
         let r = Calculate
             .call(json!({"expression": "0.15 * 80"}), &ctx)
