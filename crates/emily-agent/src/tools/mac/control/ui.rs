@@ -191,7 +191,7 @@ function run(argv) {
 pub(super) const ACT_SCRIPT: &str = concat!(
     prelude!(),
     r#"
-const TEXTY = new Set(['AXTextField', 'AXTextArea', 'AXComboBox']);
+const TEXTY = new Set(['AXTextField', 'AXTextArea', 'AXComboBox', 'AXSearchField']);
 function readEl(el) {
   const role = safe(() => el.role(), '');
   const val = safe(() => el.value(), '');
@@ -263,9 +263,13 @@ function run(argv) {
       const f = safe(() => proc.attributes.byName('AXFocusedUIElement').value(), null);
       if (f) {
         const fsub = safe(() => f.subrole(), '');
-        out.focus = {role: safe(() => f.role(), ''), sub: fsub};
+        out.focus = {role: safe(() => f.role(), ''), sub: fsub,
+                     label: str(safe(() => f.name(), '')) || str(safe(() => f.description(), ''))};
         out.focusSecure = fsub === 'AXSecureTextField';
       }
+    }
+    if (P.op === 'key' && win) {
+      out.defaultButton = str(safe(() => win.attributes.byName('AXDefaultButton').value().name(), ''));
     }
     return JSON.stringify(out);
   }
@@ -275,6 +279,11 @@ function run(argv) {
     try { target.el.actions.byName('AXPress').perform(); } catch (e) { target.el.click(); }
   } else if (P.op === 'type') {
     if (target) {
+      // Keystrokes go only to a text input: elsewhere a space presses a button.
+      if (!TEXTY.has(target.role) || target.sub === 'AXSecureTextField') {
+        out.error = 'not_text';
+        return JSON.stringify(out);
+      }
       try { target.el.focused = true; } catch (e) { }
       // Never assign `value` over existing content (a whole document would be replaced):
       // only an empty field is set directly; otherwise the text is typed at the cursor.
@@ -327,9 +336,31 @@ pub(crate) struct Snapshot {
 #[derive(Default)]
 pub struct UiShared {
     last: Mutex<Option<Snapshot>>,
+    /// The user turn in which a web browser, mail or messaging app was looked at: its text is
+    /// written by strangers, so for the rest of that turn it taints like any other tool.
+    outside_text_turn: Mutex<Option<u64>>,
 }
 
 impl UiShared {
+    /// Remember that `app` was looked at in `turn`, when it shows outside content.
+    fn note_looked(&self, app: &str, bundle: &str, turn: u64) {
+        if shows_outside_content(app, bundle) {
+            *self
+                .outside_text_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(turn);
+        }
+    }
+
+    /// Whether `turn` looked at an app that shows outside content.
+    fn outside_text_in(&self, turn: u64) -> bool {
+        *self
+            .outside_text_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            == Some(turn)
+    }
+
     fn last(&self) -> MutexGuard<'_, Option<Snapshot>> {
         self.last.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -631,6 +662,11 @@ impl Tool for UiLook {
 
     fn reset_session(&self) {
         *self.shared.last() = None;
+        *self
+            .shared
+            .outside_text_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
@@ -647,6 +683,8 @@ impl Tool for UiLook {
         ) {
             return Err(AgentError::tool(BLOCKED_MESSAGE));
         }
+        self.shared
+            .note_looked(&looked.snapshot.app, &looked.bundle, ctx.user_turn);
         if !menus {
             *self.shared.last() = Some(looked.snapshot);
         }
@@ -792,6 +830,29 @@ const STAGE_ALWAYS_APPS: &[&str] = &[
     "wezterm-gui",
     "hyper",
     "script editor",
+    // Editors, IDEs and automation tools: a menu or key there runs code.
+    "visual studio code",
+    "code",
+    "cursor",
+    "zed",
+    "xcode",
+    "automator",
+    "shortcuts",
+    "nova",
+    "sublime text",
+    "intellij idea",
+    "pycharm",
+    "webstorm",
+    "goland",
+    "clion",
+    "rider",
+    "rubymine",
+    "phpstorm",
+    "datagrip",
+    "android studio",
+    "raycast",
+    "alfred",
+    "python launcher",
     "messages",
     "mail",
     "whatsapp",
@@ -813,6 +874,19 @@ const STAGE_ALWAYS_BUNDLES: &[&str] = &[
     "com.github.wez.wezterm",
     "co.zeit.hyper",
     "com.apple.scripteditor2",
+    "com.microsoft.vscode",
+    "com.microsoft.vscodeinsiders",
+    "com.visualstudio.code.oss",
+    "dev.zed.zed",
+    "dev.zed.zed-preview",
+    "com.apple.dt.xcode",
+    "com.apple.automator",
+    "com.apple.shortcuts",
+    "com.panic.nova",
+    "com.raycast.macos",
+    "com.runningwithcrayons.alfred",
+    "org.python.pythonlauncher",
+    "com.google.android.studio",
     "com.apple.mobilesms",
     "com.apple.mail",
     "net.whatsapp.whatsapp",
@@ -831,6 +905,77 @@ fn stages_always(app: &str, bundle: &str) -> bool {
     STAGE_ALWAYS_APPS.contains(&a.as_str())
         || STAGE_ALWAYS_BUNDLES.contains(&b.as_str())
         || b.starts_with("dev.warp.")
+        || b.starts_with("com.jetbrains.")
+        || b.starts_with("com.sublimetext.")
+        || b.starts_with("com.todesktop.")
+}
+
+fn is_finder(app: &str, bundle: &str) -> bool {
+    app.trim().eq_ignore_ascii_case("finder")
+        || bundle.trim().eq_ignore_ascii_case("com.apple.finder")
+}
+
+/// Web browsers, mail and messaging apps: what they show was written by someone else.
+fn shows_outside_content(app: &str, bundle: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "safari",
+        "google chrome",
+        "chrome",
+        "arc",
+        "brave browser",
+        "brave",
+        "microsoft edge",
+        "edge",
+        "firefox",
+        "opera",
+        "vivaldi",
+        "chromium",
+        "orion",
+        "duckduckgo",
+        "mail",
+        "microsoft outlook",
+        "outlook",
+        "spark",
+        "airmail",
+        "mimestream",
+        "messages",
+        "whatsapp",
+        "telegram",
+        "signal",
+        "slack",
+        "discord",
+        "zalo",
+        "messenger",
+    ];
+    const BUNDLE_PREFIXES: &[&str] = &[
+        "com.apple.safari",
+        "com.google.chrome",
+        "company.thebrowser.",
+        "com.brave.browser",
+        "com.microsoft.edgemac",
+        "org.mozilla.firefox",
+        "com.operasoftware.",
+        "com.vivaldi.",
+        "org.chromium.",
+        "com.kagi.kagimacos",
+        "com.duckduckgo.",
+        "com.apple.mail",
+        "com.microsoft.outlook",
+        "com.readdle.smartemail",
+        "it.bloop.airmail",
+        "com.mimestream.",
+        "com.apple.mobilesms",
+        "net.whatsapp.",
+        "ru.keepcoder.telegram",
+        "org.telegram.",
+        "org.whispersystems.signal",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.discord",
+        "com.facebook.archon",
+    ];
+    let a = app.trim().to_lowercase();
+    let b = bundle.trim().to_lowercase();
+    NAMES.contains(&a.as_str()) || BUNDLE_PREFIXES.iter().any(|p| b.starts_with(p))
 }
 
 /// Tools whose content may be on screen without making the screen untrustworthy: what `ui_act`
@@ -839,10 +984,13 @@ fn stages_always(app: &str, bundle: &str) -> bool {
 /// then every `ui_act` is staged.
 const UI_OWN_SOURCES: &[&str] = &["ui_look", "ui_act", "screen_context"];
 
-fn tainted_by_other_sources(ctx: &ToolContext) -> bool {
-    ctx.taint_sources()
-        .iter()
-        .any(|s| !UI_OWN_SOURCES.contains(&s.as_str()))
+/// Content from another tool, or from a browser, mail or messaging app looked at this turn.
+fn tainted_by_other_sources(ctx: &ToolContext, shared: &UiShared) -> bool {
+    shared.outside_text_in(ctx.user_turn)
+        || ctx
+            .taint_sources()
+            .iter()
+            .any(|s| !UI_OWN_SOURCES.contains(&s.as_str()))
 }
 
 /// Words that make an action need the user's yes (matched on whole words, ignoring case).
@@ -878,6 +1026,9 @@ const RISKY_WORDS: &[&str] = &[
     "logout",
     "signout",
     "shutdown",
+    "run",
+    "execute",
+    "evaluate",
 ];
 
 /// Two-word phrases that are risky although neither word is.
@@ -909,6 +1060,28 @@ pub(crate) fn risky_word(text: &str) -> Option<String> {
         if let Some(hit) = RISKY_WORDS.iter().find(|r| **r == *w || **r == base) {
             return Some((*hit).to_owned());
         }
+    }
+    None
+}
+
+/// Whether `text` contains `word` as a whole word (ignoring case).
+fn has_word(text: &str, word: &str) -> bool {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == word)
+}
+
+/// [`risky_word`] plus the words that are risky only in some apps: "open" in Finder (it
+/// launches files) and "paste" where pasted text is then run (terminals, editors, automation).
+fn risky_word_in(text: &str, app: &str, bundle: &str) -> Option<String> {
+    if let Some(w) = risky_word(text) {
+        return Some(w);
+    }
+    if is_finder(app, bundle) && has_word(text, "open") {
+        return Some("open".into());
+    }
+    if stages_always(app, bundle) && has_word(text, "paste") {
+        return Some("paste".into());
     }
     None
 }
@@ -1095,8 +1268,15 @@ impl KeyPress {
     ///   Shift with one from [`SAFE_CMD_SHIFT_KEYS`].
     ///
     /// Nothing [`is_risky`](Self::is_risky) is ever safe.
+    #[cfg(test)]
     pub(crate) fn is_safe(&self, focus_text: bool) -> bool {
-        if self.is_risky() {
+        self.is_safe_in(focus_text, false)
+    }
+
+    /// [`is_safe`](Self::is_safe) for a given app: in Finder Command+O opens (launches) the
+    /// selected file, so it is not on the list there.
+    pub(crate) fn is_safe_in(&self, focus_text: bool, finder: bool) -> bool {
+        if self.is_risky() || (finder && self.name == "o" && self.has("command down")) {
             return false;
         }
         let (cmd, ctrl, opt, shift) = (
@@ -1276,6 +1456,8 @@ struct Probe {
     focus_secure: bool,
     /// The focused element, when the probe read it (key presses and typing without a target).
     focus: Option<Focus>,
+    /// The front window's default button (what Return presses); empty when none or unknown.
+    default_button: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1292,14 +1474,18 @@ struct ProbeTarget {
 struct Focus {
     role: String,
     sub: String,
+    /// The element's name or description (never its value).
+    label: String,
 }
 
 impl Probe {
     /// Whether the focused element is a (non-secure) text input.
     fn focus_is_text(&self) -> bool {
         self.focus.as_ref().is_some_and(|f| {
-            matches!(f.role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox")
-                && f.sub != "AXSecureTextField"
+            matches!(
+                f.role.as_str(),
+                "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+            ) && f.sub != "AXSecureTextField"
         })
     }
 
@@ -1310,6 +1496,8 @@ impl Probe {
             && self.window == other.window
             && self.dialog == other.dialog
             && self.target == other.target
+            && self.focus == other.focus
+            && self.default_button == other.default_button
     }
 }
 
@@ -1321,6 +1509,7 @@ fn parse_probe(raw: &str) -> Result<Probe, AgentError> {
             "not_found" => {
                 "I could not find that element; call ui_look to see what is there".to_owned()
             }
+            "not_text" => "that element is not a text field, so I did not type into it".to_owned(),
             "ambiguous" => {
                 "more than one element matches that name; call ui_look and use the number"
                     .to_owned()
@@ -1347,7 +1536,9 @@ fn parse_probe(raw: &str) -> Result<Probe, AgentError> {
         focus: v.get("focus").map(|f| Focus {
             role: jstr(f, "role").to_owned(),
             sub: jstr(f, "sub").to_owned(),
+            label: jstr(f, "label").to_owned(),
         }),
+        default_button: jstr(&v, "defaultButton").to_owned(),
     })
 }
 
@@ -1393,7 +1584,25 @@ fn describe(op: &Op, probe: &Probe, done: bool) -> String {
                 format!("{verb} “{shown}” into “{name}” {place}")
             }
         }
-        Op::Key(k) => format!("{} {} {place}", verb("press", "pressed"), k.canonical),
+        Op::Key(k) => {
+            let mut what = format!("{} {}", verb("press", "pressed"), k.canonical);
+            // Return presses the window's default button: say which.
+            if k.name == "return" && !probe.default_button.is_empty() {
+                what.push_str(&format!(
+                    ", which {} “{}”",
+                    verb("clicks", "clicked"),
+                    clean(&probe.default_button, 60)
+                ));
+            }
+            if let Some(f) = probe.focus.as_ref().filter(|f| !f.label.is_empty()) {
+                what.push_str(&format!(
+                    " (focus: {} “{}”)",
+                    role_label(&f.role, &f.sub),
+                    clean(&f.label, 60)
+                ));
+            }
+            format!("{what} {place}")
+        }
         Op::Menu(path) => format!("{} {} {place}", verb("choose", "chose"), path.join(" > ")),
     }
 }
@@ -1412,7 +1621,20 @@ fn judge(op: &Op, probe: &Probe) -> Verdict {
                      themselves.",
                 );
             }
-            if is_sensitive_field_name(name) {
+            // Keystrokes only go straight into a text input: anywhere else a space presses a
+            // button and a letter is a shortcut.
+            let text_input = match target {
+                Some(t) => matches!(
+                    t.role.as_str(),
+                    "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+                ),
+                None => probe.focus_is_text(),
+            };
+            if !text_input
+                || in_dialog
+                || is_sensitive_field_name(name)
+                || risky_word_in(name, &probe.app, &probe.bundle).is_some()
+            {
                 return Verdict::Confirm(describe(op, probe, false));
             }
             Verdict::Go
@@ -1421,7 +1643,7 @@ fn judge(op: &Op, probe: &Probe) -> Verdict {
             if secure_target {
                 return Verdict::Refuse("I do not operate password fields.");
             }
-            if in_dialog || risky_word(name).is_some() {
+            if in_dialog || risky_word_in(name, &probe.app, &probe.bundle).is_some() {
                 return Verdict::Confirm(describe(op, probe, false));
             }
             Verdict::Go
@@ -1430,14 +1652,15 @@ fn judge(op: &Op, probe: &Probe) -> Verdict {
             if k.canonical == "esc" {
                 return Verdict::Go;
             }
-            if in_dialog || !k.is_safe(probe.focus_is_text()) {
+            let finder = is_finder(&probe.app, &probe.bundle);
+            if in_dialog || !k.is_safe_in(probe.focus_is_text(), finder) {
                 return Verdict::Confirm(describe(op, probe, false));
             }
             Verdict::Go
         }
         Op::Menu(path) => {
             let joined = path.join(" > ");
-            if in_dialog || risky_word(&joined).is_some() {
+            if in_dialog || risky_word_in(&joined, &probe.app, &probe.bundle).is_some() {
                 return Verdict::Confirm(describe(op, probe, false));
             }
             Verdict::Go
@@ -1445,15 +1668,12 @@ fn judge(op: &Op, probe: &Probe) -> Verdict {
     }
 }
 
-/// [`judge`], plus the rules that do not depend on the action itself: in a terminal or messaging
-/// app every type, key and click is staged, and so is everything in a turn that read content
+/// [`judge`], plus the rules that do not depend on the action itself: in a terminal, messaging,
+/// editor or automation app every type, key, click and menu is staged, and so is everything in a turn that read content
 /// from outside the user's control (`tainted`).
 fn decide(op: &Op, probe: &Probe, tainted: bool) -> Verdict {
     match judge(op, probe) {
-        Verdict::Go
-            if tainted
-                || (stages_always(&probe.app, &probe.bundle) && !matches!(op, Op::Menu(_))) =>
-        {
+        Verdict::Go if tainted || stages_always(&probe.app, &probe.bundle) => {
             Verdict::Confirm(describe(op, probe, false))
         }
         verdict => verdict,
@@ -1549,12 +1769,14 @@ async fn run_staged(
         )));
     }
     tracing::info!(app = %now.app, action = op_name(op), "ui_act executing (confirmed)");
-    osa.run(
-        ACT_SCRIPT,
-        vec!["run".into(), staged.app.clone(), body.to_owned()],
-        ACT_TIMEOUT,
-    )
-    .await?;
+    let out = osa
+        .run(
+            ACT_SCRIPT,
+            vec!["run".into(), staged.app.clone(), body.to_owned()],
+            ACT_TIMEOUT,
+        )
+        .await?;
+    parse_probe(&out)?;
     tokio::time::sleep(SETTLE).await;
     if let Ok(looked) = look(osa, Some(&staged.app), false, AFTER_CAP, AFTER_CHARS).await {
         *shared.last() = Some(looked.snapshot);
@@ -1641,6 +1863,11 @@ impl Tool for UiAct {
 
     fn reset_session(&self) {
         *self.shared.last() = None;
+        *self
+            .shared
+            .outside_text_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
@@ -1675,24 +1902,28 @@ impl Tool for UiAct {
         if is_blocked(ctx, &probe.app, &probe.bundle, &probe.window, true) {
             return Err(AgentError::tool(BLOCKED_MESSAGE));
         }
-        match decide(&op, &probe, tainted_by_other_sources(ctx)) {
+        match decide(&op, &probe, tainted_by_other_sources(ctx, &self.shared)) {
             Verdict::Go => {}
             Verdict::Refuse(why) => return Err(AgentError::tool(why)),
             Verdict::Confirm(_) => return self.stage(ctx, op, probe, body),
         }
         tracing::info!(app = %probe.app, action = op_name(&op), "ui_act executing");
         // Act on the app the probe resolved, not on whatever is in front by then.
-        self.osa
+        let ran = self
+            .osa
             .run(
                 ACT_SCRIPT,
                 vec!["run".into(), probe.app.clone(), body],
                 ACT_TIMEOUT,
             )
             .await?;
+        parse_probe(&ran)?;
         tokio::time::sleep(SETTLE).await;
         Ok(
             match look(&*self.osa, Some(&probe.app), false, AFTER_CAP, AFTER_CHARS).await {
                 Ok(looked) => {
+                    self.shared
+                        .note_looked(&looked.snapshot.app, &looked.bundle, ctx.user_turn);
                     *self.shared.last() = Some(looked.snapshot);
                     wrap_untrusted("ui_act", &format!("Done. Now: {}", looked.text))
                 }
@@ -1743,6 +1974,7 @@ mod tests {
             focus: Some(Focus {
                 role: role.into(),
                 sub: String::new(),
+                label: String::new(),
             }),
             ..Probe::default()
         }
@@ -2070,6 +2302,13 @@ mod tests {
         };
         assert!(matches!(judge(&text, &q), Verdict::Refuse(_)));
         q.focus_secure = false;
+        // Focus unknown: not assumed to be a text input.
+        assert!(matches!(judge(&text, &q), Verdict::Confirm(_)));
+        q.focus = Some(Focus {
+            role: "AXTextField".into(),
+            sub: String::new(),
+            label: String::new(),
+        });
         assert_eq!(judge(&text, &q), Verdict::Go);
         let card = probe("Safari", false, "AXTextField", "Card number");
         assert!(matches!(judge(&text, &card), Verdict::Confirm(_)));
@@ -2769,17 +3008,334 @@ mod tests {
         ] {
             assert!(!stages_always(app, bundle), "{app}");
         }
-        // Menus are judged by their path, not staged wholesale.
+        // Menus there run commands too: staged.
         let m = Op::Menu(parse_menu_path("Shell > New Window"));
-        assert_eq!(
+        assert!(matches!(
             decide(&m, &probe("Terminal", false, "", ""), false),
-            Verdict::Go
-        );
+            Verdict::Confirm(_)
+        ));
         let ty = Op::Type("ls".into());
         assert!(matches!(
             decide(&ty, &probe("Terminal", false, "AXTextArea", "x"), false),
             Verdict::Confirm(_)
         ));
+    }
+
+    #[test]
+    fn editors_and_automation_apps_stage_everything_including_menus() {
+        for (app, bundle) in [
+            ("Visual Studio Code", "com.microsoft.VSCode"),
+            ("Code", ""),
+            ("Cursor", ""),
+            ("Zed", "dev.zed.Zed"),
+            ("Xcode", "com.apple.dt.Xcode"),
+            ("Automator", "com.apple.Automator"),
+            ("Shortcuts", "com.apple.shortcuts"),
+            ("Script Editor", "com.apple.ScriptEditor2"),
+            ("Nova", ""),
+            ("Sublime Text", ""),
+            ("x", "com.jetbrains.intellij"),
+            ("PyCharm", ""),
+            ("Raycast", ""),
+            ("Alfred", ""),
+            ("Python Launcher", ""),
+        ] {
+            assert!(stages_always(app, bundle), "{app}");
+            for path in [
+                "Terminal > Run Selected Text",
+                "Product > Build",
+                "Edit > Select All",
+                "Script > Compile",
+            ] {
+                let m = Op::Menu(parse_menu_path(path));
+                let mut p = probe(app, false, "", "");
+                p.bundle = bundle.into();
+                assert!(
+                    matches!(decide(&m, &p, false), Verdict::Confirm(_)),
+                    "{app} {path}"
+                );
+            }
+        }
+        // Plain apps keep running ordinary menus directly.
+        let m = Op::Menu(parse_menu_path("Edit > Paste"));
+        assert_eq!(
+            decide(&m, &probe("Notes", false, "", ""), false),
+            Verdict::Go
+        );
+    }
+
+    #[test]
+    fn run_and_execute_menus_are_risky_everywhere() {
+        for path in [
+            "Product > Run",
+            "Workflow > Run",
+            "Script > Execute Script",
+            "Debug > Build and Run",
+            "Tools > Evaluate Selection",
+        ] {
+            let m = Op::Menu(parse_menu_path(path));
+            assert!(
+                matches!(
+                    judge(&m, &probe("Notes", false, "", "")),
+                    Verdict::Confirm(_)
+                ),
+                "{path}"
+            );
+        }
+        assert_eq!(risky_word("Rerun"), None);
+        assert_eq!(risky_word("Running"), None);
+        // "paste" is risky only where pasted text gets run.
+        assert_eq!(risky_word_in("Paste", "Notes", ""), None);
+        assert!(risky_word_in("Paste and Match Style", "Terminal", "").is_some());
+        // "open" only in Finder.
+        assert_eq!(risky_word_in("Open", "Preview", ""), None);
+        assert!(risky_word_in("File > Open", "Finder", "").is_some());
+        let m = Op::Menu(parse_menu_path("File > Open"));
+        assert!(matches!(
+            judge(&m, &probe("Finder", false, "", "")),
+            Verdict::Confirm(_)
+        ));
+        assert_eq!(judge(&m, &probe("Preview", false, "", "")), Verdict::Go);
+    }
+
+    #[test]
+    fn cmd_o_is_staged_in_finder_only() {
+        let o = key_op("cmd+o");
+        assert!(matches!(
+            judge(&o, &probe_focus("Finder", "AXTextField")),
+            Verdict::Confirm(_)
+        ));
+        assert_eq!(
+            judge(&o, &probe_focus("Preview", "AXTextField")),
+            Verdict::Go
+        );
+        assert!(matches!(
+            judge(&key_op("cmd+down"), &probe_focus("Finder", "AXTextField")),
+            Verdict::Confirm(_)
+        ));
+        // Other safe shortcuts keep working in Finder.
+        assert_eq!(
+            judge(&key_op("cmd+c"), &probe_focus("Finder", "AXOutline")),
+            Verdict::Go
+        );
+    }
+
+    #[test]
+    fn typing_goes_straight_only_into_a_text_input() {
+        let text = Op::Type("hello".into());
+        // A button target: staged, however harmless its name.
+        for (role, name) in [
+            ("AXButton", "Delete"),
+            ("AXButton", "Cancel"),
+            ("AXCheckBox", "Remember"),
+            ("AXLink", "Home"),
+        ] {
+            assert!(
+                matches!(
+                    judge(&text, &probe("Safari", false, role, name)),
+                    Verdict::Confirm(_)
+                ),
+                "{role} {name}"
+            );
+        }
+        // Text-like targets run, unless risky by name or in a dialog.
+        for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"] {
+            assert_eq!(
+                judge(&text, &probe("Notes", false, role, "Body")),
+                Verdict::Go,
+                "{role}"
+            );
+        }
+        assert!(matches!(
+            judge(&text, &probe("Notes", false, "AXTextField", "Send to")),
+            Verdict::Confirm(_)
+        ));
+        assert!(matches!(
+            judge(&text, &probe("Notes", true, "AXTextField", "Name")),
+            Verdict::Confirm(_)
+        ));
+        // No target: depends on the focus.
+        assert_eq!(
+            judge(&text, &probe_focus("Notes", "AXTextArea")),
+            Verdict::Go
+        );
+        for role in ["AXButton", "AXWebArea", "AXOutline", "AXTable"] {
+            assert!(
+                matches!(
+                    judge(&text, &probe_focus("Mail", role)),
+                    Verdict::Confirm(_)
+                ),
+                "{role}"
+            );
+        }
+        assert!(matches!(
+            judge(
+                &text,
+                &Probe {
+                    app: "Mail".into(),
+                    ..Probe::default()
+                }
+            ),
+            Verdict::Confirm(_)
+        ));
+    }
+
+    #[test]
+    fn the_script_never_types_into_a_non_text_target() {
+        let at = ACT_SCRIPT.find("if (target) {").unwrap();
+        let rest = &ACT_SCRIPT[at..];
+        let guard = rest.find("not_text").unwrap();
+        let focus = rest.find("target.el.focused = true").unwrap();
+        assert!(guard < focus, "the text-role check comes before focusing");
+        assert!(rest[..guard].contains("TEXTY.has(target.role)"));
+        assert!(
+            parse_probe(r#"{"error":"not_text"}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("not a text field")
+        );
+    }
+
+    #[tokio::test]
+    async fn typing_into_a_button_is_staged_and_a_text_field_runs() {
+        let osa = FakeOsa::with_probes(&[probe_json("Safari", "w", Some(("AXButton", "Back")))]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        let out = t
+            .call(
+                json!({"action": "type", "target": "Back", "text": "x"}),
+                &turn_ctx(&reg, 1),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("Staged for the user's confirmation"),
+            "{out}"
+        );
+        assert_eq!(osa.runs(), 0);
+        let osa =
+            FakeOsa::with_probes(&[probe_json("Safari", "w", Some(("AXTextField", "Search")))]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        t.call(
+            json!({"action": "type", "target": "Search", "text": "x"}),
+            &turn_ctx(&reg, 1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(osa.runs(), 1);
+        assert_eq!(reg.question(), None);
+    }
+
+    #[tokio::test]
+    async fn looking_at_a_browser_or_mail_taints_the_rest_of_the_turn() {
+        for (app, bundle, tainting) in [
+            ("Safari", "com.apple.Safari", true),
+            ("Google Chrome", "", true),
+            ("x", "company.TheBrowser.Browser", true),
+            ("Firefox", "", true),
+            ("Outlook", "", true),
+            ("x", "com.readdle.smartemail-Mac", true),
+            ("Slack", "", true),
+            ("Notes", "com.apple.Notes", false),
+            ("Preview", "", false),
+        ] {
+            let osa = Arc::new(FakeOsa::default());
+            *osa.look.lock().unwrap() =
+                json!({"app": app, "bundle": bundle, "window": "w", "dialog": false, "items": []})
+                    .to_string();
+            let shared = Arc::new(UiShared::default());
+            let look = UiLook {
+                shared: Arc::clone(&shared),
+                osa: osa.clone() as Arc<dyn Osa>,
+            };
+            let reg = Arc::new(ConfirmRegistry::new());
+            let ctx = turn_ctx(&reg, 5);
+            look.call(json!({}), &ctx).await.unwrap();
+            assert_eq!(tainted_by_other_sources(&ctx, &shared), tainting, "{app}");
+            // A later turn starts clean.
+            assert!(!tainted_by_other_sources(&turn_ctx(&reg, 6), &shared));
+            // And the act tool stages a tab key in an ordinary app for the rest of this turn.
+            let act = UiAct::new(Arc::clone(&shared), osa.clone() as Arc<dyn Osa>);
+            *osa.probes.lock().unwrap() =
+                VecDeque::from([probe_json("Preview", "w", None).to_string()]);
+            let out = act
+                .call(json!({"action": "key", "text": "tab"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                out.starts_with("Staged for the user's confirmation"),
+                tainting,
+                "{app}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn return_names_the_default_button_and_the_scene_includes_it() {
+        let ret = key_op("return");
+        let mut p = probe_focus("Finder", "AXButton");
+        p.dialog = true;
+        p.default_button = "Move to Trash".into();
+        p.focus.as_mut().unwrap().label = "Cancel".into();
+        let Verdict::Confirm(d) = judge(&ret, &p) else {
+            panic!("return is always staged")
+        };
+        assert_eq!(
+            d,
+            "press return, which clicks “Move to Trash” (focus: button “Cancel”) in Finder's dialog"
+        );
+        assert_eq!(
+            describe(&ret, &p, true),
+            "pressed return, which clicked “Move to Trash” (focus: button “Cancel”) in Finder's dialog"
+        );
+        // Without a default button or a labelled focus the description stays plain.
+        let plain = probe_focus("Notes", "AXTextArea");
+        assert_eq!(describe(&ret, &plain, false), "press return in Notes");
+        // A change of default button or focus before the yes is a different scene.
+        let mut other = p.clone();
+        assert!(p.same_scene(&other));
+        other.default_button = "Cancel".into();
+        assert!(!p.same_scene(&other));
+        let mut other = p.clone();
+        other.focus.as_mut().unwrap().label = "Move to Trash".into();
+        assert!(!p.same_scene(&other));
+        let mut other = p.clone();
+        other.focus.as_mut().unwrap().role = "AXTextField".into();
+        assert!(!p.same_scene(&other));
+        let mut other = p.clone();
+        other.focus = None;
+        assert!(!p.same_scene(&other));
+        let parsed = parse_probe(
+            r#"{"app":"Finder","window":"w","dialog":true,"defaultButton":"Move to Trash","focus":{"role":"AXButton","sub":"","label":"Cancel"}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.default_button, "Move to Trash");
+        assert_eq!(parsed.focus.unwrap().label, "Cancel");
+    }
+
+    #[tokio::test]
+    async fn a_default_button_change_before_the_yes_refuses_the_key() {
+        let mut first = probe_json("Finder", "Downloads", None);
+        first["defaultButton"] = json!("Cancel");
+        first["focus"] = json!({"role": "AXOutline", "sub": "", "label": "files"});
+        let mut second = first.clone();
+        second["defaultButton"] = json!("Move to Trash");
+        let osa = FakeOsa::with_probes(&[first, second]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        t.call(
+            json!({"action": "key", "text": "return"}),
+            &turn_ctx(&reg, 1),
+        )
+        .await
+        .unwrap();
+        assert!(reg.question().unwrap().contains("which clicks “Cancel”"));
+        match yes(&reg, 2).await {
+            Resolution::Ran(text) => assert!(text.contains("did not do it"), "{text}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(osa.runs(), 0);
     }
 
     #[tokio::test]
