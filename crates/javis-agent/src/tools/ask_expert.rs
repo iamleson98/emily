@@ -46,6 +46,7 @@ pub struct AskExpert {
     model: String,
     max_tokens: u32,
     temperature: Option<f32>,
+    reasoning_effort: Option<String>,
 }
 
 impl AskExpert {
@@ -56,6 +57,7 @@ impl AskExpert {
             model: profile.model.clone(),
             max_tokens: profile.max_tokens,
             temperature: profile.temperature,
+            reasoning_effort: profile.reasoning_effort.clone(),
         }
     }
 }
@@ -169,6 +171,7 @@ impl Tool for AskExpert {
             tool_choice: ToolChoice::Auto,
             max_tokens: self.max_tokens,
             temperature: self.temperature,
+            reasoning_effort: self.reasoning_effort.clone(),
         };
         let text = collect_text(self.provider.as_ref(), request, &ctx.cancel).await?;
         let text = text.trim();

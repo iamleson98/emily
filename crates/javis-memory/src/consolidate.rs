@@ -157,6 +157,7 @@ pub async fn consolidate(
         tools: Vec::new(),
         max_tokens: 1500,
         temperature: Some(0.2),
+        reasoning_effort: None,
     };
     let completion = javis_llm::complete(provider, request).await?;
     let text = completion.message.text();

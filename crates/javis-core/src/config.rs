@@ -125,6 +125,14 @@ impl Config {
                 ))
             })?;
             self.llm.resolve_provider(&profile.provider)?;
+            if let Some(effort) = profile.reasoning_effort.as_deref()
+                && !REASONING_EFFORTS.contains(&effort)
+            {
+                return Err(CoreError::Invalid(format!(
+                    "llm profile `{name}`: reasoning_effort `{effort}` must be one of {}",
+                    REASONING_EFFORTS.join(", ")
+                )));
+            }
         }
         if !(1..=8).contains(&self.stt.beam_size) {
             return Err(CoreError::Invalid(
@@ -385,11 +393,19 @@ pub struct ProfileConfig {
     /// Sampling temperature; `None` = provider default.
     #[serde(default)]
     pub temperature: Option<f32>,
+    /// Reasoning effort: `none` (thinking off), `low`, `high` or `max`. `None` = provider
+    /// default. Sent to OpenAI-compatible servers only (DeepSeek: reasoning tokens count toward
+    /// `max_tokens`, `none` disables thinking); the Anthropic client ignores it.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// Whether this model supports function/tool calling. Set `false` for free models that
     /// reject `tools`; the agent then runs as plain chat (memory is still injected).
     #[serde(default = "default_true")]
     pub tools: bool,
 }
+
+/// Accepted values of `reasoning_effort`.
+pub const REASONING_EFFORTS: [&str; 4] = ["none", "low", "high", "max"];
 
 fn default_max_tokens() -> u32 {
     1024
@@ -422,6 +438,8 @@ impl Default for LlmConfig {
                 model: "deepseek-flash".into(),
                 max_tokens: 1024,
                 temperature: None,
+                // Spoken replies are latency critical: no thinking phase before the first token.
+                reasoning_effort: Some("none".into()),
                 tools: true,
             },
         );
@@ -430,8 +448,11 @@ impl Default for LlmConfig {
             ProfileConfig {
                 provider: "deepseek".into(),
                 model: "deepseek-v4-pro".into(),
-                max_tokens: 16000,
+                // Thinking tokens count toward max_tokens; 16000 let `high` effort burn the whole
+                // budget on planning before the first file was written.
+                max_tokens: 64000,
                 temperature: None,
+                reasoning_effort: Some("high".into()),
                 tools: true,
             },
         );
@@ -925,6 +946,34 @@ mod tests {
         assert_eq!(cfg.hotkey.key, "Alt+Space");
         assert_eq!(cfg.llm.profiles["fast"].provider, "groq");
         assert_eq!(cfg.llm.profiles["fast"].max_tokens, 1024);
+    }
+
+    #[test]
+    fn reasoning_effort_defaults_and_validation() {
+        let cfg = Config::default();
+        assert_eq!(cfg.llm.profiles["smart"].max_tokens, 64000);
+        assert_eq!(cfg.llm.profiles["fast"].model, "deepseek-flash");
+        assert_eq!(
+            cfg.llm.profiles["fast"].reasoning_effort.as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            cfg.llm.profiles["smart"].reasoning_effort.as_deref(),
+            Some("high")
+        );
+        // An old profile without the key still loads, with no effort set.
+        let old =
+            Config::from_toml("[llm.profiles.fast]\nprovider = \"groq\"\nmodel = \"m\"").unwrap();
+        assert_eq!(old.llm.profiles["fast"].reasoning_effort, None);
+        for ok in ["none", "low", "high", "max"] {
+            let t = format!(
+                "[llm.profiles.smart]\nprovider = \"deepseek\"\nmodel = \"m\"\nreasoning_effort = \"{ok}\""
+            );
+            assert!(Config::from_toml(&t).is_ok(), "{ok}");
+        }
+        let bad = "[llm.profiles.smart]\nprovider = \"deepseek\"\nmodel = \"m\"\nreasoning_effort = \"turbo\"";
+        let err = Config::from_toml(bad).unwrap_err();
+        assert!(err.to_string().contains("reasoning_effort"));
     }
 
     #[test]

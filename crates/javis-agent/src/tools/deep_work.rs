@@ -31,6 +31,8 @@ pub const DEFAULT_BUDGET_SECS: u64 = 600;
 pub const MAX_BUDGET_SECS: u64 = 900;
 /// Smallest budget honored, in seconds.
 const MIN_BUDGET_SECS: u64 = 5;
+/// Rounds that may end at the output limit with nothing usable before the job fails.
+const MAX_LENGTH_NUDGES: u32 = 2;
 /// File names listed individually in a synthesized summary.
 const MAX_LISTED_FILES: usize = 5;
 /// Longest job title kept, in characters.
@@ -42,6 +44,7 @@ struct Worker {
     model: String,
     max_tokens: u32,
     temperature: Option<f32>,
+    reasoning_effort: Option<String>,
 }
 
 /// A sub-agent on the smart provider that has only the workspace file tools, run as a
@@ -135,6 +138,7 @@ impl DeepWork {
                 model: profile.model.clone(),
                 max_tokens: profile.max_tokens,
                 temperature: profile.temperature,
+                reasoning_effort: profile.reasoning_effort.clone(),
             }),
             jobs,
         }
@@ -212,6 +216,7 @@ impl Worker {
                 tools = %r.tool_names.join(","),
                 files_written = written.list().len(),
                 output_tokens = r.output_tokens,
+                reasoning_tokens = r.reasoning_tokens,
                 "deep_work round finished"
             );
             reporter.progress(Some(written.list()), None);
@@ -222,6 +227,8 @@ impl Worker {
             system: &system,
             max_tokens: self.max_tokens,
             temperature: self.temperature,
+            reasoning_effort: self.reasoning_effort.clone(),
+            length_nudges: MAX_LENGTH_NUDGES,
             registry: &registry,
             offer_tools: true,
             max_rounds: MAX_ROUNDS,
@@ -676,6 +683,97 @@ mod tests {
             "I created a.py and README.md in your Javis folder."
         );
         assert!(!tmp.path().join("escape.txt").exists());
+    }
+
+    fn length_stop() -> Reply {
+        Reply::ok(vec![
+            StreamEvent::Thinking {
+                text: "hmm".into(),
+                signature: None,
+            },
+            StreamEvent::Done {
+                stop_reason: StopReason::MaxTokens,
+                usage: Usage {
+                    output_tokens: 64000,
+                    reasoning_tokens: 64000,
+                    ..Usage::default()
+                },
+            },
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_length_stopped_empty_round_is_nudged_then_succeeds() {
+        let tmp = TempDir::new("deepwork6");
+        let ws = tmp.path().join("ws");
+        let provider = ScriptedProvider::sequence(vec![
+            length_stop(),
+            write_call("w1", "a.py"),
+            text_reply("Done."),
+        ]);
+        let (tool, jobs) = tool(provider.clone());
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "make a thing", "title": "thing"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Done, "{}", job.summary);
+        assert!(ws.join("a.py").exists());
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 3);
+        let msgs = &reqs[1].messages;
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1].role, javis_llm::Role::Assistant);
+        assert!(
+            msgs[2]
+                .text()
+                .starts_with("You ran out of output while thinking.")
+        );
+    }
+
+    #[tokio::test]
+    async fn three_length_stopped_rounds_in_a_row_fail_honestly() {
+        let tmp = TempDir::new("deepwork7");
+        let provider =
+            ScriptedProvider::sequence(vec![length_stop(), length_stop(), length_stop()]);
+        let (tool, jobs) = tool(provider.clone());
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "make a thing", "title": "thing"}),
+            &test_ctx(&tmp.path().join("ws")),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Failed);
+        assert!(
+            job.summary.contains("whole output limit"),
+            "{}",
+            job.summary
+        );
+        assert_eq!(provider.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn requests_carry_the_profile_reasoning_effort() {
+        let tmp = TempDir::new("deepwork8");
+        let ws = tmp.path().join("ws");
+        for (effort, expect) in [(Some("max"), Some("max")), (None, None)] {
+            let provider = ScriptedProvider::sequence(vec![text_reply("ok")]);
+            let mut p = profile();
+            p.reasoning_effort = effort.map(str::to_owned);
+            let jobs = JobRegistry::new();
+            let tool = DeepWork::new(provider.clone(), &p, jobs.clone());
+            run_to_end(
+                &tool,
+                &jobs,
+                json!({"task": "t", "title": "t"}),
+                &test_ctx(&ws),
+            )
+            .await;
+            assert_eq!(provider.requests()[0].reasoning_effort.as_deref(), expect);
+        }
     }
 
     #[tokio::test]

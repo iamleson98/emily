@@ -120,6 +120,12 @@ fn ephemeral() -> Value {
 
 /// Translate a [`ChatRequest`] into the Messages API request body.
 pub(crate) fn build_request_body(req: &ChatRequest) -> Value {
+    if let Some(effort) = &req.reasoning_effort {
+        tracing::debug!(
+            effort,
+            "reasoning_effort is not supported by the Anthropic client; ignored"
+        );
+    }
     let mut messages: Vec<Value> = req.messages.iter().filter_map(message_to_wire).collect();
     mark_last_block_cacheable(&mut messages);
     let mut body = json!({
@@ -487,7 +493,8 @@ data: {"type":"message_stop"}"#;
                     usage: Usage {
                         input_tokens: 2025,
                         output_tokens: 42,
-                        cache_read_tokens: 2000
+                        cache_read_tokens: 2000,
+                        ..Usage::default()
                     }
                 },
             ]
@@ -669,6 +676,7 @@ data: {"type":"content_block_stop","index":0}"#;
             ],
             max_tokens: 512,
             temperature: Some(0.5),
+            reasoning_effort: None,
         }
     }
 

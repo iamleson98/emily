@@ -294,6 +294,7 @@ async fn check_model_request(cfg: &Config, keys_ok: bool) -> Check {
         tools: Vec::new(),
         max_tokens: 1,
         temperature: None,
+        reasoning_effort: None,
     };
     let started = Instant::now();
     let label = format!("{} / {}", provider_name(&profile.provider), profile.model);

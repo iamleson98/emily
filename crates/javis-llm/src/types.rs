@@ -129,6 +129,9 @@ pub struct ChatRequest {
     pub max_tokens: u32,
     /// Sampling temperature; `None` = provider default.
     pub temperature: Option<f32>,
+    /// Reasoning effort (`none`, `low`, `high`, `max`); `None` = provider default. Sent by the
+    /// OpenAI-compatible client only; ignored by the Anthropic client.
+    pub reasoning_effort: Option<String>,
 }
 
 /// Why the model stopped.
@@ -158,6 +161,9 @@ pub struct Usage {
     pub output_tokens: u32,
     /// Prompt tokens served from cache.
     pub cache_read_tokens: u32,
+    /// Of `output_tokens`, those spent on reasoning, when the provider reports it
+    /// (`completion_tokens_details.reasoning_tokens`).
+    pub reasoning_tokens: u32,
 }
 
 /// One event from a streaming response.

@@ -17,6 +17,11 @@
     --b: #29c7ff;
     --c: #ff5fa8;
     --warn: #ffb020;
+    /* Must equal geometry.rs WINDOW_SIZE.1 (a Rust test checks it). The card never grows beyond
+       the window: its max-height is the window minus the room its shadow needs above and below. */
+    --win-h: 320px;
+    --col-top: 6px;        /* air above the card (top shadow), see #col */
+    --shadow-room: 40px;   /* below the card: shadow offset 10 + blur 30 */
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -146,11 +151,15 @@
   /* ---- the card --------------------------------------------------------------------------- */
   /* A short card is centred on the orb (116 pt band); a taller one grows downward from the top. */
   #col {
-    min-width: 0; min-height: 116px;
+    min-width: 0; margin-top: var(--col-top); min-height: calc(116px - var(--col-top));
     display: flex; align-items: center;
   }
   #card {
     min-width: 0; max-width: 270px;
+    /* border-box: padding and border count. The sentence area (#scroll) is the flexible part
+       and gives way first, so heard + previous + sentence never overflow the window. */
+    display: flex; flex-direction: column;
+    max-height: calc(var(--win-h) - var(--col-top) - var(--shadow-room));
     padding: 11px 16px 12px;
     border-radius: 18px;
     background: var(--card);
@@ -168,6 +177,7 @@
   }
   #card.has-text { opacity: 1; transform: none; }
   #heard {
+    flex: none;
     display: none;
     align-items: center;
     font-size: 12.5px;
@@ -179,6 +189,8 @@
     flex: 0 1 auto; min-width: 0;
     font-style: italic;
     word-break: break-word;
+    /* A long transcript is shortened to two lines; it is not what is being read out. */
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
   }
   #heard .low {
     flex: none;
@@ -191,6 +203,7 @@
   /* The sentence being spoken is never cut with an ellipsis. The box grows to 8 lines; a longer
      sentence scrolls (smoothly, at about the pace of speech: see followText in the script). */
   #prev {
+    flex: none;
     font-size: 12.5px; line-height: 1.35; font-weight: 450;
     color: var(--ink-dim);
     opacity: 0.6;
@@ -205,9 +218,17 @@
   }
   #prev.on { display: flex; }
   #prev span { flex: none; }
+  /* Takes the height that is left (min-height 0 lets it shrink below its content) and scrolls
+     inside it. Text that has scrolled out at the top fades softly; there is no fade or hard cut
+     at the bottom, where the card's own padding and rounded edge sit. */
   #scroll {
+    flex: 0 1 auto; min-height: 0;
     max-height: calc(8 * 1.4em);
     overflow: hidden;
+  }
+  #scroll.scrolled {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px);
+            mask-image: linear-gradient(to bottom, transparent 0, #000 18px);
   }
   #text {
     font-size: 15px; font-weight: 500; letter-spacing: -0.005em;
@@ -275,13 +296,15 @@
     if (follow) cancelAnimationFrame(follow);
     follow = 0;
     scroller.scrollTop = 0;
-    var span = scroller.scrollHeight - scroller.clientHeight;
-    if (span <= 1) return;
+    scroller.classList.remove('scrolled');
+    if (scroller.scrollHeight - scroller.clientHeight <= 1) return;
     var ms = Math.max(2500, Math.min(90000, chars / 15 * 1000));
     var lead = 700, t0 = performance.now();
     (function step(now) {
       var k = Math.max(0, Math.min(1, (now - t0 - lead) / ms));
-      scroller.scrollTop = span * k;
+      // The span is re-read every frame: the transcript or previous line may change the room.
+      scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight) * k;
+      scroller.classList.toggle('scrolled', scroller.scrollTop > 2);
       follow = k < 1 ? requestAnimationFrame(step) : 0;
     })(t0);
   }

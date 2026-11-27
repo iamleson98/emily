@@ -30,7 +30,7 @@ pub const TOP_INSET: f64 = 40.0;
 /// transcript and the faded previous sentence, so the window is tall; it stays transparent and
 /// click-through everywhere except the orb (see [`over_orb`]), and the page keeps the orb at the
 /// same place at the top whatever the card's height.
-pub const WINDOW_SIZE: (f64, f64) = (400.0, 292.0);
+pub const WINDOW_SIZE: (f64, f64) = (400.0, 320.0);
 
 /// The orb's centre inside the window, and how far from it a click still counts. The page lays
 /// the orb out at the same place (28 pt padding left of it to leave room for the glow, 56 pt wide, vertically centred).
@@ -89,6 +89,13 @@ mod tests {
         assert!(ORB_CENTRE.1 + ORB_RADIUS < WINDOW_SIZE.1);
         // A 13" MacBook display is 800+ pt tall.
         assert!(TOP_INSET + WINDOW_SIZE.1 < 700.0);
+    }
+
+    #[test]
+    fn the_page_uses_the_same_window_height() {
+        let html = include_str!("overlay.html");
+        let want = format!("--win-h: {}px;", WINDOW_SIZE.1);
+        assert!(html.contains(&want), "overlay.html must declare `{want}`");
     }
 
     #[test]

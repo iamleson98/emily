@@ -135,6 +135,9 @@ pub(crate) fn build_request_body(provider_id: &str, req: &ChatRequest) -> Value 
         "max_tokens"
     };
     body[cap] = json!(req.max_tokens);
+    if let Some(effort) = req.reasoning_effort.as_deref().filter(|e| !e.is_empty()) {
+        body["reasoning_effort"] = json!(effort);
+    }
     if let Some(t) = req.temperature {
         body["temperature"] = http::temperature_json(t);
     }
@@ -274,6 +277,7 @@ impl OpenAiStreamState {
         }
         self.usage.input_tokens = u32_of(&u["prompt_tokens"]);
         self.usage.output_tokens = u32_of(&u["completion_tokens"]);
+        self.usage.reasoning_tokens = u32_of(&u["completion_tokens_details"]["reasoning_tokens"]);
         // OpenAI: prompt_tokens_details.cached_tokens; DeepSeek: prompt_cache_hit_tokens.
         let cached = &u["prompt_tokens_details"]["cached_tokens"];
         self.usage.cache_read_tokens = if cached.is_null() {
@@ -466,7 +470,8 @@ mod tests {
                     usage: Usage {
                         input_tokens: 12,
                         output_tokens: 3,
-                        cache_read_tokens: 8
+                        cache_read_tokens: 8,
+                        ..Usage::default()
                     }
                 },
             ]
@@ -515,7 +520,8 @@ mod tests {
                 usage: Usage {
                     input_tokens: 50,
                     output_tokens: 20,
-                    cache_read_tokens: 0
+                    cache_read_tokens: 0,
+                    ..Usage::default()
                 }
             }
         );
@@ -552,7 +558,8 @@ mod tests {
                     usage: Usage {
                         input_tokens: 100,
                         output_tokens: 9,
-                        cache_read_tokens: 64
+                        cache_read_tokens: 64,
+                        ..Usage::default()
                     }
                 },
             ]
@@ -747,6 +754,41 @@ mod tests {
             }],
             max_tokens: 256,
             temperature: None,
+            reasoning_effort: None,
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_sent_only_when_set() {
+        let mut r = sample_request();
+        assert!(
+            build_request_body("deepseek", &r)
+                .get("reasoning_effort")
+                .is_none()
+        );
+        r.reasoning_effort = Some("none".into());
+        assert_eq!(
+            build_request_body("deepseek", &r)["reasoning_effort"],
+            "none"
+        );
+    }
+
+    #[test]
+    fn usage_reports_reasoning_tokens() {
+        let evs = run(
+            "deepseek",
+            &[
+                r#"{"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+                r#"{"id":"1","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":100,"completion_tokens_details":{"reasoning_tokens":90}}}"#,
+                "[DONE]",
+            ],
+        )
+        .unwrap();
+        match evs.last() {
+            Some(StreamEvent::Done { usage, .. }) => {
+                assert_eq!((usage.output_tokens, usage.reasoning_tokens), (100, 90));
+            }
+            other => panic!("{other:?}"),
         }
     }
 
@@ -863,6 +905,7 @@ mod tests {
             tools: vec![],
             max_tokens: 16,
             temperature: None,
+            reasoning_effort: None,
         };
         let started = Instant::now();
         let res = p.stream(req).await;

@@ -112,6 +112,12 @@ a single long file write the first part with write_file and continue with append
 // The shared model↔tool loop (used by the agent and by the `deep_work` sub-agent)
 // ---------------------------------------------------------------------------------------------
 
+/// Stand-in assistant turn recorded when a round produced nothing but cut-off reasoning.
+const LENGTH_STOP_NOTE: &str = "(I ran out of output space while thinking.)";
+
+/// Sent when a round ran out of output tokens without a tool call or text.
+const LENGTH_NUDGE: &str = "You ran out of output while thinking. Stop planning. Call write_file now with the first module (under about 250 lines), then continue file by file.";
+
 /// Parameters of one run of the loop.
 pub(crate) struct LoopConfig<'a> {
     pub provider: &'a dyn LlmProvider,
@@ -119,6 +125,10 @@ pub(crate) struct LoopConfig<'a> {
     pub system: &'a str,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
+    pub reasoning_effort: Option<String>,
+    /// How often a round that ran out of output tokens with nothing usable (no tool call, no
+    /// text) is answered with a nudge instead of ending the loop. 0 = never.
+    pub length_nudges: u32,
     pub registry: &'a ToolRegistry,
     /// Offer the registry's tools to the model at all.
     pub offer_tools: bool,
@@ -138,15 +148,18 @@ pub(crate) struct RoundReport {
     pub tool_names: Vec<String>,
     /// Completion tokens the provider reported for this round.
     pub output_tokens: u32,
+    /// Of `output_tokens`, the part spent on reasoning (0 when the provider does not say).
+    pub reasoning_tokens: u32,
 }
 
 impl LoopConfig<'_> {
-    fn round_done(&self, round: u32, output_tokens: u32, calls: &[PendingCall]) {
+    fn round_done(&self, round: u32, round_usage: (u32, u32), calls: &[PendingCall]) {
         if let Some(f) = self.on_round {
             f(&RoundReport {
                 round,
                 tool_names: calls.iter().map(|c| c.name.clone()).collect(),
-                output_tokens,
+                output_tokens: round_usage.0,
+                reasoning_tokens: round_usage.1,
             });
         }
     }
@@ -186,6 +199,7 @@ struct Round {
     calls: Vec<PendingCall>,
     stop: StopReason,
     output_tokens: u32,
+    reasoning_tokens: u32,
 }
 
 enum RoundEnd {
@@ -214,6 +228,7 @@ pub(crate) async fn run_loop(
     // Set once an untrusted tool has returned; blocks sensitive tools for the rest of the turn.
     let mut tainted = false;
     let mut tools_ran = false;
+    let mut nudges_used = 0u32;
 
     for round_no in 1..=rounds {
         let last = round_no == rounds;
@@ -229,6 +244,7 @@ pub(crate) async fn run_loop(
             tools: specs.clone(),
             max_tokens: cfg.max_tokens,
             temperature: cfg.temperature,
+            reasoning_effort: cfg.reasoning_effort.clone(),
         };
         let round = match stream_round(cfg, request, &ctx.cancel).await? {
             RoundEnd::Cancelled { partial_text } => {
@@ -243,6 +259,38 @@ pub(crate) async fn run_loop(
                 "model hit max_tokens; keeping the text it produced"
             );
         }
+        let usage = (round.output_tokens, round.reasoning_tokens);
+        if round.stop == StopReason::MaxTokens
+            && round.calls.is_empty()
+            && round.text.trim().is_empty()
+            && cfg.length_nudges > 0
+        {
+            // The model spent the whole output budget thinking. Give it a bounded number of
+            // nudges to start producing instead of failing the job.
+            cfg.round_done(round_no, usage, &[]);
+            if last || nudges_used >= cfg.length_nudges {
+                tracing::warn!(nudges_used, "model ran out of output tokens while thinking");
+                return Err(AgentError::tool(format!(
+                    "the model used its whole output limit ({} tokens, {} of them reasoning) \
+                     on planning and wrote nothing, even after {nudges_used} reminders; try a \
+                     smaller task, or lower `reasoning_effort` / raise `max_tokens` on the smart \
+                     profile",
+                    round.output_tokens, round.reasoning_tokens
+                )));
+            }
+            nudges_used += 1;
+            tracing::warn!(
+                nudges_used,
+                reasoning_tokens = round.reasoning_tokens,
+                output_tokens = round.output_tokens,
+                "round ended at max_tokens with nothing usable; nudging"
+            );
+            // Nothing needs the (possibly huge) reasoning later: no tool call was made, so
+            // providers do not require it back. Keep role alternation with a short stand-in.
+            history.push(Message::assistant_text(LENGTH_STOP_NOTE));
+            history.push(Message::user_text(LENGTH_NUDGE));
+            continue;
+        }
         if !round.text.trim().is_empty() {
             spoken.push(round.text.trim().to_owned());
         }
@@ -254,7 +302,7 @@ pub(crate) async fn run_loop(
                     "model asked for tools on the final round; ignoring"
                 );
             }
-            cfg.round_done(round_no, round.output_tokens, &[]);
+            cfg.round_done(round_no, usage, &[]);
             // Final reply: text only (reasoning is not needed in later requests).
             let text = round.text.trim().to_owned();
             if !text.is_empty() {
@@ -287,7 +335,7 @@ pub(crate) async fn run_loop(
         };
         tools_ran = true;
         let tools_outcome = run_tools(&round.calls, cfg, tool_ctx, tainted).await;
-        cfg.round_done(round_no, round.output_tokens, &round.calls);
+        cfg.round_done(round_no, usage, &round.calls);
         match tools_outcome {
             Some((results, used_untrusted)) => {
                 tainted |= used_untrusted;
@@ -394,6 +442,7 @@ async fn stream_round(
                     calls,
                     stop: stop_reason,
                     output_tokens: usage.output_tokens,
+                    reasoning_tokens: usage.reasoning_tokens,
                 }));
             }
         }
@@ -746,6 +795,8 @@ impl Agent {
             system: &session.system,
             max_tokens: profile.max_tokens,
             temperature: profile.temperature,
+            reasoning_effort: profile.reasoning_effort.clone(),
+            length_nudges: 0,
             registry: &self.tools,
             offer_tools,
             max_rounds: self.cfg.agent.max_tool_rounds,
@@ -2296,6 +2347,8 @@ mod tests {
             system: "s",
             max_tokens: 100,
             temperature: None,
+            reasoning_effort: None,
+            length_nudges: 0,
             registry: &registry,
             offer_tools: true,
             max_rounds: 5,

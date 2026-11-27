@@ -52,6 +52,12 @@ task (plus a 2 to 5 word `title`) to a sub-agent on the `smart` profile that has
 tools, and the call returns at once: the sub-agent runs as a **background job** while the
 conversation goes on. Code is never read aloud.
 
+Profiles take an optional `reasoning_effort` (`none`, `low`, `high`, `max`; OpenAI-compatible
+clients only): `fast` defaults to `none` so spoken replies skip DeepSeek's thinking phase, `smart` to
+`high` with `max_tokens` 64000 because reasoning tokens count toward the output cap. If a `deep_work`
+round ends at the output limit with no tool call and no text, the loop nudges the model (at most
+twice) to write the first file now, and otherwise fails with an explanatory message.
+
 The sub-agent plans first and builds in pieces: modules of about 250 lines, one file per
 `write_file` call, and `append_file` to continue a longer file (a call cut off at the output limit
 is lost whole, so one giant call is never right). `append_file` is offered to the sub-agent only.

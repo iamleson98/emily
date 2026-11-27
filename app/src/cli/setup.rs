@@ -74,9 +74,14 @@ fn set_profile(cfg: &mut Config, name: &str, provider: &str, model: &str) {
         model: model.to_owned(),
         max_tokens: 1024,
         temperature: None,
+        reasoning_effort: None,
         tools: true,
     };
     let profile = cfg.llm.profiles.entry(name.to_owned()).or_insert(fallback);
+    if profile.provider != provider {
+        // Effort levels are provider specific; do not carry DeepSeek's to another service.
+        profile.reasoning_effort = None;
+    }
     profile.provider = provider.to_owned();
     profile.model = model.to_owned();
 }

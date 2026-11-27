@@ -1334,6 +1334,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: 1,
             temperature: None,
+            reasoning_effort: None,
         };
         let err = p.stream(req).await.err().expect("must fail");
         assert!(err.to_string().contains("anthropic") && err.to_string().contains("no key"));

@@ -377,6 +377,7 @@ async fn llm_merge(
         tools: Vec::new(),
         max_tokens: 600,
         temperature: Some(0.1),
+        reasoning_effort: None,
     };
     let text = javis_llm::complete(step.provider, request)
         .await?
