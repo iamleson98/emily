@@ -19,6 +19,7 @@ pub mod apps;
 pub mod clipboard;
 pub mod media;
 pub mod screen;
+pub mod screen_read;
 pub mod shortcuts;
 pub mod system;
 pub mod volume;
@@ -35,6 +36,7 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(shortcuts::ShortcutsList),
         Arc::new(shortcuts::ShortcutsRun),
         Arc::new(screen::ScreenContext),
+        Arc::new(screen_read::ScreenRead),
         Arc::new(system::OpenUrl),
         Arc::new(system::ScreenPower),
     ]
@@ -101,7 +103,7 @@ mod tests {
     fn all_tools_have_valid_unique_names() {
         let tools = tools();
         let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 12);
         for n in &names {
             assert!(crate::tools::is_valid_tool_name(n), "{n}");
         }
@@ -127,6 +129,12 @@ mod tests {
             ("apps_focus", Lang::AppleScript, apps::FOCUS_SCRIPT),
             ("appearance", Lang::AppleScript, appearance::SCRIPT),
             ("screen", Lang::JavaScript, screen::SCRIPT),
+            (
+                "screen_window",
+                Lang::JavaScript,
+                screen_read::WINDOW_SCRIPT,
+            ),
+            ("screen_ocr", Lang::JavaScript, screen_read::OCR_SCRIPT),
             ("lock", Lang::AppleScript, system::LOCK_SCRIPT),
         ];
         let dir = crate::testutil::TempDir::new("osacompile");
