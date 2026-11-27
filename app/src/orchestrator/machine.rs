@@ -36,8 +36,11 @@ pub const MAX_MISSES: u8 = 2;
 
 /// Announcements waiting for the conversation to pause; the oldest are dropped beyond this.
 pub const MAX_QUEUED_ANNOUNCEMENTS: usize = 4;
-/// Longest spoken summary in an announcement, in characters.
-const MAX_SPOKEN_SUMMARY_CHARS: usize = 600;
+/// Longest spoken summary in an announcement, in characters: about two sentences. The whole
+/// summary is in the notification.
+const MAX_SPOKEN_SUMMARY_CHARS: usize = 220;
+/// Said after a summary that was cut short.
+const MORE_IN_NOTIFICATION: &str = "The rest is in the notification.";
 
 /// Identifies one utterance from the end of recording through the end of the reply.
 pub type JobId = u64;
@@ -373,13 +376,42 @@ pub fn announcement(title: &str, outcome: JobOutcome, summary: &str) -> Option<S
         JobOutcome::Failed => (errors::say(Msg::TaskFailed(title)), false),
         JobOutcome::Cancelled => return None,
     };
-    let summary: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-    let summary: String = summary.chars().take(MAX_SPOKEN_SUMMARY_CHARS).collect();
+    let summary = brief(summary, MAX_SPOKEN_SUMMARY_CHARS);
     Some(if with_summary && !summary.is_empty() {
         format!("{head} {summary}")
     } else {
         head
     })
+}
+
+/// `text` on one line, cut to whole sentences within `max` characters (or, when the first
+/// sentence is longer, to whole words), with [`MORE_IN_NOTIFICATION`] after a cut.
+fn brief(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let mut kept = String::new();
+    for sentence in flat.split_inclusive(['.', '!', '?']) {
+        if kept.chars().count() + sentence.chars().count() > max {
+            break;
+        }
+        kept.push_str(sentence);
+    }
+    let mut kept = kept.trim().to_owned();
+    if kept.is_empty() {
+        for word in flat.split(' ') {
+            if kept.chars().count() + word.chars().count() + 1 > max {
+                break;
+            }
+            if !kept.is_empty() {
+                kept.push(' ');
+            }
+            kept.push_str(word);
+        }
+        kept = format!("{}.", kept.trim_end_matches([',', ';', ':']));
+    }
+    format!("{kept} {MORE_IN_NOTIFICATION}")
 }
 
 /// What the wake-word detector should be doing right now.
@@ -3515,9 +3547,28 @@ mod tests {
     fn long_summaries_are_capped_and_flattened() {
         let long = format!("Line one.\n\n{}", "word ".repeat(400));
         let text = announcement("report", JobOutcome::Done, &long).unwrap();
-        assert!(text.starts_with("Your report is ready. Line one. word word"));
+        // Whole sentences only: the endless second one is left for the notification.
+        assert_eq!(
+            text,
+            format!("Your report is ready. Line one. {MORE_IN_NOTIFICATION}")
+        );
+        // One endless sentence is cut at a word.
+        let text = announcement("report", JobOutcome::Done, &"word ".repeat(400)).unwrap();
+        assert!(text.starts_with("Your report is ready. word word"));
+        assert!(text.ends_with(&format!("word. {MORE_IN_NOTIFICATION}")));
         assert!(!text.contains('\n'));
-        assert!(text.chars().count() <= "Your report is ready. ".len() + MAX_SPOKEN_SUMMARY_CHARS);
+        assert!(
+            text.chars().count()
+                <= "Your report is ready. ".len()
+                    + MAX_SPOKEN_SUMMARY_CHARS
+                    + MORE_IN_NOTIFICATION.len()
+                    + 2
+        );
+        // A short summary is spoken whole.
+        assert_eq!(
+            announcement("report", JobOutcome::Done, "It has 3 parts.\nAll done.").as_deref(),
+            Some("Your report is ready. It has 3 parts. All done.")
+        );
         // An empty summary leaves just the announcement.
         assert_eq!(
             announcement("report", JobOutcome::Done, "  ").as_deref(),

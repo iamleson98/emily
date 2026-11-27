@@ -449,6 +449,13 @@ fn segment_is_read_only(words: &[String]) -> bool {
         "rg" => !args
             .iter()
             .any(|a| a.starts_with("--pre") || a.starts_with("--hostname-bin")),
+        "echo" | "printf" => true,
+        // `-o FILE` / `--output` write a file and `--compress-program` runs one.
+        "sort" => !args.iter().any(|a| {
+            a.starts_with("--output")
+                || a.starts_with("--compress")
+                || (is_short_cluster(a) && a.contains('o'))
+        }),
         "tail" => tail_ok(args),
         "find" => find_ok(args),
         "ps" => ps_ok(args),
@@ -1248,6 +1255,22 @@ mod tests {
     }
 
     #[test]
+    fn disk_usage_summaries_run_without_asking() {
+        assert!(ro("du -sh ~/* 2>/dev/null | sort -rh | head -15"));
+        assert!(ro(
+            "du -sh ~/* 2>/dev/null | sort -rh | head -15; echo \"---LIBRARY---\"; du -sh ~/Library/* 2>/dev/null | sort -rh | head -10"
+        ));
+        assert!(ro("printf '%s\\n' done"));
+        // sort can write a file or run a program: not read-only.
+        assert!(!ro("du -sh ~/* | sort -rh -o ~/out.txt"));
+        assert!(!ro("du -sh ~/* | sort -ro ~/out.txt"));
+        assert!(!ro("sort --output=~/x a.txt"));
+        assert!(!ro("sort --compress-program=sh a.txt"));
+        assert!(!ro("echo hi > ~/x.txt"));
+        assert!(!ro("echo $(rm -rf ~/x)"));
+    }
+
+    #[test]
     fn injection_attempts_are_not_read_only() {
         for cmd in [
             "ls; rm -rf ~",
@@ -1404,7 +1427,8 @@ mod tests {
             "osascript -e 'beep'",
             "python3 -c 'print(1)'",
             "npm install",
-            "echo hi",
+            "echo hi > file",
+            "echo `rm x`",
             "tee file",
             "sort -o out file",
             "awk '{system(\"rm x\")}' f",

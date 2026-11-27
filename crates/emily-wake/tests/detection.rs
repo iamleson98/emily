@@ -81,10 +81,20 @@ fn does_not_trigger_on_other_speech() {
             det.reset();
             total += 1;
             let hits = det.scan(&clip);
+            // A bare "stop" may fire on a sentence that says it (it only stops Emily while she
+            // speaks); a wake, or a stop on any other sentence, is a false trigger.
+            let says_stop = sentence.to_lowercase().contains("stop");
+            let wrong: Vec<_> = hits
+                .iter()
+                .filter(|h| !(says_stop && h.label == emily_wake::WakeLabel::Stop))
+                .collect();
             assert!(
-                hits.is_empty(),
-                "false trigger: {voice} saying {sentence:?}: {hits:?}"
+                wrong.is_empty(),
+                "false trigger: {voice} saying {sentence:?}: {wrong:?}"
             );
+            if says_stop && !hits.is_empty() {
+                println!("{voice}: stop heard in {sentence:?}");
+            }
         }
     }
     println!("no false trigger in {total} clips");

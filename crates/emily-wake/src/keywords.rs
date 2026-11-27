@@ -315,6 +315,9 @@ pub fn stop_keyword_lines(phrase: &str, tokens: &TokenTable, sensitivity: f32) -
     let tuning = Tuning::from_sensitivity(sensitivity);
     let label = stop_label_for(phrase);
     let mut out: Vec<String> = Vec::new();
+    if stop_phrases(phrase).is_empty() {
+        return out;
+    }
     for p in stop_phrases(phrase) {
         for line in labelled_lines(&p, tokens, tuning, &label, STOP_LINES_PER_PHRASE) {
             if !out.contains(&line) {
@@ -322,8 +325,24 @@ pub fn stop_keyword_lines(phrase: &str, tokens: &TokenTable, sensitivity: f32) -
             }
         }
     }
+    // A bare "stop" (only acted on while Emily speaks). One short word is easy to match by
+    // accident, so it is tuned well below the phrases.
+    let strict = Tuning::from_sensitivity(sensitivity.clamp(0.0, 1.0) * BARE_STOP_SENSITIVITY);
+    for line in labelled_lines(BARE_STOP, tokens, strict, &label, BARE_STOP_LINES) {
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
     out
 }
+
+/// The single word that stops Emily while she speaks.
+pub const BARE_STOP: &str = "stop";
+/// Spelling variants of [`BARE_STOP`] that are listened for.
+const BARE_STOP_LINES: usize = 2;
+/// [`BARE_STOP`] uses this fraction of the configured sensitivity (0.5 becomes 0.25: a
+/// threshold of about 0.19 instead of 0.09).
+const BARE_STOP_SENSITIVITY: f32 = 0.5;
 
 /// Turn user-supplied extra keywords into wake lines (label [`label_for`]`(phrase)`, tuning from
 /// `sensitivity`). Each entry is either a pre-tokenized line as returned by
@@ -584,7 +603,11 @@ mod tests {
         let t = mini();
         let lines = stop_keyword_lines("hey emily", &t, 0.5);
         assert!(!lines.is_empty());
-        assert!(lines.len() <= 3 * STOP_LINES_PER_PHRASE, "{}", lines.len());
+        assert!(
+            lines.len() <= 3 * STOP_LINES_PER_PHRASE + BARE_STOP_LINES,
+            "{}",
+            lines.len()
+        );
         assert!(
             lines.iter().all(|l| l.ends_with(" @emily_stop")),
             "{lines:?}"
@@ -600,6 +623,23 @@ mod tests {
         ] {
             assert!(bodies.contains(&expected), "{expected} not in {bodies:?}");
         }
+        // The bare word is there too, tuned stricter than the phrases.
+        let bare = lines
+            .iter()
+            .find(|l| l.starts_with("▁ST OP :"))
+            .expect("a bare stop line");
+        let phrase = lines
+            .iter()
+            .find(|l| l.starts_with("▁E M IL Y ▁ST OP :"))
+            .expect("a phrase line");
+        let threshold = |l: &str| -> f32 {
+            l.split(" #")
+                .nth(1)
+                .and_then(|t| t.split(' ').next())
+                .and_then(|t| t.parse().ok())
+                .expect("threshold")
+        };
+        assert!(threshold(bare) > threshold(phrase), "{bare} vs {phrase}");
         let mut uniq = bodies.clone();
         uniq.sort_unstable();
         uniq.dedup();

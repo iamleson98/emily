@@ -344,6 +344,18 @@ fn is_own_voice(
     gate.mentions_name_at(now, grace, names)
 }
 
+/// How long the microphone stays open for an answer to a "needs your OK" question, at least.
+const CONFIRM_FOLLOW_UP: Duration = Duration::from_secs(20);
+
+/// The follow-up window: the configured one, made longer while a yes is awaited.
+fn follow_up_window(configured: Duration, awaiting_yes: bool) -> Duration {
+    if awaiting_yes {
+        configured.max(CONFIRM_FOLLOW_UP)
+    } else {
+        configured
+    }
+}
+
 /// Timing facts about the utterance in flight, for the latency log.
 #[derive(Clone)]
 struct JobTiming {
@@ -920,8 +932,11 @@ impl Orchestrator {
     /// Is a wake word heard at `now` probably Emily's own voice? True while a sentence with its
     /// name plays and for [`OWN_NAME_GRACE`] after one did, also when the reply has just ended
     /// (the job is gone by then, but its speech is remembered).
-    fn is_own_voice(&self, now: Instant) -> bool {
-        let names = self.own_names();
+    fn is_own_voice(&self, now: Instant, or_stop: bool) -> bool {
+        let mut names = self.own_names();
+        if or_stop {
+            names.push(emily_wake::BARE_STOP.to_owned());
+        }
         match (&self.job, &self.last_playback) {
             (Some(job), _) => is_own_voice(&job.gate, None, now, OWN_NAME_GRACE, &names),
             (None, Some(last)) => {
@@ -1232,11 +1247,12 @@ impl Orchestrator {
         match event {
             WakeEvent::Detected { label, at, .. } => {
                 let now = Instant::now();
-                let own_name = self.is_own_voice(now);
                 let kind = match label {
                     WakeLabel::Wake => WakeKind::Wake,
                     WakeLabel::Stop => WakeKind::Stop,
                 };
+                // A bare "stop" also counts as her own voice while she says the word herself.
+                let own_name = self.is_own_voice(now, kind == WakeKind::Stop);
                 tracing::info!(own_name, ?kind, "wake word heard");
                 self.step(Event::Wake { kind, own_name, at }, now).await;
             }
@@ -1292,8 +1308,14 @@ impl Orchestrator {
                 self.ui.emit(UiEvent::FollowUp);
             }
             Action::ArmFollowUpTimeout => {
-                self.follow_up_deadline =
-                    Some(tokio::time::Instant::now() + self.machine.policy.follow_up);
+                // After "Emily needs your OK" the user may need a moment to decide.
+                let awaiting_yes = self
+                    .rt
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| a.try_lock().is_ok_and(|a| a.has_pending_confirmation()));
+                let window = follow_up_window(self.machine.policy.follow_up, awaiting_yes);
+                self.follow_up_deadline = Some(tokio::time::Instant::now() + window);
             }
             Action::DisarmFollowUpTimeout => self.follow_up_deadline = None,
             Action::EndSession => self.end_session(),
@@ -3080,16 +3102,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_follow_up_window_is_longer_while_a_yes_is_awaited() {
+        let eight = Duration::from_secs(8);
+        assert_eq!(follow_up_window(eight, false), eight);
+        assert_eq!(follow_up_window(eight, true), CONFIRM_FOLLOW_UP);
+        let long = Duration::from_secs(30);
+        assert_eq!(follow_up_window(long, true), long);
+    }
+
+    #[tokio::test]
+    async fn a_bare_stop_is_her_own_voice_only_while_she_says_stop() {
+        let (mut o, _ui) = orchestrator().await;
+        o.remember_playback(gate_saying(&["Press stop to end it."]));
+        assert!(o.is_own_voice(Instant::now(), true));
+        assert!(!o.is_own_voice(Instant::now(), false));
+        o.remember_playback(gate_saying(&["It is sunny today."]));
+        assert!(!o.is_own_voice(Instant::now(), true));
+    }
+
     /// 3 s of audio, so a sentence plays from `n * 3 s` to `(n + 1) * 3 s` after the first.
     #[tokio::test]
     async fn the_name_is_still_guarded_for_the_grace_period_after_the_reply_finished() {
         let (mut o, _ui) = orchestrator().await;
         let gate = gate_saying(&["Say hey Emily to wake me."]);
         // The job is gone (it finished), but its speech is remembered.
-        assert!(!o.is_own_voice(Instant::now()), "nothing was said yet");
+        assert!(
+            !o.is_own_voice(Instant::now(), false),
+            "nothing was said yet"
+        );
         o.remember_playback(Arc::clone(&gate));
         // Playing now: yes.
-        assert!(o.is_own_voice(Instant::now()));
+        assert!(o.is_own_voice(Instant::now(), false));
         // The audio is over 3 s from now; within the grace after that it still counts...
         let over = Instant::now() + Duration::from_secs(3);
         let names = o.own_names();

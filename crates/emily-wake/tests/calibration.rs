@@ -137,9 +137,15 @@ fn calibrated_lines_do_not_cause_false_triggers() {
             total += 1;
             det.reset();
             let hits = det.scan(&clip);
+            // A stop is right when the sentence says "stop" (only acted on while Emily speaks).
+            let says_stop = sentence.to_lowercase().contains("stop");
+            let wrong: Vec<_> = hits
+                .iter()
+                .filter(|h| !(says_stop && h.label == emily_wake::WakeLabel::Stop))
+                .collect();
             assert!(
-                hits.is_empty(),
-                "false trigger with calibrated lines {lines:?}: {voice} saying {sentence:?}: {hits:?}"
+                wrong.is_empty(),
+                "false trigger with calibrated lines {lines:?}: {voice} saying {sentence:?}: {wrong:?}"
             );
         }
     }

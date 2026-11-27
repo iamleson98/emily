@@ -36,7 +36,7 @@ Then open **Emily** from Applications (or log out and in). A dot appears in the 
 |---|---|
 | Start | Say **"Hey Emily"**, click the menu-bar icon, or hold **⌥ Space** |
 | Follow up | Just keep talking within ~6 s after it answers. No wake word needed |
-| Interrupt | Say **"Emily, stop"** or "Hey Emily" while it speaks, click the orb, or press ⌥ Space |
+| Interrupt | Say **"stop"** (or "Emily, stop", or "Hey Emily") while it speaks, click the orb, or press ⌥ Space |
 | Finish | Say **"stop"**, **"thanks"**, **"that's all"**, click the orb, or stay quiet |
 | Wake word misses you? | Menu bar → **Train Wake Word for My Voice…** (or `emily wake calibrate`): say "Hey Emily" 3 times |
 | Pause listening | Menu bar → Mode → **Click / hotkey only** or **Off** (the mic fully closes) |

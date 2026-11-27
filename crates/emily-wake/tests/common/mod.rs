@@ -106,7 +106,7 @@ pub const NEGATIVES: &[&str] = &[
     "Hey Amy, what time is it",
     "He is a family man and he loves it",
     "Emily is coming to the party tonight",
-    // "stop" without the name must never fire the stop keywords.
+    // "stop" without the name: may fire the stop label (a bare "stop"), never a wake.
     "Please stop the music right now",
     "Stop, that is enough for today",
     "I cannot stop laughing at this",

@@ -36,7 +36,7 @@ pub use calibrate::{MAX_CALIBRATED_LINES, calibrate, transcribe};
 pub use detector::{CHUNK_SAMPLES, Detection, Detector, REFRACTORY, WakeLabel};
 pub use error::WakeError;
 pub use keywords::{
-    MAX_LINES, Tuning, extra_keyword_lines, keyword_lines, label_for, name_variants,
+    BARE_STOP, MAX_LINES, Tuning, extra_keyword_lines, keyword_lines, label_for, name_variants,
     stop_keyword_lines, stop_label_for, stop_phrases,
 };
 pub use listener::{WakeEvent, WakeListener, WakeOptions};
