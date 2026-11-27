@@ -108,7 +108,7 @@ fn js_literal(value: &Value) -> String {
 /// The script that makes the page show `frame`.
 pub fn update_script(frame: &Frame) -> String {
     format!(
-        "window.javis&&window.javis.update({})",
+        "window.emily&&window.emily.update({})",
         js_literal(&frame.to_json())
     )
 }
@@ -120,12 +120,12 @@ pub fn level_script(level: f32) -> String {
     } else {
         0.0
     };
-    format!("window.javis&&window.javis.level({level:.3})")
+    format!("window.emily&&window.emily.level({level:.3})")
 }
 
 /// The script that makes the orb pulse once (the wake word was heard).
 pub fn pulse_script() -> &'static str {
-    "window.javis&&window.javis.pulse&&window.javis.pulse()"
+    "window.emily&&window.emily.pulse&&window.emily.pulse()"
 }
 
 /// A message from the page.
@@ -169,7 +169,7 @@ mod tests {
     /// The JSON argument of an `update(...)` script.
     fn argument(script: &str) -> Value {
         let inner = script
-            .strip_prefix("window.javis&&window.javis.update(")
+            .strip_prefix("window.emily&&window.emily.update(")
             .and_then(|s| s.strip_suffix(')'))
             .expect("shape of the script");
         serde_json::from_str(inner).expect("valid JSON")
@@ -210,7 +210,7 @@ mod tests {
             "back\\slash and \\\" mix",
             "line one\nline two\r\ttabbed",
             "</script><script>alert(1)</script>",
-            "');window.javis.level(1);('",
+            "');window.emily.level(1);('",
             "emoji \u{1F600} and accents \u{e9}\u{e8}",
             "separators \u{2028} and \u{2029} here",
             "control \u{0} \u{1b} chars",
@@ -264,19 +264,19 @@ mod tests {
 
     #[test]
     fn levels_are_clamped() {
-        assert_eq!(level_script(0.5), "window.javis&&window.javis.level(0.500)");
-        assert_eq!(level_script(7.0), "window.javis&&window.javis.level(1.000)");
+        assert_eq!(level_script(0.5), "window.emily&&window.emily.level(0.500)");
+        assert_eq!(level_script(7.0), "window.emily&&window.emily.level(1.000)");
         assert_eq!(
             level_script(-1.0),
-            "window.javis&&window.javis.level(0.000)"
+            "window.emily&&window.emily.level(0.000)"
         );
         assert_eq!(
             level_script(f32::NAN),
-            "window.javis&&window.javis.level(0.000)"
+            "window.emily&&window.emily.level(0.000)"
         );
         assert_eq!(
             level_script(f32::INFINITY),
-            "window.javis&&window.javis.level(0.000)"
+            "window.emily&&window.emily.level(0.000)"
         );
     }
 

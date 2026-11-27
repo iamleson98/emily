@@ -20,13 +20,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use javis_agent::agent::UserTurn;
-use javis_agent::{JobEvent, JobOutcome, JobStatus};
-use javis_audio::{AudioError, Capture, CaptureEvent, CaptureOptions, Cue, MicHub, Utterance};
-use javis_core::config::AssistantMode;
-use javis_core::{AssistantState, Config};
-use javis_stt::{SttError, TranscribeOptions};
-use javis_wake::{WakeError, WakeEvent, WakeLabel, WakeListener, WakeOptions};
+use emily_agent::agent::UserTurn;
+use emily_agent::{JobEvent, JobOutcome, JobStatus};
+use emily_audio::{AudioError, Capture, CaptureEvent, CaptureOptions, Cue, MicHub, Utterance};
+use emily_core::config::AssistantMode;
+use emily_core::{AssistantState, Config};
+use emily_stt::{SttError, TranscribeOptions};
+use emily_wake::{WakeError, WakeEvent, WakeLabel, WakeListener, WakeOptions};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::{JoinHandle, JoinSet};
@@ -162,10 +162,10 @@ type ModelFetch =
 fn download_wake_model() -> ModelFetch {
     Arc::new(|dir| {
         Box::pin(async move {
-            let Some(info) = javis_wake::models::find(javis_wake::models::KWS_EN) else {
+            let Some(info) = emily_wake::models::find(emily_wake::models::KWS_EN) else {
                 return Err("this build has no wake-word model".to_owned());
             };
-            javis_wake::models::download(info, &dir, |_, _| {})
+            emily_wake::models::download(info, &dir, |_, _| {})
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())
@@ -424,7 +424,7 @@ pub struct Orchestrator {
     /// A finished reload waiting for the machine to go idle.
     parked: Option<Box<Runtime>>,
     shutdown_requested: bool,
-    /// Driven from a terminal (`javis listen`): no wake word, no follow-up window.
+    /// Driven from a terminal (`emily listen`): no wake word, no follow-up window.
     terminal: bool,
     /// Events of the background task (`deep_work`): progress and its result. The task belongs
     /// to the runtime, not to any conversation, so nothing here ever cancels it.
@@ -493,7 +493,7 @@ impl Orchestrator {
             wake_started_at: None,
             training: None,
             next_training: 0,
-            models_dir: javis_core::paths::models_dir().ok(),
+            models_dir: emily_core::paths::models_dir().ok(),
             reload_in_flight: false,
             parked: None,
             shutdown_requested: false,
@@ -501,7 +501,7 @@ impl Orchestrator {
         }
     }
 
-    /// Run for a terminal user (`javis listen`): Enter starts and stops recording, and nothing
+    /// Run for a terminal user (`emily listen`): Enter starts and stops recording, and nothing
     /// opens the microphone on its own.
     pub fn terminal(mut self) -> Self {
         self.terminal = true;
@@ -802,7 +802,7 @@ impl Orchestrator {
         // The state after it ends is Idle again, which the overlay and tray must see.
         self.last_published = None;
         let phrase = self.rt.cfg.assistant.wake_phrase.clone();
-        let model_dir = javis_wake::models::resolve_dir(javis_wake::models::KWS_EN, &dir);
+        let model_dir = emily_wake::models::resolve_dir(emily_wake::models::KWS_EN, &dir);
         let config_path = self.config_path.clone();
         let ui = Arc::clone(&self.ui);
         let tx = self.msgs_tx.clone();
@@ -890,7 +890,7 @@ impl Orchestrator {
                 .into_iter()
                 .last(),
         );
-        names.extend(javis_wake::name_variants(
+        names.extend(emily_wake::name_variants(
             &self.rt.cfg.assistant.wake_phrase,
         ));
         let mut seen = std::collections::HashSet::new();
@@ -960,10 +960,10 @@ impl Orchestrator {
             && !self.wake_model_ready
             && !self.wake_downloading
             && let Some(dir) = self.models_dir.clone()
-            && let Some(info) = javis_wake::models::find(javis_wake::models::KWS_EN)
+            && let Some(info) = emily_wake::models::find(emily_wake::models::KWS_EN)
         {
-            let target = javis_wake::models::resolve_dir(info.id, &dir);
-            if javis_wake::models::missing_files(info, &target).is_empty() {
+            let target = emily_wake::models::resolve_dir(info.id, &dir);
+            if emily_wake::models::missing_files(info, &target).is_empty() {
                 self.wake_model_ready = true;
             } else {
                 tracing::info!(
@@ -1141,7 +1141,7 @@ impl Orchestrator {
         self.next_wake_generation += 1;
         let generation = self.next_wake_generation;
         let opts = WakeOptions {
-            model_dir: javis_wake::models::resolve_dir(javis_wake::models::KWS_EN, dir),
+            model_dir: emily_wake::models::resolve_dir(emily_wake::models::KWS_EN, dir),
             phrase: key.phrase.clone(),
             sensitivity: key.sensitivity,
             hub,
@@ -1314,7 +1314,7 @@ impl Orchestrator {
         }
     }
 
-    fn spawn_consolidation(&mut self, history: Vec<javis_llm::Message>) {
+    fn spawn_consolidation(&mut self, history: Vec<emily_llm::Message>) {
         if let Some(consolidator) = self.rt.consolidator.clone() {
             self.consolidations
                 .spawn(async move { consolidator.run(history).await });
@@ -1516,7 +1516,7 @@ impl Orchestrator {
                 beam_size: cfg.stt.beam_size,
                 cancel: Some(cancel),
             };
-            // `transcribe` normalises its own copy of the audio (javis_stt::prepare_audio).
+            // `transcribe` normalises its own copy of the audio (emily_stt::prepare_audio).
             let result =
                 tokio::task::spawn_blocking(move || stt.transcribe(&utterance.samples, &opts))
                     .await;
@@ -1861,8 +1861,8 @@ fn task_line(status: &JobStatus) -> Option<String> {
 struct TurnCtx {
     job: JobId,
     turn: UserTurn,
-    agent: Arc<tokio::sync::Mutex<javis_agent::Agent>>,
-    tts: Arc<dyn javis_tts::TextToSpeech>,
+    agent: Arc<tokio::sync::Mutex<emily_agent::Agent>>,
+    tts: Arc<dyn emily_tts::TextToSpeech>,
     gate: Arc<PlayGate>,
     cancel: CancellationToken,
     tx: UnboundedSender<TaskMsg>,
@@ -2024,7 +2024,7 @@ async fn reassure_while_working(
 
 /// Remember each progress report from a tool as the latest and show it on the card.
 async fn forward_tool_progress(
-    mut reports: tokio::sync::mpsc::UnboundedReceiver<javis_agent::ToolProgress>,
+    mut reports: tokio::sync::mpsc::UnboundedReceiver<emily_agent::ToolProgress>,
     latest: LatestProgress,
     ui: Arc<dyn UiSink>,
 ) {
@@ -2135,13 +2135,13 @@ async fn run_turn_job(ctx: TurnCtx) {
     drop(_reassure);
 
     match &run.result {
-        Ok(javis_agent::TurnOutcome::Completed { text }) => {
+        Ok(emily_agent::TurnOutcome::Completed { text }) => {
             ui.emit(UiEvent::LastExchange {
                 user: user_text,
                 assistant: text.clone(),
             });
         }
-        Ok(javis_agent::TurnOutcome::Cancelled { .. }) => {}
+        Ok(emily_agent::TurnOutcome::Cancelled { .. }) => {}
         Err(e) => {
             tracing::error!(error = %e, "turn failed");
             if let Some(message) = errors::spoken_agent_error(e, &provider_id) {
@@ -2164,7 +2164,7 @@ async fn run_turn_job(ctx: TurnCtx) {
     // stored as what was produced, marked interrupted, by the agent itself.)
     let mut interrupted = false;
     if cancelled
-        && matches!(run.result, Ok(javis_agent::TurnOutcome::Completed { .. }))
+        && matches!(run.result, Ok(emily_agent::TurnOutcome::Completed { .. }))
         && let Some(prefix) = interrupted_prefix(&gate.playback(), run.reply_sentences)
     {
         agent.mark_interrupted(&prefix);
@@ -2223,7 +2223,7 @@ pub fn spawn_signal_handler(inputs: InputSender) -> JoinHandle<()> {
 
 #[cfg(test)]
 mod tests {
-    use javis_stt::{SpeechToText, Transcript};
+    use emily_stt::{SpeechToText, Transcript};
 
     use super::*;
     use crate::errors::MIC_PERMISSION_STATUS;
@@ -2268,7 +2268,7 @@ mod tests {
             empty_runtime().await,
             Arc::clone(&ui) as Arc<dyn UiSink>,
             receiver,
-            PathBuf::from("/nonexistent/javis-test/config.toml"),
+            PathBuf::from("/nonexistent/emily-test/config.toml"),
             Needs::default(),
         );
         // Tests must never open the microphone, download a model or touch the real config.
@@ -2404,9 +2404,9 @@ mod tests {
         }
     }
 
-    impl javis_tts::TextToSpeech for CountsPrewarms {
-        fn synthesize(&self, _text: &str) -> Result<javis_tts::Speech, javis_tts::TtsError> {
-            Err(javis_tts::TtsError::Synthesis("unused".into()))
+    impl emily_tts::TextToSpeech for CountsPrewarms {
+        fn synthesize(&self, _text: &str) -> Result<emily_tts::Speech, emily_tts::TtsError> {
+            Err(emily_tts::TtsError::Synthesis("unused".into()))
         }
 
         fn prewarm(&self) {
@@ -2697,15 +2697,15 @@ mod tests {
     struct Turn {
         ctx: TurnCtx,
         rx: UnboundedReceiver<TaskMsg>,
-        agent: Arc<tokio::sync::Mutex<javis_agent::Agent>>,
+        agent: Arc<tokio::sync::Mutex<emily_agent::Agent>>,
         out: Arc<FakeOut>,
         gate: Arc<PlayGate>,
         cancel: CancellationToken,
     }
 
     fn turn(
-        agent: javis_agent::Agent,
-        tts: Arc<dyn javis_tts::TextToSpeech>,
+        agent: emily_agent::Agent,
+        tts: Arc<dyn emily_tts::TextToSpeech>,
         out: Arc<FakeOut>,
     ) -> Turn {
         let agent = Arc::new(tokio::sync::Mutex::new(agent));
@@ -2751,7 +2751,7 @@ mod tests {
         panic!("condition not reached in time");
     }
 
-    async fn last_reply(agent: &tokio::sync::Mutex<javis_agent::Agent>) -> String {
+    async fn last_reply(agent: &tokio::sync::Mutex<emily_agent::Agent>) -> String {
         agent.lock().await.history().last().expect("history").text()
     }
 
@@ -2934,7 +2934,7 @@ mod tests {
     fn gate_saying(sentences: &[&str]) -> Arc<PlayGate> {
         let gate = PlayGate::new(FakeOut::new() as Arc<dyn AudioOut>);
         for text in sentences {
-            let speech = javis_tts::Speech {
+            let speech = emily_tts::Speech {
                 samples: vec![0.0; 3000],
                 sample_rate: 1000,
             };
@@ -2944,7 +2944,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_wake_word_is_ignored_while_javis_says_its_own_name() {
+    async fn the_wake_word_is_ignored_while_emily_says_its_own_name() {
         let (mut o, _ui) = orchestrator().await;
         o.machine.phase = Phase::Responding {
             job: 5,
@@ -2997,27 +2997,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_guard_follows_the_configured_name_and_an_old_wake_phrase() {
+    async fn the_guard_follows_the_configured_name_and_the_wake_phrase() {
         let (mut o, _ui) = orchestrator().await;
         let mut cfg = Config::default();
         cfg.agent.name = "Nova".into();
-        cfg.assistant.wake_phrase = "hey javis".into();
+        cfg.assistant.wake_phrase = "hey emily".into();
         o.rt.cfg = Arc::new(cfg);
         let names = o.own_names();
-        for expected in ["nova", "javis", "jarvis", "javas"] {
+        for expected in ["nova", "emily", "emilie"] {
             assert!(
                 names.contains(&expected.to_owned()),
                 "{expected}: {names:?}"
             );
         }
-        assert!(!names.contains(&"emily".to_owned()), "{names:?}");
     }
 
     #[tokio::test]
     async fn every_spelling_the_detector_knows_is_guarded() {
         let (o, _ui) = orchestrator().await;
         let names = o.own_names();
-        for variant in javis_wake::name_variants(&o.rt.cfg.assistant.wake_phrase) {
+        for variant in emily_wake::name_variants(&o.rt.cfg.assistant.wake_phrase) {
             assert!(names.contains(&variant), "{variant}: {names:?}");
         }
         let unique: std::collections::HashSet<_> = names.iter().collect();
@@ -3243,7 +3242,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "[assistant]\nwake_phrase = \"hey javis\"\nfollow_up_secs = 9\n",
+            "[assistant]\nwake_phrase = \"hey emily\"\nfollow_up_secs = 9\n",
         )
         .expect("write");
         let (mut o, ui) = orchestrator().await;
@@ -3392,7 +3391,7 @@ mod tests {
         for _ in 0..5 {
             fail_start(
                 &mut o,
-                WakeError::Audio(javis_audio::AudioError::PermissionDenied),
+                WakeError::Audio(emily_audio::AudioError::PermissionDenied),
             );
             assert_eq!(
                 o.wake_status(),
@@ -3418,7 +3417,7 @@ mod tests {
         for _ in 0..3 {
             fail_start(
                 &mut o,
-                WakeError::Audio(javis_audio::AudioError::NoInputDevice),
+                WakeError::Audio(emily_audio::AudioError::NoInputDevice),
             );
             assert_eq!(secs_until_retry(&o), 30);
             o.retry_wake();
@@ -3432,7 +3431,7 @@ mod tests {
         assert!(!o.wake_notified);
         fail_start(
             &mut o,
-            WakeError::Audio(javis_audio::AudioError::PermissionDenied),
+            WakeError::Audio(emily_audio::AudioError::PermissionDenied),
         );
         assert!(o.wake_notified);
         // A start that "succeeds" (a denied microphone delivers zeros) does not reset anything.
@@ -3479,7 +3478,7 @@ mod tests {
         for _ in 0..3 {
             fail_start(
                 &mut o,
-                WakeError::Audio(javis_audio::AudioError::PermissionDenied),
+                WakeError::Audio(emily_audio::AudioError::PermissionDenied),
             );
         }
         assert_eq!(o.wake_backoff.count(Failure::Permission), 3);
@@ -3634,7 +3633,7 @@ mod tests {
         let gate = PlayGate::new(Arc::clone(&out) as Arc<dyn AudioOut>);
         let tts = LenTts::new(None);
         let sink = SpeechSink::start(
-            Arc::clone(&tts) as Arc<dyn javis_tts::TextToSpeech>,
+            Arc::clone(&tts) as Arc<dyn emily_tts::TextToSpeech>,
             Arc::clone(&gate),
             CancellationToken::new(),
             || {},
@@ -3744,7 +3743,7 @@ mod tests {
             Arc::clone(&ui) as Arc<dyn UiSink>,
         ));
         for message in ["Wrote a.py", "  ", "Wrote b.py"] {
-            tx.send(javis_agent::ToolProgress {
+            tx.send(emily_agent::ToolProgress {
                 tool: "deep_work".into(),
                 message: message.into(),
             })
@@ -3784,7 +3783,7 @@ mod tests {
     async fn reassurance_never_talks_over_playing_audio() {
         let r = reassuring(10, 20);
         // Ten seconds of speech are queued and playing.
-        let speech = javis_tts::Speech {
+        let speech = emily_tts::Speech {
             samples: vec![0.0; 10_000],
             sample_rate: 1000,
         };
@@ -3918,7 +3917,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_result_that_arrived_before_the_orchestrator_listened_is_delivered() {
-        let jobs = javis_agent::JobRegistry::new();
+        let jobs = emily_agent::JobRegistry::new();
         jobs.start("early")
             .unwrap()
             .finish(JobOutcome::Done, "Done.".into());
@@ -3930,7 +3929,7 @@ mod tests {
             rt,
             ui as Arc<dyn UiSink>,
             receiver,
-            PathBuf::from("/nonexistent/javis-test/config.toml"),
+            PathBuf::from("/nonexistent/emily-test/config.toml"),
             Needs::default(),
         );
         o.models_dir = None;
@@ -3965,7 +3964,7 @@ mod tests {
 
     #[test]
     fn the_status_line_shows_title_minutes_and_files() {
-        use javis_agent::jobs::RunningJob;
+        use emily_agent::jobs::RunningJob;
         let running = |secs: u64, files: usize| {
             JobStatus::Running(RunningJob {
                 id: 1,

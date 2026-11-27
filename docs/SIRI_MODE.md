@@ -77,9 +77,9 @@ Small borderless, transparent, always-on-top, non-activating window at the top-r
 ## Packaging
 
 `scripts/bundle.sh` → `dist/Emily.app` (LSUIElement, mic usage string, ad-hoc signed, app icon
-generated at build time), `javis install` copies it to `/Applications` and registers the login
+generated at build time), `emily install` copies it to `/Applications` and registers the login
 item (LaunchAgent running the bundle's binary with `run`). The bundle's binary with no
-arguments behaves like `javis run`, so double-clicking Emily.app just works. First launch with
+arguments behaves like `emily run`, so double-clicking Emily.app just works. First launch with
 no API key opens a small "setup needed" notice in the overlay with the exact command.
 
 ## Config additions (`[assistant]`)
@@ -101,7 +101,7 @@ end_phrases = ["stop", "cancel", "never mind", "that's all", "thank you", "thank
 - **Wake word: sherpa-onnx keyword spotter** (already linked statically; no training; ~17 MB
   zipformer KWS model). Use the raw `sherpa-rs-sys` C API for a continuous stream (the safe
   wrapper calls InputFinished per chunk). Keep the FFI in one small module with a local
-  `#[allow(unsafe_code)]` and safe wrapper, like javis-stt's logging hook.
+  `#[allow(unsafe_code)]` and safe wrapper, like emily-stt's logging hook.
   Keywords must be pre-tokenized against the model's tokens.txt: tokenize "hey emily" in Rust
   with greedy longest-match over the vocabulary and also emit a few alternative segmentations
   (e.g. "emilie" and "e mi ly" splits, and measured mishearings such as "pay emily") as extra keyword lines for the same label; tune

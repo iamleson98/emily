@@ -1,37 +1,37 @@
-# App crate (`javis` binary) — specification
+# App crate (`emily` binary) — specification
 
 ## CLI (clap derive)
 
 ```
-javis                      # = javis run (this is what Emily.app does when opened)
-javis run [--no-tray]      # menu-bar app: wake word, click, global hotkey (default). --no-tray: no menu-bar icon, logs to stderr
-javis install [--bundle P] # copy Emily.app to /Applications (else ~/Applications) and start it at every login
-javis listen               # terminal voice mode: press Enter to start/stop talking (no hotkey, no tray). For debugging and first-run testing.
-javis chat [--speak]       # text REPL through the same agent (memory, tools). --speak also plays the answer.
-javis ask <TEXT>... [--speak]   # one-shot text question; streams answer to stdout
-javis say <TEXT>...        # TTS test
-javis transcribe <WAV>     # STT test; prints transcript + timing
-javis setup                # interactive first-run wizard (see below)
-javis doctor               # health checks (see below), exit code 1 on any failure
-javis keys set <ID>        # prompt (hidden input) and store in Keychain
-javis keys list            # show every known id (providers + tavily/brave) with source: env / keychain / missing (never print values; masked only with --show-masked)
-javis keys remove <ID>
-javis models list          # catalog (stt + tts) with installed/missing + size
-javis models download [ID]... # default: the configured stt model + configured kokoro model + the wake-word model (kws-en, 17 MB)
-javis config path|show|edit   # edit opens $EDITOR (fallback `open -t`)
-javis memory list|show <ID>|forget <ID>|search <QUERY>|open   # open = reveal memory dir in Finder
-javis install-login-item / uninstall-login-item   # LaunchAgent in ~/Library/LaunchAgents/dev.javis.agent.plist
-javis icon-set <DIR>       # hidden: writes the app icon as an .iconset folder (used by scripts/bundle.sh)
+emily                      # = emily run (this is what Emily.app does when opened)
+emily run [--no-tray]      # menu-bar app: wake word, click, global hotkey (default). --no-tray: no menu-bar icon, logs to stderr
+emily install [--bundle P] # copy Emily.app to /Applications (else ~/Applications) and start it at every login
+emily listen               # terminal voice mode: press Enter to start/stop talking (no hotkey, no tray). For debugging and first-run testing.
+emily chat [--speak]       # text REPL through the same agent (memory, tools). --speak also plays the answer.
+emily ask <TEXT>... [--speak]   # one-shot text question; streams answer to stdout
+emily say <TEXT>...        # TTS test
+emily transcribe <WAV>     # STT test; prints transcript + timing
+emily setup                # interactive first-run wizard (see below)
+emily doctor               # health checks (see below), exit code 1 on any failure
+emily keys set <ID>        # prompt (hidden input) and store in Keychain
+emily keys list            # show every known id (providers + tavily/brave) with source: env / keychain / missing (never print values; masked only with --show-masked)
+emily keys remove <ID>
+emily models list          # catalog (stt + tts) with installed/missing + size
+emily models download [ID]... # default: the configured stt model + configured kokoro model + the wake-word model (kws-en, 17 MB)
+emily config path|show|edit   # edit opens $EDITOR (fallback `open -t`)
+emily memory list|show <ID>|forget <ID>|search <QUERY>|open   # open = reveal memory dir in Finder
+emily install-login-item / uninstall-login-item   # LaunchAgent in ~/Library/LaunchAgents/dev.emily.agent.plist
+emily icon-set <DIR>       # hidden: writes the app icon as an .iconset folder (used by scripts/bundle.sh)
 ```
 Global flags: `-v/--verbose` (repeatable), `--config <PATH>`.
 
 ## Startup (`run`, `listen`)
 
 1. Load config (error → clear message with path and line).
-2. Init tracing: file appender `~/Library/Logs/javis/javis.log` (daily rotation, keep 7) + stderr when attached to a TTY. Default filter `javis=info,warn`; `-v` → debug, `-vv` → trace. `RUST_LOG` overrides.
+2. Init tracing: file appender `~/Library/Logs/emily/emily.log` (daily rotation, keep 7) + stderr when attached to a TTY. Default filter `emily=info,warn`; `-v` → debug, `-vv` → trace. `RUST_LOG` overrides.
 3. Build components **concurrently** where independent: STT load (spawn_blocking; ~1 s for turbo), TTS load, Player, LLM providers (fast, smart, extract), MemoryStore + ConversationLog, ToolRegistry with builtins + MCP servers (MCP connect has a 10 s timeout per server, failures logged and skipped).
 4. Warm-up (background, after ready): run STT on 0.5 s of silence once (Metal shader compile happens on first use) and synthesize one short word with TTS, discarding output. This removes first-use latency.
-5. Missing API key / model → don't crash: the tray shows "Setup needed" and speaking the hotkey plays the error cue + `say`-based spoken hint ("I need an API key. Run javis setup."). `doctor` and `setup` explain.
+5. Missing API key / model → don't crash: the tray shows "Setup needed" and speaking the hotkey plays the error cue + `say`-based spoken hint ("I need an API key. Run emily setup."). `doctor` and `setup` explain.
 
 ## Threads & runtime
 
@@ -57,8 +57,8 @@ config file; the TOML writer drops comments, which is logged):
 In wake mode the keyword model (`kws-en`, 17 MB) is downloaded in the background at start-up if it is
 missing; the status line says "Setting up wake word…" and Emily works as in click mode until it is
 ready (the same fallback applies if the detector cannot start; it is retried every 30 s, so granting
-microphone access recovers without a restart). A second `javis run` exits at once (file lock on
-`<data dir>/javis.lock`).
+microphone access recovers without a restart). A second `emily run` exits at once (file lock on
+`<data dir>/emily.lock`).
 
 **Conversation** (`orchestrator/machine.rs`, still one pure reducer):
 
@@ -122,7 +122,7 @@ State transitions (single task, `tokio::select!` over input channel, capture eve
 - **HotkeyUp in Hold mode while Listening**: finish capture → process utterance.
 - **Toggle mode**: second HotkeyDown, `CaptureEvent::SpeechEnded`, or `MaxDurationReached` → finish capture → process. In Hold mode `MaxDurationReached` also finishes. HotkeyUp ignored in Toggle mode.
 - **A press shorter than 250 ms in Hold mode** (tap) → treat as Toggle for that turn (hands-free one-off). Document this.
-- **Process utterance**: cue ListenStop; if `speech_ms < min_speech_ms` → state Idle, cue Cancelled, done (an accidental tap stays silent). Else state Transcribing: `javis_stt::prepare_audio`, then STT in spawn_blocking with `TranscribeOptions { languages: cfg.stt.languages, vocabulary: cfg.stt.vocabulary + titles of pinned/profile memories (names, projects — capped), previous_text: last user utterance this session, beam_size: cfg.stt.beam_size }`.
+- **Process utterance**: cue ListenStop; if `speech_ms < min_speech_ms` → state Idle, cue Cancelled, done (an accidental tap stays silent). Else state Transcribing: `emily_stt::prepare_audio`, then STT in spawn_blocking with `TranscribeOptions { languages: cfg.stt.languages, vocabulary: cfg.stt.vocabulary + titles of pinned/profile memories (names, projects — capped), previous_text: last user utterance this session, beam_size: cfg.stt.beam_size }`.
   - Empty transcript after real speech (speech_ms ≥ min) or confidence < 0.25 → speak "Sorry, I didn't catch that." (no LLM call), state Idle.
   - Otherwise spawn the **turn task** with `UserTurn { text, stt_confidence: Some(confidence), language }`. Show the transcript immediately in the tray ("You: …") so the user can see misrecognitions, and log it with its confidence.
 - **Turn task** (owns its CancellationToken):
@@ -159,6 +159,6 @@ Checks, each printed `✓`/`✗` with a fix hint: config parses; fast/smart/extr
 
 ## Packaging (scripts/)
 
-- `scripts/bundle.sh [--skip-build] [--out DIR]`: `cargo build --release`, create `dist/Emily.app/Contents/{MacOS,Resources}`, Info.plist (CFBundleIdentifier `dev.javis.agent`, LSUIElement true, NSMicrophoneUsageDescription "Emily listens for “Hey Emily” and to your requests. Audio stays on this Mac.", LSMinimumSystemVersion 13.0), copy the binary (everything is statically linked), draw the icon (`javis icon-set` + `iconutil` → `Emily.icns`), sign. Identity: `$JAVIS_SIGN_ID` (`-` = ad-hoc), else the first "Apple Development" identity, else ad-hoc (same logic as `install-dev.sh`; a stable identity keeps the microphone permission across rebuilds). The bundle's binary with no arguments behaves like `javis run`.
-- `javis install` copies the bundle with `ditto` to `/Applications` (or `~/Applications` if that is not writable), then writes the LaunchAgent for the *bundle's* binary and loads it (which starts it). The tray's "Start at Login" only writes/removes the plist.
+- `scripts/bundle.sh [--skip-build] [--out DIR]`: `cargo build --release`, create `dist/Emily.app/Contents/{MacOS,Resources}`, Info.plist (CFBundleIdentifier `dev.emily.agent`, LSUIElement true, NSMicrophoneUsageDescription "Emily listens for “Hey Emily” and to your requests. Audio stays on this Mac.", LSMinimumSystemVersion 13.0), copy the binary (everything is statically linked), draw the icon (`emily icon-set` + `iconutil` → `Emily.icns`), sign. Identity: `$EMILY_SIGN_ID` (`-` = ad-hoc), else the first "Apple Development" identity, else ad-hoc (same logic as `install-dev.sh`; a stable identity keeps the microphone permission across rebuilds). The bundle's binary with no arguments behaves like `emily run`.
+- `emily install` copies the bundle with `ditto` to `/Applications` (or `~/Applications` if that is not writable), then writes the LaunchAgent for the *bundle's* binary and loads it (which starts it). The tray's "Start at Login" only writes/removes the plist.
 - `install-login-item` writes a LaunchAgent that runs the bundle you are running from, else an installed bundle, else the current exe; `KeepAlive` false, `RunAtLoad` true; then `launchctl bootstrap gui/$UID <plist>`.

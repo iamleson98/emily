@@ -1,10 +1,10 @@
 //! A personal voice test set: record yourself reading fixed sentences, then measure the speech
 //! recogniser on those recordings.
 //!
-//! * `javis eval record` saves WAVs and a manifest under `<data dir>/evals/<set>/`.
-//! * `javis eval run` transcribes them exactly as the live app does and reports word error
+//! * `emily eval record` saves WAVs and a manifest under `<data dir>/evals/<set>/`.
+//! * `emily eval run` transcribes them exactly as the live app does and reports word error
 //!   rate, confidence, speed and simulated end-of-turn timing.
-//! * `javis eval compare` diffs two saved runs.
+//! * `emily eval compare` diffs two saved runs.
 //!
 //! Nothing here uses the Keychain or any API key: only the local speech model is loaded.
 
@@ -20,10 +20,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use javis_audio::{EndpointConfig, ReplayOptions};
-use javis_core::Config;
-use javis_memory::MemoryStore;
-use javis_stt::TranscribeOptions;
+use emily_audio::{EndpointConfig, ReplayOptions};
+use emily_core::Config;
+use emily_memory::MemoryStore;
+use emily_stt::TranscribeOptions;
 
 use crate::cli::{Ctx, EvalCmd, EvalCompareArgs, EvalRecordArgs, EvalRunArgs};
 use manifest::{Manifest, evals_dir, pending, set_dir};
@@ -32,7 +32,7 @@ use report::{Report, Settings};
 /// Longest a single prompt may be recorded.
 const MAX_TAKE_SECS: u64 = 30;
 
-/// Run `javis eval ...`.
+/// Run `emily eval ...`.
 pub async fn run(cmd: EvalCmd, ctx: &Ctx) -> Result<()> {
     match cmd {
         EvalCmd::Record(args) => record_cmd(ctx, args).await,
@@ -67,7 +67,7 @@ async fn record_cmd(ctx: &Ctx, args: EvalRecordArgs) -> Result<()> {
     let queue = pending(&all, &manifest, &dir, args.redo);
     if queue.is_empty() {
         println!(
-            "All {} prompts of set `{}` are recorded. Use `javis eval run --set {}`, or `--redo` to record them again.",
+            "All {} prompts of set `{}` are recorded. Use `emily eval run --set {}`, or `--redo` to record them again.",
             all.len(),
             args.set,
             args.set
@@ -143,13 +143,13 @@ async fn run_cmd(ctx: &Ctx, args: EvalRunArgs) -> Result<()> {
     let manifest = Manifest::load(&dir, &args.set)?;
     if manifest.items.is_empty() {
         bail!(
-            "set `{}` has no recordings yet: run `javis eval record --set {}`",
+            "set `{}` has no recordings yet: run `emily eval record --set {}`",
             args.set,
             args.set
         );
     }
 
-    let models = javis_core::paths::models_dir()?;
+    let models = emily_core::paths::models_dir()?;
     eprintln!("Loading the speech model...");
     let stt = crate::runtime::load_stt(&cfg, &models)
         .await

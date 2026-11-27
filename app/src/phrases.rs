@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use javis_agent::speech::sanitize_for_speech;
-use javis_tts::{Speech, TextToSpeech, TtsError};
+use emily_agent::speech::sanitize_for_speech;
+use emily_tts::{Speech, TextToSpeech, TtsError};
 
 /// The most phrases kept (the fixed sentences exist once per language, plus the tool hints).
 pub const MAX_PHRASES: usize = 128;

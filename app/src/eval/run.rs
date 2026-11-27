@@ -1,9 +1,9 @@
-//! `javis eval run`: transcribe every recording with the configured recogniser and score it.
+//! `emily eval run`: transcribe every recording with the configured recogniser and score it.
 
 use std::path::Path;
 
-use javis_audio::{ReplayOptions, replay_endpointing};
-use javis_stt::{SpeechToText, TranscribeOptions, Transcript};
+use emily_audio::{ReplayOptions, replay_endpointing};
+use emily_stt::{SpeechToText, TranscribeOptions, Transcript};
 
 use super::manifest::{Item, Manifest};
 use super::report::{Eot, ItemResult};
@@ -77,7 +77,7 @@ pub fn evaluate(
         .collect();
     let total = present.len();
     for (n, item) in present.into_iter().enumerate() {
-        let result = match javis_audio::read_wav_16k_mono(&dir.join(&item.wav)) {
+        let result = match emily_audio::read_wav_16k_mono(&dir.join(&item.wav)) {
             Err(e) => score(
                 item,
                 Err(format!("could not read {}: {e}", item.wav)),
@@ -86,7 +86,7 @@ pub fn evaluate(
             ),
             Ok(samples) => {
                 let audio_ms =
-                    samples.len() as u64 * 1000 / u64::from(javis_audio::STT_SAMPLE_RATE);
+                    samples.len() as u64 * 1000 / u64::from(emily_audio::STT_SAMPLE_RATE);
                 let outcome = stt.transcribe(&samples, opts).map_err(|e| e.to_string());
                 let r = replay_endpointing(&samples, replay);
                 let eot = Eot {
@@ -116,7 +116,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use javis_stt::SttError;
+    use emily_stt::SttError;
 
     use super::*;
     use crate::eval::manifest::Manifest;
@@ -203,7 +203,7 @@ mod tests {
             .chain(vec![0.0; 3000])
             .collect();
         for p in &ps[..2] {
-            javis_audio::write_wav(&dir.path().join(format!("{}.wav", p.id)), &audio, 16_000)
+            emily_audio::write_wav(&dir.path().join(format!("{}.wav", p.id)), &audio, 16_000)
                 .unwrap();
         }
         let stt = Fake {

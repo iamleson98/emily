@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use javis_core::AssistantState;
+use emily_core::AssistantState;
 
 use super::protocol::{Frame, Orb, TextKind};
 use crate::orchestrator::progress::friendly_tool;
@@ -683,7 +683,7 @@ mod tests {
         let now = Instant::now();
         for e in [
             UiEvent::Ready,
-            UiEvent::Mode(javis_core::config::AssistantMode::Wake),
+            UiEvent::Mode(emily_core::config::AssistantMode::Wake),
             UiEvent::Wake(crate::ui::WakeStatus::Listening),
             UiEvent::AssistantDelta("hi".into()),
             UiEvent::Quit,

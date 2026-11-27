@@ -1,18 +1,21 @@
-//! `javis install-login-item` / `uninstall-login-item`, and the menu's "Start at Login":
+//! `emily install-login-item` / `uninstall-login-item`, and the menu's "Start at Login":
 //! a LaunchAgent that starts Emily at login.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use emily_core::legacy;
 
 /// LaunchAgent label and bundle identifier.
-pub const LABEL: &str = "dev.javis.agent";
+pub const LABEL: &str = "dev.emily.agent";
 /// The app bundle's executable, relative to the bundle.
-const BUNDLE_EXE: &str = "Contents/MacOS/javis";
+const BUNDLE_EXE: &str = "Contents/MacOS/emily";
 /// The bundle's name.
 pub const BUNDLE_NAME: &str = "Emily.app";
-/// The bundle's name before the assistant was renamed; `javis install` removes it.
+/// The app bundle's executable under the old name, relative to the bundle.
+pub const LEGACY_BUNDLE_EXE: &str = "Contents/MacOS/javis";
+/// The bundle's name before the assistant was renamed; `emily install` removes it.
 pub const LEGACY_BUNDLE_NAME: &str = "Javis.app";
 
 /// Escape text for inclusion in an XML plist.
@@ -26,7 +29,7 @@ fn xml_escape(s: &str) -> String {
 ///
 /// `RunAtLoad` is set and `KeepAlive` only restarts Emily after a crash (`SuccessfulExit` is
 /// false: a non-zero exit or a signal brings it back). Quitting from the menu, or being asked to
-/// quit by `javis install` or by logging out, exits with status 0 and stays quit.
+/// quit by `emily install` or by logging out, exits with status 0 and stays quit.
 pub fn render_plist(exe: &Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -59,7 +62,7 @@ pub fn render_plist(exe: &Path) -> String {
     )
 }
 
-/// Is `exe` the executable of an app bundle (`.../Something.app/Contents/MacOS/javis`)?
+/// Is `exe` the executable of an app bundle (`.../Something.app/Contents/MacOS/emily`)?
 pub fn is_bundled(exe: &Path) -> bool {
     exe.ancestors()
         .any(|a| a.extension().is_some_and(|e| e == "app"))
@@ -175,10 +178,44 @@ pub fn install_for(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write the LaunchAgent and load it (`javis install-login-item`).
+/// The plist of the LaunchAgent the assistant had under its old name.
+pub fn legacy_plist_path(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("LaunchAgents")
+        .join(format!("{}.plist", legacy::OLD_LAUNCH_AGENT_LABEL))
+}
+
+/// Unload and delete the LaunchAgent of the old name (`dev.javis.agent`), which would otherwise
+/// keep starting the old app at login next to the new one. Returns whether there was one.
+pub fn remove_legacy(home: &Path) -> bool {
+    let plist = legacy_plist_path(home);
+    let mut found = false;
+    if let Ok(uid) = user_id() {
+        // By label, so it also works when the plist is already gone; failing only means that it
+        // was not loaded.
+        let target = format!("gui/{uid}/{}", legacy::OLD_LAUNCH_AGENT_LABEL);
+        found = launchctl(&["bootout", &target]).is_ok_and(|o| o.status.success());
+    }
+    match std::fs::remove_file(&plist) {
+        Ok(()) => found = true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!(
+            "Could not remove the old login item {} ({e}); delete it yourself.",
+            plist.display()
+        ),
+    }
+    found
+}
+
+/// Write the LaunchAgent and load it (`emily install-login-item`).
 pub fn install() -> Result<()> {
     let exe = default_exe()?;
     install_for(&exe)?;
+    if let Some(home) = home()
+        && remove_legacy(&home)
+    {
+        println!("Removed the old login item.");
+    }
     println!("Emily will now start at login: {}", exe.display());
     println!("LaunchAgent: {}", plist_path()?.display());
     Ok(())
@@ -207,10 +244,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_old_login_item_is_found_in_the_users_launch_agents() {
+        assert_eq!(
+            legacy_plist_path(Path::new("/Users/me")),
+            PathBuf::from("/Users/me/Library/LaunchAgents/dev.javis.agent.plist")
+        );
+    }
+
+    #[test]
     fn plist_has_required_keys() {
-        let text = render_plist(Path::new("/Applications/Emily.app/Contents/MacOS/javis"));
-        assert!(text.contains("<string>dev.javis.agent</string>"));
-        assert!(text.contains("<string>/Applications/Emily.app/Contents/MacOS/javis</string>"));
+        let text = render_plist(Path::new("/Applications/Emily.app/Contents/MacOS/emily"));
+        assert!(text.contains("<string>dev.emily.agent</string>"));
+        assert!(text.contains("<string>/Applications/Emily.app/Contents/MacOS/emily</string>"));
         assert!(text.contains("<string>run</string>"));
         assert!(text.contains("<key>RunAtLoad</key>\n    <true/>"));
         // Restart after a crash only: a clean exit (Quit) stays quit.
@@ -223,7 +268,7 @@ mod tests {
 
     #[test]
     fn the_plist_is_well_formed_enough_to_parse() {
-        let text = render_plist(Path::new("/Applications/Emily.app/Contents/MacOS/javis"));
+        let text = render_plist(Path::new("/Applications/Emily.app/Contents/MacOS/emily"));
         // Every tag that opens is closed, in order (the plist has no attributes but the root).
         let mut stack: Vec<&str> = Vec::new();
         for tag in text.split('<').skip(1).filter_map(|t| t.split('>').next()) {
@@ -240,28 +285,28 @@ mod tests {
 
     #[test]
     fn plist_escapes_paths() {
-        let text = render_plist(Path::new("/Users/a&b/<x>/javis"));
-        assert!(text.contains("/Users/a&amp;b/&lt;x&gt;/javis"));
+        let text = render_plist(Path::new("/Users/a&b/<x>/emily"));
+        assert!(text.contains("/Users/a&amp;b/&lt;x&gt;/emily"));
         assert!(!text.contains("a&b"));
     }
 
     #[test]
     fn bundles_are_recognised_by_path() {
         assert!(is_bundled(Path::new(
-            "/Applications/Emily.app/Contents/MacOS/javis"
+            "/Applications/Emily.app/Contents/MacOS/emily"
         )));
         assert!(is_bundled(Path::new(
-            "/Users/me/Applications/Emily.app/Contents/MacOS/javis"
+            "/Users/me/Applications/Emily.app/Contents/MacOS/emily"
         )));
-        assert!(!is_bundled(Path::new("/usr/local/bin/javis")));
-        assert!(!is_bundled(Path::new("/Users/me/my.application/bin/javis")));
+        assert!(!is_bundled(Path::new("/usr/local/bin/emily")));
+        assert!(!is_bundled(Path::new("/Users/me/my.application/bin/emily")));
     }
 
     #[test]
     fn the_running_bundle_wins_then_an_installed_one() {
-        let bundled = Path::new("/Users/me/Applications/Emily.app/Contents/MacOS/javis");
-        let loose = Path::new("/usr/local/bin/javis");
-        let installed = PathBuf::from("/Applications/Emily.app/Contents/MacOS/javis");
+        let bundled = Path::new("/Users/me/Applications/Emily.app/Contents/MacOS/emily");
+        let loose = Path::new("/usr/local/bin/emily");
+        let installed = PathBuf::from("/Applications/Emily.app/Contents/MacOS/emily");
         assert_eq!(choose_exe(bundled, Some(installed.clone())), bundled);
         assert_eq!(choose_exe(loose, Some(installed.clone())), installed);
         assert_eq!(choose_exe(loose, None), loose);
@@ -273,8 +318,8 @@ mod tests {
         assert_eq!(
             found,
             vec![
-                PathBuf::from("/Applications/Emily.app/Contents/MacOS/javis"),
-                PathBuf::from("/Users/me/Applications/Emily.app/Contents/MacOS/javis"),
+                PathBuf::from("/Applications/Emily.app/Contents/MacOS/emily"),
+                PathBuf::from("/Users/me/Applications/Emily.app/Contents/MacOS/emily"),
             ]
         );
         assert_eq!(installed_candidates(None).len(), 1);

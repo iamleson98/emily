@@ -1,7 +1,7 @@
 //! Emily: a voice-first local AI agent for macOS.
 //!
 //! This is the application crate: the command-line interface, the menu-bar shell and the voice
-//! orchestrator that ties the `javis-*` library crates together.
+//! orchestrator that ties the `emily-*` library crates together.
 #![warn(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
@@ -66,7 +66,7 @@ fn sinks_for(command: &Command) -> Sinks {
 fn build_runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_name("javis-rt")
+        .thread_name("emily-rt")
         .enable_all()
         .build()
         .context("could not start the async runtime")
@@ -142,7 +142,18 @@ fn launch_args() -> Vec<std::ffi::OsString> {
 fn main() -> ExitCode {
     let cli = Cli::parse_from(launch_args());
     let command = cli.resolved_command();
+    // Before anything reads the config or opens the log: carry an old installation over.
+    let migrated = emily_core::legacy::migrate_all();
     let _log = logging::init(cli.verbose, sinks_for(&command));
+    for outcome in &migrated {
+        if let Some(msg) = outcome.message() {
+            if outcome.is_warning() {
+                tracing::warn!("migrating from the old name: {msg}");
+            } else {
+                tracing::info!("migrating from the old name: {msg}");
+            }
+        }
+    }
     let result = Ctx::new(&cli).and_then(|ctx| execute(command, ctx));
     match result {
         Ok(code) => code,
@@ -159,19 +170,19 @@ mod tests {
 
     #[test]
     fn commands_map_to_sensible_log_sinks() {
-        let run = Cli::try_parse_from(["javis", "run", "--no-tray"])
+        let run = Cli::try_parse_from(["emily", "run", "--no-tray"])
             .expect("parse")
             .resolved_command();
         assert_eq!(sinks_for(&run), Sinks::FileAndStderr);
-        let chat = Cli::try_parse_from(["javis", "chat"])
+        let chat = Cli::try_parse_from(["emily", "chat"])
             .expect("parse")
             .resolved_command();
         assert_eq!(sinks_for(&chat), Sinks::FileQuietConsole);
-        let keys = Cli::try_parse_from(["javis", "keys", "list"])
+        let keys = Cli::try_parse_from(["emily", "keys", "list"])
             .expect("parse")
             .resolved_command();
         assert_eq!(sinks_for(&keys), Sinks::ConsoleOnly);
-        let default = Cli::try_parse_from(["javis"])
+        let default = Cli::try_parse_from(["emily"])
             .expect("parse")
             .resolved_command();
         assert_eq!(sinks_for(&default), Sinks::FileAndConsole);

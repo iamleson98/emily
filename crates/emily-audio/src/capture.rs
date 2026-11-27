@@ -1,0 +1,856 @@
+//! Microphone capture with VAD endpointing.
+//!
+//! A capture is fed either by its own input stream ([`Capture::start`], used by `emily listen`)
+//! or by a subscription to the shared [`MicHub`] ([`Capture::start_from_hub`], used by the
+//! assistant so the wake-word listener and the conversation share one device open). Both feed
+//! the same [`Pipeline`]: resample → frame → classify → endpoint → accumulate.
+//!
+//! Threads:
+//! * the **stream thread** (own-stream mode; see [`crate::source`]) owns the `!Send` cpal
+//!   stream. Its realtime callback downmixes to mono into recycled pre-sized buffers and hands
+//!   fixed 20 ms chunks over via a bounded channel; it never allocates or blocks.
+//! * the **processing thread** runs the pipeline, emits events and accumulates the utterance.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::STT_SAMPLE_RATE;
+use crate::error::AudioError;
+use crate::hub::{MicHub, MicSubscription};
+use crate::probe::ZeroProbe;
+use crate::resample::StreamResampler;
+use crate::source::{
+    CpalSource, DeviceSelection, InputSource, InputStream, JOIN_TIMEOUT, POOL, RawChunk,
+    join_timeout,
+};
+use crate::vad::{
+    EarshotClassifier, EndpointConfig, EndpointEvent, Endpointer, FRAME_SAMPLES, SpeechClassifier,
+    trim_to_speech,
+};
+
+/// Padding kept around speech when trimming.
+const PAD_MS: usize = 200;
+/// Gain applied to RMS for the UI level meter (speech RMS is typically 0.02–0.2).
+const LEVEL_GAIN: f32 = 5.0;
+/// How long a hub-fed capture waits for audio before re-checking for a stop request.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Options for [`Capture::start`] and [`Capture::start_from_hub`].
+#[derive(Debug, Clone)]
+pub struct CaptureOptions {
+    /// Input device name; `None` (or an unknown name) uses the default input. Ignored by
+    /// [`Capture::start_from_hub`] (the hub owns the device).
+    pub device: Option<String>,
+    /// Hard cap on recording length; [`CaptureEvent::MaxDurationReached`] fires when hit.
+    pub max_duration: Duration,
+    /// Trailing non-speech after speech that triggers [`CaptureEvent::SpeechEnded`].
+    pub end_silence: Duration,
+    /// Minimum speech needed before [`CaptureEvent::SpeechStarted`] fires.
+    pub min_speech: Duration,
+}
+
+/// Events emitted while recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureEvent {
+    /// Speech was detected (once per capture).
+    SpeechStarted,
+    /// `end_silence` of non-speech followed speech (once per capture).
+    SpeechEnded,
+    /// The recording reached `max_duration`; further audio is discarded.
+    MaxDurationReached,
+}
+
+/// A finished recording.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Utterance {
+    /// Mono `f32` samples at 16 kHz, leading/trailing non-speech trimmed (~200 ms padding kept).
+    /// If no speech was detected these are the untrimmed samples and `speech_ms` is 0.
+    pub samples: Vec<f32>,
+    /// Milliseconds of detected speech.
+    pub speech_ms: u32,
+    /// `true` when the input was digital silence: every sample was exactly zero across the
+    /// first ~500 ms of the recording. macOS delivers a denied microphone permission this way
+    /// (zeros, not an error), so callers should surface a permission hint instead of treating
+    /// the recording as merely "no speech". Always `false` for recordings shorter than the
+    /// probe window.
+    pub silent_input: bool,
+}
+
+/// A live microphone recording.
+///
+/// Dropping a `Capture` stops it: an own-stream capture stops the device and joins both worker
+/// threads; a hub capture unsubscribes (the hub closes the device itself once nothing else
+/// needs it).
+pub struct Capture {
+    level: Arc<AtomicU32>,
+    stopped: Arc<AtomicBool>,
+    /// Own-stream mode: dropping it stops the device.
+    stream: Option<Box<dyn Send + Sync>>,
+    proc_thread: Option<JoinHandle<Utterance>>,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Capture>();
+};
+
+impl Capture {
+    /// Open the device and start recording immediately.
+    ///
+    /// Fails with [`AudioError::PermissionDenied`] / [`AudioError::NoInputDevice`] when the
+    /// microphone cannot be used. Note that on macOS a denied microphone can also show up as
+    /// an all-zero stream rather than an error; that case is logged as a warning and reported
+    /// as [`Utterance::silent_input`].
+    ///
+    /// Waits at most 3 s for the device to open and fails with [`AudioError::Device`] if
+    /// CoreAudio does not answer in time.
+    ///
+    /// This opens its own stream; inside the assistant use [`Capture::start_from_hub`] so the
+    /// microphone is shared with the wake-word listener.
+    pub fn start(
+        opts: CaptureOptions,
+    ) -> Result<(Capture, UnboundedReceiver<CaptureEvent>), AudioError> {
+        let stream = CpalSource.open(&DeviceSelection {
+            device: opts.device.clone(),
+            avoid_bluetooth: false,
+        })?;
+        Self::start_on_stream(stream, &opts, EarshotClassifier::new())
+    }
+
+    fn start_on_stream<C: SpeechClassifier + Send + 'static>(
+        stream: InputStream,
+        opts: &CaptureOptions,
+        classifier: C,
+    ) -> Result<(Capture, UnboundedReceiver<CaptureEvent>), AudioError> {
+        let InputStream {
+            rate,
+            rx,
+            free_tx,
+            overruns,
+            guard,
+            ..
+        } = stream;
+        // On error `guard` drops here and stops the device.
+        let pipeline = Pipeline::new(rate, opts, classifier)?;
+        let level = Arc::new(AtomicU32::new(0f32.to_bits()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = Worker {
+            rx,
+            free_tx,
+            sink: Sink::new(pipeline, Arc::clone(&level), event_tx),
+            stopped: Arc::clone(&stopped),
+            overruns,
+        };
+        let proc_thread = thread::Builder::new()
+            .name("emily-capture-proc".into())
+            .spawn(move || worker.run())
+            .map_err(|e| AudioError::Thread(e.to_string()))?;
+        tracing::debug!(sample_rate = rate, "capture started");
+        Ok((
+            Capture {
+                level,
+                stopped,
+                stream: Some(guard),
+                proc_thread: Some(proc_thread),
+            },
+            event_rx,
+        ))
+    }
+
+    /// Start recording from the shared microphone hub: no device is opened here (the hub opens
+    /// it if nothing else has).
+    ///
+    /// With `preroll_from`, the recording starts with the audio the hub captured since that
+    /// instant (at most its ~2 s ring buffer; typically the end time of the wake phrase), joined
+    /// seamlessly to the live audio, so speech that began before this call is not lost.
+    ///
+    /// Behaves like [`Capture::start`] otherwise (same VAD endpointing, trimming, events and
+    /// [`Utterance::silent_input`]); `opts.device` is ignored. If the hub's stream fails while
+    /// recording, the capture ends with what it has.
+    pub fn start_from_hub(
+        hub: &MicHub,
+        opts: CaptureOptions,
+        preroll_from: Option<Instant>,
+    ) -> Result<(Capture, UnboundedReceiver<CaptureEvent>), AudioError> {
+        Self::start_from_hub_with(hub, &opts, preroll_from, EarshotClassifier::new())
+    }
+
+    fn start_from_hub_with<C: SpeechClassifier + Send + 'static>(
+        hub: &MicHub,
+        opts: &CaptureOptions,
+        preroll_from: Option<Instant>,
+        classifier: C,
+    ) -> Result<(Capture, UnboundedReceiver<CaptureEvent>), AudioError> {
+        let pipeline = Pipeline::new(STT_SAMPLE_RATE, opts, classifier)?;
+        let (sub, preroll) = match preroll_from {
+            Some(since) => hub.subscribe_with_preroll(since)?,
+            None => (hub.subscribe()?, Vec::new()),
+        };
+        let level = Arc::new(AtomicU32::new(0f32.to_bits()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = HubWorker {
+            sub,
+            preroll,
+            sink: Sink::new(pipeline, Arc::clone(&level), event_tx),
+            stopped: Arc::clone(&stopped),
+        };
+        let proc_thread = thread::Builder::new()
+            .name("emily-capture-hub".into())
+            .spawn(move || worker.run())
+            .map_err(|e| AudioError::Thread(e.to_string()))?;
+        tracing::debug!("capture started from the microphone hub");
+        Ok((
+            Capture {
+                level,
+                stopped,
+                stream: None,
+                proc_thread: Some(proc_thread),
+            },
+            event_rx,
+        ))
+    }
+
+    /// Stop recording and return the utterance (trimmed, 16 kHz mono).
+    pub fn finish(mut self) -> Result<Utterance, AudioError> {
+        self.shutdown()
+            .ok_or_else(|| AudioError::Thread("capture processing thread panicked".into()))
+    }
+
+    /// Stop recording and discard everything.
+    pub fn cancel(mut self) {
+        let _ = self.shutdown();
+    }
+
+    /// Current input level, 0.0–1.0 (smoothed RMS with a fixed display gain).
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// Stop the stream (own-stream mode), let the processing thread drain and flush, and
+    /// collect its result.
+    ///
+    /// Never blocks longer than about `2 * JOIN_TIMEOUT`: a thread stuck in CoreAudio is
+    /// logged and detached rather than waited on forever.
+    fn shutdown(&mut self) -> Option<Utterance> {
+        drop(self.stream.take());
+        self.stopped.store(true, Ordering::Release);
+        self.proc_thread
+            .take()
+            .and_then(|h| join_timeout(h, JOIN_TIMEOUT, "capture processing"))
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Processing threads
+// ---------------------------------------------------------------------------------------
+
+fn rms(x: &[f32]) -> f32 {
+    if x.is_empty() {
+        return 0.0;
+    }
+    (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt()
+}
+
+/// Smooth the level: instant attack, slow release.
+fn smooth_level(prev: f32, rms: f32) -> f32 {
+    let target = (rms * LEVEL_GAIN).clamp(0.0, 1.0);
+    if target >= prev {
+        target
+    } else {
+        prev * 0.85 + target * 0.15
+    }
+}
+
+/// What both capture modes do with 16 kHz-or-device-rate mono audio once they have it: meter
+/// the level and run the pipeline. This is the shared processing code.
+struct Sink<C> {
+    pipeline: Pipeline<C>,
+    level: Arc<AtomicU32>,
+    cur_level: f32,
+    events: UnboundedSender<CaptureEvent>,
+}
+
+impl<C: SpeechClassifier> Sink<C> {
+    fn new(
+        pipeline: Pipeline<C>,
+        level: Arc<AtomicU32>,
+        events: UnboundedSender<CaptureEvent>,
+    ) -> Self {
+        Self {
+            pipeline,
+            level,
+            cur_level: 0.0,
+            events,
+        }
+    }
+
+    /// Process `mono` (device-rate for an own stream, 16 kHz from the hub). `metered` updates
+    /// the UI level; pre-roll is replayed audio and must not move the meter.
+    fn feed(&mut self, mono: &[f32], metered: bool) {
+        if metered {
+            self.cur_level = smooth_level(self.cur_level, rms(mono));
+            self.level
+                .store(self.cur_level.to_bits(), Ordering::Relaxed);
+        }
+        let events = &self.events;
+        if let Err(e) = self.pipeline.push(mono, &mut |ev| {
+            let _ = events.send(ev);
+        }) {
+            tracing::error!(error = %e, "capture processing error");
+        }
+    }
+
+    fn finish(self) -> Utterance {
+        let events = self.events;
+        self.pipeline.finish(&mut |e| {
+            let _ = events.send(e);
+        })
+    }
+}
+
+/// Own-stream capture: consumes the cpal stream's chunks.
+struct Worker<C> {
+    rx: Receiver<RawChunk>,
+    free_tx: SyncSender<Vec<f32>>,
+    sink: Sink<C>,
+    stopped: Arc<AtomicBool>,
+    overruns: Arc<AtomicU64>,
+}
+
+impl<C: SpeechClassifier> Worker<C> {
+    fn run(mut self) -> Utterance {
+        loop {
+            match self.rx.recv_timeout(POLL) {
+                Ok(chunk) => self.handle(chunk),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            // Checked after every chunk too, so a wedged-but-still-producing stream cannot
+            // keep this thread alive past `stop`.
+            if self.stopped.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        // The stream is gone: drain what it left behind (bounded by the pool size).
+        for _ in 0..POOL {
+            let Ok(chunk) = self.rx.try_recv() else {
+                break;
+            };
+            self.handle(chunk);
+        }
+        let dropped = self.overruns.load(Ordering::Relaxed);
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                "capture dropped audio chunks (processing fell behind)"
+            );
+        }
+        self.sink.finish()
+    }
+
+    fn handle(&mut self, chunk: RawChunk) {
+        let mut samples = chunk.samples;
+        self.sink.feed(&samples, true);
+        samples.clear();
+        let _ = self.free_tx.try_send(samples);
+    }
+}
+
+/// Hub capture: replays the pre-roll, then consumes the subscription.
+struct HubWorker<C> {
+    sub: MicSubscription,
+    preroll: Vec<f32>,
+    sink: Sink<C>,
+    stopped: Arc<AtomicBool>,
+}
+
+/// Upper bound on chunks drained after a stop request (~10 s, the subscription queue size).
+const DRAIN_MAX: usize = 512;
+
+impl<C: SpeechClassifier> HubWorker<C> {
+    fn run(mut self) -> Utterance {
+        if !self.preroll.is_empty() {
+            let preroll = std::mem::take(&mut self.preroll);
+            self.sink.feed(&preroll, false);
+        }
+        loop {
+            match self.sub.recv_timeout(POLL) {
+                Some(chunk) => self.sink.feed(&chunk.samples, true),
+                None if self.sub.is_closed() => {
+                    tracing::warn!(
+                        error = ?self.sub.close_error(),
+                        "microphone hub closed during a capture; finishing with what was recorded"
+                    );
+                    break;
+                }
+                None => {}
+            }
+            if self.stopped.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        for chunk in self.sub.try_iter().take(DRAIN_MAX) {
+            self.sink.feed(&chunk.samples, true);
+        }
+        // Unsubscribe before the (possibly slow) flush.
+        drop(self.sub);
+        self.sink.finish()
+    }
+}
+
+/// Resample → frame → classify → endpoint → accumulate. Hardware-free and generic over the
+/// classifier so it can be exercised with synthetic audio.
+struct Pipeline<C> {
+    resampler: StreamResampler,
+    classifier: C,
+    endpointer: Endpointer,
+    samples: Vec<f32>,
+    flags: Vec<bool>,
+    max_samples: usize,
+    max_reported: bool,
+    zero_probe: ZeroProbe,
+    silent_input: bool,
+}
+
+impl<C: SpeechClassifier> Pipeline<C> {
+    fn new(rate: u32, opts: &CaptureOptions, classifier: C) -> Result<Self, AudioError> {
+        let cfg = EndpointConfig {
+            end_silence_ms: u32::try_from(opts.end_silence.as_millis()).unwrap_or(u32::MAX),
+            min_speech_ms: u32::try_from(opts.min_speech.as_millis()).unwrap_or(u32::MAX),
+            ..EndpointConfig::default()
+        };
+        let max_samples = (opts.max_duration.as_secs_f64() * f64::from(STT_SAMPLE_RATE)) as usize;
+        Ok(Self {
+            resampler: StreamResampler::new(rate, STT_SAMPLE_RATE)?,
+            classifier,
+            endpointer: Endpointer::new(cfg),
+            samples: Vec::new(),
+            flags: Vec::new(),
+            max_samples,
+            max_reported: false,
+            zero_probe: ZeroProbe::new(rate),
+            silent_input: false,
+        })
+    }
+
+    fn push(&mut self, mono: &[f32], emit: &mut dyn FnMut(CaptureEvent)) -> Result<(), AudioError> {
+        if self.zero_probe.feed(mono) {
+            self.silent_input = true;
+            tracing::warn!(
+                "microphone is delivering only silence (exact zeros); macOS may be denying access — \
+                 check System Settings → Privacy & Security → Microphone"
+            );
+        }
+        let out = self.resampler.push(mono)?;
+        self.ingest(&out, emit);
+        Ok(())
+    }
+
+    fn ingest(&mut self, resampled: &[f32], emit: &mut dyn FnMut(CaptureEvent)) {
+        let room = self.max_samples.saturating_sub(self.samples.len());
+        self.samples
+            .extend_from_slice(&resampled[..resampled.len().min(room)]);
+
+        while (self.flags.len() + 1) * FRAME_SAMPLES <= self.samples.len() {
+            let start = self.flags.len() * FRAME_SAMPLES;
+            let frame = &self.samples[start..start + FRAME_SAMPLES];
+            let raw = self.classifier.is_speech(frame);
+            let (smoothed, event) = self.endpointer.push(raw);
+            self.flags.push(smoothed);
+            match event {
+                Some(EndpointEvent::SpeechStarted) => emit(CaptureEvent::SpeechStarted),
+                Some(EndpointEvent::SpeechEnded) => emit(CaptureEvent::SpeechEnded),
+                None => {}
+            }
+        }
+
+        if !self.max_reported && self.samples.len() >= self.max_samples {
+            self.max_reported = true;
+            emit(CaptureEvent::MaxDurationReached);
+        }
+    }
+
+    fn finish(mut self, emit: &mut dyn FnMut(CaptureEvent)) -> Utterance {
+        match self.resampler.finish() {
+            Ok(tail) => self.ingest(&tail, emit),
+            Err(e) => tracing::error!(error = %e, "failed to flush resampler"),
+        }
+        let pad = PAD_MS * STT_SAMPLE_RATE as usize / 1000;
+        if self.endpointer.has_speech()
+            && let Some(range) = trim_to_speech(self.samples.len(), &self.flags, FRAME_SAMPLES, pad)
+        {
+            return Utterance {
+                samples: self.samples[range].to_vec(),
+                speech_ms: self.endpointer.speech_ms(),
+                silent_input: self.silent_input,
+            };
+        }
+        Utterance {
+            samples: self.samples,
+            speech_ms: 0,
+            silent_input: self.silent_input,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::hub::MicFeeder;
+
+    /// Energy-threshold classifier for synthetic audio.
+    struct Energy;
+    impl SpeechClassifier for Energy {
+        fn is_speech(&mut self, frame: &[f32]) -> bool {
+            rms(frame) > 0.1
+        }
+    }
+
+    fn opts(max_secs: u64) -> CaptureOptions {
+        CaptureOptions {
+            device: None,
+            max_duration: Duration::from_secs(max_secs),
+            end_silence: Duration::from_millis(400),
+            min_speech: Duration::from_millis(100),
+        }
+    }
+
+    fn tone(n: usize) -> Vec<f32> {
+        (0..n).map(|i| (i as f32 * 0.3).sin() * 0.5).collect()
+    }
+
+    fn run(audio: &[f32], max_secs: u64) -> (Utterance, Vec<CaptureEvent>) {
+        let mut p = Pipeline::new(16_000, &opts(max_secs), Energy).unwrap();
+        let mut events = Vec::new();
+        for block in audio.chunks(700) {
+            p.push(block, &mut |e| events.push(e)).unwrap();
+        }
+        let u = p.finish(&mut |e| events.push(e));
+        (u, events)
+    }
+
+    #[test]
+    fn pipeline_detects_trims_and_emits_events() {
+        let mut audio = vec![0.0; 16_000]; // 1 s silence
+        audio.extend(tone(16_000)); // 1 s speech
+        audio.extend(vec![0.0; 16_000]); // 1 s silence
+        let (u, events) = run(&audio, 30);
+        assert_eq!(
+            events,
+            vec![CaptureEvent::SpeechStarted, CaptureEvent::SpeechEnded]
+        );
+        assert!(u.speech_ms >= 900 && u.speech_ms <= 1300, "{}", u.speech_ms);
+        // 1 s speech + hangover (~150 ms) + 2 x 200 ms padding
+        assert!(u.samples.len() > 16_000 && u.samples.len() < 16_000 + 16_000 * 7 / 10);
+    }
+
+    #[test]
+    fn pipeline_without_speech_returns_untrimmed() {
+        let audio = vec![0.0; 24_000];
+        let (u, events) = run(&audio, 30);
+        assert!(events.is_empty());
+        assert_eq!(u.speech_ms, 0);
+        assert_eq!(u.samples.len(), 24_000);
+        assert!(u.silent_input, "1.5 s of exact zeros is a silent input");
+    }
+
+    #[test]
+    fn silent_input_false_for_speech_and_quiet_noise() {
+        let mut audio = vec![0.0; 4_000]; // 250 ms of lead-in zeros is fine
+        audio.extend(tone(16_000));
+        let (u, _) = run(&audio, 30);
+        assert!(!u.silent_input);
+
+        // Very quiet but non-zero noise is a live mic, not a denied one.
+        let (u, _) = run(&vec![0.0001; 24_000], 30);
+        assert!(!u.silent_input);
+        assert_eq!(u.speech_ms, 0);
+    }
+
+    #[test]
+    fn silent_input_false_when_shorter_than_probe_window() {
+        let (u, _) = run(&vec![0.0; 4_000], 30); // 250 ms < 500 ms probe
+        assert!(!u.silent_input);
+    }
+
+    #[test]
+    fn silent_input_stays_true_when_speech_follows_silent_probe_window() {
+        let mut audio = vec![0.0; 16_000];
+        audio.extend(tone(16_000));
+        // The probe window (500 ms) was all zeros, so the flag is set even though speech follows.
+        let (u, _) = run(&audio, 30);
+        assert!(u.silent_input);
+    }
+
+    #[test]
+    fn worker_stops_even_if_source_keeps_producing() {
+        let (data_tx, rx) = mpsc::sync_channel::<RawChunk>(POOL);
+        let (free_tx, _free_rx) = mpsc::sync_channel::<Vec<f32>>(POOL);
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker = Worker {
+            rx,
+            free_tx,
+            sink: Sink::new(
+                Pipeline::new(16_000, &opts(30), Energy).unwrap(),
+                Arc::new(AtomicU32::new(0)),
+                event_tx,
+            ),
+            stopped: Arc::clone(&stopped),
+            overruns: Arc::new(AtomicU64::new(0)),
+        };
+        let producer_stop = Arc::new(AtomicBool::new(false));
+        let ps = Arc::clone(&producer_stop);
+        let producer = thread::spawn(move || {
+            while !ps.load(Ordering::Relaxed) {
+                let _ = data_tx.try_send(RawChunk {
+                    samples: vec![0.0; 160],
+                    end: Instant::now(),
+                });
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let h = thread::spawn(move || worker.run());
+        thread::sleep(Duration::from_millis(50));
+        stopped.store(true, Ordering::Release);
+        let u = join_timeout(h, Duration::from_secs(2), "worker").expect("worker must stop");
+        assert!(!u.samples.is_empty());
+        producer_stop.store(true, Ordering::Relaxed);
+        producer.join().unwrap();
+    }
+
+    #[test]
+    fn pipeline_caps_at_max_duration() {
+        let audio = tone(16_000 * 3);
+        let (u, events) = run(&audio, 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == CaptureEvent::MaxDurationReached)
+                .count(),
+            1
+        );
+        assert_eq!(u.samples.len(), 16_000);
+    }
+
+    #[test]
+    fn pipeline_resamples_from_device_rate() {
+        let mut p = Pipeline::new(48_000, &opts(30), Energy).unwrap();
+        let mut events = Vec::new();
+        let audio: Vec<f32> = (0..48_000 * 2)
+            .map(|i| {
+                if (24_000..72_000).contains(&i) {
+                    (i as f32 * 0.1).sin() * 0.5
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        for block in audio.chunks(1000) {
+            p.push(block, &mut |e| events.push(e)).unwrap();
+        }
+        let u = p.finish(&mut |e| events.push(e));
+        assert!(events.contains(&CaptureEvent::SpeechStarted));
+        assert!(u.speech_ms >= 800);
+    }
+
+    #[test]
+    fn level_attacks_fast_and_decays() {
+        let up = smooth_level(0.0, 0.1);
+        assert!((up - 0.5).abs() < 1e-6);
+        let down = smooth_level(up, 0.0);
+        assert!(down < up && down > 0.0);
+        assert_eq!(smooth_level(0.0, 10.0), 1.0);
+    }
+
+    // ---- hub-fed capture -------------------------------------------------------------------
+
+    fn ramp(from: usize, n: usize) -> Vec<f32> {
+        (from..from + n).map(|i| i as f32 * 1e-5).collect()
+    }
+
+    fn index_of(v: f32) -> usize {
+        (v / 1e-5).round() as usize
+    }
+
+    /// Push `n` ramp samples starting at index `from`, stamped as if sample 0 was captured at
+    /// `t0`, and wait until the hub has handed them on.
+    fn push_ramp(
+        feeder: &MicFeeder,
+        sub_probe: &MicSubscription,
+        t0: Instant,
+        from: usize,
+        n: usize,
+    ) {
+        let end = t0 + Duration::from_secs_f64((from + n) as f64 / 16_000.0);
+        assert!(feeder.push_at(&ramp(from, n), end));
+        // A probe subscription sees every chunk the capture's subscription does; wait for it.
+        let want = (from + n) / 320;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut seen = from / 320;
+        while seen < want {
+            assert!(Instant::now() < deadline, "hub did not deliver in time");
+            if sub_probe.recv_timeout(Duration::from_millis(20)).is_some() {
+                seen += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn hub_capture_prepends_preroll_and_joins_it_to_the_live_audio() {
+        let (hub, feeder) = MicHub::with_feeder(16_000);
+        let probe = hub.subscribe().unwrap(); // keeps the stream open, like the wake listener
+        let t0 = Instant::now();
+        push_ramp(&feeder, &probe, t0, 0, 16_000); // 1 s of history
+
+        // Start from 0.4 s: the capture must begin exactly there.
+        let since = t0 + Duration::from_millis(400);
+        let (cap, _events) = Capture::start_from_hub(&hub, opts(30), Some(since)).expect("start");
+        // (Real VAD in `start_from_hub`: only the sample bookkeeping matters here, and with
+        // no detected speech the utterance is returned untrimmed.)
+        push_ramp(&feeder, &probe, t0, 16_000, 8_000); // 0.5 s live
+        let u = cap.finish().unwrap();
+        assert_eq!(
+            index_of(u.samples[0]),
+            6_400,
+            "starts at the requested instant"
+        );
+        assert_eq!(u.samples.len(), 24_000 - 6_400);
+        assert!(
+            u.samples
+                .windows(2)
+                .all(|w| index_of(w[1]) == index_of(w[0]) + 1),
+            "no gap or overlap between pre-roll and live audio"
+        );
+    }
+
+    #[test]
+    fn hub_capture_without_preroll_starts_at_subscription_time() {
+        let (hub, feeder) = MicHub::with_feeder(16_000);
+        let probe = hub.subscribe().unwrap();
+        let t0 = Instant::now();
+        push_ramp(&feeder, &probe, t0, 0, 3_200);
+        let (cap, _events) = Capture::start_from_hub(&hub, opts(30), None).expect("start");
+        push_ramp(&feeder, &probe, t0, 3_200, 3_200);
+        let u = cap.finish().unwrap();
+        assert_eq!(index_of(u.samples[0]), 3_200);
+        assert_eq!(u.samples.len(), 3_200);
+    }
+
+    #[test]
+    fn hub_capture_runs_the_same_pipeline_endpointing_and_events() {
+        let (hub, feeder) = MicHub::with_feeder(16_000);
+        let probe = hub.subscribe().unwrap();
+        let t0 = Instant::now();
+        // 1 s of loud tone as pre-roll "speech", then live silence: the capture must report
+        // speech start, end the utterance on the silence, and trim it.
+        let mut audio = tone(16_000);
+        audio.extend(vec![0.0; 16_000]);
+        let (cap, mut events) = {
+            let end = t0 + Duration::from_secs(1);
+            assert!(feeder.push_at(&audio[..16_000], end));
+            let want = 50;
+            let mut seen = 0;
+            while seen < want {
+                if probe.recv_timeout(Duration::from_secs(2)).is_some() {
+                    seen += 1;
+                } else {
+                    panic!("hub stalled");
+                }
+            }
+            Capture::start_from_hub_with(&hub, &opts(30), Some(t0), Energy).expect("start")
+        };
+        assert!(feeder.push_at(&audio[16_000..], t0 + Duration::from_secs(2)));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut got = Vec::new();
+        while !got.contains(&CaptureEvent::SpeechEnded) {
+            assert!(Instant::now() < deadline, "no SpeechEnded: {got:?}");
+            while let Ok(e) = events.try_recv() {
+                got.push(e);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            got,
+            vec![CaptureEvent::SpeechStarted, CaptureEvent::SpeechEnded]
+        );
+        let u = cap.finish().unwrap();
+        assert!(u.speech_ms >= 900, "{}", u.speech_ms);
+        assert!(
+            u.samples.len() < 16_000 + 16_000 / 2,
+            "trimmed: {}",
+            u.samples.len()
+        );
+        assert!(!u.silent_input);
+    }
+
+    #[test]
+    fn hub_capture_reports_a_silent_input() {
+        let (hub, feeder) = MicHub::with_feeder(16_000);
+        let (cap, _events) = Capture::start_from_hub(&hub, opts(30), None).expect("start");
+        assert!(feeder.push(&vec![0.0; 16_000]));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while cap.level() == 0.0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(100));
+        let u = cap.finish().unwrap();
+        assert!(
+            u.silent_input,
+            "a stream of exact zeros is a denied microphone"
+        );
+    }
+
+    #[test]
+    fn dropping_a_hub_capture_unsubscribes_and_lets_the_hub_close() {
+        let (hub, feeder) = MicHub::with_feeder(16_000);
+        let (cap, _events) = Capture::start_from_hub(&hub, opts(30), None).expect("start");
+        assert_eq!(hub.subscriber_count(), 1);
+        drop(cap);
+        assert_eq!(hub.subscriber_count(), 0);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while feeder.is_open() {
+            assert!(Instant::now() < deadline, "the hub never closed");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn hub_capture_ends_with_what_it_has_when_the_stream_fails() {
+        let (hub, feeder) = MicHub::with_feeder(16_000);
+        let (cap, _events) = Capture::start_from_hub(&hub, opts(30), None).expect("start");
+        assert!(feeder.push(&ramp(1, 6_400)));
+        thread::sleep(Duration::from_millis(100));
+        feeder.fail_stream(AudioError::Device("unplugged".into()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while hub.is_open() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let u = cap.finish().unwrap();
+        assert_eq!(u.samples.len(), 6_400);
+    }
+
+    #[test]
+    fn hub_capture_start_propagates_a_failed_open() {
+        let (hub, feeder) = MicHub::with_feeder(16_000);
+        feeder.fail_next_open(AudioError::PermissionDenied);
+        let err = Capture::start_from_hub(&hub, opts(30), None).err().unwrap();
+        assert!(matches!(err, AudioError::PermissionDenied));
+    }
+}

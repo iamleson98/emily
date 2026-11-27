@@ -9,14 +9,14 @@ rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-javis-core = { path = "crates/javis-core" }
-javis-audio = { path = "crates/javis-audio" }
-javis-stt = { path = "crates/javis-stt" }
-javis-tts = { path = "crates/javis-tts" }
-javis-llm = { path = "crates/javis-llm" }
-javis-memory = { path = "crates/javis-memory" }
-javis-agent = { path = "crates/javis-agent" }
-javis-wake = { path = "crates/javis-wake" }
+emily-core = { path = "crates/emily-core" }
+emily-audio = { path = "crates/emily-audio" }
+emily-stt = { path = "crates/emily-stt" }
+emily-tts = { path = "crates/emily-tts" }
+emily-llm = { path = "crates/emily-llm" }
+emily-memory = { path = "crates/emily-memory" }
+emily-agent = { path = "crates/emily-agent" }
+emily-wake = { path = "crates/emily-wake" }
 
 # async + utils
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util", "signal"] }
@@ -47,7 +47,7 @@ html2text = "0.17.4"
 # memory index (derived cache next to the markdown files)
 rusqlite = { version = "0.32", features = ["bundled"] }
 
-# sentence embeddings (javis-memory `embeddings` feature): CPU inference, pure-Rust tokenizer
+# sentence embeddings (emily-memory `embeddings` feature): CPU inference, pure-Rust tokenizer
 candle-core = { version = "0.11.1", default-features = false }
 candle-nn = { version = "0.11.1", default-features = false }
 candle-transformers = { version = "0.11.1", default-features = false }

@@ -6,15 +6,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
-use futures::future::BoxFuture;
-use javis_agent::{Agent, AgentError, Tool, ToolContext, ToolRegistry};
-use javis_audio::Cue;
-use javis_core::Config;
-use javis_llm::{
+use emily_agent::{Agent, AgentError, Tool, ToolContext, ToolRegistry};
+use emily_audio::Cue;
+use emily_core::Config;
+use emily_llm::{
     ChatRequest, EventStream, LlmError, LlmProvider, StopReason, StreamEvent, ToolSpec, Usage,
 };
-use javis_tts::{Speech, TextToSpeech, TtsError};
+use emily_tts::{Speech, TextToSpeech, TtsError};
+use futures::StreamExt;
+use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::speak::AudioOut;

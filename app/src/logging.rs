@@ -16,7 +16,7 @@ const KEEP_LOG_FILES: usize = 7;
 pub enum Sinks {
     /// Log file (and stderr when attached to a terminal).
     FileAndConsole,
-    /// Log file and stderr, even when stderr is not a terminal (`javis run --no-tray`).
+    /// Log file and stderr, even when stderr is not a terminal (`emily run --no-tray`).
     FileAndStderr,
     /// Log file, and stderr only for warnings unless `-v` is given. Used by interactive
     /// text commands so that log lines do not drown the conversation.
@@ -33,13 +33,13 @@ pub struct LogGuard {
 
 /// The default `EnvFilter` directive for a verbosity level (`-v` count).
 ///
-/// The directive `javis` matches every target that starts with `javis`, which covers the app and
-/// all `javis-*` library crates.
+/// The directive `emily` matches every target that starts with `emily`, which covers the app and
+/// all `emily-*` library crates.
 pub fn default_directive(verbosity: u8) -> &'static str {
     match verbosity {
-        0 => "warn,javis=info",
-        1 => "warn,javis=debug",
-        _ => "info,javis=trace",
+        0 => "warn,emily=info",
+        1 => "warn,emily=debug",
+        _ => "info,emily=trace",
     }
 }
 
@@ -105,11 +105,11 @@ pub fn init(verbosity: u8, sinks: Sinks) -> LogGuard {
 }
 
 fn file_writer() -> Result<(tracing_appender::non_blocking::NonBlocking, WorkerGuard), String> {
-    let dir = javis_core::paths::log_dir().map_err(|e| e.to_string())?;
-    javis_core::paths::ensure_dir(&dir).map_err(|e| e.to_string())?;
+    let dir = emily_core::paths::log_dir().map_err(|e| e.to_string())?;
+    emily_core::paths::ensure_dir(&dir).map_err(|e| e.to_string())?;
     let appender = Builder::new()
         .rotation(Rotation::DAILY)
-        .filename_prefix("javis.log")
+        .filename_prefix("emily.log")
         .max_log_files(KEEP_LOG_FILES)
         .build(&dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -122,10 +122,10 @@ mod tests {
 
     #[test]
     fn verbosity_maps_to_directives() {
-        assert_eq!(default_directive(0), "warn,javis=info");
-        assert_eq!(default_directive(1), "warn,javis=debug");
-        assert_eq!(default_directive(2), "info,javis=trace");
-        assert_eq!(default_directive(9), "info,javis=trace");
+        assert_eq!(default_directive(0), "warn,emily=info");
+        assert_eq!(default_directive(1), "warn,emily=debug");
+        assert_eq!(default_directive(2), "info,emily=trace");
+        assert_eq!(default_directive(9), "info,emily=trace");
     }
 
     #[test]

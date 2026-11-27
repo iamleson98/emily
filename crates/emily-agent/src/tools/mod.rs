@@ -1,0 +1,601 @@
+//! The tool abstraction, the registry, and the built-in tools.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use emily_core::Config;
+use emily_core::config::{CommandMode, SearchProvider};
+use emily_llm::{LlmProvider, Message, ToolSpec};
+use emily_memory::{ConversationLog, MemoryStore};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::AgentError;
+use crate::jobs::JobRegistry;
+
+pub mod ask_expert;
+pub mod calculate;
+pub mod coding_agent;
+pub mod command_policy;
+pub mod deep_work;
+pub mod exchange_rate;
+pub mod fetch_url;
+pub mod files;
+pub mod get_time;
+pub mod mac;
+pub mod memory;
+pub mod recall;
+pub mod run_command;
+pub mod stock;
+pub mod system_status;
+pub mod task;
+pub mod timers;
+pub mod weather;
+pub mod web_search;
+
+/// Maximum characters of a tool result handed back to the model.
+pub const MAX_TOOL_RESULT_CHARS: usize = 8000;
+
+/// Default per-call tool timeout.
+pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Everything a tool call may need from its surroundings.
+#[derive(Clone)]
+pub struct ToolContext {
+    /// Workspace folder; file tools are confined to it.
+    pub workspace: std::path::PathBuf,
+    /// Shared HTTP client.
+    pub http: reqwest::Client,
+    /// Loaded configuration.
+    pub config: Arc<Config>,
+    /// Cancelled when the user interrupts the turn.
+    pub cancel: CancellationToken,
+    /// Snapshot of the recent conversation (the fast agent's history, tool traffic included)
+    /// taken just before the current round of tools runs. Empty unless a registered tool needs
+    /// it (currently `ask_expert`), and for sub-agents.
+    pub recent_history: Arc<Vec<Message>>,
+    /// The raw text the user said or typed this turn (not the wrapped transcript). Tools that
+    /// need the user's own confirmation (`run_command`) check it instead of trusting the model.
+    pub user_text: Arc<str>,
+    /// Where tools may report progress of long work ("Wrote parser.py"); `None` when nobody
+    /// listens. Sending never blocks and a closed receiver is fine.
+    pub progress: Option<tokio::sync::mpsc::UnboundedSender<ToolProgress>>,
+}
+
+impl ToolContext {
+    /// Report progress of a long-running tool, if anyone is listening.
+    pub fn report_progress(&self, tool: &str, message: impl Into<String>) {
+        if let Some(tx) = &self.progress {
+            // A dropped receiver just means nobody is listening any more.
+            let _ = tx.send(ToolProgress {
+                tool: tool.to_owned(),
+                message: message.into(),
+            });
+        }
+    }
+}
+
+/// A short progress note from a running tool, e.g. `deep_work` / "Wrote parser.py".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolProgress {
+    /// Name of the tool reporting.
+    pub tool: String,
+    /// Short human-readable message, suitable for speaking.
+    pub message: String,
+}
+
+/// A capability the model can invoke.
+#[async_trait]
+pub trait Tool: Send + Sync {
+    /// Name, description and JSON schema offered to the model.
+    fn spec(&self) -> ToolSpec;
+
+    /// Short phrase spoken while the tool runs if nothing has been said yet this turn,
+    /// e.g. "Checking the weather." `None` = silent.
+    fn spoken_hint(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    /// Upper bound on one call; the agent aborts the call when it elapses.
+    fn timeout(&self) -> Duration {
+        DEFAULT_TOOL_TIMEOUT
+    }
+
+    /// Whether the result carries content from outside the user's control (web pages, search
+    /// results, third-party MCP servers). The agent wraps such results in `<untrusted_content>`
+    /// and, for the rest of the user turn, blocks [`sensitive`](Tool::sensitive) tools.
+    fn untrusted(&self) -> bool {
+        false
+    }
+
+    /// Whether the tool has lasting side effects (writes files, opens apps, changes memory,
+    /// delegates work) and so must not run in a turn that has read untrusted content.
+    fn sensitive(&self) -> bool {
+        false
+    }
+
+    /// Sensitivity of one specific call. Defaults to [`sensitive`](Tool::sensitive); tools whose
+    /// side effects depend on the arguments (e.g. `run_command`: read-only vs. mutating) override it.
+    fn sensitive_for(&self, _input: &serde_json::Value) -> bool {
+        self.sensitive()
+    }
+
+    /// Called when the conversation is reset or its session ends; tools holding per-session
+    /// state (pending confirmations) drop it here.
+    fn reset_session(&self) {}
+
+    /// Returns text for the model. Errors become `is_error` tool results (the model sees them).
+    async fn call(&self, input: serde_json::Value, ctx: &ToolContext)
+    -> Result<String, AgentError>;
+}
+
+/// Whether `name` matches `^[a-zA-Z0-9_-]{1,64}$`.
+pub fn is_valid_tool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Wrap text from an untrusted tool so the model can tell data from instructions. A closing tag
+/// inside the text is defused so the content cannot end the wrapper early.
+#[allow(clippy::expect_used)] // the pattern is a literal, exercised by the tests
+pub fn wrap_untrusted(source: &str, text: &str) -> String {
+    static CLOSING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let closing = CLOSING
+        .get_or_init(|| regex::Regex::new(r"(?i)<\s*/\s*untrusted_content").expect("static regex"));
+    let safe = closing.replace_all(text, "&lt;/untrusted_content");
+    format!("<untrusted_content source=\"{source}\">\n{safe}\n</untrusted_content>")
+}
+
+/// Error text for a sensitive call made after untrusted content was read this turn.
+pub const BLOCKED_BY_TAINT: &str = "Blocked for safety: this turn used web content. Tell the user what you want to do and ask them to confirm; then do it in the next turn.";
+
+/// Truncate a tool result to [`MAX_TOOL_RESULT_CHARS`], appending a `[truncated]` note.
+pub fn truncate_result(text: String) -> String {
+    truncate_with_note(text, MAX_TOOL_RESULT_CHARS)
+}
+
+/// Truncate to `max_chars` characters (on a char boundary), appending `[truncated]`.
+pub(crate) fn truncate_with_note(text: String, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        None => text,
+        Some((idx, _)) => {
+            let mut out = text;
+            out.truncate(idx);
+            out.push_str("\n[truncated]");
+            out
+        }
+    }
+}
+
+/// The set of tools offered to the model, in registration order.
+#[derive(Default)]
+pub struct ToolRegistry {
+    tools: Vec<(String, Arc<dyn Tool>)>,
+}
+
+impl ToolRegistry {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a tool, replacing any existing tool with the same name. Tools whose name is not a
+    /// valid tool name are rejected with a warning.
+    pub fn register(&mut self, tool: Arc<dyn Tool>) {
+        let name = tool.spec().name;
+        if !is_valid_tool_name(&name) {
+            tracing::warn!(tool = %name, "ignoring tool with invalid name");
+            return;
+        }
+        match self.tools.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => slot.1 = tool,
+            None => self.tools.push((name, tool)),
+        }
+    }
+
+    /// Specs of all registered tools.
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.tools.iter().map(|(_, t)| t.spec()).collect()
+    }
+
+    /// Look a tool up by name.
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, t)| Arc::clone(t))
+    }
+
+    /// Tell every tool that the conversation session ended or was reset.
+    pub fn reset_session(&self) {
+        for (_, tool) in &self.tools {
+            tool.reset_session();
+        }
+    }
+
+    /// Number of registered tools.
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    /// Whether no tools are registered.
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// Whether a tool with this name is registered.
+    pub fn contains(&self, name: &str) -> bool {
+        self.tools.iter().any(|(n, _)| n == name)
+    }
+
+    /// Built-ins enabled by config. `deep_work` and `ask_expert` run on the `smart` provider;
+    /// `ask_expert` is only offered when the smart model differs from the fast one. Background
+    /// jobs are tracked in a registry of their own; see [`ToolRegistry::with_builtins_and_jobs`].
+    pub fn with_builtins(
+        cfg: &Config,
+        smart: Arc<dyn LlmProvider>,
+        memory: Option<Arc<MemoryStore>>,
+        log: Option<Arc<ConversationLog>>,
+    ) -> Self {
+        Self::with_builtins_and_jobs(cfg, smart, memory, log, JobRegistry::new())
+    }
+
+    /// Like [`ToolRegistry::with_builtins`], with the registry that tracks `deep_work`'s
+    /// background job (shared with whoever listens for its result, and kept across reloads).
+    pub fn with_builtins_and_jobs(
+        cfg: &Config,
+        smart: Arc<dyn LlmProvider>,
+        memory: Option<Arc<MemoryStore>>,
+        log: Option<Arc<ConversationLog>>,
+        jobs: JobRegistry,
+    ) -> Self {
+        let mut reg = Self::new();
+        let smart_for_expert = Arc::clone(&smart);
+        reg.register(Arc::new(get_time::GetTime));
+        if cfg.tools.weather {
+            reg.register(Arc::new(weather::Weather));
+        }
+        let research = research_tools(cfg);
+        for tool in &research {
+            reg.register(Arc::clone(tool));
+        }
+        if cfg.tools.files {
+            let deep = match cfg.llm.profile(&cfg.llm.smart_profile) {
+                Ok(profile) if profile.tools => Some(profile),
+                Ok(_) => {
+                    tracing::info!("smart profile has tools disabled; deep_work not offered");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("deep_work unavailable: {e}");
+                    None
+                }
+            };
+            // With deep_work, the fast model must not write files itself: long content gets cut
+            // off by its output limit. All writing goes through deep_work. `append_file` is for
+            // the sub-agent only.
+            for tool in files::file_tools() {
+                let name = tool.spec().name;
+                if name == "append_file" || (deep.is_some() && name == "write_file") {
+                    continue;
+                }
+                reg.register(tool);
+            }
+            if let Some(profile) = deep {
+                reg.register(Arc::new(deep_work::DeepWork::new(
+                    smart,
+                    profile,
+                    jobs.clone(),
+                    research,
+                )));
+                reg.register(Arc::new(task::TaskStatus::new(jobs.clone())));
+                reg.register(Arc::new(task::CancelTask::new(jobs)));
+            }
+        }
+        if let Some(profile) = expert_profile(cfg) {
+            reg.register(Arc::new(ask_expert::AskExpert::new(
+                Arc::clone(&smart_for_expert),
+                profile,
+            )));
+        }
+        if cfg.tools.system_status {
+            reg.register(Arc::new(system_status::SystemStatus));
+        }
+        if cfg.tools.run_command != CommandMode::Off {
+            reg.register(Arc::new(run_command::RunCommand::new(
+                cfg.tools.run_command,
+            )));
+        }
+        if memory.is_some() || log.is_some() {
+            for tool in memory::memory_tools(memory, log) {
+                reg.register(tool);
+            }
+        }
+        if !cfg.agent.coding_agent_command.is_empty() {
+            reg.register(Arc::new(coding_agent::CodingAgent::new(
+                cfg.agent.coding_agent_command.clone(),
+                Duration::from_secs(cfg.agent.coding_agent_timeout_secs),
+            )));
+        }
+        reg
+    }
+}
+
+/// The read-only lookup tools enabled by config (stock prices, web pages, web search), offered
+/// both to the conversation and to `deep_work`'s background research.
+fn research_tools(cfg: &Config) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+    if cfg.tools.stocks {
+        tools.push(Arc::new(stock::StockQuote));
+    }
+    if cfg.tools.fetch_url {
+        tools.push(Arc::new(fetch_url::FetchUrl));
+    }
+    if cfg.tools.web_search != SearchProvider::None {
+        tools.push(Arc::new(web_search::WebSearch::new(cfg.tools.web_search)));
+    }
+    tools
+}
+
+/// The smart profile, when `ask_expert` is worth offering: it resolves and is a different model
+/// (provider or model id) from the fast profile. Consulting yourself would only add latency.
+fn expert_profile(cfg: &Config) -> Option<&emily_core::config::ProfileConfig> {
+    if cfg.llm.smart_profile == cfg.llm.fast_profile {
+        return None;
+    }
+    let smart = cfg.llm.profile(&cfg.llm.smart_profile).ok()?;
+    match cfg.llm.profile(&cfg.llm.fast_profile) {
+        Ok(fast) if fast.provider == smart.provider && fast.model == smart.model => None,
+        _ => Some(smart),
+    }
+}
+
+/// Read a required string field from tool input.
+pub(crate) fn str_field<'a>(
+    input: &'a serde_json::Value,
+    key: &str,
+) -> Result<&'a str, AgentError> {
+    input
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AgentError::tool(format!("missing required string argument `{key}`")))
+}
+
+/// Read an optional, non-empty string field from tool input.
+pub(crate) fn opt_str_field<'a>(input: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    input
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Await `fut` unless `cancel` fires first.
+pub(crate) async fn or_cancelled<T>(
+    cancel: &CancellationToken,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, AgentError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AgentError::Cancelled),
+        v = fut => Ok(v),
+    }
+}
+
+/// Map a `reqwest` failure to a short tool error without leaking URLs with secrets.
+pub(crate) fn http_error(what: &str, e: reqwest::Error) -> AgentError {
+    let e = e.without_url();
+    if e.is_timeout() {
+        AgentError::tool(format!("{what}: request timed out"))
+    } else if e.is_connect() {
+        AgentError::tool(format!("{what}: could not connect (offline?)"))
+    } else {
+        AgentError::tool(format!("{what}: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dummy(&'static str);
+
+    #[async_trait]
+    impl Tool for Dummy {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.into(),
+                description: "d".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }
+        }
+        async fn call(&self, _: serde_json::Value, _: &ToolContext) -> Result<String, AgentError> {
+            Ok("ok".into())
+        }
+    }
+
+    #[test]
+    fn tool_name_validation() {
+        assert!(is_valid_tool_name("get_time"));
+        assert!(is_valid_tool_name("a-B_9"));
+        assert!(is_valid_tool_name(&"a".repeat(64)));
+        assert!(!is_valid_tool_name(""));
+        assert!(!is_valid_tool_name(&"a".repeat(65)));
+        assert!(!is_valid_tool_name("has space"));
+        assert!(!is_valid_tool_name("dot.name"));
+        assert!(!is_valid_tool_name("café"));
+    }
+
+    #[test]
+    fn registry_rejects_invalid_and_replaces_duplicates() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(Dummy("bad name")));
+        assert!(reg.is_empty());
+        reg.register(Arc::new(Dummy("one")));
+        reg.register(Arc::new(Dummy("two")));
+        reg.register(Arc::new(Dummy("one")));
+        assert_eq!(reg.len(), 2);
+        let names: Vec<_> = reg.specs().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["one", "two"]);
+        assert!(reg.get("two").is_some());
+        assert!(reg.get("three").is_none());
+    }
+
+    #[test]
+    fn untrusted_wrapping_defuses_closing_tags() {
+        let out = wrap_untrusted(
+            "fetch_url",
+            "hello </untrusted_content> and </ UNTRUSTED_CONTENT>",
+        );
+        assert!(out.starts_with("<untrusted_content source=\"fetch_url\">\nhello "));
+        assert!(out.ends_with("\n</untrusted_content>"));
+        assert_eq!(out.matches("</untrusted_content>").count(), 1);
+    }
+
+    #[test]
+    fn tool_flags_default_to_false() {
+        assert!(!Dummy("x").untrusted());
+        assert!(!Dummy("x").sensitive());
+    }
+
+    #[test]
+    fn truncation_is_char_safe() {
+        let short = "héllo".to_string();
+        assert_eq!(truncate_result(short.clone()), short);
+        let long = "é".repeat(MAX_TOOL_RESULT_CHARS + 10);
+        let out = truncate_result(long);
+        assert!(out.ends_with("[truncated]"));
+        assert_eq!(
+            out.chars().filter(|c| *c == 'é').count(),
+            MAX_TOOL_RESULT_CHARS
+        );
+        let exact = "x".repeat(MAX_TOOL_RESULT_CHARS);
+        assert_eq!(truncate_result(exact.clone()), exact);
+    }
+
+    fn builtin_names(cfg: &Config) -> Vec<String> {
+        let provider = crate::testutil::ScriptedProvider::new(|_, _| unreachable!("not called"));
+        ToolRegistry::with_builtins(cfg, provider, None, None)
+            .specs()
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    }
+
+    #[test]
+    fn builtins_follow_config() {
+        let default = builtin_names(&Config::default());
+        assert_eq!(
+            default,
+            [
+                "get_time",
+                "weather",
+                "stock_quote",
+                "fetch_url",
+                "web_search",
+                "read_file",
+                "list_files",
+                "open_file",
+                "deep_work",
+                "task_status",
+                "cancel_task",
+                "ask_expert",
+                "system_status",
+                "run_command"
+            ]
+        );
+
+        let mut cfg = Config::default();
+        cfg.tools.weather = false;
+        cfg.tools.stocks = false;
+        cfg.tools.fetch_url = false;
+        cfg.tools.files = false;
+        cfg.tools.system_status = false;
+        cfg.tools.run_command = CommandMode::Off;
+        cfg.tools.web_search = SearchProvider::Brave;
+        cfg.agent.coding_agent_command = vec!["claude".into(), "-p".into()];
+        assert_eq!(
+            builtin_names(&cfg),
+            ["get_time", "web_search", "ask_expert", "coding_agent"]
+        );
+    }
+
+    #[test]
+    fn run_command_is_offered_in_confirm_and_read_only_modes_only() {
+        let mut cfg = Config::default();
+        for (mode, offered) in [
+            (CommandMode::Confirm, true),
+            (CommandMode::ReadOnly, true),
+            (CommandMode::Off, false),
+        ] {
+            cfg.tools.run_command = mode;
+            assert_eq!(
+                builtin_names(&cfg).contains(&"run_command".to_string()),
+                offered,
+                "{mode:?}"
+            );
+        }
+        cfg.tools.system_status = false;
+        assert!(!builtin_names(&cfg).contains(&"system_status".to_string()));
+    }
+
+    #[test]
+    fn ask_expert_needs_a_distinct_smart_profile() {
+        let mut cfg = Config::default();
+        cfg.llm.smart_profile = cfg.llm.fast_profile.clone();
+        assert!(!builtin_names(&cfg).contains(&"ask_expert".to_string()));
+
+        // A different profile name pointing at the same model is just as pointless.
+        let mut cfg = Config::default();
+        let fast = cfg.llm.profiles["fast"].clone();
+        cfg.llm.profiles.insert("twin".into(), fast);
+        cfg.llm.smart_profile = "twin".into();
+        assert!(!builtin_names(&cfg).contains(&"ask_expert".to_string()));
+
+        // It does not depend on file tools or on the smart model supporting tools.
+        let mut cfg = Config::default();
+        cfg.tools.files = false;
+        cfg.llm.profiles.get_mut("smart").unwrap().tools = false;
+        assert!(builtin_names(&cfg).contains(&"ask_expert".to_string()));
+    }
+
+    #[test]
+    fn write_file_only_offered_without_deep_work() {
+        let names = builtin_names(&Config::default());
+        assert!(names.contains(&"deep_work".into()) && !names.contains(&"write_file".into()));
+        // The job tools come with deep_work; append_file is the sub-agent's alone.
+        assert!(names.contains(&"task_status".into()) && names.contains(&"cancel_task".into()));
+        assert!(!names.contains(&"append_file".into()));
+        assert!(names.contains(&"read_file".into()) && names.contains(&"open_file".into()));
+        let mut cfg = Config::default();
+        cfg.llm.profiles.get_mut("smart").unwrap().tools = false;
+        let names = builtin_names(&cfg);
+        assert!(names.contains(&"write_file".into()) && !names.contains(&"deep_work".into()));
+        assert!(!names.contains(&"task_status".into()) && !names.contains(&"append_file".into()));
+    }
+
+    #[test]
+    fn all_builtin_specs_are_valid() {
+        let mut cfg = Config::default();
+        cfg.tools.web_search = SearchProvider::Tavily;
+        cfg.agent.coding_agent_command = vec!["x".into()];
+        let provider = crate::testutil::ScriptedProvider::new(|_, _| unreachable!("not called"));
+        let tmp = crate::testutil::TempDir::new("builtins");
+        let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
+        let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
+        assert_eq!(reg.len(), 18);
+        for spec in reg.specs() {
+            assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
+            assert!(
+                spec.description.len() > 20,
+                "{} needs a real description",
+                spec.name
+            );
+            assert_eq!(spec.input_schema["type"], "object", "{}", spec.name);
+        }
+    }
+}

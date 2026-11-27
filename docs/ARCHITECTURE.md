@@ -10,8 +10,8 @@ Emily is English-only; Vietnamese (including the VieNeu TTS sidecar) was removed
  hotkey ─▶ Capture (cpal, 16 kHz mono, VAD) ─▶ STT (whisper.cpp, Metal)
                                                    │ transcript
                                                    ▼
-            ┌────────────────── Agent loop (javis-agent) ──────────────────┐
-            │ system prompt + history ─▶ LLM stream (javis-llm, SSE)       │
+            ┌────────────────── Agent loop (emily-agent) ──────────────────┐
+            │ system prompt + history ─▶ LLM stream (emily-llm, SSE)       │
             │   text deltas ─▶ SentenceChunker ─▶ speech sanitizer ─┐     │
             │   tool calls  ─▶ ToolRegistry (builtin + MCP) ─▶ loop │     │
             └───────────────────────────────────────────────────────┼─────┘
@@ -26,14 +26,14 @@ still producing the second one. Speech is never blocked on the full reply.
 
 | crate | responsibility | depends on |
 |---|---|---|
-| `javis-core`  | config (TOML), paths, secrets (Keychain + env), shared state enum | — |
-| `javis-audio` | mic capture + resample to 16 kHz + VAD endpointing; playback queue; earcons | core |
-| `javis-stt`   | `SpeechToText` trait, whisper backend, model catalog + downloader | core |
-| `javis-tts`   | `TextToSpeech` trait, Kokoro / macOS `say` / OpenAI backends | core |
-| `javis-llm`   | provider-neutral chat types, streaming clients: Anthropic Messages, OpenAI-compatible | core |
-| `javis-memory`| long-term memory (markdown files + derived SQLite FTS5/vector index, hybrid recall, episodes, weekly tidy), conversation log, LLM consolidation | core, llm |
-| `javis-agent` | agent loop, tools (builtin, memory, MCP), sentence chunker, speech sanitizer, prompts | core, llm, memory |
-| `javis` (app) | CLI, menu-bar shell (tao/tray-icon/global-hotkey), voice orchestrator | all |
+| `emily-core`  | config (TOML), paths, secrets (Keychain + env), shared state enum | — |
+| `emily-audio` | mic capture + resample to 16 kHz + VAD endpointing; playback queue; earcons | core |
+| `emily-stt`   | `SpeechToText` trait, whisper backend, model catalog + downloader | core |
+| `emily-tts`   | `TextToSpeech` trait, Kokoro / macOS `say` / OpenAI backends | core |
+| `emily-llm`   | provider-neutral chat types, streaming clients: Anthropic Messages, OpenAI-compatible | core |
+| `emily-memory`| long-term memory (markdown files + derived SQLite FTS5/vector index, hybrid recall, episodes, weekly tidy), conversation log, LLM consolidation | core, llm |
+| `emily-agent` | agent loop, tools (builtin, memory, MCP), sentence chunker, speech sanitizer, prompts | core, llm, memory |
+| `emily` (app) | CLI, menu-bar shell (tao/tray-icon/global-hotkey), voice orchestrator | all |
 
 Rules:
 - Library crates use `thiserror` error enums; the app uses `anyhow`.
@@ -62,7 +62,7 @@ The sub-agent plans first and builds in pieces: modules of about 250 lines, one 
 `write_file` call, and `append_file` to continue a longer file (a call cut off at the output limit
 is lost whole, so one giant call is never right). `append_file` is offered to the sub-agent only.
 
-Background jobs live in a `JobRegistry` (javis-agent) owned by the app's `Runtime`, so it survives
+Background jobs live in a `JobRegistry` (emily-agent) owned by the app's `Runtime`, so it survives
 config reloads. One job runs at a time; it records id, title, start time, files written, last
 progress and state. The fast model has `task_status` and `cancel_task`. Only `cancel_task`, the
 time budget (600 s default, 900 max) and app shutdown stop a job: wake words, cancelled turns, the
@@ -92,12 +92,12 @@ Conversation history persists across turns and resets after `agent.session_timeo
 
 The recogniser (whisper, about 600 MB with Metal buffers) and the Kokoro voice (326 MB model plus
 ONNX working memory) are only needed during a conversation, so they are not kept loaded. Each lives
-in a `javis_core::LazyModel<T>`: `get()` loads on the calling blocking thread and returns a shared
+in a `emily_core::LazyModel<T>`: `get()` loads on the calling blocking thread and returns a shared
 `Lease`; concurrent callers during a load wait for that one load; a failed load is returned to its
 waiters and retried on the next use; a watcher thread drops the model once
 `[assistant] idle_unload_secs` (default 300, 0 = never unload) have passed since the last use, never
 while a lease is out (the period restarts when the lease ends). The wake-word spotter (small)
-stays loaded. `LazyStt` (javis-stt) and the Kokoro slot in `RoutedTts` (javis-tts) use it; system
+stays loaded. `LazyStt` (emily-stt) and the Kokoro slot in `RoutedTts` (emily-tts) use it; system
 `say` and OpenAI voices need nothing.
 
 The reducer emits `Action::PrewarmModels` whenever a conversation starts (wake word, click, hotkey,
@@ -110,18 +110,18 @@ notices) from memory without touching the engine, so those play instantly even w
 or after it was unloaded; the phrase cache (a few MB) is kept. Background `deep_work` jobs do not
 use the models; the spoken completion announcement simply loads the voice on demand. Logs:
 `models loaded` (model, load_ms) and `models unloaded` (model, idle_secs, unload_ms).
-`cargo run --release -p javis --example idle_footprint` measures footprint per step.
+`cargo run --release -p emily --example idle_footprint` measures footprint per step.
 
 ## Files on disk
 
 | what | where |
 |---|---|
-| config | `~/.config/javis/config.toml` (override: `JAVIS_CONFIG`) |
-| models | `~/Library/Application Support/javis/models/` |
-| logs | `~/Library/Logs/javis/javis.log`, conversation log `conversations.jsonl` |
-| memories | `~/Library/Application Support/javis/memory/<id>.md` (source of truth) and `.javis-index.sqlite` (rebuildable cache) |
+| config | `~/.config/emily/config.toml` (override: `EMILY_CONFIG`) |
+| models | `~/Library/Application Support/emily/models/` |
+| logs | `~/Library/Logs/emily/emily.log`, conversation log `conversations.jsonl` |
+| memories | `~/Library/Application Support/emily/memory/<id>.md` (source of truth) and `.emily-index.sqlite` (rebuildable cache) |
 | workspace (files the agent writes) | `~/Documents/Emily` (configurable) |
-| API keys | macOS Keychain, service `javis`, account = provider id; env vars override |
+| API keys | macOS Keychain, service `emily`, account = provider id; env vars override |
 
 ## Long-term memory
 

@@ -1,10 +1,10 @@
-//! `javis config`: show the path, print the effective config, or edit it.
+//! `emily config`: show the path, print the effective config, or edit it.
 
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use javis_core::Config;
+use emily_core::Config;
 
 use super::{ConfigCmd, Ctx};
 
@@ -83,7 +83,7 @@ pub fn open_in_editor(path: &Path) -> Result<()> {
         EditorCommand::Shell(editor) => Command::new("sh")
             .arg("-c")
             .arg(format!("{editor} \"$1\""))
-            .arg("javis-edit")
+            .arg("emily-edit")
             .arg(path)
             .status()
             .with_context(|| format!("could not start editor `{editor}`"))?,

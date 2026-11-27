@@ -19,17 +19,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use emily_agent::{Agent, JobRegistry, Tool, ToolRegistry, mcp};
+use emily_audio::{MicHub, Player};
+use emily_core::Config;
+use emily_core::config::{LlmConfig, ProviderConfig, ProviderKind, TtsBackend};
+use emily_llm::anthropic::AnthropicProvider;
+use emily_llm::openai::OpenAiCompatProvider;
+use emily_llm::{ChatRequest, EventStream, LlmError, LlmProvider, Message};
+use emily_memory::{ConversationLog, Memory, MemoryKind, MemoryStore};
+use emily_stt::{LazyStt, SpeechToText, TranscribeOptions};
+use emily_tts::{SystemTts, TextToSpeech, TtsError};
 use futures::future::BoxFuture;
-use javis_agent::{Agent, JobRegistry, Tool, ToolRegistry, mcp};
-use javis_audio::{MicHub, Player};
-use javis_core::Config;
-use javis_core::config::{LlmConfig, ProviderConfig, ProviderKind, TtsBackend};
-use javis_llm::anthropic::AnthropicProvider;
-use javis_llm::openai::OpenAiCompatProvider;
-use javis_llm::{ChatRequest, EventStream, LlmError, LlmProvider, Message};
-use javis_memory::{ConversationLog, Memory, MemoryKind, MemoryStore};
-use javis_stt::{LazyStt, SpeechToText, TranscribeOptions};
-use javis_tts::{SystemTts, TextToSpeech, TtsError};
 use tokio::sync::Mutex;
 
 use crate::errors::{self, Msg};
@@ -41,12 +41,12 @@ pub const FAST_FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Directory holding one markdown file per memory.
 pub fn memory_dir() -> Result<PathBuf> {
-    Ok(javis_core::paths::data_dir()?.join("memory"))
+    Ok(emily_core::paths::data_dir()?.join("memory"))
 }
 
 /// Path of the append-only conversation log.
 pub fn conversation_log_path() -> Result<PathBuf> {
-    Ok(javis_core::paths::data_dir()?.join("conversations.jsonl"))
+    Ok(emily_core::paths::data_dir()?.join("conversations.jsonl"))
 }
 
 /// Something that is not working but did not stop the app from starting.
@@ -143,7 +143,7 @@ impl Consolidator {
     /// Run consolidation over a finished conversation. Errors are logged, never returned.
     pub async fn run(&self, history: Vec<Message>) {
         let started = Instant::now();
-        match javis_memory::consolidate(&self.store, &*self.provider, &self.model, &history).await {
+        match emily_memory::consolidate(&self.store, &*self.provider, &self.model, &history).await {
             Ok(report) => tracing::info!(
                 added = report.added.len(),
                 updated = report.updated.len(),
@@ -154,11 +154,11 @@ impl Consolidator {
             Err(e) => tracing::warn!("memory consolidation failed: {e}"),
         }
         // Weekly tidy (duplicate merge, stale retirement, log trim); at most once per 7 days.
-        let step = javis_memory::tidy::LlmStep {
+        let step = emily_memory::tidy::LlmStep {
             provider: &*self.provider,
             model: &self.model,
         };
-        match javis_memory::tidy::run_if_due(
+        match emily_memory::tidy::run_if_due(
             &self.store,
             self.log.as_deref(),
             Some(step),
@@ -207,7 +207,7 @@ impl LlmProvider for UnavailableProvider {
 
 /// Everything that decides how a provider behaves, so a reload can tell whether the one it
 /// already has is still the right one. The API key is compared by hash: a key rotated with
-/// `javis keys set` is noticed without keeping a second copy of the secret.
+/// `emily keys set` is noticed without keeping a second copy of the secret.
 #[derive(Clone, PartialEq)]
 struct Fingerprint {
     cfg: ProviderConfig,
@@ -328,7 +328,7 @@ impl<'a> ProviderCache<'a> {
         }
         let cfg = self.llm.resolve_provider(id)?;
         let key = match &cfg.key_id {
-            Some(key_id) => Some(javis_core::secrets::resolve(
+            Some(key_id) => Some(emily_core::secrets::resolve(
                 key_id,
                 cfg.key_env.as_deref(),
             )?),
@@ -562,7 +562,7 @@ impl Runtime {
 
     async fn build_from(cfg: Arc<Config>, needs: Needs, reuse: Option<Reuse>) -> Result<Self> {
         let models_dir = if needs.stt || needs.tts {
-            javis_core::paths::models_dir()?
+            emily_core::paths::models_dir()?
         } else {
             PathBuf::new()
         };
@@ -821,11 +821,11 @@ impl Runtime {
         tokio::task::spawn_blocking(move || {
             let _busy = load_slot.busy.lock().unwrap_or_else(|e| e.into_inner());
             if load_store.embedder().is_none() {
-                let Ok(dir) = javis_core::paths::models_dir() else {
+                let Ok(dir) = emily_core::paths::models_dir() else {
                     return;
                 };
                 let started = Instant::now();
-                let Some(embedder) = javis_memory::load_embedder(&dir) else {
+                let Some(embedder) = emily_memory::load_embedder(&dir) else {
                     return;
                 };
                 load_store.set_embedder(Some(embedder));
@@ -878,7 +878,7 @@ impl Runtime {
             };
             tokio::task::spawn_blocking(move || {
                 let started = Instant::now();
-                let silence = vec![0.0f32; javis_audio::STT_SAMPLE_RATE as usize / 2];
+                let silence = vec![0.0f32; emily_audio::STT_SAMPLE_RATE as usize / 2];
                 match stt.transcribe(&silence, &opts) {
                     Ok(_) => tracing::debug!(
                         elapsed_ms = started.elapsed().as_millis() as u64,
@@ -945,19 +945,19 @@ pub fn idle_unload(cfg: &Config) -> Duration {
 /// `assistant.idle_unload_secs` without use. Only the file is checked, so a missing model is
 /// still a start-up [`Problem`].
 pub async fn load_stt(cfg: &Config, models_dir: &Path) -> Result<Arc<dyn SpeechToText>, Problem> {
-    let path = javis_stt::models::resolve_path(&cfg.stt.model, models_dir);
+    let path = emily_stt::models::resolve_path(&cfg.stt.model, models_dir);
     let (threads, gpu) = (cfg.stt.threads, cfg.stt.gpu);
     let loaded = LazyStt::new(&path, threads, gpu, idle_unload(cfg));
     match loaded {
         Ok(stt) => Ok(Arc::new(stt)),
-        Err(e @ javis_stt::SttError::ModelMissing(_)) => Err(Problem::blocking(
+        Err(e @ emily_stt::SttError::ModelMissing(_)) => Err(Problem::blocking(
             "speech model",
             e.to_string(),
             errors::say(Msg::SttMissing),
         )),
         Err(e) => Err(Problem::blocking(
             "speech model",
-            format!("{e}; run `javis doctor`"),
+            format!("{e}; run `emily doctor`"),
             errors::say(Msg::SttLoadFailed),
         )),
     }
@@ -975,7 +975,7 @@ pub async fn load_tts(
     let idle = idle_unload(cfg);
     // Verifies the Kokoro files but does not load the model (see `Runtime::prewarm_models`).
     let built =
-        tokio::task::spawn_blocking(move || javis_tts::from_config_lazy(&tts_cfg, &dir, idle))
+        tokio::task::spawn_blocking(move || emily_tts::from_config_lazy(&tts_cfg, &dir, idle))
             .await
             .map_err(|e| {
                 Problem::blocking(
@@ -989,7 +989,7 @@ pub async fn load_tts(
         Err(e) if fall_back => {
             let hint = match &e {
                 TtsError::ModelMissing { .. } | TtsError::UnknownModel(_) => e.to_string(),
-                other => format!("{other}; run `javis doctor`"),
+                other => format!("{other}; run `emily doctor`"),
             };
             let system = SystemTts::new(None, cfg.tts.speed);
             Ok((
@@ -1266,9 +1266,9 @@ pub fn stt_vocabulary(cfg: &Config, memory: Option<&MemoryStore>) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
-    use javis_agent::{AgentError, ToolContext};
-    use javis_llm::ToolSpec;
-    use javis_memory::MemoryDraft;
+    use emily_agent::{AgentError, ToolContext};
+    use emily_llm::ToolSpec;
+    use emily_memory::MemoryDraft;
     use serde_json::{Value, json};
 
     use super::*;
@@ -1280,7 +1280,7 @@ mod tests {
         let err = load_stt(&cfg, dir.path()).await.err().expect("must fail");
         assert_eq!(err.component, "speech model");
         assert!(
-            err.detail.contains("javis models download"),
+            err.detail.contains("emily models download"),
             "{}",
             err.detail
         );
@@ -1299,7 +1299,7 @@ mod tests {
             "a warning must not block the hotkey"
         );
         assert!(
-            warning.detail.contains("javis models download"),
+            warning.detail.contains("emily models download"),
             "{}",
             warning.detail
         );
@@ -1308,7 +1308,7 @@ mod tests {
             .await
             .err()
             .expect("must fail");
-        assert!(err.detail.contains("javis models download"));
+        assert!(err.detail.contains("emily models download"));
     }
 
     #[tokio::test]
@@ -1327,7 +1327,7 @@ mod tests {
             reason: "no key".into(),
         };
         let req = ChatRequest {
-            tool_choice: javis_llm::ToolChoice::Auto,
+            tool_choice: emily_llm::ToolChoice::Auto,
             model: "m".into(),
             system: String::new(),
             messages: vec![Message::user_text("hi")],
@@ -1449,7 +1449,7 @@ mod tests {
         assert!(!plan_reuse(&old, &new, ALL).memory);
 
         let mut new = old.clone();
-        new.mcp.servers.push(javis_core::config::McpServerConfig {
+        new.mcp.servers.push(emily_core::config::McpServerConfig {
             name: "x".into(),
             command: Some("true".into()),
             args: Vec::new(),
@@ -1491,7 +1491,7 @@ mod tests {
 
     #[test]
     fn provider_fingerprints_notice_key_rotation_and_endpoint_changes() {
-        let base = javis_core::config::builtin_provider("deepseek").expect("preset");
+        let base = emily_core::config::builtin_provider("deepseek").expect("preset");
         let fp = |cfg: &ProviderConfig, key: Option<&str>, secs, first| {
             Fingerprint::new(cfg, key, secs, first)
         };
@@ -1539,7 +1539,7 @@ mod tests {
 
         // A moved endpoint is rebuilt.
         let mut changed = cfg.clone();
-        let mut preset = javis_core::config::builtin_provider("ollama").expect("preset");
+        let mut preset = emily_core::config::builtin_provider("ollama").expect("preset");
         preset.base_url = "http://localhost:9999/v1".into();
         changed.llm.providers.insert("ollama".into(), preset);
         let mut third = ProviderCache::new(&changed.llm, pool);
@@ -1606,7 +1606,7 @@ mod tests {
         rt.problems.push(Problem::blocking(
             "language model",
             "no key".into(),
-            "I need an API key. Run javis setup.".into(),
+            "I need an API key. Run emily setup.".into(),
         ));
         let phrases = rt.fixed_phrases();
         assert_eq!(phrases[0], didnt_catch);
@@ -1616,7 +1616,7 @@ mod tests {
             &errors::say(Msg::Welcome),
             &errors::say(Msg::StillWorking),
             "Checking the weather.",
-            "I need an API key. Run javis setup.",
+            "I need an API key. Run emily setup.",
         ] {
             assert!(
                 phrases.iter().any(|p| p == expected),

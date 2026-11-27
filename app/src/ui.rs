@@ -1,7 +1,7 @@
 //! What the orchestrator tells the outside world (tray, terminal).
 
-use javis_core::AssistantState;
-use javis_core::config::AssistantMode;
+use emily_core::AssistantState;
+use emily_core::config::AssistantMode;
 
 /// What the wake-word detector is doing, for the status line.
 #[derive(Debug, Clone, PartialEq, Eq)]

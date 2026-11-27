@@ -1,9 +1,9 @@
-//! `javis say` and `javis transcribe`: one-shot tests of the voice and the ears.
+//! `emily say` and `emily transcribe`: one-shot tests of the voice and the ears.
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use javis_stt::TranscribeOptions;
+use emily_stt::TranscribeOptions;
 
 use super::{Ctx, SayArgs, TranscribeArgs, join_words};
 use crate::runtime::{load_stt, load_tts, open_player, stt_vocabulary};
@@ -11,11 +11,11 @@ use crate::runtime::{load_stt, load_tts, open_player, stt_vocabulary};
 /// Longest we wait for a spoken test phrase to finish playing beyond its own length.
 const PLAYBACK_SLACK: Duration = Duration::from_secs(5);
 
-/// `javis say`: speak text with the configured voice.
+/// `emily say`: speak text with the configured voice.
 pub async fn say(ctx: &Ctx, args: SayArgs) -> Result<()> {
     let cfg = ctx.load_config()?;
     let text = join_words(&args.text);
-    let models = javis_core::paths::models_dir()?;
+    let models = emily_core::paths::models_dir()?;
     // No silent fallback here: this command exists to test the configured voice.
     let (tts, _) = load_tts(&cfg, &models, false)
         .await
@@ -50,16 +50,16 @@ pub async fn say(ctx: &Ctx, args: SayArgs) -> Result<()> {
     Ok(())
 }
 
-/// `javis transcribe`: recognise a WAV file and print the transcript with timing.
+/// `emily transcribe`: recognise a WAV file and print the transcript with timing.
 pub async fn transcribe(ctx: &Ctx, args: TranscribeArgs) -> Result<()> {
     let cfg = ctx.load_config()?;
-    let models = javis_core::paths::models_dir()?;
+    let models = emily_core::paths::models_dir()?;
     let path = args.wav.clone();
-    let samples = tokio::task::spawn_blocking(move || javis_audio::read_wav_16k_mono(&path))
+    let samples = tokio::task::spawn_blocking(move || emily_audio::read_wav_16k_mono(&path))
         .await
         .context("WAV reading task failed")?
         .with_context(|| format!("could not read {}", args.wav.display()))?;
-    let audio_secs = samples.len() as f64 / f64::from(javis_audio::STT_SAMPLE_RATE);
+    let audio_secs = samples.len() as f64 / f64::from(emily_audio::STT_SAMPLE_RATE);
 
     let load_started = Instant::now();
     let stt = load_stt(&cfg, &models)

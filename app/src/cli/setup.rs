@@ -1,11 +1,11 @@
-//! `javis setup`: the interactive first-run wizard (plain terminal prompts).
+//! `emily setup`: the interactive first-run wizard (plain terminal prompts).
 
 use std::io::{BufRead, Write};
 
 use anyhow::{Context, Result, bail};
-use javis_core::Config;
-use javis_core::config::{ProfileConfig, SearchProvider, builtin_provider};
-use javis_core::secrets::{self, SecretSource};
+use emily_core::Config;
+use emily_core::config::{ProfileConfig, SearchProvider, builtin_provider};
+use emily_core::secrets::{self, SecretSource};
 
 use super::{Ctx, doctor, keys, models};
 use crate::errors::provider_name;
@@ -211,7 +211,7 @@ fn ensure_key(id: &str, env_var: Option<&str>, what: &str) -> Result<bool> {
         "  Paste your {what} API key (hidden; Enter to skip): "
     ))?;
     if value.trim().is_empty() {
-        println!("  Skipped. Add it later with `javis keys set {id}`.");
+        println!("  Skipped. Add it later with `emily keys set {id}`.");
         return Ok(false);
     }
     secrets::set(id, &value).with_context(|| format!("could not store the key for `{id}`"))?;
@@ -349,7 +349,7 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
                 "  Stock prices: paste a free Finnhub API key from https://finnhub.io/register (Enter to skip): ",
             )?;
             if key.trim().is_empty() {
-                println!("  Skipped. Add it later with `javis keys set finnhub`.");
+                println!("  Skipped. Add it later with `emily keys set finnhub`.");
             } else {
                 secrets::set("finnhub", &key).context("could not store the Finnhub key")?;
                 println!("  Stored in the Keychain ({}).", secrets::mask(key.trim()));
@@ -397,7 +397,7 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
 
     // 7. Models.
     let ids = models::default_ids(&cfg);
-    let dir = javis_core::paths::models_dir()?;
+    let dir = emily_core::paths::models_dir()?;
     let missing: Vec<String> = ids
         .into_iter()
         .filter(|id| {
@@ -424,7 +424,7 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
         )? {
             models::download_all(&missing, &dir).await?;
         } else {
-            println!("Later: `javis models download`.");
+            println!("Later: `emily models download`.");
         }
     }
 
@@ -433,11 +433,11 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
     let healthy = doctor::run(ctx).await?;
     if healthy {
         println!(
-            "\nAll set. Start Emily with `javis` (menu bar) or try `javis listen` in the terminal."
+            "\nAll set. Start Emily with `emily` (menu bar) or try `emily listen` in the terminal."
         );
     } else {
         println!(
-            "\nSetup saved, but some checks failed. Fix them using the hints above, then run `javis doctor` again."
+            "\nSetup saved, but some checks failed. Fix them using the hints above, then run `emily doctor` again."
         );
     }
     Ok(())

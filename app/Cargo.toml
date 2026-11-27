@@ -1,5 +1,5 @@
 [package]
-name = "javis"
+name = "emily"
 description = "Voice-first local AI agent for macOS"
 version.workspace = true
 edition.workspace = true
@@ -7,18 +7,18 @@ rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "javis"
+name = "emily"
 path = "src/main.rs"
 
 [dependencies]
-javis-core.workspace = true
-javis-audio.workspace = true
-javis-stt.workspace = true
-javis-tts.workspace = true
-javis-llm.workspace = true
-javis-memory.workspace = true
-javis-agent.workspace = true
-javis-wake.workspace = true
+emily-core.workspace = true
+emily-audio.workspace = true
+emily-stt.workspace = true
+emily-tts.workspace = true
+emily-llm.workspace = true
+emily-memory.workspace = true
+emily-agent.workspace = true
+emily-wake.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
@@ -42,8 +42,8 @@ indicatif.workspace = true
 
 [features]
 default = ["embeddings"]
-# Real sentence embeddings for memory search (candle + all-MiniLM-L6-v2); see javis-memory.
-embeddings = ["javis-memory/embeddings"]
+# Real sentence embeddings for memory search (candle + all-MiniLM-L6-v2); see emily-memory.
+embeddings = ["emily-memory/embeddings"]
 
 [lints]
 workspace = true

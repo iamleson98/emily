@@ -1,6 +1,6 @@
 //! The app icon (`Emily.icns`), drawn in code at build time.
 //!
-//! `scripts/bundle.sh` runs the hidden `javis icon-set <DIR>` command, then `iconutil` turns the
+//! `scripts/bundle.sh` runs the hidden `emily icon-set <DIR>` command, then `iconutil` turns the
 //! folder into an `.icns`. Doing it here keeps the bundle script free of image tools and extra
 //! dependencies: the picture is the overlay's orb on a dark rounded square, and the PNG writer
 //! below stores its scanlines uncompressed (the files are temporary and `iconutil` compresses

@@ -1,10 +1,10 @@
-//! `javis memory`: inspect and edit long-term memory from the terminal.
+//! `emily memory`: inspect and edit long-term memory from the terminal.
 
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use javis_memory::tidy::{self, LlmStep, TidyOptions, TidyReport};
-use javis_memory::{ConversationLog, Memory, MemoryStore};
+use emily_memory::tidy::{self, LlmStep, TidyOptions, TidyReport};
+use emily_memory::{ConversationLog, Memory, MemoryStore};
 
 use super::{Ctx, MemoryCmd, join_words};
 use crate::runtime::{conversation_log_path, memory_dir};
@@ -103,11 +103,11 @@ fn one_line(m: &Memory) -> String {
     text
 }
 
-/// `javis memory tidy`: the weekly maintenance pass by hand. `--dry-run` only prints the plan.
+/// `emily memory tidy`: the weekly maintenance pass by hand. `--dry-run` only prints the plan.
 /// The model (and so the Keychain) is touched only when there are duplicate clusters to merge
 /// and neither `--dry-run` nor `--no-llm` was given.
 fn tidy_cmd(store: &MemoryStore, ctx: &Ctx, dry_run: bool, no_llm: bool) -> Result<()> {
-    let cfg = javis_core::Config::load_from(&ctx.config_path).unwrap_or_default();
+    let cfg = emily_core::Config::load_from(&ctx.config_path).unwrap_or_default();
     let log = if cfg.memory.conversation_log {
         Some(ConversationLog::open(&conversation_log_path()?)?)
     } else {
@@ -149,20 +149,20 @@ fn tidy_cmd(store: &MemoryStore, ctx: &Ctx, dry_run: bool, no_llm: bool) -> Resu
 
 /// Build the model provider for `provider_id` (this is where the Keychain is read).
 fn build_provider(
-    cfg: &javis_core::Config,
+    cfg: &emily_core::Config,
     provider_id: &str,
-) -> Result<std::sync::Arc<dyn javis_llm::LlmProvider>> {
-    use javis_core::config::ProviderKind;
+) -> Result<std::sync::Arc<dyn emily_llm::LlmProvider>> {
+    use emily_core::config::ProviderKind;
     let p = cfg.llm.resolve_provider(provider_id)?;
     let key = match &p.key_id {
-        Some(key_id) => Some(javis_core::secrets::resolve(key_id, p.key_env.as_deref())?),
+        Some(key_id) => Some(emily_core::secrets::resolve(key_id, p.key_env.as_deref())?),
         None => None,
     };
     let timeout = std::time::Duration::from_secs(cfg.llm.connect_timeout_secs.max(1));
     Ok(match p.kind {
         ProviderKind::Anthropic => {
-            let key = key.context("this provider needs an API key (see `javis keys set`)")?;
-            std::sync::Arc::new(javis_llm::anthropic::AnthropicProvider::new(
+            let key = key.context("this provider needs an API key (see `emily keys set`)")?;
+            std::sync::Arc::new(emily_llm::anthropic::AnthropicProvider::new(
                 provider_id,
                 &p.base_url,
                 key,
@@ -171,7 +171,7 @@ fn build_provider(
             )?)
         }
         ProviderKind::OpenaiCompatible => {
-            std::sync::Arc::new(javis_llm::openai::OpenAiCompatProvider::new(
+            std::sync::Arc::new(emily_llm::openai::OpenAiCompatProvider::new(
                 provider_id,
                 &p.base_url,
                 key,
@@ -222,7 +222,7 @@ pub fn render_tidy(r: &TidyReport, dry_run: bool) -> String {
     out
 }
 
-/// The full text of one memory as `javis memory show` prints it.
+/// The full text of one memory as `emily memory show` prints it.
 pub fn render_full(m: &Memory) -> String {
     format!(
         "{title}\nid: {id}\nkind: {kind}{pinned}\nstatus: {status}\ncreated: {created}\nupdated: {updated}\n\n{content}\n",
@@ -240,7 +240,7 @@ pub fn render_full(m: &Memory) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use javis_memory::{MemoryDraft, MemoryKind};
+    use emily_memory::{MemoryDraft, MemoryKind};
 
     fn store() -> (tempfile::TempDir, MemoryStore) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn tidy_report_renders_plan_and_result() {
         let report = TidyReport {
-            clusters: vec![javis_memory::tidy::ClusterReport {
+            clusters: vec![emily_memory::tidy::ClusterReport {
                 ids: vec!["a".into(), "b".into()],
                 kept: None,
                 status: "planned",

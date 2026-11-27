@@ -28,7 +28,7 @@ pub struct Settings {
     pub min_speech_ms: u32,
 }
 
-/// Simulated end-of-turn timing for one recording (see `javis_audio::replay_endpointing`).
+/// Simulated end-of-turn timing for one recording (see `emily_audio::replay_endpointing`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Eot {
     /// Milliseconds from the last speech to the end-of-speech event; negative when the speaker

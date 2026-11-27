@@ -1493,6 +1493,181 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "emily"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "clap",
+ "emily-agent",
+ "emily-audio",
+ "emily-core",
+ "emily-llm",
+ "emily-memory",
+ "emily-stt",
+ "emily-tts",
+ "emily-wake",
+ "futures",
+ "global-hotkey",
+ "indicatif",
+ "reqwest",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "tao",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml_edit",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "tray-icon",
+ "unicode-normalization",
+ "wry",
+]
+
+[[package]]
+name = "emily-agent"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "emily-core",
+ "emily-llm",
+ "emily-memory",
+ "futures",
+ "html2text",
+ "regex",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "urlencoding",
+]
+
+[[package]]
+name = "emily-audio"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "earshot",
+ "hound",
+ "rodio",
+ "rubato",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "emily-core"
+version = "0.1.0"
+dependencies = [
+ "keyring",
+ "serde",
+ "thiserror 2.0.21",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "emily-llm"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "emily-core",
+ "eventsource-stream",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "emily-memory"
+version = "0.1.0"
+dependencies = [
+ "candle-core",
+ "candle-nn",
+ "candle-transformers",
+ "chrono",
+ "emily-core",
+ "emily-llm",
+ "futures",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokenizers",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "emily-stt"
+version = "0.1.0"
+dependencies = [
+ "emily-core",
+ "futures",
+ "hound",
+ "regex",
+ "reqwest",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "whisper-rs",
+]
+
+[[package]]
+name = "emily-tts"
+version = "0.1.0"
+dependencies = [
+ "bzip2 0.6.1",
+ "emily-core",
+ "futures",
+ "hound",
+ "reqwest",
+ "serde_json",
+ "sherpa-rs",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "emily-wake"
+version = "0.1.0"
+dependencies = [
+ "bzip2 0.6.1",
+ "emily-audio",
+ "emily-core",
+ "futures",
+ "reqwest",
+ "sherpa-rs-sys",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "encode_unicode"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2791,181 +2966,6 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
-]
-
-[[package]]
-name = "javis"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "clap",
- "futures",
- "global-hotkey",
- "indicatif",
- "javis-agent",
- "javis-audio",
- "javis-core",
- "javis-llm",
- "javis-memory",
- "javis-stt",
- "javis-tts",
- "javis-wake",
- "reqwest",
- "rpassword",
- "serde",
- "serde_json",
- "tao",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "toml_edit",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "tray-icon",
- "unicode-normalization",
- "wry",
-]
-
-[[package]]
-name = "javis-agent"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "futures",
- "html2text",
- "javis-core",
- "javis-llm",
- "javis-memory",
- "regex",
- "reqwest",
- "rmcp",
- "serde",
- "serde_json",
- "sysinfo",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "urlencoding",
-]
-
-[[package]]
-name = "javis-audio"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "earshot",
- "hound",
- "rodio",
- "rubato",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "javis-core"
-version = "0.1.0"
-dependencies = [
- "keyring",
- "serde",
- "thiserror 2.0.21",
- "toml",
- "tracing",
-]
-
-[[package]]
-name = "javis-llm"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "eventsource-stream",
- "futures",
- "javis-core",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "javis-memory"
-version = "0.1.0"
-dependencies = [
- "candle-core",
- "candle-nn",
- "candle-transformers",
- "chrono",
- "futures",
- "javis-core",
- "javis-llm",
- "regex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokenizers",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "javis-stt"
-version = "0.1.0"
-dependencies = [
- "futures",
- "hound",
- "javis-core",
- "regex",
- "reqwest",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "whisper-rs",
-]
-
-[[package]]
-name = "javis-tts"
-version = "0.1.0"
-dependencies = [
- "bzip2 0.6.1",
- "futures",
- "hound",
- "javis-core",
- "reqwest",
- "serde_json",
- "sherpa-rs",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "javis-wake"
-version = "0.1.0"
-dependencies = [
- "bzip2 0.6.1",
- "futures",
- "javis-audio",
- "javis-core",
- "reqwest",
- "sherpa-rs-sys",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
 ]
 
 [[package]]

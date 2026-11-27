@@ -1,11 +1,11 @@
-//! `javis models`: list and download speech models.
+//! `emily models`: list and download speech models.
 
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use emily_core::Config;
+use emily_core::config::{AssistantMode, TtsBackend};
 use indicatif::{ProgressBar, ProgressStyle};
-use javis_core::Config;
-use javis_core::config::{AssistantMode, TtsBackend};
 
 use super::{Ctx, ModelsCmd};
 
@@ -49,19 +49,19 @@ pub struct Entry {
 /// All downloadable models: speech recognition, synthesis, the wake word, then the memory
 /// embedding model.
 pub fn catalog() -> Vec<Entry> {
-    let stt = javis_stt::models::catalog().iter().map(|m| Entry {
+    let stt = emily_stt::models::catalog().iter().map(|m| Entry {
         kind: ModelKind::Stt,
         id: m.id,
         size_bytes: m.size_bytes,
         description: m.description,
     });
-    let tts = javis_tts::models::catalog().iter().map(|m| Entry {
+    let tts = emily_tts::models::catalog().iter().map(|m| Entry {
         kind: ModelKind::Tts,
         id: m.id,
         size_bytes: m.size_bytes,
         description: m.description,
     });
-    let wake = javis_wake::models::catalog().iter().map(|m| Entry {
+    let wake = emily_wake::models::catalog().iter().map(|m| Entry {
         kind: ModelKind::Wake,
         id: m.id,
         size_bytes: m.size_bytes,
@@ -69,9 +69,9 @@ pub fn catalog() -> Vec<Entry> {
     });
     let embed = std::iter::once(Entry {
         kind: ModelKind::Embed,
-        id: javis_memory::minilm::MODEL_ID,
-        size_bytes: javis_memory::minilm::total_size(),
-        description: javis_memory::minilm::DESCRIPTION,
+        id: emily_memory::minilm::MODEL_ID,
+        size_bytes: emily_memory::minilm::total_size(),
+        description: emily_memory::minilm::DESCRIPTION,
     });
     stt.chain(tts).chain(wake).chain(embed).collect()
 }
@@ -79,17 +79,17 @@ pub fn catalog() -> Vec<Entry> {
 /// Is the catalog entry fully present under `models_dir`?
 pub fn is_installed(entry: &Entry, models_dir: &Path) -> bool {
     match entry.kind {
-        ModelKind::Stt => javis_stt::models::find(entry.id).is_some_and(|info| {
+        ModelKind::Stt => emily_stt::models::find(entry.id).is_some_and(|info| {
             std::fs::metadata(models_dir.join(info.file)).is_ok_and(|m| m.len() == info.size_bytes)
         }),
-        ModelKind::Tts => javis_tts::models::find(entry.id).is_some_and(|info| {
-            javis_tts::models::missing_files(info, &models_dir.join(info.id)).is_empty()
+        ModelKind::Tts => emily_tts::models::find(entry.id).is_some_and(|info| {
+            emily_tts::models::missing_files(info, &models_dir.join(info.id)).is_empty()
         }),
-        ModelKind::Wake => javis_wake::models::find(entry.id).is_some_and(|info| {
-            javis_wake::models::missing_files(info, &models_dir.join(info.id)).is_empty()
+        ModelKind::Wake => emily_wake::models::find(entry.id).is_some_and(|info| {
+            emily_wake::models::missing_files(info, &models_dir.join(info.id)).is_empty()
         }),
         ModelKind::Embed => {
-            javis_memory::minilm::missing_files(&models_dir.join(entry.id)).is_empty()
+            emily_memory::minilm::missing_files(&models_dir.join(entry.id)).is_empty()
         }
     }
 }
@@ -108,7 +108,7 @@ pub fn human_size(bytes: u64) -> String {
 /// Run a `models` subcommand.
 pub async fn run(cmd: ModelsCmd, ctx: &Ctx) -> Result<()> {
     let cfg = ctx.load_config()?;
-    let dir = javis_core::paths::models_dir()?;
+    let dir = emily_core::paths::models_dir()?;
     match cmd {
         ModelsCmd::List => {
             list(&cfg, &dir);
@@ -130,16 +130,16 @@ pub async fn run(cmd: ModelsCmd, ctx: &Ctx) -> Result<()> {
 /// the wake word is switched on).
 pub fn default_ids(cfg: &Config) -> Vec<String> {
     let mut ids = Vec::new();
-    if javis_stt::models::find(&cfg.stt.model).is_some() {
+    if emily_stt::models::find(&cfg.stt.model).is_some() {
         ids.push(cfg.stt.model.clone());
     }
     if cfg.tts.backend == TtsBackend::Kokoro
-        && javis_tts::models::find(&cfg.tts.kokoro_model).is_some()
+        && emily_tts::models::find(&cfg.tts.kokoro_model).is_some()
     {
         ids.push(cfg.tts.kokoro_model.clone());
     }
     if cfg.assistant.mode != AssistantMode::Off {
-        ids.push(javis_wake::models::KWS_EN.to_owned());
+        ids.push(emily_wake::models::KWS_EN.to_owned());
     }
     ids
 }
@@ -174,7 +174,7 @@ fn list(cfg: &Config, dir: &Path) {
             if in_use { "  [configured]" } else { "" }
         );
     }
-    println!("\nDownload with `javis models download [ID]...` (no ID = the configured models).");
+    println!("\nDownload with `emily models download [ID]...` (no ID = the configured models).");
 }
 
 fn progress_bar(label: &str, total: u64) -> ProgressBar {
@@ -191,9 +191,9 @@ fn progress_bar(label: &str, total: u64) -> ProgressBar {
 
 /// Download one catalog entry with a progress bar. Already-complete models are skipped.
 pub async fn download_one(id: &str, dir: &Path) -> Result<()> {
-    if let Some(info) = javis_stt::models::find(id) {
+    if let Some(info) = emily_stt::models::find(id) {
         let bar = progress_bar(id, info.size_bytes);
-        let result = javis_stt::models::download(info, dir, |done, total| {
+        let result = emily_stt::models::download(info, dir, |done, total| {
             bar.set_length(total);
             bar.set_position(done);
         })
@@ -209,9 +209,9 @@ pub async fn download_one(id: &str, dir: &Path) -> Result<()> {
                 Err(e).with_context(|| format!("downloading {id}"))
             }
         }
-    } else if let Some(info) = javis_tts::models::find(id) {
+    } else if let Some(info) = emily_tts::models::find(id) {
         let bar = progress_bar(id, info.size_bytes);
-        let result = javis_tts::models::download(info, dir, |done, total| {
+        let result = emily_tts::models::download(info, dir, |done, total| {
             bar.set_length(total);
             bar.set_position(done);
         })
@@ -227,9 +227,9 @@ pub async fn download_one(id: &str, dir: &Path) -> Result<()> {
                 Err(e).with_context(|| format!("downloading {id}"))
             }
         }
-    } else if let Some(info) = javis_wake::models::find(id) {
+    } else if let Some(info) = emily_wake::models::find(id) {
         let bar = progress_bar(id, info.size_bytes);
-        let result = javis_wake::models::download(info, dir, |done, total| {
+        let result = emily_wake::models::download(info, dir, |done, total| {
             bar.set_length(total);
             bar.set_position(done);
         })
@@ -245,9 +245,9 @@ pub async fn download_one(id: &str, dir: &Path) -> Result<()> {
                 Err(e).with_context(|| format!("downloading {id}"))
             }
         }
-    } else if id == javis_memory::minilm::MODEL_ID {
-        let bar = progress_bar(id, javis_memory::minilm::total_size());
-        let result = javis_memory::minilm::download(dir, |done, total| {
+    } else if id == emily_memory::minilm::MODEL_ID {
+        let bar = progress_bar(id, emily_memory::minilm::total_size());
+        let result = emily_memory::minilm::download(dir, |done, total| {
             bar.set_length(total);
             bar.set_position(done);
         })

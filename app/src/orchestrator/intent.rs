@@ -13,7 +13,7 @@
 pub const MAX_WORDS: usize = 4;
 
 /// The assistant's name as the recogniser might spell it.
-const NAMES: [&str; 4] = ["emily", "emilie", "javis", "jarvis"];
+const NAMES: [&str; 4] = ["emily", "emilie", "emily", "jarvis"];
 /// Words that may open an utterance addressed to the assistant ("hey emily, ...").
 const GREETINGS: [&str; 4] = ["hey", "hi", "ok", "okay"];
 /// Filler in front of a closing phrase ("okay thanks", "great thanks").
@@ -128,7 +128,7 @@ mod tests {
 
     fn phrases() -> EndPhrases {
         EndPhrases::new(
-            &javis_core::config::AssistantConfig::default().end_phrases,
+            &emily_core::config::AssistantConfig::default().end_phrases,
             "hey emily",
         )
     }

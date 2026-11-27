@@ -1,0 +1,27 @@
+[package]
+name = "emily-wake"
+description = "Always-on local \"Hey Emily\" wake-word detector (sherpa-onnx keyword spotter)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+emily-audio.workspace = true
+emily-core.workspace = true
+# Same feature set as the workspace `sherpa-rs` (emily-tts), so both share one sherpa build.
+sherpa-rs-sys = { version = "0.6.8", default-features = false, features = ["download-binaries", "static", "tts"] }
+reqwest.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tar.workspace = true
+bzip2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["net", "io-util", "rt", "macros"] }
+
+[lints]
+workspace = true

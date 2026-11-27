@@ -1,14 +1,14 @@
-//! `javis keys`: manage API keys in the Keychain.
+//! `emily keys`: manage API keys in the Keychain.
 
 use std::io::{BufRead, IsTerminal};
 
 use anyhow::{Context, Result, bail};
-use javis_core::config::{BUILTIN_PROVIDERS, Config, builtin_provider};
-use javis_core::secrets::{self, EXTRA_SECRET_IDS, SecretSource};
+use emily_core::config::{BUILTIN_PROVIDERS, Config, builtin_provider};
+use emily_core::secrets::{self, EXTRA_SECRET_IDS, SecretSource};
 
 use super::{Ctx, KeysCmd};
 
-/// One row of `javis keys list`.
+/// One row of `emily keys list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRow {
     /// Secret id (Keychain account).
@@ -132,7 +132,7 @@ fn list(ctx: &Ctx, show_masked: bool) -> Result<()> {
         }
         println!("{line}");
     }
-    println!("\nProviders such as ollama need no key. Set one with `javis keys set <ID>`.");
+    println!("\nProviders such as ollama need no key. Set one with `emily keys set <ID>`.");
     Ok(())
 }
 

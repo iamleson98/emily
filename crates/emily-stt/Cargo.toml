@@ -1,0 +1,25 @@
+[package]
+name = "emily-stt"
+description = "Local speech-to-text (whisper.cpp, Metal)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+emily-core.workspace = true
+whisper-rs = { workspace = true, features = ["raw-api"] }
+reqwest.workspace = true
+futures.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "rt", "macros"] }
+tempfile = "3"
+hound.workspace = true
+
+[lints]
+workspace = true

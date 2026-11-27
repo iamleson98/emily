@@ -5,17 +5,17 @@
 //! step, plus load and first-use latencies.
 //!
 //! ```text
-//! cargo run --release -p javis --example idle_footprint            # both models, 3 cycles
-//! cargo run --release -p javis --example idle_footprint -- stt     # only the recogniser
-//! cargo run --release -p javis --example idle_footprint -- tts     # only the voice
+//! cargo run --release -p emily --example idle_footprint            # both models, 3 cycles
+//! cargo run --release -p emily --example idle_footprint -- stt     # only the recogniser
+//! cargo run --release -p emily --example idle_footprint -- tts     # only the voice
 //! ```
 
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use javis_core::Config;
-use javis_stt::{LazyStt, SpeechToText, TranscribeOptions};
-use javis_tts::TextToSpeech;
+use emily_core::Config;
+use emily_stt::{LazyStt, SpeechToText, TranscribeOptions};
+use emily_tts::TextToSpeech;
 
 unsafe extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
@@ -85,21 +85,21 @@ fn to_16k(samples: &[f32], rate: u32) -> Vec<f32> {
 
 fn main() {
     tracing_subscriber::fmt()
-        .with_env_filter("javis=info,javis_core=info,javis_stt=info,javis_tts=info")
+        .with_env_filter("emily=info,emily_core=info,emily_stt=info,emily_tts=info")
         .with_target(false)
         .init();
     let which = std::env::args().nth(1).unwrap_or_default();
     let (do_stt, do_tts) = (which != "tts", which != "stt");
     let cfg = Config::default();
-    let models = javis_core::paths::models_dir().expect("models dir");
+    let models = emily_core::paths::models_dir().expect("models dir");
 
     report("process start (no models)");
-    let stt_path = javis_stt::models::resolve_path(&cfg.stt.model, &models);
+    let stt_path = emily_stt::models::resolve_path(&cfg.stt.model, &models);
     let stt = do_stt.then(|| {
         LazyStt::new(&stt_path, cfg.stt.threads, cfg.stt.gpu, Duration::ZERO).expect("stt model")
     });
     let tts = do_tts.then(|| {
-        javis_tts::from_config_lazy(&cfg.tts, &models, Duration::ZERO).expect("kokoro model")
+        emily_tts::from_config_lazy(&cfg.tts, &models, Duration::ZERO).expect("kokoro model")
     });
     report("holders built (nothing loaded yet)");
 

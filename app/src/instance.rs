@@ -1,12 +1,12 @@
 //! One Emily at a time.
 //!
 //! Two copies would each put an icon in the menu bar and each open the microphone for the wake
-//! word, which happens easily: `javis install` starts the app while an old copy is running, or
+//! word, which happens easily: `emily install` starts the app while an old copy is running, or
 //! the bundle is double-clicked twice. The first copy holds an exclusive lock on a file in the
 //! data directory for as long as it lives; the operating system releases it when the process
 //! ends, however it ends, so a crash never leaves Emily locked out.
 //!
-//! The holder also writes its process id into the file, so that `javis install` can ask the
+//! The holder also writes its process id into the file, so that `emily install` can ask the
 //! running copy to quit before it replaces the app (see [`stop_holder`]).
 
 use std::fs::{File, OpenOptions, TryLockError};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-/// How long `javis install` waits for the running copy to let go of the lock.
+/// How long `emily install` waits for the running copy to let go of the lock.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the lock is tried while waiting.
 const STOP_POLL: Duration = Duration::from_millis(100);
@@ -51,7 +51,7 @@ pub fn claim(path: &Path) -> Result<Claim> {
         .with_context(|| format!("could not open {}", path.display()))?;
     match file.try_lock() {
         Ok(()) => {
-            // Best effort: a lock without a pid only means `javis install` cannot ask this copy
+            // Best effort: a lock without a pid only means `emily install` cannot ask this copy
             // to quit.
             let write = file
                 .set_len(0)
@@ -71,7 +71,12 @@ pub fn claim(path: &Path) -> Result<Claim> {
 
 /// Where the lock file lives.
 pub fn lock_path() -> Result<std::path::PathBuf> {
-    Ok(javis_core::paths::data_dir()?.join("javis.lock"))
+    Ok(emily_core::paths::data_dir()?.join("emily.lock"))
+}
+
+/// Where the lock file of the old name lives: a copy started before the rename holds it.
+pub fn legacy_lock_path() -> Result<std::path::PathBuf> {
+    Ok(emily_core::paths::data_dir()?.join(emily_core::legacy::OLD_LOCK_FILE))
 }
 
 /// The process id the lock holder recorded, if the file holds a plausible one.
@@ -111,7 +116,7 @@ pub fn stop_holder(
     }
     let Some(pid) = read_pid(path) else {
         bail!(
-            "Emily is running but did not record its process id (an old version). Quit it from the menu bar, then run `javis install` again."
+            "Emily is running but did not record its process id (an old version). Quit it from the menu bar, then run `emily install` again."
         );
     };
     if pid == std::process::id() {
@@ -125,7 +130,7 @@ pub fn stop_holder(
         }
         if Instant::now() >= deadline {
             bail!(
-                "Emily (pid {pid}) did not quit within {} seconds. Quit it from the menu bar, then run `javis install` again.",
+                "Emily (pid {pid}) did not quit within {} seconds. Quit it from the menu bar, then run `emily install` again.",
                 timeout.as_secs()
             );
         }
@@ -172,7 +177,7 @@ mod tests {
     #[test]
     fn the_second_copy_is_turned_away_until_the_first_is_gone() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("nested").join("javis.lock");
+        let path = dir.path().join("nested").join("emily.lock");
         let first = claim(&path).expect("claim");
         let Claim::Acquired(guard) = first else {
             panic!("the first claim must succeed");
@@ -196,7 +201,7 @@ mod tests {
     #[test]
     fn the_holder_records_its_pid() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("javis.lock");
+        let path = dir.path().join("emily.lock");
         assert_eq!(read_pid(&path), None, "no file");
         let Claim::Acquired(_guard) = claim(&path).expect("claim") else {
             panic!("first claim");
@@ -213,7 +218,7 @@ mod tests {
     #[test]
     fn implausible_pids_are_not_believed() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("javis.lock");
+        let path = dir.path().join("emily.lock");
         for text in ["", "abc", "0", "1", "-5", "12 34", "99999999999999999999"] {
             std::fs::write(&path, text).expect("write");
             assert_eq!(read_pid(&path), None, "{text:?}");
@@ -225,7 +230,7 @@ mod tests {
     #[test]
     fn a_shorter_pid_replaces_a_longer_one_completely() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("javis.lock");
+        let path = dir.path().join("emily.lock");
         std::fs::write(&path, "1234567890\n").expect("write");
         let Claim::Acquired(_guard) = claim(&path).expect("claim") else {
             panic!("claim");
@@ -234,9 +239,9 @@ mod tests {
     }
 
     #[test]
-    fn nothing_to_stop_when_javis_is_not_running() {
+    fn nothing_to_stop_when_emily_is_not_running() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("javis.lock");
+        let path = dir.path().join("emily.lock");
         let never = |_: u32| -> Result<()> { panic!("must not signal anybody") };
         assert_eq!(
             stop_holder(&path, Duration::from_millis(200), never).expect("stop"),
@@ -292,9 +297,9 @@ mod tests {
     }
 
     #[test]
-    fn a_running_javis_is_asked_to_quit_and_waited_for() {
+    fn a_running_emily_is_asked_to_quit_and_waited_for() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("javis.lock");
+        let path = dir.path().join("emily.lock");
         let fake = FakeEmily::start(&path, "424242\n");
         let started = Instant::now();
         let asked = std::cell::Cell::new(0u32);
@@ -319,7 +324,7 @@ mod tests {
     #[test]
     fn a_holder_that_ignores_the_request_is_an_error_after_the_timeout_not_a_hang() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("javis.lock");
+        let path = dir.path().join("emily.lock");
         let fake = FakeEmily::start(&path, "424242\n");
         let started = Instant::now();
         let err =
@@ -332,7 +337,7 @@ mod tests {
     #[test]
     fn this_process_is_never_signalled_and_a_lock_without_a_pid_asks_for_a_manual_quit() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("javis.lock");
+        let path = dir.path().join("emily.lock");
         let never = |_: u32| -> Result<()> { panic!("must not signal anybody") };
         let fake = FakeEmily::start(&path, &std::process::id().to_string());
         let err = stop_holder(&path, Duration::from_millis(100), never).expect_err("self");
@@ -347,7 +352,7 @@ mod tests {
     #[test]
     fn a_signal_that_cannot_be_delivered_is_reported() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("javis.lock");
+        let path = dir.path().join("emily.lock");
         let fake = FakeEmily::start(&path, "424242\n");
         let err = stop_holder(&path, Duration::from_millis(100), |_| {
             bail!("no such process")

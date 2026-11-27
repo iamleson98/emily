@@ -1,14 +1,14 @@
-//! `javis doctor`: health checks with a clear verdict and a fix hint for every failure.
+//! `emily doctor`: health checks with a clear verdict and a fix hint for every failure.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use javis_audio::{Capture, CaptureOptions};
-use javis_core::Config;
-use javis_core::config::{AssistantMode, ProviderConfig, SearchProvider, TtsBackend};
-use javis_core::secrets::{self, SecretSource};
-use javis_llm::{ChatRequest, LlmError, Message};
+use emily_audio::{Capture, CaptureOptions};
+use emily_core::Config;
+use emily_core::config::{AssistantMode, ProviderConfig, SearchProvider, TtsBackend};
+use emily_core::secrets::{self, SecretSource};
+use emily_llm::{ChatRequest, LlmError, Message};
 
 use super::Ctx;
 use crate::errors::provider_name;
@@ -132,7 +132,7 @@ pub async fn run(ctx: &Ctx) -> Result<bool> {
                     "config",
                     format!("{e:#}"),
                     format!(
-                        "fix the TOML (`javis config edit`): {}",
+                        "fix the TOML (`emily config edit`): {}",
                         ctx.config_path.display()
                     ),
                 ),
@@ -143,7 +143,7 @@ pub async fn run(ctx: &Ctx) -> Result<bool> {
         }
     };
 
-    let models_dir = javis_core::paths::models_dir()?;
+    let models_dir = emily_core::paths::models_dir()?;
     let keys_ok = check_provider_keys(&cfg, &mut all);
     emit(check_model_request(&cfg, keys_ok).await, &mut all);
     emit(check_stt_model(&cfg, &models_dir), &mut all);
@@ -240,7 +240,7 @@ fn check_provider_keys(cfg: &Config, all: &mut Vec<Check>) -> bool {
             Err(e) => Check::fail(
                 name,
                 e.to_string(),
-                "fix `provider` in [llm.profiles] (`javis config edit`)",
+                "fix `provider` in [llm.profiles] (`emily config edit`)",
             ),
             Ok(p) => match key_status(&p) {
                 None => Check::pass(name, "no key needed"),
@@ -253,7 +253,7 @@ fn check_provider_keys(cfg: &Config, all: &mut Vec<Check>) -> bool {
                     name,
                     "missing",
                     format!(
-                        "run `javis keys set {id}` (or export {})",
+                        "run `emily keys set {id}` (or export {})",
                         p.key_env.as_deref().unwrap_or("the key")
                     ),
                 ),
@@ -276,18 +276,18 @@ async fn check_model_request(cfg: &Config, keys_ok: bool) -> Check {
         Ok(p) => p,
         Err(e) => return Check::fail(name, e.to_string(), "define the profile in [llm.profiles]"),
     };
-    let provider = match javis_llm::provider_from_config(&cfg.llm, &profile.provider) {
+    let provider = match emily_llm::provider_from_config(&cfg.llm, &profile.provider) {
         Ok(p) => p,
         Err(e) => {
             return Check::fail(
                 name,
                 e.to_string(),
-                "run `javis keys set <provider>` or fix [llm.providers]",
+                "run `emily keys set <provider>` or fix [llm.providers]",
             );
         }
     };
     let request = ChatRequest {
-        tool_choice: javis_llm::ToolChoice::Auto,
+        tool_choice: emily_llm::ToolChoice::Auto,
         model: profile.model.clone(),
         system: String::new(),
         messages: vec![Message::user_text("Reply with one word: OK")],
@@ -298,7 +298,7 @@ async fn check_model_request(cfg: &Config, keys_ok: bool) -> Check {
     };
     let started = Instant::now();
     let label = format!("{} / {}", provider_name(&profile.provider), profile.model);
-    match tokio::time::timeout(LLM_TIMEOUT, javis_llm::complete(&*provider, request)).await {
+    match tokio::time::timeout(LLM_TIMEOUT, emily_llm::complete(&*provider, request)).await {
         Ok(Ok(_)) => Check::pass(
             name,
             format!("{label} answered in {} ms", started.elapsed().as_millis()),
@@ -306,7 +306,7 @@ async fn check_model_request(cfg: &Config, keys_ok: bool) -> Check {
         Ok(Err(e)) => {
             let hint = match &e {
                 LlmError::Auth { provider, .. } => {
-                    format!("run `javis keys set {provider}` with a valid key")
+                    format!("run `emily keys set {provider}` with a valid key")
                 }
                 LlmError::Http(_) => {
                     "check your internet connection (or the base_url / Ollama server)".to_owned()
@@ -315,7 +315,7 @@ async fn check_model_request(cfg: &Config, keys_ok: bool) -> Check {
                     "the model name is probably wrong: edit `model` in [llm.profiles.fast]"
                         .to_owned()
                 }
-                _ => "see the message above; `javis -v ask hi` shows more".to_owned(),
+                _ => "see the message above; `emily -v ask hi` shows more".to_owned(),
             };
             Check::fail(name, format!("{label}: {e}"), hint)
         }
@@ -330,17 +330,17 @@ async fn check_model_request(cfg: &Config, keys_ok: bool) -> Check {
 /// Is the configured speech model present (and, for catalog models, complete)?
 pub fn check_stt_model(cfg: &Config, models_dir: &Path) -> Check {
     let name = "speech model";
-    let path = javis_stt::models::resolve_path(&cfg.stt.model, models_dir);
-    let fix = match javis_stt::models::find(&cfg.stt.model) {
-        Some(info) => format!("run `javis models download {}`", info.id),
+    let path = emily_stt::models::resolve_path(&cfg.stt.model, models_dir);
+    let fix = match emily_stt::models::find(&cfg.stt.model) {
+        Some(info) => format!("run `emily models download {}`", info.id),
         None => format!(
-            "put a ggml model at {} or pick a catalog id with `javis models list`",
+            "put a ggml model at {} or pick a catalog id with `emily models list`",
             path.display()
         ),
     };
     match std::fs::metadata(&path) {
         Err(_) => Check::fail(name, format!("{} not found", path.display()), fix),
-        Ok(meta) => match javis_stt::models::find(&cfg.stt.model) {
+        Ok(meta) => match emily_stt::models::find(&cfg.stt.model) {
             Some(info) if meta.len() != info.size_bytes => Check::fail(
                 name,
                 format!(
@@ -369,10 +369,10 @@ pub fn check_tts(cfg: &Config, models_dir: &Path) -> Check {
     let name = "voice";
     match cfg.tts.backend {
         TtsBackend::Kokoro => {
-            let dir = javis_tts::models::resolve_dir(&cfg.tts.kokoro_model, models_dir);
-            let info = javis_tts::models::find(&cfg.tts.kokoro_model)
-                .unwrap_or_else(|| javis_tts::models::infer(&dir));
-            let missing = javis_tts::models::missing_files(info, &dir);
+            let dir = emily_tts::models::resolve_dir(&cfg.tts.kokoro_model, models_dir);
+            let info = emily_tts::models::find(&cfg.tts.kokoro_model)
+                .unwrap_or_else(|| emily_tts::models::infer(&dir));
+            let missing = emily_tts::models::missing_files(info, &dir);
             if missing.is_empty() {
                 Check::pass(name, format!("Kokoro {} ({})", info.id, cfg.tts.voice))
             } else {
@@ -384,7 +384,7 @@ pub fn check_tts(cfg: &Config, models_dir: &Path) -> Check {
                         missing.join(", ")
                     ),
                     format!(
-                        "run `javis models download {}` (or set tts.backend = \"system\")",
+                        "run `emily models download {}` (or set tts.backend = \"system\")",
                         info.id
                     ),
                 )
@@ -405,7 +405,7 @@ pub fn check_tts(cfg: &Config, models_dir: &Path) -> Check {
             SecretSource::Missing => Check::fail(
                 name,
                 "OpenAI TTS needs an `openai` key",
-                "run `javis keys set openai`",
+                "run `emily keys set openai`",
             ),
             _ => Check::pass(name, format!("OpenAI {}", cfg.tts.openai_model)),
         },
@@ -424,10 +424,10 @@ pub fn check_wake_word(cfg: &Config, models_dir: &Path) -> Check {
             None,
         );
     }
-    let id = javis_wake::models::KWS_EN;
-    let dir = javis_wake::models::resolve_dir(id, models_dir);
-    let missing = javis_wake::models::find(id)
-        .map(|info| javis_wake::models::missing_files(info, &dir))
+    let id = emily_wake::models::KWS_EN;
+    let dir = emily_wake::models::resolve_dir(id, models_dir);
+    let missing = emily_wake::models::find(id)
+        .map(|info| emily_wake::models::missing_files(info, &dir))
         .unwrap_or_default();
     if missing.is_empty() {
         Check::pass(name, format!("\"{}\" ({id})", cfg.assistant.wake_phrase))
@@ -436,7 +436,7 @@ pub fn check_wake_word(cfg: &Config, models_dir: &Path) -> Check {
             name,
             format!("model missing in {}", dir.display()),
             Some(format!(
-                "it downloads by itself on the next start, or run `javis models download {id}`"
+                "it downloads by itself on the next start, or run `emily models download {id}`"
             )),
         )
     }
@@ -450,7 +450,7 @@ async fn check_microphone(cfg: &Config) -> Check {
         end_silence: Duration::from_millis(u64::from(cfg.audio.end_silence_ms)),
         min_speech: Duration::from_millis(u64::from(cfg.audio.min_speech_ms)),
     };
-    let probe = tokio::task::spawn_blocking(move || -> Result<f32, javis_audio::AudioError> {
+    let probe = tokio::task::spawn_blocking(move || -> Result<f32, emily_audio::AudioError> {
         let (capture, _events) = Capture::start(opts)?;
         std::thread::sleep(MIC_PROBE);
         let utterance = capture.finish()?;
@@ -477,7 +477,7 @@ async fn check_microphone(cfg: &Config) -> Check {
         Err(e) => Check::fail(
             name,
             format!("probe failed: {e}"),
-            "run again with `javis -v doctor`",
+            "run again with `emily -v doctor`",
         ),
     }
 }
@@ -513,8 +513,8 @@ async fn check_mcp(cfg: &Config) -> Check {
     if enabled.is_empty() {
         return Check::info(name, "none configured", None);
     }
-    let mut registry = javis_agent::ToolRegistry::new();
-    let handles = javis_agent::mcp::register_servers(&cfg.mcp, &mut registry).await;
+    let mut registry = emily_agent::ToolRegistry::new();
+    let handles = emily_agent::mcp::register_servers(&cfg.mcp, &mut registry).await;
     let connected: Vec<&str> = handles.servers().collect();
     let failed: Vec<&&str> = enabled.iter().filter(|n| !connected.contains(n)).collect();
     let check = if failed.is_empty() {
@@ -531,7 +531,7 @@ async fn check_mcp(cfg: &Config) -> Check {
         Check::fail(
             name,
             format!("could not connect: {names}"),
-            "check `command`/`url` in [[mcp.servers]]; `javis -v doctor` logs the reason",
+            "check `command`/`url` in [[mcp.servers]]; `emily -v doctor` logs the reason",
         )
     };
     handles.shutdown().await;
@@ -540,7 +540,7 @@ async fn check_mcp(cfg: &Config) -> Check {
 
 /// Can files be created in `dir` (creating it if needed)?
 pub fn check_dir_writable(name: &str, dir: &Path) -> Check {
-    let probe = dir.join(format!(".javis-write-test-{}", std::process::id()));
+    let probe = dir.join(format!(".emily-write-test-{}", std::process::id()));
     let result = std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::write(&probe, b"ok"))
         .and_then(|()| std::fs::remove_file(&probe));
@@ -572,7 +572,7 @@ fn check_search_key(cfg: &Config) -> Check {
             return Check::info(
                 "web search",
                 "disabled",
-                Some("`javis setup` can enable DuckDuckGo, Tavily or Brave search".into()),
+                Some("`emily setup` can enable DuckDuckGo, Tavily or Brave search".into()),
             );
         }
         SearchProvider::DuckDuckGo => {
@@ -582,7 +582,7 @@ fn check_search_key(cfg: &Config) -> Check {
         SearchProvider::Brave => ("web search (Brave)", "brave"),
     };
     match secrets::source(id, None) {
-        SecretSource::Missing => Check::fail(name, "no key", format!("run `javis keys set {id}`")),
+        SecretSource::Missing => Check::fail(name, "no key", format!("run `emily keys set {id}`")),
         _ => Check::pass(name, "key found"),
     }
 }
@@ -595,7 +595,7 @@ fn check_finnhub() -> Check {
             name,
             "not set (optional)",
             Some(
-                "get a free key at https://finnhub.io/register, then run `javis keys set finnhub`"
+                "get a free key at https://finnhub.io/register, then run `emily keys set finnhub`"
                     .into(),
             ),
         ),
@@ -614,10 +614,10 @@ mod tests {
         let fail = render(&Check::fail(
             "speech model",
             "missing",
-            "run `javis models download x`",
+            "run `emily models download x`",
         ));
         assert!(fail.starts_with("✗ speech model: missing"));
-        assert!(fail.contains("\n    fix: run `javis models download x`"));
+        assert!(fail.contains("\n    fix: run `emily models download x`"));
         let info = render(&Check::info(
             "stock prices",
             "not set",
@@ -641,7 +641,7 @@ mod tests {
             missing
                 .hint
                 .expect("hint")
-                .contains("javis models download kws-en")
+                .contains("emily models download kws-en")
         );
 
         cfg.assistant.mode = AssistantMode::Click;
@@ -675,7 +675,7 @@ mod tests {
             check
                 .hint
                 .expect("hint")
-                .contains("javis models download large-v3-turbo-q5_0")
+                .contains("emily models download large-v3-turbo-q5_0")
         );
     }
 
@@ -683,7 +683,7 @@ mod tests {
     fn truncated_speech_model_is_reported_as_incomplete() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = Config::default();
-        let info = javis_stt::models::find(&cfg.stt.model).expect("catalog");
+        let info = emily_stt::models::find(&cfg.stt.model).expect("catalog");
         std::fs::write(dir.path().join(info.file), b"short").expect("write");
         let check = check_stt_model(&cfg, dir.path());
         assert_eq!(check.status, Status::Fail);
@@ -710,7 +710,7 @@ mod tests {
             check
                 .hint
                 .expect("hint")
-                .contains("javis models download kokoro-multi-lang")
+                .contains("emily models download kokoro-multi-lang")
         );
     }
 

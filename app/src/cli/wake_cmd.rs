@@ -1,4 +1,4 @@
-//! `javis wake calibrate`: teach the wake-word detector how you say the phrase.
+//! `emily wake calibrate`: teach the wake-word detector how you say the phrase.
 //!
 //! Records the phrase three times (prompts in the terminal), lets the detector's model decode
 //! each recording, and saves the distinct spellings it heard to `assistant.wake_extra_keywords`.
@@ -57,24 +57,24 @@ async fn wait_for_enter() -> Result<()> {
 
 /// Make sure the detector's model is on disk, downloading it when it is not.
 async fn ensure_model() -> Result<std::path::PathBuf> {
-    let models = javis_core::paths::models_dir()?;
-    let Some(info) = javis_wake::models::find(javis_wake::models::KWS_EN) else {
+    let models = emily_core::paths::models_dir()?;
+    let Some(info) = emily_wake::models::find(emily_wake::models::KWS_EN) else {
         bail!("this build has no wake-word model");
     };
-    let dir = javis_wake::models::resolve_dir(info.id, &models);
-    if !javis_wake::models::missing_files(info, &dir).is_empty() {
+    let dir = emily_wake::models::resolve_dir(info.id, &models);
+    if !emily_wake::models::missing_files(info, &dir).is_empty() {
         eprintln!(
             "Downloading the wake-word model ({} MB)\u{2026}",
             info.size_bytes / 1_000_000
         );
-        javis_wake::models::download(info, &models, |_, _| {})
+        emily_wake::models::download(info, &models, |_, _| {})
             .await
             .context("could not download the wake-word model")?;
     }
     Ok(dir)
 }
 
-/// Run `javis wake ...`.
+/// Run `emily wake ...`.
 pub async fn run(cmd: WakeCmd, ctx: &Ctx) -> Result<()> {
     match cmd {
         WakeCmd::Calibrate => calibrate(ctx).await,
@@ -137,9 +137,9 @@ mod tests {
 
     #[test]
     fn the_follow_up_depends_on_whether_the_app_is_running() {
-        let path = Path::new("/home/me/.config/javis/config.toml");
+        let path = Path::new("/home/me/.config/emily/config.toml");
         let running = after_text(path, true);
-        assert!(running.starts_with("Saved to /home/me/.config/javis/config.toml."));
+        assert!(running.starts_with("Saved to /home/me/.config/emily/config.toml."));
         assert!(running.contains("Reload Config"));
         assert!(after_text(path, false).contains("next time Emily starts"));
     }

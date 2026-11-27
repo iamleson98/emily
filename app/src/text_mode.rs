@@ -1,13 +1,13 @@
-//! `javis ask` and `javis chat`: the agent from the terminal, optionally speaking its answers
+//! `emily ask` and `emily chat`: the agent from the terminal, optionally speaking its answers
 //! through the same pipeline the voice assistant uses.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use javis_agent::TurnOutcome;
-use javis_agent::agent::UserTurn;
-use javis_audio::Cue;
+use emily_agent::TurnOutcome;
+use emily_agent::agent::UserTurn;
+use emily_audio::Cue;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
@@ -41,7 +41,7 @@ async fn build_chat(ctx: &Ctx, speak: bool) -> Result<Runtime> {
 /// Run one turn: stream to stdout, and speak when `speak` is set.
 async fn run_one(
     rt: &Runtime,
-    agent: &Mutex<javis_agent::Agent>,
+    agent: &Mutex<emily_agent::Agent>,
     text: String,
     speak: bool,
     cancel: &CancellationToken,
@@ -97,7 +97,7 @@ async fn run_one(
 /// Run a turn; Ctrl-C cancels it (the answer so far is kept) instead of killing the process.
 async fn run_interruptible(
     rt: &Runtime,
-    agent: &Mutex<javis_agent::Agent>,
+    agent: &Mutex<emily_agent::Agent>,
     text: String,
     speak: bool,
     cancel: &CancellationToken,
@@ -114,7 +114,7 @@ async fn run_interruptible(
 }
 
 /// Fold the finished conversation into memory (bounded, errors logged).
-async fn save_memories(rt: &Runtime, agent: &Mutex<javis_agent::Agent>) {
+async fn save_memories(rt: &Runtime, agent: &Mutex<emily_agent::Agent>) {
     let history = agent.lock().await.end_session();
     if let (Some(history), Some(consolidator)) = (history, rt.consolidator.clone()) {
         eprintln!("(saving memories...)");
@@ -127,7 +127,7 @@ async fn save_memories(rt: &Runtime, agent: &Mutex<javis_agent::Agent>) {
     }
 }
 
-/// `javis ask`: one question, streamed answer. Builds only what it needs (no speech model, and
+/// `emily ask`: one question, streamed answer. Builds only what it needs (no speech model, and
 /// no voice or audio output unless `--speak`) and does not consolidate memories: one question
 /// is not a session worth summarising, and it would cost a second and some tokens.
 pub async fn ask(ctx: &Ctx, args: AskArgs) -> Result<()> {
@@ -144,7 +144,7 @@ pub async fn ask(ctx: &Ctx, args: AskArgs) -> Result<()> {
 
 const CHAT_HELP: &str = "Commands: /reset forget this conversation (and save memories), /quit leave. Ctrl-C interrupts an answer.";
 
-/// `javis chat`: a REPL over the same agent.
+/// `emily chat`: a REPL over the same agent.
 pub async fn chat(ctx: &Ctx, args: SpeakArgs) -> Result<()> {
     let rt = build_chat(ctx, args.speak).await?;
     if args.speak {

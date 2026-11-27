@@ -3,10 +3,10 @@
 //! These are pure functions so the wording is unit-tested. Details (status codes, URLs, paths)
 //! go to the log, never into speech.
 
-use javis_agent::AgentError;
-use javis_audio::AudioError;
-use javis_core::CoreError;
-use javis_llm::LlmError;
+use emily_agent::AgentError;
+use emily_audio::AudioError;
+use emily_core::CoreError;
+use emily_llm::LlmError;
 
 /// A fixed sentence Emily can say. Provider names are display names (see [`provider_name`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,12 +77,12 @@ pub fn say(msg: Msg<'_>) -> String {
         Msg::NoMicrophone => "I can't find a microphone.".into(),
         Msg::MicTrouble => "Sorry, I couldn't use the microphone.".into(),
         Msg::SttFailure => "Sorry, speech recognition failed.".into(),
-        Msg::SttMissing => "I need a speech model. Run javis setup.".into(),
-        Msg::SttLoadFailed => "I couldn't load the speech model. Run javis doctor.".into(),
+        Msg::SttMissing => "I need a speech model. Run emily setup.".into(),
+        Msg::SttLoadFailed => "I couldn't load the speech model. Run emily doctor.".into(),
         Msg::Generic => "Sorry, something went wrong.".into(),
         Msg::MemoryTrouble => "Sorry, I had trouble with my memory.".into(),
         Msg::ToolFailed => "Sorry, one of my tools failed.".into(),
-        Msg::KeyRejected(p) => format!("Your {p} key was rejected. Run javis setup to fix it."),
+        Msg::KeyRejected(p) => format!("Your {p} key was rejected. Run emily setup to fix it."),
         Msg::OutOfCredit(p) => format!("Your {p} account is out of credit. Please top it up."),
         Msg::RateLimited(p) => format!("{p} is rate-limiting me. Try again in a moment."),
         Msg::ProviderDown(p) => format!("{p} is having problems right now."),
@@ -95,9 +95,9 @@ pub fn say(msg: Msg<'_>) -> String {
         Msg::Rejected(p) => format!("{p} rejected the request."),
         Msg::NetworkError(p) => format!("I hit a network error talking to {p}."),
         Msg::Confusing(p) => format!("I got a confusing reply from {p}."),
-        Msg::BadSettings(p) => format!("The {p} settings look wrong. Run javis doctor."),
-        Msg::NeedsKey(p) => format!("I need an API key for {p}. Run javis setup."),
-        Msg::KeychainTrouble => "I couldn't read your keychain. Run javis doctor.".into(),
+        Msg::BadSettings(p) => format!("The {p} settings look wrong. Run emily doctor."),
+        Msg::NeedsKey(p) => format!("I need an API key for {p}. Run emily setup."),
+        Msg::KeychainTrouble => "I couldn't read your keychain. Run emily doctor.".into(),
         Msg::TaskReady(t) => format!("Your {t} is ready."),
         Msg::TaskUnfinished(t) => format!("Your {t} isn't finished."),
         Msg::TaskFailed(t) => format!("Sorry, I couldn't finish your {t}."),
@@ -194,8 +194,8 @@ pub fn spoken_audio_error(err: &AudioError) -> String {
 
 /// Why the wake word cannot be used, as a short phrase for the tray ("microphone access
 /// denied"). Details go to the log.
-pub fn wake_unavailable(err: &javis_wake::WakeError) -> String {
-    use javis_wake::WakeError;
+pub fn wake_unavailable(err: &emily_wake::WakeError) -> String {
+    use emily_wake::WakeError;
     match err {
         WakeError::Audio(AudioError::PermissionDenied) => "microphone access denied".into(),
         WakeError::Audio(AudioError::NoInputDevice) => "no microphone found".into(),
@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn wake_problems_are_short_and_plain() {
-        use javis_wake::WakeError;
+        use emily_wake::WakeError;
         assert_eq!(
             wake_unavailable(&WakeError::Audio(AudioError::PermissionDenied)),
             "microphone access denied"
@@ -376,7 +376,7 @@ mod tests {
         };
         assert_eq!(
             spoken_llm_error(&e, "x"),
-            "Your OpenRouter key was rejected. Run javis setup to fix it."
+            "Your OpenRouter key was rejected. Run emily setup to fix it."
         );
     }
 
@@ -398,7 +398,7 @@ mod tests {
         assert!(msg.contains("Groq"), "{msg}");
         let msg = spoken_llm_error(&LlmError::Config("bad".into()), "ollama");
         assert!(
-            msg.contains("Ollama") && msg.contains("javis doctor"),
+            msg.contains("Ollama") && msg.contains("emily doctor"),
             "{msg}"
         );
     }
@@ -411,7 +411,7 @@ mod tests {
         });
         let msg = spoken_llm_error(&e, "openai");
         assert!(
-            msg.contains("OpenAI") && msg.contains("javis setup"),
+            msg.contains("OpenAI") && msg.contains("emily setup"),
             "{msg}"
         );
     }

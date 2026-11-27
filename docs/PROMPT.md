@@ -1,4 +1,4 @@
-# System prompt (source text for `javis-agent/src/prompt.rs`)
+# System prompt (source text for `emily-agent/src/prompt.rs`)
 
 `{placeholders}` are filled at session start. Sections in `[[if …]]` are included only when the
 condition holds. Keep the assembled prompt stable for the whole session (no per-turn values) so

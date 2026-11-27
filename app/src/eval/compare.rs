@@ -1,4 +1,4 @@
-//! `javis eval compare A.json B.json`: what changed between two runs.
+//! `emily eval compare A.json B.json`: what changed between two runs.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 
 use super::report::{Group, ItemResult, Report, pct, signed_ms};
 
-/// Load a report written by `javis eval run --json`.
+/// Load a report written by `emily eval run --json`.
 pub fn load(path: &Path) -> Result<Report> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("could not read {}", path.display()))?;

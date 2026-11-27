@@ -1,11 +1,11 @@
-//! `javis listen`: terminal voice mode. Enter toggles recording; the transcript and the
+//! `emily listen`: terminal voice mode. Enter toggles recording; the transcript and the
 //! streamed reply are printed. The main way to test voice without the tray.
 
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Result;
-use javis_core::AssistantState;
+use emily_core::AssistantState;
 
 use crate::cli::Ctx;
 use crate::orchestrator::{Input, InputSender, Orchestrator, input_channel, spawn_signal_handler};

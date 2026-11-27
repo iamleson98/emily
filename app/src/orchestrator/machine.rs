@@ -13,10 +13,10 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use javis_agent::JobOutcome;
-use javis_audio::Cue;
-use javis_core::AssistantState;
-use javis_core::config::{AssistantMode, Config, HotkeyMode};
+use emily_agent::JobOutcome;
+use emily_audio::Cue;
+use emily_core::AssistantState;
+use emily_core::config::{AssistantMode, Config, HotkeyMode};
 
 use super::intent::{EndIntent, EndPhrases};
 use crate::errors::{self, Msg};
@@ -1112,8 +1112,8 @@ mod tests {
             assistant: AssistantMode::Wake,
             follow_up: Duration::ZERO,
             end_phrases: EndPhrases::new(
-                &javis_core::config::AssistantConfig::default().end_phrases,
-                "hey javis",
+                &emily_core::config::AssistantConfig::default().end_phrases,
+                "hey emily",
             ),
             tap_threshold: TAP_THRESHOLD,
             min_speech_ms: 250,
@@ -1819,7 +1819,7 @@ mod tests {
     #[test]
     fn setup_hint_replaces_listening() {
         let mut p = policy(HotkeyMode::Hold);
-        p.setup_hint = Some("I need an API key. Run javis setup.".into());
+        p.setup_hint = Some("I need an API key. Run emily setup.".into());
         let mut s = Sim {
             m: Machine::new(p),
             t0: Instant::now(),
@@ -2208,7 +2208,7 @@ mod tests {
     }
 
     #[test]
-    fn javis_hearing_its_own_name_does_not_interrupt_itself() {
+    fn emily_hearing_its_own_name_does_not_interrupt_itself() {
         let mut s = Sim::siri(AssistantMode::Wake);
         let _ = s.through_a_reply();
         let before = s.m.clone();
@@ -2220,7 +2220,7 @@ mod tests {
     }
 
     #[test]
-    fn javis_just_after_saying_its_name_does_not_start_a_conversation_either() {
+    fn emily_just_after_saying_its_name_does_not_start_a_conversation_either() {
         // The reply ended in standby (a notice, the follow-ups used up): the shell still flags a
         // detection within the grace period after its last words as its own voice.
         let mut s = Sim::siri(AssistantMode::Wake);
@@ -2410,7 +2410,7 @@ mod tests {
     }
 
     #[test]
-    fn no_follow_up_when_it_is_switched_off_or_javis_is_off_or_setup_is_missing() {
+    fn no_follow_up_when_it_is_switched_off_or_emily_is_off_or_setup_is_missing() {
         let mut s = Sim::siri(AssistantMode::Wake);
         s.m.policy.follow_up = Duration::ZERO;
         let job = s.through_a_reply();
@@ -2788,7 +2788,7 @@ mod tests {
     }
 
     #[test]
-    fn turning_javis_off_ends_what_is_going_on_quietly() {
+    fn turning_emily_off_ends_what_is_going_on_quietly() {
         let mut s = Sim::siri(AssistantMode::Wake);
         s.wake(0);
         s.at(5, Event::CaptureStarted);
@@ -2823,7 +2823,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_starts_a_conversation_while_javis_is_off() {
+    fn nothing_starts_a_conversation_while_emily_is_off() {
         let mut s = Sim::siri(AssistantMode::Off);
         for input in [Input::HotkeyDown, Input::Toggle] {
             let a = s.input(0, input);
@@ -2912,7 +2912,7 @@ mod tests {
     #[test]
     fn a_missing_component_is_explained_after_the_wake_word_without_listening() {
         let mut s = Sim::siri(AssistantMode::Wake);
-        s.m.policy.setup_hint = Some("I need a speech model. Run javis setup.".into());
+        s.m.policy.setup_hint = Some("I need a speech model. Run emily setup.".into());
         let a = s.wake(0);
         assert!(matches!(a.last(), Some(Action::Speak { .. })));
         let job = s.job();
@@ -3270,7 +3270,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_task_waits_while_javis_is_speaking_and_is_said_right_after() {
+    fn a_finished_task_waits_while_emily_is_speaking_and_is_said_right_after() {
         let mut s = Sim::siri(AssistantMode::Wake);
         let job = s.through_a_reply();
         assert!(matches!(
@@ -3426,7 +3426,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_announced_when_javis_is_off_and_nothing_is_kept() {
+    fn nothing_is_announced_when_emily_is_off_and_nothing_is_kept() {
         let mut s = Sim::siri(AssistantMode::Off);
         assert!(s.at(0, task_done("chess program", "Done.")).is_empty());
         assert_eq!(s.m.queued_announcements(), 0);

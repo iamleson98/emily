@@ -7,19 +7,19 @@
 #   --out DIR      put Emily.app in DIR (default: <repo>/dist)
 #
 # Honors CARGO_TARGET_DIR. The binary links whisper.cpp and sherpa-onnx statically, so there
-# are no dylibs to copy. Started with no arguments the bundle's binary behaves like `javis run`,
+# are no dylibs to copy. Started with no arguments the bundle's binary behaves like `emily run`,
 # so double-clicking Emily.app just works.
 #
-# The app icon is drawn by the binary itself (`javis icon-set`) and packed with iconutil.
+# The app icon is drawn by the binary itself (`emily icon-set`) and packed with iconutil.
 #
-# Signing identity: $JAVIS_SIGN_ID (a name or SHA-1 fingerprint; "-" forces ad-hoc), else the
+# Signing identity: $EMILY_SIGN_ID (a name or SHA-1 fingerprint; "-" forces ad-hoc), else the
 # first "Apple Development" identity in your keychain, else ad-hoc. A stable identity matters:
 # the microphone permission and Keychain "Always Allow" are tied to the code signature, so with
 # the same identity you approve once instead of after every rebuild (same logic as
 # scripts/install-dev.sh).
 set -euo pipefail
 
-BUNDLE_ID="dev.javis.agent"
+BUNDLE_ID="dev.emily.agent"
 APP_NAME="Emily"
 MIN_MACOS="13.0"
 MIC_REASON="Emily listens for “Hey Emily” and to your requests. Audio stays on this Mac."
@@ -48,14 +48,14 @@ done
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 target_dir="${CARGO_TARGET_DIR:-$root/target}"
-binary="$target_dir/release/javis"
+binary="$target_dir/release/emily"
 dist="${out_dir:-$root/dist}"
 app="$dist/$APP_NAME.app"
 
 if [[ "$skip_build" -eq 0 ]]; then
-    echo "==> cargo build --release -p javis"
+    echo "==> cargo build --release -p emily"
     mkdir -p "$target_dir/release/deps" # the sherpa-rs build script expects it to exist
-    (cd "$root" && cargo build --release -p javis)
+    (cd "$root" && cargo build --release -p emily)
 fi
 
 if [[ ! -x "$binary" ]]; then
@@ -63,19 +63,19 @@ if [[ ! -x "$binary" ]]; then
     exit 1
 fi
 
-# "javis 0.1.0" -> "0.1.0"
+# "emily 0.1.0" -> "0.1.0"
 version="$("$binary" --version | awk '{print $2}')"
 version="${version:-0.1.0}"
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/javis-bundle.XXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/emily-bundle.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 echo "==> assembling $app (version $version)"
 mkdir -p "$dist"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$binary" "$app/Contents/MacOS/javis"
-chmod 755 "$app/Contents/MacOS/javis"
+cp "$binary" "$app/Contents/MacOS/emily"
+chmod 755 "$app/Contents/MacOS/emily"
 
 echo "==> drawing the app icon"
 icon_key=""
@@ -99,7 +99,7 @@ cat > "$app/Contents/Info.plist" << PLIST
     <key>CFBundleDisplayName</key>
     <string>$APP_NAME</string>
     <key>CFBundleExecutable</key>
-    <string>javis</string>
+    <string>emily</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -128,7 +128,7 @@ if command -v plutil > /dev/null 2>&1; then
     plutil -lint "$app/Contents/Info.plist" > /dev/null
 fi
 
-id="${JAVIS_SIGN_ID:-}"
+id="${EMILY_SIGN_ID:-}"
 if [[ -z "$id" ]]; then
     id="$(security find-identity -v -p codesigning 2> /dev/null \
         | awk '/Apple Development/ { print $2; exit }')"
@@ -138,12 +138,12 @@ if [[ -n "$id" && "$id" != "-" ]]; then
     sign=(codesign --force --sign "$id" --identifier "$BUNDLE_ID" --timestamp=none)
     signed="a stable identity"
 else
-    echo "==> signing ad-hoc (set JAVIS_SIGN_ID, or install an Apple Development certificate,"
+    echo "==> signing ad-hoc (set EMILY_SIGN_ID, or install an Apple Development certificate,"
     echo "    to avoid permission prompts after every rebuild)"
     sign=(codesign --force --sign - --identifier "$BUNDLE_ID")
     signed="an ad-hoc signature"
 fi
-"${sign[@]}" "$app/Contents/MacOS/javis"
+"${sign[@]}" "$app/Contents/MacOS/emily"
 "${sign[@]}" "$app"
 codesign --verify --strict --verbose=1 "$app"
 
@@ -152,7 +152,7 @@ cat << DONE
 Built: $app (signed with $signed)
 
 Install it and start it at every login:
-    javis install --bundle "$app"
+    emily install --bundle "$app"
 or by hand:
     cp -R "$app" /Applications/ && open /Applications/$APP_NAME.app
 

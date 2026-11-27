@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use emily_core::config::AssistantMode;
+use emily_core::{AssistantState, Config};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use javis_core::config::AssistantMode;
-use javis_core::{AssistantState, Config};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
@@ -946,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn standing_by_says_what_will_wake_javis() {
+    fn standing_by_says_what_will_wake_emily() {
         let mut m = model(AssistantMode::Wake);
         m.apply(&UiEvent::Wake(WakeStatus::Listening));
         assert_eq!(m.status_text(), "Listening for \u{201C}Hey Emily\u{201D}");

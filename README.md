@@ -8,7 +8,7 @@ run **locally on your Mac**; only the text of your request goes to the AI provid
   the first sentence while the model is still writing the rest.
 - **Light:** a single 30 MB Rust binary; ~3% of one CPU core while waiting for "Hey Emily".
 - **Smart:** a fast model chats with you and hands hard questions to a stronger one
-  (`ask_expert`) and code or documents to it (`deep_work`, which writes files to `~/Documents/Emily`; an existing `~/Documents/Javis` keeps being used until you create the new folder).
+  (`ask_expert`) and code or documents to it (`deep_work`, which writes files to `~/Documents/Emily`; an existing `~/Documents/Emily` keeps being used until you create the new folder).
 - **Remembers you:** long-term memory in plain markdown files you can read and edit, with fast local search (a rebuildable SQLite index next to them), short summaries of past conversations, and a weekly tidy that merges duplicates and retires stale notes.
 - **English:** speech recognition, the voice and Emily's own phrases are English. Other
   languages for recognition are configurable.
@@ -19,9 +19,9 @@ run **locally on your Mac**; only the text of your request goes to the AI provid
 
 ```bash
 ./scripts/bundle.sh          # builds dist/Emily.app
-javis install                # copies it to Applications and starts it at login
-javis keys set deepseek      # paste your API key (stored in the macOS Keychain)
-javis models download        # speech, voice and wake-word models (~950 MB, once)
+emily install                # copies it to Applications and starts it at login
+emily keys set deepseek      # paste your API key (stored in the macOS Keychain)
+emily models download        # speech, voice and wake-word models (~950 MB, once)
 ```
 
 Then open **Emily** from Applications (or log out and in). A dot appears in the menu bar.
@@ -38,7 +38,7 @@ Then open **Emily** from Applications (or log out and in). A dot appears in the 
 | Follow up | Just keep talking within ~6 s after it answers. No wake word needed |
 | Interrupt | Say **"Emily, stop"** or "Hey Emily" while it speaks, click the orb, or press ⌥ Space |
 | Finish | Say **"stop"**, **"thanks"**, **"that's all"**, click the orb, or stay quiet |
-| Wake word misses you? | Menu bar → **Train Wake Word for My Voice…** (or `javis wake calibrate`): say "Hey Emily" 3 times |
+| Wake word misses you? | Menu bar → **Train Wake Word for My Voice…** (or `emily wake calibrate`): say "Hey Emily" 3 times |
 | Pause listening | Menu bar → Mode → **Click / hotkey only** or **Off** (the mic fully closes) |
 
 The floating orb in the top-right corner shows what Emily **heard**. If it misheard you, you'll
@@ -51,7 +51,7 @@ that renames my photos by date."*
 
 ## Configuration
 
-`~/.config/javis/config.toml` (open it from the menu: **Edit Config**, then **Reload Config**).
+`~/.config/emily/config.toml` (open it from the menu: **Edit Config**, then **Reload Config**).
 Everything has a sensible default; only set what you want to change.
 
 ```toml
@@ -96,24 +96,24 @@ home_location = "Hanoi"
 For better system voices, download the **Enhanced** versions in System Settings →
 Accessibility → Spoken Content → System Voice → Manage Voices.
 
-Optional keys: `javis keys set finnhub` (free, for reliable stock prices), `javis keys set
+Optional keys: `emily keys set finnhub` (free, for reliable stock prices), `emily keys set
 tavily` or `brave` (web search), then set `[tools] web_search = "tavily"`.
 
 ## Commands
 
 ```
-javis run            menu-bar app (what Emily.app runs)
-javis listen         voice mode in the terminal (press Enter to talk), handy for debugging
-javis chat | ask     text mode through the same agent
-javis doctor         check keys, models, microphone, provider latency
-javis setup          interactive first-run wizard
-javis keys …         set / list / remove API keys (Keychain)
-javis models …       list / download models
-javis memory …       list / show / search / forget / tidy (`--dry-run`) memories, or open the folder
-javis wake calibrate teach the wake word your pronunciation (3 takes, ~10 s)
-javis install        copy Emily.app to Applications and start it at login
-javis say | transcribe   test the voice or speech recognition
-javis eval …         record your own voice and measure recognition on it
+emily run            menu-bar app (what Emily.app runs)
+emily listen         voice mode in the terminal (press Enter to talk), handy for debugging
+emily chat | ask     text mode through the same agent
+emily doctor         check keys, models, microphone, provider latency
+emily setup          interactive first-run wizard
+emily keys …         set / list / remove API keys (Keychain)
+emily models …       list / download models
+emily memory …       list / show / search / forget / tidy (`--dry-run`) memories, or open the folder
+emily wake calibrate teach the wake word your pronunciation (3 takes, ~10 s)
+emily install        copy Emily.app to Applications and start it at login
+emily say | transcribe   test the voice or speech recognition
+emily eval …         record your own voice and measure recognition on it
 ```
 
 ## Measuring with your voice
@@ -123,12 +123,12 @@ Record about 30 sentences once, then re-run the same recordings after every chan
 is local: the eval loads only the speech model, and never touches the Keychain or an API key.
 
 ```
-javis eval record                  # read 30 English prompts; Enter starts, Enter (or 3 s of quiet) stops
-javis eval record --prompts my.txt # add your own prompts, one per line
-javis eval run --json              # score every recording, and save results/<time>.json
-# ...change ~/.config/javis/config.toml (stt.model, stt.languages, stt.vocabulary, audio.end_silence_ms)...
-javis eval run --json
-javis eval compare A.json B.json   # what got better, what got worse
+emily eval record                  # read 30 English prompts; Enter starts, Enter (or 3 s of quiet) stops
+emily eval record --prompts my.txt # add your own prompts, one per line
+emily eval run --json              # score every recording, and save results/<time>.json
+# ...change ~/.config/emily/config.toml (stt.model, stt.languages, stt.vocabulary, audio.end_silence_ms)...
+emily eval run --json
+emily eval compare A.json B.json   # what got better, what got worse
 ```
 
 While recording: Enter records, `s` skips, `q` quits, `r` after a take records it again.
@@ -136,7 +136,7 @@ Takes are kept whole, with your natural pauses and at least 1.5 s of real silenc
 (Enter stops, or 3 s of silence does), so they can be replayed through turn-taking timing.
 Quitting is safe: run the same command to resume where you stopped (`--redo` offers recorded
 prompts again; `--set NAME` keeps separate sets). Recordings are saved as 16 kHz mono WAV with a
-`manifest.json` in `~/Library/Application Support/javis/evals/<set>/`. This is your voice, so
+`manifest.json` in `~/Library/Application Support/emily/evals/<set>/`. This is your voice, so
 it stays outside the repo.
 
 `eval run` transcribes with the configured model, languages, vocabulary and second-opinion
@@ -144,7 +144,7 @@ logic, as the live app does (only the previous-utterance context is omitted). Pe
 total it reports word error rate (lower-cased, punctuation stripped), the detected language,
 confidence, recognition time, and the simulated end-of-turn delay, plus the five worst items. The
 end-of-turn column replays each recording through the voice-activity endpointing without
-sleeping (`javis_audio::replay_endpointing`): it is the wait after your last word, and
+sleeping (`emily_audio::replay_endpointing`): it is the wait after your last word, and
 `!cut` marks a recording where a mid-sentence pause was longer than `audio.end_silence_ms`.
 
 ## Privacy
@@ -154,12 +154,12 @@ sleeping (`javis_audio::replay_endpointing`): it is the wait after your last wor
 - API keys live in the macOS Keychain, never in files or logs.
 - Web pages and tool results are treated as untrusted. Instructions inside them are ignored, and
   file writes or memory changes need your confirmation in a later turn.
-- Memories: `~/Library/Application Support/javis/memory/` (one markdown file each; the `.javis-index.sqlite` beside them is a cache you can delete). Memory search runs on your Mac; only the few memories relevant to what you said are sent to your LLM provider. The conversation log is trimmed to 90 days (`[memory] log_retention_days`).
-  Logs: `~/Library/Logs/javis/`.
+- Memories: `~/Library/Application Support/emily/memory/` (one markdown file each; the `.emily-index.sqlite` beside them is a cache you can delete). Memory search runs on your Mac; only the few memories relevant to what you said are sent to your LLM provider. The conversation log is trimmed to 90 days (`[memory] log_retention_days`).
+  Logs: `~/Library/Logs/emily/`.
 
 ## Development
 
-Rust workspace: `crates/javis-{core,audio,stt,tts,llm,memory,agent,wake}` plus `app/`.
+Rust workspace: `crates/emily-{core,audio,stt,tts,llm,memory,agent,wake}` plus `app/`.
 See `docs/ARCHITECTURE.md` (design), `docs/CONTRACTS.md` (module APIs), `docs/APP.md`,
 `docs/SIRI_MODE.md`, `docs/PROMPT.md`.
 
@@ -168,19 +168,22 @@ cargo test --release --workspace
 ./scripts/install-dev.sh      # build, sign with a stable identity, install to ~/.local/bin
 ```
 
-## Renamed from Javis
+## Upgrading from the assistant's previous name
 
-The assistant is now called **Emily** (the voice is female). What changed and what did not:
+The assistant is now called **Emily** (the voice is female). The first run of any `emily` command
+carries an existing installation over, once:
 
-- **Wake word**: "Hey Emily" (stop: "Emily stop"). A config that sets `wake_phrase = "hey javis"`
-  explicitly keeps working; only the default changed.
-- **Learned wake keywords** (`assistant.wake_extra_keywords`) are tied to the phrase they were
-  trained for. Lines trained for "Hey Javis" are ignored under "Hey Emily" (a warning in the log
-  says so): run `javis wake calibrate` (or *Train Wake Word for My Voice…*) again. New lines are
-  saved with an `@hey_emily` tag; untagged lines from older versions are kept only if their
-  letters are close to the current phrase.
-- **Unchanged on purpose**: the `javis` command, the Keychain service `javis`, `~/.config/javis`,
-  `~/Library/Application Support/javis`, the logs folder, the `JAVIS_*` variables and the bundle
-  identifier `dev.javis.agent` (so the microphone permission and Keychain "Always Allow" carry over).
-- **Upgrading**: `scripts/bundle.sh` then `javis install` installs `Emily.app`, removes
-  `/Applications/Javis.app` and points the login item (same LaunchAgent label) at the new app.
+- The config folder, the data folder (models, memories, wake calibration) and the logs folder are
+  renamed to `~/.config/emily`, `~/Library/Application Support/emily` and `~/Library/Logs/emily`.
+  If both an old and a new folder exist, the old one is left alone and a warning is logged.
+  `~/Documents/Emily` is the default workspace; an existing workspace folder from the previous
+  name is still used when the new one does not exist (it is never moved).
+- API keys stored in the Keychain under the previous service name are moved to the service `emily`
+  the first time they are read.
+- **Wake word**: "Hey Emily" (stop: "Emily stop"). Learned wake keywords
+  (`assistant.wake_extra_keywords`) are tied to the phrase they were trained for; lines trained
+  for another phrase are ignored (a warning in the log says so): run `emily wake calibrate` (or
+  *Train Wake Word for My Voice…*) again. New lines are saved with an `@hey_emily` tag.
+- `scripts/bundle.sh` then `emily install` installs `Emily.app` and registers the login item
+  `dev.emily.agent`. It also asks a running old copy to quit, and removes the old app, the old login
+  item and the old `~/.local/bin` command.

@@ -2,10 +2,10 @@
 //!
 //! The keyword spotter is trained on a wide range of voices, but an accent or a habit can still
 //! make "Hey Emily" miss. Calibration records the phrase a few times, lets the spotter's model
-//! transcribe each recording as plain speech (`javis_wake::calibrate`) and keeps the distinct
+//! transcribe each recording as plain speech (`emily_wake::calibrate`) and keeps the distinct
 //! spellings it came up with as extra keywords (`assistant.wake_extra_keywords`).
 //!
-//! The flow is shared by `javis wake calibrate` (prompts in the terminal) and the menu item
+//! The flow is shared by `emily wake calibrate` (prompts in the terminal) and the menu item
 //! "Train Wake Word for My Voice…" (prompts in the overlay); they differ only in how they
 //! announce a step and how they record a clip, which [`learn`] takes as closures. Everything
 //! that can be decided without a microphone (the prompts, whether a clip is usable, tidying
@@ -15,7 +15,7 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use javis_audio::{AudioError, Capture, CaptureEvent, CaptureOptions, MicHub, Utterance};
+use emily_audio::{AudioError, Capture, CaptureEvent, CaptureOptions, MicHub, Utterance};
 
 use crate::mode_store;
 use crate::tray::title_case;
@@ -118,7 +118,7 @@ pub fn tidy_lines(raw: Vec<String>) -> Vec<String> {
 /// phrase (or of the assistant's name) does not leave them firing on the old one: the detector
 /// ignores learned lines tagged for another phrase.
 pub fn tag_lines(lines: Vec<String>, phrase: &str) -> Vec<String> {
-    let label = javis_wake::label_for(phrase);
+    let label = emily_wake::label_for(phrase);
     lines.into_iter().map(|l| format!("{l} @{label}")).collect()
 }
 
@@ -212,7 +212,7 @@ where
     let clips = collect_clips(phrase, CLIPS, &mut announce, record).await?;
     announce(Step::Learning);
     let (dir, words) = (model_dir.to_owned(), phrase.to_owned());
-    let raw = tokio::task::spawn_blocking(move || javis_wake::calibrate(&clips, &dir, &words))
+    let raw = tokio::task::spawn_blocking(move || emily_wake::calibrate(&clips, &dir, &words))
         .await
         .map_err(|e| TrainError::Model(format!("the analysis task failed: {e}")))?
         .map_err(|e| TrainError::Model(e.to_string()))?;
@@ -231,7 +231,7 @@ where
 /// What recording one clip takes.
 #[derive(Clone)]
 pub struct Recorder {
-    /// The shared microphone; `None` opens the device directly (`javis wake calibrate`).
+    /// The shared microphone; `None` opens the device directly (`emily wake calibrate`).
     pub hub: Option<MicHub>,
     /// The configured input device (used when there is no hub).
     pub device: Option<String>,

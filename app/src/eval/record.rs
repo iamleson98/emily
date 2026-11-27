@@ -1,4 +1,4 @@
-//! `javis eval record`: walk through the prompts and save a WAV plus a manifest entry for each.
+//! `emily eval record`: walk through the prompts and save a WAV plus a manifest entry for each.
 //!
 //! The session logic ([`run_session`]) is separated from the terminal and the microphone
 //! behind the [`Studio`] trait so resume, skip, re-record and quit can be tested with a script.
@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use javis_audio::{EndpointConfig, MicHub, STT_SAMPLE_RATE, StreamingEndpointer};
+use emily_audio::{EndpointConfig, MicHub, STT_SAMPLE_RATE, StreamingEndpointer};
 
 use super::manifest::{Item, Manifest};
 use super::prompts::Prompt;
@@ -143,7 +143,7 @@ fn save_take(dir: &Path, manifest: &mut Manifest, prompt: &Prompt, take: &Take) 
     std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     let wav = format!("{}.wav", prompt.id);
     let path = dir.join(&wav);
-    javis_audio::write_wav(&path, &take.samples, STT_SAMPLE_RATE)
+    emily_audio::write_wav(&path, &take.samples, STT_SAMPLE_RATE)
         .with_context(|| format!("could not write {}", path.display()))?;
     let item = Item {
         id: prompt.id.clone(),
@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(on_disk.items.len(), 3);
         assert_eq!(on_disk.items[0].duration_ms, 1000);
         assert_eq!(on_disk.items[2].text, "Stop now");
-        let back = javis_audio::read_wav_16k_mono(&dir.path().join(&on_disk.items[1].wav)).unwrap();
+        let back = emily_audio::read_wav_16k_mono(&dir.path().join(&on_disk.items[1].wav)).unwrap();
         assert_eq!(back.len(), 8_000);
     }
 

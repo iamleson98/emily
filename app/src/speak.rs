@@ -18,12 +18,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use emily_agent::agent::UserTurn;
+use emily_agent::speech::{SentenceChunker, sanitize_for_speech};
+use emily_agent::{Agent, AgentError, AgentEvent, TurnOutcome};
+use emily_audio::{Cue, Player};
+use emily_tts::{Speech, TextToSpeech, TtsError};
 use futures::future::BoxFuture;
-use javis_agent::agent::UserTurn;
-use javis_agent::speech::{SentenceChunker, sanitize_for_speech};
-use javis_agent::{Agent, AgentError, AgentEvent, TurnOutcome};
-use javis_audio::{Cue, Player};
-use javis_tts::{Speech, TextToSpeech, TtsError};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;

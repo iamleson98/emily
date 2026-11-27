@@ -4,7 +4,7 @@
 //! <data dir>/evals/<set>/
 //!     manifest.json        recorded items and any custom prompts
 //!     <id>.wav             16 kHz mono 16-bit, one per recorded prompt
-//!     results/<time>.json  reports written by `javis eval run --json`
+//!     results/<time>.json  reports written by `emily eval run --json`
 //! ```
 //!
 //! This is personal voice data: it lives under the app data directory, never in the repo.
@@ -139,7 +139,7 @@ pub fn pending(prompts: &[Prompt], manifest: &Manifest, dir: &Path, redo: bool) 
 
 /// `<data dir>/evals`.
 pub fn evals_dir() -> Result<PathBuf> {
-    Ok(javis_core::paths::data_dir()?.join("evals"))
+    Ok(emily_core::paths::data_dir()?.join("evals"))
 }
 
 /// Check that `name` is usable as a directory name: letters, digits, `-`, `_`, `.`, not

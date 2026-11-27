@@ -2,7 +2,7 @@
 
 The public API each crate must expose. Implementers may add private helpers and extra public
 items, but must not change these signatures without updating this file. Already-written files
-(`javis-core/*`, `javis-llm/src/{lib,types,error}.rs`) are the source of truth for their types.
+(`emily-core/*`, `emily-llm/src/{lib,types,error}.rs`) are the source of truth for their types.
 
 Workspace-wide: Rust 2021 edition, `#![warn(missing_docs)]`, `thiserror` in libraries,
 no `unwrap`/`expect` on runtime paths, `tracing` for logs (never log API keys or full audio).
@@ -10,7 +10,7 @@ Build with `CARGO_TARGET_DIR` set to the shared target dir given in your brief.
 
 ---
 
-## javis-audio
+## emily-audio
 
 ```rust
 /// Sample rate everything downstream of capture uses.
@@ -60,13 +60,13 @@ pub enum Cue { ListenStart, ListenStop, Error, Cancelled }
 
 pub fn list_input_devices() -> Result<Vec<String>, AudioError>;
 pub fn list_output_devices() -> Result<Vec<String>, AudioError>;
-/// Read a WAV file (any rate/channels) into mono f32 @ 16 kHz. Used by `javis transcribe`.
+/// Read a WAV file (any rate/channels) into mono f32 @ 16 kHz. Used by `emily transcribe`.
 pub fn read_wav_16k_mono(path: &Path) -> Result<Vec<f32>, AudioError>;
 /// Write mono f32 to a 16-bit WAV (debug dumps).
 pub fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), AudioError>;
 ```
 
-## javis-stt
+## emily-stt
 
 ```rust
 pub struct TranscribeOptions {
@@ -117,7 +117,7 @@ pub mod models {
 }
 ```
 
-## javis-tts
+## emily-tts
 
 ```rust
 pub struct Speech { pub samples: Vec<f32>, pub sample_rate: u32 }
@@ -132,22 +132,22 @@ pub struct SystemTts;  impl SystemTts { pub fn new(voice: Option<String>, speed:
 pub struct OpenAiTts;  impl OpenAiTts { pub fn new(api_key: String, model: String, voice: String, speed: f32) -> Self; }
 
 /// Build the configured backend (resolving model dir / API key).
-pub fn from_config(cfg: &javis_core::config::TtsConfig, models_dir: &Path) -> Result<Box<dyn TextToSpeech>, TtsError>;
+pub fn from_config(cfg: &emily_core::config::TtsConfig, models_dir: &Path) -> Result<Box<dyn TextToSpeech>, TtsError>;
 
-pub mod models { /* same shape as javis-stt::models; Kokoro bundles are tar.bz2 → extract */ }
+pub mod models { /* same shape as emily-stt::models; Kokoro bundles are tar.bz2 → extract */ }
 ```
 
-## javis-llm
+## emily-llm
 
 `LlmProvider::warm(&self) -> BoxFuture<'_, ()>`: pre-open the HTTPS connection (default no-op;
 both providers implement it as a cheap request on the shared client and ignore the result).
 Called when the user presses the hotkey so TLS setup overlaps with speaking.
 
-See `crates/javis-llm/src/lib.rs` and `types.rs` (already written). Implement
+See `crates/emily-llm/src/lib.rs` and `types.rs` (already written). Implement
 `anthropic.rs`, `openai.rs`, `sse.rs`.
 
 
-## javis-memory
+## emily-memory
 
 Long-term memory modeled on a careful human assistant: few, durable, de-duplicated facts that are
 human-readable and editable, plus short summaries of past conversations. English only.
@@ -173,7 +173,7 @@ files by hand: `open` and `refresh` (also run when a session builds its prompt a
 `recall` call) pick the changes up. Malformed files are logged and skipped, never overwritten.
 Writes are atomic (temp file + rename).
 
-**Derived index** (`<data_dir>/memory/.javis-index.sqlite`, rusqlite `bundled`, WAL). A cache:
+**Derived index** (`<data_dir>/memory/.emily-index.sqlite`, rusqlite `bundled`, WAL). A cache:
 deleting it (or a corrupt/older-schema file) rebuilds it from the markdown at the next open. It is
 reconciled at open by file mtime and size (unchanged files are not read) and a content hash (a
 touched but identical file is not re-indexed). A failing index never fails a write; without one the
@@ -213,7 +213,7 @@ pub trait Embedder: Send + Sync {
     fn min_similarity(&self) -> f32 { 0.30 }          // cosine below which a semantic hit is ignored
     fn duplicate_similarity(&self) -> f32 { 0.90 }    // cosine at/above which two memories are duplicates
 }
-// javis_memory::HashedNgramEmbedder: deterministic character-n-gram embedder for tests/eval only.
+// emily_memory::HashedNgramEmbedder: deterministic character-n-gram embedder for tests/eval only.
 
 /// Thread-safe (`Send + Sync`); writes are atomic (temp file + rename).
 pub struct MemoryStore;
@@ -307,15 +307,15 @@ most once per 7 days; the claim is recorded in the index before the work starts)
 3. delete superseded files whose `updated` is older than 180 days;
 4. trim the conversation log to `[memory] log_retention_days` (default 90, 0 = keep forever).
 
-`tidy::plan` computes all of this without writing or calling a model. CLI: `javis memory tidy
+`tidy::plan` computes all of this without writing or calling a model. CLI: `emily memory tidy
 [--dry-run] [--no-llm]`; `--dry-run` and `--no-llm` never read the Keychain.
 
-**Eval** (`javis_memory::eval`, fixture `crates/javis-memory/eval/memory_eval.json`, English): 39
+**Eval** (`emily_memory::eval`, fixture `crates/emily-memory/eval/memory_eval.json`, English): 39
 memories and 43 questions (keyword, paraphrase, past-tense/episode, should-return-nothing).
-`cargo test -p javis-memory --test eval -- --nocapture` prints recall@3 and MRR for BM25-only and
+`cargo test -p emily-memory --test eval -- --nocapture` prints recall@3 and MRR for BM25-only and
 hybrid; call `eval::evaluate(&store, &Fixture::builtin())` with any embedder to measure it.
 
-Agent integration (javis-agent):
+Agent integration (emily-agent):
 - Tools: `remember {title, content, kind?, pinned?}`, `recall {query, about_past?}` (hybrid search
   of memories and episodes with dates, plus the conversation log; marks hits as used; read-only),
   `forget {id}`. Their descriptions tell the model when to use them: remember only when the user
@@ -328,19 +328,19 @@ Agent integration (javis-agent):
   in the background.
 - Every completed turn is appended to the `ConversationLog`.
 
-## javis-agent
+## emily-agent
 
 ```rust
 pub struct ToolContext {
     pub workspace: PathBuf,
     pub http: reqwest::Client,
-    pub config: Arc<javis_core::Config>,
+    pub config: Arc<emily_core::Config>,
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
-    fn spec(&self) -> javis_llm::ToolSpec;
+    fn spec(&self) -> emily_llm::ToolSpec;
     /// Short phrase spoken while the tool runs if nothing has been said yet this turn,
     /// e.g. "Checking the weather." `None` = silent.
     fn spoken_hint(&self, _input: &serde_json::Value) -> Option<String> { None }

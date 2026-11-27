@@ -1,6 +1,6 @@
 //! Changing single settings in the config file without disturbing the rest of it.
 //!
-//! The menu writes the chosen mode back to `assistant.mode`, and `javis wake calibrate` stores
+//! The menu writes the chosen mode back to `assistant.mode`, and `emily wake calibrate` stores
 //! `assistant.wake_extra_keywords`. Both go through [`edit_config`], which edits the file as a
 //! `toml_edit` document, so comments, ordering and formatting survive; follows a symlinked
 //! config (dotfile repositories) to the real file and replaces *that*, not the link; and
@@ -10,8 +10,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use javis_core::Config;
-use javis_core::config::AssistantMode;
+use emily_core::Config;
+use emily_core::config::AssistantMode;
 use toml_edit::{Array, DocumentMut, Item, Value};
 
 /// The most links followed when resolving a symlinked config (guards against loops).
@@ -135,7 +135,7 @@ fn write_atomically(target: &Path, text: &str) -> Result<()> {
         || "config.toml".into(),
         |n| n.to_string_lossy().into_owned(),
     );
-    let tmp = dir.join(format!(".{name}.javis-{}.tmp", std::process::id()));
+    let tmp = dir.join(format!(".{name}.emily-{}.tmp", std::process::id()));
     let result = (|| -> Result<()> {
         let mut file = std::fs::File::create(&tmp)
             .with_context(|| format!("could not write {}", tmp.display()))?;
@@ -185,7 +185,7 @@ pub fn persist_mode(path: &Path, mode: AssistantMode) -> Result<bool> {
     edit_config(path, |doc| apply_mode(doc, mode))
 }
 
-/// Set `assistant.wake_extra_keywords` (the lines `javis wake calibrate` learned). An empty
+/// Set `assistant.wake_extra_keywords` (the lines `emily wake calibrate` learned). An empty
 /// list clears them. Returns whether the file changed.
 pub fn persist_wake_keywords(path: &Path, lines: &[String]) -> Result<bool> {
     edit_config(path, |doc| apply_keywords(doc, lines))
@@ -208,7 +208,7 @@ mod tests {
         assert_eq!(cfg.assistant.mode, AssistantMode::Click);
         assert_eq!(
             Config {
-                assistant: javis_core::config::AssistantConfig {
+                assistant: emily_core::config::AssistantConfig {
                     mode: AssistantMode::Wake,
                     ..cfg.assistant.clone()
                 },
@@ -335,7 +335,7 @@ earcons = false
         let d = dir();
         let repo = d.path().join("dotfiles");
         std::fs::create_dir_all(&repo).expect("mkdir");
-        let real = repo.join("javis.toml");
+        let real = repo.join("emily.toml");
         std::fs::write(&real, "# in my dotfiles\n[assistant]\nmode = \"wake\"\n").expect("write");
         let link = d.path().join("config.toml");
         symlink(&real, &link).expect("symlink");

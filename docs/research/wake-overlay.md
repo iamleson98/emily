@@ -101,17 +101,17 @@ let mut cfg = RustpotterConfig::default();
 cfg.fmt.sample_rate = 16000; cfg.fmt.channels = 1;
 cfg.detector.threshold = 0.5; cfg.detector.avg_threshold = 0.2; cfg.detector.min_scores = 5;
 let mut rp = Rustpotter::new(&cfg)?;
-let wk = WakewordRef::new_from_sample_files("hey javis".into(), Some(0.5), Some(0.2), wav_paths, 16)?;
-rp.add_wakeword_ref("hey javis", wk)?;
+let wk = WakewordRef::new_from_sample_files("hey emily".into(), Some(0.5), Some(0.2), wav_paths, 16)?;
+rp.add_wakeword_ref("hey emily", wk)?;
 let frame: Vec<f32> = /* rp.get_samples_per_frame() samples */;
 if let Some(d) = rp.process_samples(frame) { println!("{}", d.name); }
 ```
 
 ---
 
-## Part 1c. Recommendation for "Hey Javis"
+## Part 1c. Recommendation for "Hey Emily"
 
-1. **Primary: sherpa-onnx KWS** (zipformer GigaSpeech 3.3M, streaming, no training step). It is a small model, runs on CPU, and avoids a personal enrollment step. Use the raw FFI loop above, not `KeywordSpot::extract_keyword`. Tokenize `hey javis` offline using the model's `tokens.txt`. Tune `keywords_threshold` (`#`) and `keywords_score` (`:`) on the user's own recordings. Note the false-accept risk: "Javis" is close to "Jarvis" and similar names. Test before shipping.
+1. **Primary: sherpa-onnx KWS** (zipformer GigaSpeech 3.3M, streaming, no training step). It is a small model, runs on CPU, and avoids a personal enrollment step. Use the raw FFI loop above, not `KeywordSpot::extract_keyword`. Tokenize `hey emily` offline using the model's `tokens.txt`. Tune `keywords_threshold` (`#`) and `keywords_score` (`:`) on the user's own recordings. Note the false-accept risk: "Emily" is close to "Jarvis" and similar names. Test before shipping.
 2. **Fallback: rustpotter** with 5 to 8 user samples. Good UX (enrollment), but **not buildable** against current crates here. Revisit only after its candle dependency is fixed or pinned to a working version.
 
 Both options are unverified for accent robustness. Test with the user's voice before deciding.

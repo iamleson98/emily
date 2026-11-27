@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
-use javis_core::Config;
+use emily_core::Config;
 
 pub mod config_cmd;
 pub mod doctor;
@@ -19,13 +19,13 @@ pub mod wake_cmd;
 
 /// Emily: a voice-first local AI agent for macOS.
 #[derive(Debug, Parser)]
-#[command(name = "javis", version, about, long_about = None)]
+#[command(name = "emily", version, about, long_about = None)]
 pub struct Cli {
     /// Increase log detail (`-v` debug, `-vv` trace).
     #[arg(short, long, action = ArgAction::Count, global = true)]
     pub verbose: u8,
 
-    /// Use this config file instead of `~/.config/javis/config.toml` (or `$JAVIS_CONFIG`).
+    /// Use this config file instead of `~/.config/emily/config.toml` (or `$EMILY_CONFIG`).
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
@@ -112,7 +112,7 @@ pub enum Command {
     },
 }
 
-/// Arguments of `javis install`.
+/// Arguments of `emily install`.
 #[derive(Debug, Clone, Default, Args)]
 pub struct InstallArgs {
     /// The app bundle to install (default: the bundle this binary runs from, else
@@ -121,7 +121,7 @@ pub struct InstallArgs {
     pub bundle: Option<PathBuf>,
 }
 
-/// Arguments of `javis run`.
+/// Arguments of `emily run`.
 #[derive(Debug, Clone, Default, Args)]
 pub struct RunArgs {
     /// No menu-bar icon: hotkey only, logging to stderr.
@@ -137,7 +137,7 @@ pub struct SpeakArgs {
     pub speak: bool,
 }
 
-/// Arguments of `javis ask`.
+/// Arguments of `emily ask`.
 #[derive(Debug, Clone, Args)]
 pub struct AskArgs {
     /// The question.
@@ -148,7 +148,7 @@ pub struct AskArgs {
     pub speak: bool,
 }
 
-/// Arguments of `javis say`.
+/// Arguments of `emily say`.
 #[derive(Debug, Clone, Args)]
 pub struct SayArgs {
     /// What to say.
@@ -156,14 +156,14 @@ pub struct SayArgs {
     pub text: Vec<String>,
 }
 
-/// Arguments of `javis transcribe`.
+/// Arguments of `emily transcribe`.
 #[derive(Debug, Clone, Args)]
 pub struct TranscribeArgs {
     /// Path of a WAV file (any rate or channel count).
     pub wav: PathBuf,
 }
 
-/// `javis keys ...`
+/// `emily keys ...`
 #[derive(Debug, Clone, Subcommand)]
 pub enum KeysCmd {
     /// Store a key (hidden prompt, or one line from a pipe).
@@ -184,19 +184,19 @@ pub enum KeysCmd {
     },
 }
 
-/// `javis models ...`
+/// `emily models ...`
 #[derive(Debug, Clone, Subcommand)]
 pub enum ModelsCmd {
     /// List the catalog with install status.
     List,
     /// Download models (default: the configured speech models).
     Download {
-        /// Catalog ids; see `javis models list`.
+        /// Catalog ids; see `emily models list`.
         ids: Vec<String>,
     },
 }
 
-/// `javis config ...`
+/// `emily config ...`
 #[derive(Debug, Clone, Subcommand)]
 pub enum ConfigCmd {
     /// Print the config file path.
@@ -207,14 +207,14 @@ pub enum ConfigCmd {
     Edit,
 }
 
-/// `javis wake ...`
+/// `emily wake ...`
 #[derive(Debug, Clone, Subcommand)]
 pub enum WakeCmd {
     /// Teach Emily how you say the wake phrase (records it three times).
     Calibrate,
 }
 
-/// `javis eval ...`
+/// `emily eval ...`
 #[derive(Debug, Clone, Subcommand)]
 pub enum EvalCmd {
     /// Record yourself reading a list of prompts (resumable).
@@ -225,7 +225,7 @@ pub enum EvalCmd {
     Compare(EvalCompareArgs),
 }
 
-/// Arguments of `javis eval record`.
+/// Arguments of `emily eval record`.
 #[derive(Debug, Clone, Args)]
 pub struct EvalRecordArgs {
     /// Name of the test set (recordings live in `<data dir>/evals/<NAME>/`).
@@ -240,7 +240,7 @@ pub struct EvalRecordArgs {
     pub redo: bool,
 }
 
-/// Arguments of `javis eval run`.
+/// Arguments of `emily eval run`.
 #[derive(Debug, Clone, Args)]
 pub struct EvalRunArgs {
     /// Name of the test set.
@@ -254,7 +254,7 @@ pub struct EvalRunArgs {
     pub out: Option<PathBuf>,
 }
 
-/// Arguments of `javis eval compare`.
+/// Arguments of `emily eval compare`.
 #[derive(Debug, Clone, Args)]
 pub struct EvalCompareArgs {
     /// The earlier report.
@@ -263,14 +263,14 @@ pub struct EvalCompareArgs {
     pub b: PathBuf,
 }
 
-/// `javis memory ...`
+/// `emily memory ...`
 #[derive(Debug, Clone, Subcommand)]
 pub enum MemoryCmd {
     /// List all memories.
     List,
     /// Show one memory in full.
     Show {
-        /// Memory id (see `javis memory list`).
+        /// Memory id (see `emily memory list`).
         id: String,
     },
     /// Delete a memory.
@@ -305,11 +305,11 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Resolve the config path from `--config`, `$JAVIS_CONFIG` or the default location.
+    /// Resolve the config path from `--config`, `$EMILY_CONFIG` or the default location.
     pub fn new(cli: &Cli) -> Result<Self> {
         let config_path = match &cli.config {
             Some(p) => p.clone(),
-            None => javis_core::paths::config_file()?,
+            None => emily_core::paths::config_file()?,
         };
         Ok(Self { config_path })
     }
@@ -337,7 +337,7 @@ mod tests {
     }
 
     fn parse(args: &[&str]) -> Cli {
-        let mut full = vec!["javis"];
+        let mut full = vec!["emily"];
         full.extend_from_slice(args);
         Cli::try_parse_from(full).expect("parse")
     }
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn say_requires_text() {
-        assert!(Cli::try_parse_from(["javis", "say"]).is_err());
+        assert!(Cli::try_parse_from(["emily", "say"]).is_err());
         let cli = parse(&["say", "Hello", "from", "Emily"]);
         match cli.resolved_command() {
             Command::Say(a) => assert_eq!(join_words(&a.text), "Hello from Emily"),
@@ -417,7 +417,7 @@ mod tests {
             } => assert_eq!(ids.len(), 2),
             other => panic!("unexpected {other:?}"),
         }
-        assert!(Cli::try_parse_from(["javis", "keys", "set"]).is_err());
+        assert!(Cli::try_parse_from(["emily", "keys", "set"]).is_err());
     }
 
     #[test]
@@ -459,8 +459,8 @@ mod tests {
                 cmd: WakeCmd::Calibrate
             }
         ));
-        assert!(Cli::try_parse_from(["javis", "wake"]).is_err());
-        assert!(Cli::try_parse_from(["javis", "wake", "frobnicate"]).is_err());
+        assert!(Cli::try_parse_from(["emily", "wake"]).is_err());
+        assert!(Cli::try_parse_from(["emily", "wake", "frobnicate"]).is_err());
     }
 
     #[test]
@@ -504,19 +504,19 @@ mod tests {
                 })
             }
         ));
-        assert!(Cli::try_parse_from(["javis", "eval", "run", "--out", "r.json"]).is_err());
+        assert!(Cli::try_parse_from(["emily", "eval", "run", "--out", "r.json"]).is_err());
         assert!(matches!(
             parse(&["eval", "compare", "a.json", "b.json"]).resolved_command(),
             Command::Eval {
                 cmd: EvalCmd::Compare(_)
             }
         ));
-        assert!(Cli::try_parse_from(["javis", "eval", "compare", "a.json"]).is_err());
-        assert!(Cli::try_parse_from(["javis", "eval"]).is_err());
+        assert!(Cli::try_parse_from(["emily", "eval", "compare", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["emily", "eval"]).is_err());
     }
 
     #[test]
     fn unknown_command_is_rejected() {
-        assert!(Cli::try_parse_from(["javis", "frobnicate"]).is_err());
+        assert!(Cli::try_parse_from(["emily", "frobnicate"]).is_err());
     }
 }

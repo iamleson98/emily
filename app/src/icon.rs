@@ -4,7 +4,7 @@
 //! a small dot (idle), a large dot (listening), a dot in a ring (busy), a bigger dot in a ring
 //! (speaking) and a grey disc with an exclamation mark (error).
 
-use javis_core::AssistantState;
+use emily_core::AssistantState;
 
 /// Edge length of the generated icons in pixels. macOS scales menu-bar icons to about 18 points,
 /// so 44 px is crisp on Retina displays.
