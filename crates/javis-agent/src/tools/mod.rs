@@ -253,14 +253,9 @@ impl ToolRegistry {
         if cfg.tools.weather {
             reg.register(Arc::new(weather::Weather));
         }
-        if cfg.tools.stocks {
-            reg.register(Arc::new(stock::StockQuote));
-        }
-        if cfg.tools.fetch_url {
-            reg.register(Arc::new(fetch_url::FetchUrl));
-        }
-        if cfg.tools.web_search != SearchProvider::None {
-            reg.register(Arc::new(web_search::WebSearch::new(cfg.tools.web_search)));
+        let research = research_tools(cfg);
+        for tool in &research {
+            reg.register(Arc::clone(tool));
         }
         if cfg.tools.files {
             let deep = match cfg.llm.profile(&cfg.llm.smart_profile) {
@@ -289,6 +284,7 @@ impl ToolRegistry {
                     smart,
                     profile,
                     jobs.clone(),
+                    research,
                 )));
                 reg.register(Arc::new(task::TaskStatus::new(jobs.clone())));
                 reg.register(Arc::new(task::CancelTask::new(jobs)));
@@ -321,6 +317,22 @@ impl ToolRegistry {
         }
         reg
     }
+}
+
+/// The read-only lookup tools enabled by config (stock prices, web pages, web search), offered
+/// both to the conversation and to `deep_work`'s background research.
+fn research_tools(cfg: &Config) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+    if cfg.tools.stocks {
+        tools.push(Arc::new(stock::StockQuote));
+    }
+    if cfg.tools.fetch_url {
+        tools.push(Arc::new(fetch_url::FetchUrl));
+    }
+    if cfg.tools.web_search != SearchProvider::None {
+        tools.push(Arc::new(web_search::WebSearch::new(cfg.tools.web_search)));
+    }
+    tools
 }
 
 /// The smart profile, when `ask_expert` is worth offering: it resolves and is a different model

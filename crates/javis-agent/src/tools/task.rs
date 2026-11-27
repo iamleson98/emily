@@ -191,7 +191,7 @@ mod tests {
             Reply::hanging(vec![]),
         ]);
         let profile = javis_core::Config::default().llm.profiles["smart"].clone();
-        let deep = DeepWork::new(provider, &profile, jobs.clone());
+        let deep = DeepWork::new(provider, &profile, jobs.clone(), Vec::new());
         deep.call(json!({"task": "chess", "title": "chess program"}), &ctx)
             .await
             .unwrap();
