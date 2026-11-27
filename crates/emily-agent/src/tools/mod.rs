@@ -77,6 +77,11 @@ pub struct ToolContext {
     /// Which tools returned content from outside the user's control this turn (see
     /// [`ToolContext::taint_sources`]). Shared by every clone of the context of one turn.
     pub taint: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The taint sources of the previous two user turns. Text a tool returned earlier stays in
+    /// the history and keeps steering the model ("ok, go on"), so the staging rules that read
+    /// [`ToolContext::taint_sources`] look back this far. [`BLOCKED_BY_TAINT`] (refusing
+    /// sensitive tools) deliberately stays per turn: it does not read this.
+    pub prior_taint: Arc<Vec<String>>,
 }
 
 impl ToolContext {
@@ -108,9 +113,15 @@ impl ToolContext {
     }
 
     /// Names of the tools that returned untrusted content so far this turn (including calls of
-    /// the round now running).
+    /// the round now running) and in the previous two user turns.
     pub fn taint_sources(&self) -> Vec<String> {
-        self.taint.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut sources = self.taint.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for s in self.prior_taint.iter() {
+            if !sources.contains(s) {
+                sources.push(s.clone());
+            }
+        }
+        sources
     }
 
     /// Was this turn typed, or heard with at least the configured low-confidence threshold? A

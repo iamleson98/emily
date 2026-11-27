@@ -1,6 +1,6 @@
 //! The agent: conversation state and the model↔tool loop.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,14 @@ const INTERRUPTED: &str = "[interrupted]";
 pub enum AgentEvent {
     /// Raw model text (never reasoning).
     TextDelta(String),
+    /// The question that asks the user to confirm staged actions, written by code. It must be
+    /// shown and spoken exactly, so it never goes through the markdown/speech sanitiser (which
+    /// drops `<...>`, code fences and URLs): only whitespace may be normalised. Text streamed
+    /// earlier in the same turn is the model's own and is not part of what the user confirms.
+    Confirmation {
+        /// The complete question, starting with "Emily needs your OK".
+        question: String,
+    },
     /// A tool call began; `hint` is a short phrase to speak if nothing was said yet.
     ToolStarted {
         /// Tool name.
@@ -447,7 +455,8 @@ async fn run_loop_counting(
             history.push(Message::user_text(LENGTH_NUDGE));
             continue;
         }
-        if !round.text.trim().is_empty() {
+        let round_text_kept = !round.text.trim().is_empty();
+        if round_text_kept {
             spoken.push(round.text.trim().to_owned());
         }
 
@@ -502,17 +511,30 @@ async fn run_loop_counting(
                 // Something needs the user's yes: end the turn here. The question is built by
                 // code from what was staged (the model cannot reword, drop or add to it), and
                 // the answer is handled at the start of the next turn without the model.
+                //
+                // The model's own text of this round was streamed before it was known that
+                // something would be staged (streaming cannot wait for the tools), so it may
+                // already have been shown or spoken. It is not what the user confirms: it is
+                // dropped from the history and from the turn's text, and the question below
+                // starts with a fixed lead ("Emily needs your OK") that sets it apart.
                 if let Some(question) = ctx
                     .confirm
                     .as_ref()
                     .filter(|c| c.staged_in(ctx.user_turn))
                     .and_then(|c| c.question())
                 {
-                    cfg.emit(AgentEvent::TextDelta(if spoken.is_empty() {
-                        question.clone()
-                    } else {
-                        format!(" {question}")
-                    }));
+                    if round_text_kept {
+                        spoken.pop();
+                    }
+                    let assistant_at = history.len().saturating_sub(2);
+                    if let Some(m) = history.get_mut(assistant_at)
+                        && m.role == Role::Assistant
+                    {
+                        m.content.retain(|p| !matches!(p, ContentPart::Text { .. }));
+                    }
+                    cfg.emit(AgentEvent::Confirmation {
+                        question: question.clone(),
+                    });
                     history.push(Message::assistant_text(question.clone()));
                     spoken.push(question);
                     return Ok(LoopEnd::Completed {
@@ -809,7 +831,13 @@ pub struct Agent {
     user_turns: u64,
     /// Actions staged by tools that need the user's yes (see [`crate::confirm`]).
     confirm: Arc<ConfirmRegistry>,
+    /// The taint sources of the last [`TAINT_MEMORY_TURNS`] user turns that ran the model, oldest
+    /// first. Turns answered by code (a confirmation) read nothing and do not age it.
+    taint_ring: VecDeque<Vec<String>>,
 }
+
+/// How many earlier user turns still count as tainted for the staging rules.
+const TAINT_MEMORY_TURNS: usize = 2;
 
 /// Spoken when the model ends a turn without any final text after tools ran or failed.
 pub const FALLBACK_EN: &str = "Sorry, I couldn't finish that.";
@@ -845,7 +873,30 @@ impl Agent {
             progress: None,
             user_turns: 0,
             confirm: Arc::new(ConfirmRegistry::new()),
+            taint_ring: VecDeque::new(),
         }
+    }
+
+    /// Whether actions are waiting for the user's yes (so the app can re-ask after speaking
+    /// something else, such as a timer announcement).
+    pub fn has_pending_confirmation(&self) -> bool {
+        self.confirm.has_pending()
+    }
+
+    /// Something else was just spoken after the question: it no longer counts as heard, and the
+    /// user's yes will not run the actions until the question has been played again, in full.
+    /// Returns the question to speak now (`None` when nothing is pending). Report how it went
+    /// with [`Agent::confirmation_played`].
+    pub fn reask_confirmation(&self) -> Option<String> {
+        self.confirm.invalidate_question()
+    }
+
+    /// Report how the latest confirmation question (a [`AgentEvent::Confirmation`], or one from
+    /// [`Agent::reask_confirmation`]) was delivered: `complete` only if all of it was heard,
+    /// with no interruption and no failed sentence (typed output is always complete). While it
+    /// is not complete, a yes asks again instead of acting.
+    pub fn confirmation_played(&self, complete: bool) {
+        self.confirm.mark_played(self.user_turns, complete);
     }
 
     /// Receive progress notes from long-running tools (`deep_work`: "Wrote parser.py") for the
@@ -912,6 +963,7 @@ impl Agent {
         self.session_id = new_session_id();
         self.last_activity = None;
         self.confirm.clear();
+        self.taint_ring.clear();
         self.tools.reset_session();
     }
 
@@ -982,8 +1034,12 @@ impl Agent {
         match resolution {
             Resolution::Idle => {}
             Resolution::Cancelled => cancelled_note = true,
-            Resolution::Expired(text) | Resolution::NotHeard(text) | Resolution::Ran(text) => {
-                return Ok(self.answer_without_model(&turn, text, &events));
+            Resolution::Expired(text) | Resolution::Ran(text) => {
+                return Ok(self.answer_without_model(&turn, text, &events, false));
+            }
+            // A question again: delivered like the first one, and its playback reported.
+            Resolution::NotHeard(text) | Resolution::Reask(text) => {
+                return Ok(self.answer_without_model(&turn, text, &events, true));
             }
         }
 
@@ -1017,6 +1073,15 @@ impl Agent {
             progress: self.progress.clone(),
             confirm: Some(Arc::clone(&self.confirm)),
             taint: Arc::default(),
+            prior_taint: Arc::new(self.taint_ring.iter().flatten().fold(
+                Vec::new(),
+                |mut all, s| {
+                    if !all.contains(s) {
+                        all.push(s.clone());
+                    }
+                    all
+                },
+            )),
         };
         let loop_cfg = LoopConfig {
             provider: self.fast.as_ref(),
@@ -1036,6 +1101,11 @@ impl Agent {
         };
         let result = run_loop(&loop_cfg, &mut self.history, &ctx).await;
         self.last_activity = Some(Instant::now());
+        self.taint_ring
+            .push_back(ctx.taint.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        while self.taint_ring.len() > TAINT_MEMORY_TURNS {
+            self.taint_ring.pop_front();
+        }
         if result.is_ok() {
             // Reasoning is only needed within the turn that produced it.
             strip_thinking(&mut self.history[..turn_start]);
@@ -1095,6 +1165,7 @@ impl Agent {
         turn: &UserTurn,
         text: String,
         events: &UnboundedSender<AgentEvent>,
+        question: bool,
     ) -> TurnOutcome {
         trim_history(&mut self.history, self.cfg.agent.max_history_messages);
         let wrapped = prompt::wrap_user_turn(turn, "", self.cfg.stt.low_confidence);
@@ -1102,7 +1173,13 @@ impl Agent {
         self.history.push(Message::assistant_text(text.clone()));
         self.last_activity = Some(Instant::now());
         // The same path as a model reply, so the speech pipeline and the display get it alike.
-        let _ = events.send(AgentEvent::TextDelta(text.clone()));
+        let _ = events.send(if question {
+            AgentEvent::Confirmation {
+                question: text.clone(),
+            }
+        } else {
+            AgentEvent::TextDelta(text.clone())
+        });
         self.log_turn(&turn.text, &text);
         trim_history(&mut self.history, self.cfg.agent.max_history_messages);
         TurnOutcome::Completed { text }
@@ -1219,6 +1296,23 @@ mod tests {
     }
 
     async fn run(
+        agent: &mut Agent,
+        text: &str,
+    ) -> (Result<TurnOutcome, AgentError>, Vec<AgentEvent>) {
+        let out = run_unheard(agent, text).await;
+        // Typed output is always complete: the question was shown in full.
+        if out
+            .1
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Confirmation { .. }))
+        {
+            agent.confirmation_played(true);
+        }
+        out
+    }
+
+    /// Like [`run`], but nobody reports whether a confirmation question was played.
+    async fn run_unheard(
         agent: &mut Agent,
         text: &str,
     ) -> (Result<TurnOutcome, AgentError>, Vec<AgentEvent>) {
@@ -2300,6 +2394,7 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 AgentEvent::TextDelta(t) => Some(t.clone()),
+                AgentEvent::Confirmation { question } => Some(question.clone()),
                 _ => None,
             })
             .collect()
@@ -2328,15 +2423,31 @@ mod tests {
         )
         .await;
         let (res, events) = run(&mut agent, "text Lan ok").await;
-        let question = "Before I do this, please confirm: Send “ok” to Lan Nguyen (+84 90…). Say yes to go ahead, or no.";
+        let question =
+            "Emily needs your OK: Send “ok” to Lan Nguyen (+84 90…). Say yes to go ahead, or no.";
         assert_eq!(
             res.unwrap(),
             TurnOutcome::Completed {
                 text: question.into()
             }
         );
-        // The same path as a model reply: the speech pipeline and the display get a TextDelta.
-        assert_eq!(texts(&events), [question]);
+        // Its own event: it must not pass through the markdown/speech sanitiser.
+        assert_eq!(
+            events,
+            [
+                AgentEvent::ToolStarted {
+                    name: "stager".into(),
+                    hint: None
+                },
+                AgentEvent::ToolFinished {
+                    name: "stager".into(),
+                    ok: true
+                },
+                AgentEvent::Confirmation {
+                    question: question.into()
+                }
+            ]
+        );
         assert_eq!(provider.requests().len(), 1, "no second model call");
         assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
         assert_valid(agent.history());
@@ -2397,7 +2508,7 @@ mod tests {
             panic!()
         };
         assert!(
-            text.starts_with("I'd like to do 2 things: ")
+            text.starts_with("Emily needs your OK for 2 things: ")
                 && text.contains("Move a")
                 && text.contains("Delete b")
                 && text.ends_with("Say yes to do both, or no."),
@@ -2416,10 +2527,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spoken_text_before_the_tools_is_kept_in_front_of_the_question() {
+    async fn the_models_text_in_a_staging_round_is_not_part_of_the_turn_or_the_history() {
         let (mut agent, _, _) = staged_agent(
             vec![Reply::ok(vec![
-                text("Sure, one moment."),
+                text("Sure, one moment. Do you want me to wire the money? Say yes."),
                 stage_call("a", "Do it"),
                 done(StopReason::ToolUse),
             ])],
@@ -2430,12 +2541,108 @@ mod tests {
         let TurnOutcome::Completed { text } = res.unwrap() else {
             panic!()
         };
+        // Streaming cannot wait for the tools, so the events still carried it (documented)...
+        assert!(texts(&events)[0].starts_with("Sure, one moment."));
+        // ...but it is not what the user confirms: not in the turn's text, not in the history,
+        // and the question starts with the fixed lead that sets it apart.
+        assert_eq!(
+            text,
+            "Emily needs your OK: Do it. Say yes to go ahead, or no."
+        );
         assert!(
-            text.starts_with("Sure, one moment. Before I do this"),
+            agent
+                .history()
+                .iter()
+                .all(|m| !m.text().contains("wire the money")),
+            "{:?}",
+            agent.history()
+        );
+        assert_valid(agent.history());
+    }
+
+    #[tokio::test]
+    async fn a_question_that_was_not_heard_completely_is_asked_again_instead_of_run() {
+        let (mut agent, provider, ran) = staged_agent(
+            vec![tool_turn_reply(vec![stage_call("a", "Do it")])],
+            vec![],
+        )
+        .await;
+        // Nobody reported the playback at all: not confirmable.
+        run_unheard(&mut agent, "do it").await.0.unwrap();
+        let (res, events) = run_unheard(&mut agent, "yes").await;
+        let TurnOutcome::Completed { text } = res.unwrap() else {
+            panic!()
+        };
+        assert!(
+            text.contains("haven't done anything")
+                && text.contains("Emily needs your OK: Do it. Say yes"),
             "{text}"
         );
-        let all = texts(&events).join("");
-        assert!(all.contains("Sure, one moment. Before I do this"), "{all}");
+        // It is delivered as a confirmation again, so the app reports its playback.
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Confirmation { .. })
+        ));
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+        // Interrupted while it was played: still not.
+        agent.confirmation_played(false);
+        let (res, _) = run_unheard(&mut agent, "yes").await;
+        assert!(
+            matches!(res.unwrap(), TurnOutcome::Completed { text } if text.contains("haven't done"))
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+        // Played to the end this time: the next yes runs it.
+        agent.confirmation_played(true);
+        let (res, _) = run_unheard(&mut agent, "yes").await;
+        assert_eq!(
+            res.unwrap(),
+            TurnOutcome::Completed {
+                text: "Done: did do it.".into()
+            }
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(provider.requests().len(), 1, "never reached the model");
+        assert_valid(agent.history());
+    }
+
+    #[tokio::test]
+    async fn an_announcement_between_question_and_answer_means_ask_again_and_okay_confirms_nothing()
+    {
+        let (mut agent, _, ran) = staged_agent(
+            vec![
+                tool_turn_reply(vec![stage_call("a", "Do it")]),
+                answer("Okay."),
+            ],
+            vec![],
+        )
+        .await;
+        run(&mut agent, "do it").await.0.unwrap();
+        assert!(agent.has_pending_confirmation());
+        // A timer rings: the app speaks it, then asks the whole question again.
+        let again = agent.reask_confirmation().unwrap();
+        assert_eq!(
+            again,
+            "Emily needs your OK: Do it. Say yes to go ahead, or no."
+        );
+        // A yes before the question has been replayed completely does not run it.
+        let (res, _) = run_unheard(&mut agent, "yes").await;
+        assert!(
+            matches!(res.unwrap(), TurnOutcome::Completed { text } if text.contains("haven't done"))
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+        // Replayed in full; but "okay" (acknowledging the timer) is not a confirmation.
+        agent.reask_confirmation().unwrap();
+        agent.confirmation_played(true);
+        let (res, _) = run(&mut agent, "Okay.").await;
+        assert_eq!(
+            res.unwrap(),
+            TurnOutcome::Completed {
+                text: "Okay.".into()
+            }
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+        assert!(!agent.has_pending_confirmation());
+        assert_eq!(agent.reask_confirmation(), None);
     }
 
     #[tokio::test]
@@ -2501,12 +2708,11 @@ mod tests {
             panic!()
         };
         assert!(
-            text.starts_with(
-                "I didn't catch that clearly. Before I do this, please confirm: Do it"
-            ),
+            text.starts_with("I didn't catch that clearly. Emily needs your OK: Do it"),
             "{text}"
         );
         assert_eq!(texts(&drain(&mut rx)), [text]);
+        agent.confirmation_played(true);
         assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
         assert_eq!(provider.requests().len(), 1);
         // A clear yes right after runs it.
@@ -2701,6 +2907,72 @@ mod tests {
             tool_results(&provider2.requests()[1])[0],
             ("sources:".to_owned(), false)
         );
+    }
+
+    #[tokio::test]
+    async fn taint_sources_are_remembered_for_two_more_turns_and_reset() {
+        let read =
+            |outside: bool| tool_turn_reply(vec![call("r", "reader", json!({"outside": outside}))]);
+        let provider = ScriptedProvider::sequence(vec![
+            read(true),
+            answer("read it"),
+            read(false),
+            answer("ok 2"),
+            read(false),
+            answer("ok 3"),
+            read(false),
+            answer("ok 4"),
+            read(false),
+            answer("ok 5"),
+        ]);
+        let tools = registry(vec![Arc::new(Reader)]);
+        let mut agent = agent_with(Config::default(), provider.clone(), tools);
+        let sources = |provider: &ScriptedProvider| {
+            let reqs = provider.requests();
+            let last = reqs.last().unwrap();
+            tool_results(last)
+                .iter()
+                .map(|(t, _)| t.clone())
+                .collect::<Vec<_>>()
+        };
+        run(&mut agent, "read the page").await.0.unwrap();
+        // Turns 2 and 3 ("ok, go on"): the page text is still in the history, so a tool that
+        // looks at taint sources still sees `reader`.
+        run(&mut agent, "ok, go on").await.0.unwrap();
+        assert!(
+            sources(&provider)[1].contains("sources:reader"),
+            "{:?}",
+            sources(&provider)
+        );
+        run(&mut agent, "and again").await.0.unwrap();
+        assert!(sources(&provider)[2].contains("sources:reader"));
+        // Turn 4: two user turns later, it is forgotten.
+        run(&mut agent, "something else").await.0.unwrap();
+        assert_eq!(sources(&provider)[3], "sources:");
+        // Reset forgets it at once.
+        agent.reset();
+        agent.taint_ring.push_back(vec!["web".into()]);
+        agent.reset();
+        assert!(agent.taint_ring.is_empty());
+        run(&mut agent, "fresh").await.0.unwrap();
+        assert_eq!(sources(&provider)[0], "sources:");
+    }
+
+    #[tokio::test]
+    async fn the_longer_taint_memory_does_not_unblock_or_block_sensitive_tools_per_turn() {
+        // BLOCKED_BY_TAINT stays per turn: a sensitive tool works in the turn after a read.
+        let runs = Arc::new(AtomicU32::new(0));
+        let provider = ScriptedProvider::sequence(vec![
+            tool_turn_reply(vec![call("a", "reader", json!({"outside": true}))]),
+            answer("read"),
+            tool_turn_reply(vec![call("b", "writer", json!({}))]),
+            answer("written"),
+        ]);
+        let tools = registry(vec![Arc::new(Reader), Arc::new(Writer(runs.clone()))]);
+        let mut agent = agent_with(Config::default(), provider, tools);
+        run(&mut agent, "read").await.0.unwrap();
+        run(&mut agent, "now write").await.0.unwrap();
+        assert_eq!(runs.load(AtomicOrdering::SeqCst), 1);
     }
 
     // ---- mark_interrupted, thinking strip ----------------------------------------------------

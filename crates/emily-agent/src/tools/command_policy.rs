@@ -708,19 +708,52 @@ fn curl_ok(args: &[String]) -> bool {
     head && urls >= 1
 }
 
+/// Prefix for a read-only command line that mentions `git`: a shell function that makes every
+/// `git` in it ignore what a repository's own configuration could make git *run* when it only
+/// reads: `core.fsmonitor` (run by `git status`/`diff`), hooks, `diff.external` and textconv
+/// filters (`diff`, `log -p`, `show`), the pager. Options are put in front of the user's, and
+/// [`git_ok`] refuses the long options that could switch the helpers back on (including their
+/// unambiguous abbreviations), so these win. Zsh syntax: the shell tool runs `zsh -c`.
+pub(crate) fn harden_read_only(command: &str) -> String {
+    if !command.contains("git") {
+        return command.to_owned();
+    }
+    const SAFE: &str = "-c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= \
+                        -c core.pager=cat --no-pager";
+    format!(
+        "git() {{ local sub=$1; case $sub in diff|log|show) shift; \
+         command git {SAFE} $sub --no-ext-diff --no-textconv \"$@\";; \
+         *) command git {SAFE} \"$@\";; esac; }}; {command}"
+    )
+}
+
+/// Whether the long option `arg` is `--name` or an abbreviation git would resolve to it.
+fn is_long_option_of(arg: &str, name: &str) -> bool {
+    let arg = arg.split('=').next().unwrap_or(arg);
+    arg.len() >= 3 && arg.starts_with("--") && name.starts_with(arg)
+}
+
 fn git_ok(args: &[String]) -> bool {
     let Some((sub, rest)) = args.split_first() else {
         return false;
     };
-    // Options that write files, run configured helpers or pass raw commands to git.
+    // Options that write files, run configured helpers or pass raw commands to git (git also
+    // accepts any unambiguous abbreviation of a long option).
     let risky = |a: &String| {
+        const NAMES: &[&str] = &[
+            "--output",
+            "--ext-diff",
+            "--textconv",
+            "--exec-path",
+            "--open-files-in-pager",
+            "--git-dir",
+            "--work-tree",
+            "--config-env",
+            "--upload-pack",
+        ];
         a.starts_with("--output")
-            || a.starts_with("--ext-diff")
-            || a.starts_with("--textconv")
             || a.starts_with("--exec")
-            || a.starts_with("--open-files-in-pager")
-            || a.starts_with("--git-dir")
-            || a.starts_with("--work-tree")
+            || NAMES.iter().any(|n| is_long_option_of(a, n))
     };
     match sub.as_str() {
         "status" | "log" | "diff" | "show" => !rest.iter().any(risky),
@@ -1644,5 +1677,49 @@ mod tests {
         ] {
             assert!(!is_protected_target(t), "{t}");
         }
+    }
+
+    #[test]
+    fn git_options_that_run_configured_helpers_are_not_read_only_even_abbreviated() {
+        for cmd in [
+            "git diff --ext-diff",
+            "git diff --ext",
+            "git log -p --textconv",
+            "git show --textc",
+            "git log --output=x",
+            "git diff --out=x",
+            "git log --exec-path=/tmp/x",
+            "git status --git-dir=/tmp/x",
+            "git diff --work-tree=/tmp/x",
+        ] {
+            assert!(!is_read_only(cmd), "{cmd}");
+        }
+        for cmd in [
+            "git diff --no-ext-diff",
+            "git log --oneline --stat",
+            "git show --name-only HEAD",
+            "git diff --cached --stat",
+            "git status --short --branch",
+        ] {
+            assert!(is_read_only(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_read_only_command_line_with_git_is_wrapped_so_repo_config_cannot_run_code() {
+        let h = harden_read_only("git status");
+        for needle in [
+            "core.fsmonitor=false",
+            "core.hooksPath=/dev/null",
+            "diff.external=",
+            "--no-pager",
+            "--no-ext-diff",
+            "--no-textconv",
+        ] {
+            assert!(h.contains(needle), "{needle} missing: {h}");
+        }
+        assert!(h.ends_with("; git status"), "{h}");
+        // No git, nothing added.
+        assert_eq!(harden_read_only("ls -la"), "ls -la");
     }
 }

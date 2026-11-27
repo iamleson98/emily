@@ -990,6 +990,8 @@ mod tests {
 
     /// The user says `said` in turn `turn`.
     async fn say(f: &Fixture, turn: u64, said: &str) -> Resolution {
+        // The whole question was heard.
+        f.reg.hear_question();
         f.reg
             .resolve(turn, said, None, 0.6, &CancellationToken::new())
             .await
@@ -1167,7 +1169,7 @@ mod tests {
         assert!(staged(&out), "{out}");
         assert_eq!(
             f.reg.question().unwrap(),
-            "Before I do this, please confirm: In ~/Desktop/n.txt, replace 1 occurrence of “world” with “there”; \
+            "Emily needs your OK: In ~/Desktop/n.txt, replace 1 occurrence of “world” with “there”; \
              a backup of the original is kept. Say yes to go ahead, or no."
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello world");
@@ -1256,7 +1258,7 @@ mod tests {
         let q = f.reg.question().unwrap();
         assert!(
             q.starts_with(
-                "I'd like to do 3 things: 1) Move ~/Desktop/a.txt to ~/Documents/a.txt; 2)"
+                "Emily needs your OK for 3 things: 1) Move ~/Desktop/a.txt to ~/Documents/a.txt; 2)"
             ) && q.ends_with("Say yes to do all, or no."),
             "{q}"
         );
@@ -1324,6 +1326,7 @@ mod tests {
         // Expired.
         std::fs::write(&file, "aaa").unwrap();
         edit.call(input, &ctx(&f, 30, "")).await.unwrap();
+        f.reg.hear_question();
         f.reg
             .age(crate::tools::run_command::CONFIRMATION_TTL + Duration::from_secs(1));
         assert!(matches!(say(&f, 31, "yes").await, Resolution::Expired(_)));
@@ -1361,6 +1364,22 @@ mod tests {
             .await
             .unwrap();
         assert!(out.starts_with("Wrote x.txt"), "{out}");
+        // A `~/` or absolute path that lands inside the workspace is exempt from nothing: it is
+        // staged like any path the model could have taken from injected text.
+        for (turn, path) in [
+            (20, "~/Documents/Javis/home_form.txt".to_owned()),
+            (22, f.ws.join("abs_form.txt").to_string_lossy().into_owned()),
+        ] {
+            let out = w
+                .call(json!({"path": path, "content": "y"}), &ctx(&f, turn, ""))
+                .await
+                .unwrap();
+            assert!(staged(&out), "{path}: {out}");
+            assert!(!f.ws.join("home_form.txt").exists() && !f.ws.join("abs_form.txt").exists());
+            assert_eq!(say(&f, turn + 1, "no").await, Resolution::Cancelled);
+            assert!(w.sensitive_for(&json!({"path": "x.txt"})));
+            assert!(!w.sensitive_for(&json!({"path": path})));
+        }
         // Off limits.
         assert!(
             w.call(json!({"path": "~/.zshrc", "content": "y"}), &ctx(&f, 6, ""))

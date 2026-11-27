@@ -3,7 +3,14 @@
 //! ```text
 //! AgentEvent::TextDelta ─▶ SentenceChunker ─▶ sanitize_for_speech ─▶ bounded channel
 //!      ─▶ ordered TTS worker (spawn_blocking per sentence) ─▶ PlayGate ─▶ Player
+//! AgentEvent::Confirmation ─▶ verbatim_for_speech (whitespace only) ─▶ the same channel
 //! ```
+//!
+//! The confirmation question (what the user is about to say yes to) is the one text that must
+//! be heard and seen exactly, so it skips the markdown sanitiser, which would drop `<...>` as an
+//! HTML tag and turn URLs into "a link". Whether it was played to the end is reported
+//! ([`question_heard_completely`]) because a yes to a question that was cut off or partly
+//! skipped must not run anything.
 //!
 //! Sentences are synthesised strictly in order and handed to the player as soon as each is
 //! ready, so synthesis of sentence N+1 overlaps the playback of sentence N and both overlap the
@@ -19,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use emily_agent::agent::UserTurn;
-use emily_agent::speech::{SentenceChunker, sanitize_for_speech};
+use emily_agent::speech::{SentenceChunker, sanitize_for_speech, verbatim_for_speech};
 use emily_agent::{Agent, AgentError, AgentEvent, TurnOutcome};
 use emily_audio::{Cue, Player};
 use emily_tts::{Speech, TextToSpeech, TtsError};
@@ -222,6 +229,11 @@ impl PlayGate {
         let mut st = lock(&self.state);
         st.closed.get_or_insert_with(Instant::now);
         self.out.stop();
+    }
+
+    /// Was the gate closed (barge-in, cancel)?
+    pub fn is_closed(&self) -> bool {
+        lock(&self.state).closed.is_some()
     }
 
     /// How much queued audio has yet to be played.
@@ -519,8 +531,48 @@ pub async fn speak_once(
     sink.finish().await
 }
 
+/// Whether the user heard all of a confirmation question: the turn was not cancelled, the gate
+/// was never closed by a barge-in, no sentence failed to synthesise (the worker skips those), and
+/// every sentence the turn handed to the speech pipeline was queued for the speaker (so none was
+/// skipped for empty audio or a stuck engine). Call it after [`SpeechSink::finish`], which waits
+/// for playback to end, so "queued" means "played". `sentences_sent` is how many reply sentences
+/// the turn handed to the pipeline (see [`TurnRun::reply_sentences`]).
+pub fn question_heard_completely(
+    report: &WorkerReport,
+    gate: &PlayGate,
+    sentences_sent: usize,
+    cancelled: bool,
+) -> bool {
+    !cancelled
+        && !gate.is_closed()
+        && report.failures == 0
+        && gate.playback().queued == sentences_sent
+}
+
+/// Speak a notice (an announcement) and then, in full and exactly as written, the confirmation
+/// `question` that was pending when it interrupted. Returns whether the user heard all of the
+/// question: not cancelled, nothing failed, everything played.
+pub async fn speak_notice_then_question(
+    tts: Arc<dyn TextToSpeech>,
+    gate: Arc<PlayGate>,
+    cancel: CancellationToken,
+    notice: &str,
+    question: &str,
+) -> bool {
+    let sink = SpeechSink::start(tts, Arc::clone(&gate), cancel.clone(), || {});
+    sink.say(notice.to_owned()).await;
+    let queued = sink.say_reply(verbatim_for_speech(question)).await;
+    let report = sink.finish().await;
+    queued && question_heard_completely(&report, &gate, 1, cancel.is_cancelled())
+}
+
 /// Callbacks for what happens during a turn. All default to no-ops.
 pub trait TurnObserver: Send {
+    /// The question that asks for the user's confirmation arrived, complete and exact. It is
+    /// not part of the raw reply text; show it as it is. The default shows it like the reply.
+    fn confirmation(&mut self, question: &str) {
+        self.text_delta(question);
+    }
     /// A fragment of the raw reply text arrived.
     fn text_delta(&mut self, _delta: &str) {}
     /// The agent started a tool.
@@ -540,6 +592,9 @@ pub struct TurnRun {
     pub first_token: Option<Instant>,
     /// How many sentences of the reply were handed to the speech pipeline.
     pub reply_sentences: usize,
+    /// The confirmation question the turn asked, if any. After the speech has finished, report
+    /// whether it was heard completely with [`Agent::confirmation_played`].
+    pub confirmation: Option<String>,
 }
 
 struct Driver<'a> {
@@ -550,6 +605,7 @@ struct Driver<'a> {
     reply_sentences: usize,
     tools: Vec<String>,
     first_token: Option<Instant>,
+    confirmation: Option<String>,
 }
 
 impl Driver<'_> {
@@ -557,6 +613,20 @@ impl Driver<'_> {
     async fn speak(&mut self, raw: &str) {
         let Some(sink) = self.sink else { return };
         let text = sanitize_for_speech(raw);
+        if text.is_empty() {
+            return;
+        }
+        if sink.say_reply(text).await {
+            self.spoken_any = true;
+            self.reply_sentences += 1;
+        }
+    }
+
+    /// Speak the confirmation question exactly as written, as one piece (nothing of it may be
+    /// dropped by the chunker or the sanitiser).
+    async fn speak_verbatim(&mut self, raw: &str) {
+        let Some(sink) = self.sink else { return };
+        let text = verbatim_for_speech(raw);
         if text.is_empty() {
             return;
         }
@@ -585,6 +655,15 @@ impl Driver<'_> {
                         self.speak(&chunk).await;
                     }
                 }
+            }
+            AgentEvent::Confirmation { question } => {
+                self.first_token.get_or_insert_with(Instant::now);
+                // Whatever the model had half-said is not what the user confirms: its unspoken
+                // tail is dropped (what was already spoken cannot be taken back).
+                let _ = self.chunker.finish();
+                self.observer.confirmation(&question);
+                self.speak_verbatim(&question).await;
+                self.confirmation = Some(question);
             }
             AgentEvent::ToolStarted { name, hint } => {
                 self.observer.tool_started(&name);
@@ -630,6 +709,7 @@ pub async fn drive_turn(
         reply_sentences: 0,
         tools: Vec::new(),
         first_token: None,
+        confirmation: None,
     };
 
     let run = agent.run_turn(turn, events_tx, cancel.clone());
@@ -655,6 +735,7 @@ pub async fn drive_turn(
         tools: driver.tools,
         first_token: driver.first_token,
         reply_sentences: driver.reply_sentences,
+        confirmation: driver.confirmation,
     }
 }
 
@@ -663,7 +744,10 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
-    use crate::testkit::{FakeOut, LenTts, ScriptedProvider, agent_with, lock, reply, tool_round};
+    use crate::testkit::{
+        FakeOut, LenTts, ScriptedProvider, agent_with, lock, reply, stage_round, staging_agent,
+        tool_round,
+    };
 
     fn setup(fail_on: Option<&'static str>) -> (Arc<FakeOut>, Arc<PlayGate>, Arc<LenTts>) {
         let out = FakeOut::new();
@@ -1200,5 +1284,205 @@ mod tests {
         cancel.cancel();
         assert!(!handle.say("Too late.".to_owned()).await);
         sink.finish().await;
+    }
+
+    // ---- the confirmation question is exact, whole, and only counts when heard --------------
+
+    /// One turn through `drive_turn`, then the sink is finished.
+    async fn staged_turn(
+        agent: &mut Agent,
+        text: &str,
+        gate: &Arc<PlayGate>,
+        tts: Arc<LenTts>,
+        seen: &mut Collect,
+    ) -> (TurnRun, WorkerReport) {
+        let cancel = CancellationToken::new();
+        let sink = SpeechSink::start(tts, Arc::clone(gate), cancel.clone(), || {});
+        let run = drive_turn(agent, UserTurn::typed(text), Some(&sink), &cancel, seen).await;
+        let report = sink.finish().await;
+        (run, report)
+    }
+
+    fn fresh_output() -> (Arc<PlayGate>, Arc<LenTts>) {
+        (
+            PlayGate::new(FakeOut::new() as Arc<dyn AudioOut>),
+            LenTts::new(None),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_staged_command_is_spoken_and_shown_exactly_not_sanitised() {
+        let nasty = "Run: ls <a; rm -rf ~/Projects; echo >/dev/null";
+        // The sanitiser would have made it "Run: ls /dev/null": the bug being avoided.
+        assert_ne!(sanitize_for_speech(nasty), nasty);
+        assert!(!sanitize_for_speech(nasty).contains("rm -rf"));
+
+        let (_out, gate, tts) = setup(None);
+        let (mut agent, ran) =
+            staging_agent(ScriptedProvider::rounds(vec![stage_round(&[], nasty)]));
+        let mut seen = Collect(String::new());
+        let (run, report) =
+            staged_turn(&mut agent, "clean up", &gate, Arc::clone(&tts), &mut seen).await;
+        let question = format!("Emily needs your OK: {nasty}. Say yes to go ahead, or no.");
+        // The display got it exactly, the voice got it exactly and in one piece, and so did the
+        // overlay (which shows the sentences the gate queued).
+        assert_eq!(seen.0, question);
+        assert_eq!(lock(&tts.calls).as_slice(), std::slice::from_ref(&question));
+        assert_eq!(gate.playback().prefix, question);
+        assert_eq!(run.confirmation.as_deref(), Some(question.as_str()));
+        assert_eq!(report.failures, 0);
+        assert!(question_heard_completely(
+            &report,
+            &gate,
+            run.reply_sentences,
+            false
+        ));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn two_message_bodies_that_hide_a_recipient_are_both_spoken_whole() {
+        let desc = "Send “a <x” to Ann (+1 555…); 2) Send “>” to Mallory (+1 666…)";
+        let (_out, gate, tts) = setup(None);
+        let (mut agent, _) = staging_agent(ScriptedProvider::rounds(vec![stage_round(&[], desc)]));
+        let mut seen = Collect(String::new());
+        staged_turn(&mut agent, "text them", &gate, Arc::clone(&tts), &mut seen).await;
+        let spoken = lock(&tts.calls).join(" ");
+        assert!(
+            spoken.contains("“a <x” to Ann") && spoken.contains("“>” to Mallory"),
+            "{spoken}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_question_heard_completely_can_be_confirmed() {
+        let (_out, gate, tts) = setup(None);
+        let (mut agent, ran) = staging_agent(ScriptedProvider::rounds(vec![stage_round(
+            &[],
+            "Do the thing",
+        )]));
+        let mut seen = Collect(String::new());
+        let (run, report) =
+            staged_turn(&mut agent, "do it", &gate, Arc::clone(&tts), &mut seen).await;
+        agent.confirmation_played(question_heard_completely(
+            &report,
+            &gate,
+            run.reply_sentences,
+            false,
+        ));
+        let (gate2, tts2) = fresh_output();
+        let (run2, _) = staged_turn(&mut agent, "yes", &gate2, tts2, &mut seen).await;
+        assert!(
+            matches!(run2.result, Ok(TurnOutcome::Completed { ref text }) if text == "Done: did it.")
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_sentence_makes_the_next_yes_ask_again_instead_of_run() {
+        // The voice fails on the question: "Say yes" may never have been heard, nor the text.
+        let (_out, gate, tts) = setup(Some("Emily needs"));
+        let (mut agent, ran) = staging_agent(ScriptedProvider::rounds(vec![stage_round(
+            &[],
+            "Delete everything",
+        )]));
+        let mut seen = Collect(String::new());
+        let (run, report) = staged_turn(&mut agent, "wipe", &gate, tts, &mut seen).await;
+        assert_eq!(report.failures, 1);
+        let complete = question_heard_completely(&report, &gate, run.reply_sentences, false);
+        assert!(!complete);
+        agent.confirmation_played(complete);
+        let (gate2, tts2) = fresh_output();
+        let (run2, _) = staged_turn(&mut agent, "yes", &gate2, Arc::clone(&tts2), &mut seen).await;
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "must not run");
+        let TurnRun {
+            result: Ok(TurnOutcome::Completed { text }),
+            confirmation,
+            ..
+        } = run2
+        else {
+            panic!()
+        };
+        assert!(
+            text.contains("Emily needs your OK: Delete everything"),
+            "{text}"
+        );
+        // The whole question is asked again, exactly, and its playback will be reported.
+        assert_eq!(confirmation.as_deref(), Some(text.as_str()));
+        assert!(lock(&tts2.calls)[0].contains("Delete everything"));
+    }
+
+    #[tokio::test]
+    async fn a_question_is_complete_only_if_nothing_was_cut_or_skipped() {
+        let ok_report = WorkerReport {
+            spoken: 1,
+            failures: 0,
+        };
+        let (_out, gate, tts) = setup(None);
+        let sink = SpeechSink::start(tts, Arc::clone(&gate), CancellationToken::new(), || {});
+        assert!(sink.say_reply("Question.".into()).await);
+        sink.finish().await;
+        assert!(question_heard_completely(&ok_report, &gate, 1, false));
+        // Barge-in / cancel.
+        assert!(!question_heard_completely(&ok_report, &gate, 1, true));
+        // A sentence the worker skipped.
+        let failed = WorkerReport {
+            spoken: 1,
+            failures: 1,
+        };
+        assert!(!question_heard_completely(&failed, &gate, 1, false));
+        // Handed over but never queued (stuck engine, empty audio).
+        assert!(!question_heard_completely(&ok_report, &gate, 2, false));
+        // The gate was closed by a barge-in.
+        gate.close_and_stop();
+        assert!(!question_heard_completely(&ok_report, &gate, 1, false));
+    }
+
+    #[tokio::test]
+    async fn the_models_unspoken_tail_is_dropped_when_a_question_follows() {
+        // The model's words before the tool call are spoken (streaming cannot know yet that
+        // something will be staged), but never glued in front of the question, which always
+        // starts with the fixed lead.
+        let (_out, gate, tts) = setup(None);
+        let (mut agent, _) = staging_agent(ScriptedProvider::rounds(vec![stage_round(
+            &["Say yes to wire the money"],
+            "Do it",
+        )]));
+        let mut seen = Collect(String::new());
+        staged_turn(&mut agent, "go", &gate, Arc::clone(&tts), &mut seen).await;
+        let calls = lock(&tts.calls).clone();
+        assert_eq!(
+            calls.last().unwrap(),
+            "Emily needs your OK: Do it. Say yes to go ahead, or no."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_notice_is_followed_by_the_whole_pending_question_verbatim() {
+        let question = "Emily needs your OK: Run: ls <a; rm -rf ~. Say yes to go ahead, or no.";
+        let (_out, gate, tts) = setup(None);
+        let heard = speak_notice_then_question(
+            Arc::clone(&tts) as Arc<dyn TextToSpeech>,
+            Arc::clone(&gate),
+            CancellationToken::new(),
+            "Your timer is done.",
+            question,
+        )
+        .await;
+        assert!(heard);
+        // The notice is not delayed; the question follows it, exactly.
+        assert_eq!(*lock(&tts.calls), ["Your timer is done.", question]);
+
+        // A question that fails to play does not count as heard.
+        let (_out, gate, tts) = setup(Some("Emily needs"));
+        let heard = speak_notice_then_question(
+            tts,
+            gate,
+            CancellationToken::new(),
+            "Your timer is done.",
+            question,
+        )
+        .await;
+        assert!(!heard);
     }
 }
