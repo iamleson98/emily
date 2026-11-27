@@ -1630,6 +1630,14 @@ fn judge(op: &Op, probe: &Probe) -> Verdict {
                 ),
                 None => probe.focus_is_text(),
             };
+            // The act script refuses to type into a target that is not a text input, so asking
+            // the user first would only lead to a failure after their yes.
+            if target.is_some() && !text_input {
+                return Verdict::Refuse(
+                    "That element is not a text field. Click it, or pick a text field from \
+                     ui_look, instead of typing into it.",
+                );
+            }
             if !text_input
                 || in_dialog
                 || is_sensitive_field_name(name)
@@ -2945,7 +2953,13 @@ mod tests {
                 json!({"action": "key", "text": "esc"}),
                 json!({"action": "click", "target": "Back"}),
             ] {
-                let osa = FakeOsa::with_probes(&[probe_json(app, "w", Some(("AXButton", "Back")))]);
+                // Typing has no target here, so its probe sees none.
+                let target = if input["action"] == "type" {
+                    None
+                } else {
+                    Some(("AXButton", "Back"))
+                };
+                let osa = FakeOsa::with_probes(&[probe_json(app, "w", target)]);
                 let t = act_with(&osa);
                 let reg = Arc::new(ConfirmRegistry::new());
                 let mut input = input;
@@ -3123,7 +3137,7 @@ mod tests {
     #[test]
     fn typing_goes_straight_only_into_a_text_input() {
         let text = Op::Type("hello".into());
-        // A button target: staged, however harmless its name.
+        // A button target: refused, however harmless its name (keystrokes would press it).
         for (role, name) in [
             ("AXButton", "Delete"),
             ("AXButton", "Cancel"),
@@ -3133,7 +3147,7 @@ mod tests {
             assert!(
                 matches!(
                     judge(&text, &probe("Safari", false, role, name)),
-                    Verdict::Confirm(_)
+                    Verdict::Refuse(_)
                 ),
                 "{role} {name}"
             );
@@ -3197,22 +3211,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typing_into_a_button_is_staged_and_a_text_field_runs() {
+    async fn typing_into_a_button_is_refused_and_a_text_field_runs() {
         let osa = FakeOsa::with_probes(&[probe_json("Safari", "w", Some(("AXButton", "Back")))]);
         let t = act_with(&osa);
         let reg = Arc::new(ConfirmRegistry::new());
-        let out = t
+        let err = t
             .call(
                 json!({"action": "type", "target": "Back", "text": "x"}),
                 &turn_ctx(&reg, 1),
             )
             .await
-            .unwrap();
-        assert!(
-            out.starts_with("Staged for the user's confirmation"),
-            "{out}"
-        );
+            .unwrap_err();
+        assert!(err.to_string().contains("not a text field"), "{err}");
         assert_eq!(osa.runs(), 0);
+        assert_eq!(reg.question(), None);
         let osa =
             FakeOsa::with_probes(&[probe_json("Safari", "w", Some(("AXTextField", "Search")))]);
         let t = act_with(&osa);
