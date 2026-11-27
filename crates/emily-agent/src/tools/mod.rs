@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::AgentError;
 use crate::jobs::JobRegistry;
+use timers::TimerRegistry;
 
 pub mod ask_expert;
 pub mod calculate;
@@ -251,6 +252,27 @@ impl ToolRegistry {
         log: Option<Arc<ConversationLog>>,
         jobs: JobRegistry,
     ) -> Self {
+        Self::with_builtins_jobs_and_timers(
+            cfg,
+            smart,
+            memory,
+            log,
+            jobs,
+            TimerRegistry::in_memory(),
+        )
+    }
+
+    /// Like [`ToolRegistry::with_builtins_and_jobs`], also with the registry behind
+    /// `set_timer`, `list_timers` and `cancel_timer` (kept across reloads by the app so timers
+    /// keep running and are not duplicated).
+    pub fn with_builtins_jobs_and_timers(
+        cfg: &Config,
+        smart: Arc<dyn LlmProvider>,
+        memory: Option<Arc<MemoryStore>>,
+        log: Option<Arc<ConversationLog>>,
+        jobs: JobRegistry,
+        timers: TimerRegistry,
+    ) -> Self {
         let mut reg = Self::new();
         let smart_for_expert = Arc::clone(&smart);
         reg.register(Arc::new(get_time::GetTime));
@@ -299,6 +321,11 @@ impl ToolRegistry {
                 Arc::clone(&smart_for_expert),
                 profile,
             )));
+        }
+        if cfg.tools.timers {
+            for tool in timers::timer_tools(&timers) {
+                reg.register(tool);
+            }
         }
         if cfg.tools.system_status {
             reg.register(Arc::new(system_status::SystemStatus));
@@ -504,6 +531,9 @@ mod tests {
                 "task_status",
                 "cancel_task",
                 "ask_expert",
+                "set_timer",
+                "list_timers",
+                "cancel_timer",
                 "system_status",
                 "run_command"
             ]
@@ -520,8 +550,18 @@ mod tests {
         cfg.agent.coding_agent_command = vec!["claude".into(), "-p".into()];
         assert_eq!(
             builtin_names(&cfg),
-            ["get_time", "web_search", "ask_expert", "coding_agent"]
+            [
+                "get_time",
+                "web_search",
+                "ask_expert",
+                "set_timer",
+                "list_timers",
+                "cancel_timer",
+                "coding_agent"
+            ]
         );
+        cfg.tools.timers = false;
+        assert!(!builtin_names(&cfg).contains(&"set_timer".to_string()));
     }
 
     #[test]
@@ -587,7 +627,7 @@ mod tests {
         let tmp = crate::testutil::TempDir::new("builtins");
         let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
         let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
-        assert_eq!(reg.len(), 18);
+        assert_eq!(reg.len(), 21);
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(

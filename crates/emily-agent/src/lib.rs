@@ -20,4 +20,5 @@ mod testutil;
 pub use agent::{Agent, AgentEvent, TurnOutcome, UserTurn};
 pub use error::AgentError;
 pub use jobs::{FinishedJob, JobEvent, JobOutcome, JobRegistry, JobStatus};
+pub use tools::timers::{TimerEvent, TimerKind, TimerRegistry};
 pub use tools::{Tool, ToolContext, ToolProgress, ToolRegistry};

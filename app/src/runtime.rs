@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use emily_agent::{Agent, JobRegistry, Tool, ToolRegistry, mcp};
+use emily_agent::{Agent, JobRegistry, TimerRegistry, Tool, ToolRegistry, mcp};
 use emily_audio::{MicHub, Player};
 use emily_core::Config;
 use emily_core::config::{LlmConfig, ProviderConfig, ProviderKind, TtsBackend};
@@ -463,6 +463,8 @@ pub struct Reuse {
     /// The background job's registry always survives a reload: a task that is running keeps
     /// running, and its result still reaches the orchestrator.
     jobs: JobRegistry,
+    /// Timers and alarms likewise keep running (and are not duplicated) across a reload.
+    timers: TimerRegistry,
 }
 
 impl Reuse {
@@ -524,6 +526,8 @@ pub struct Runtime {
     /// The background job (`deep_work`) and its result, shared with the tools. Owned here so it
     /// outlives the agent: a config reload rebuilds the tools but not the job.
     pub jobs: JobRegistry,
+    /// Active timers and alarms, shared with the tools; owned here for the same reason.
+    pub timers: TimerRegistry,
     providers: ProviderPool,
     /// Spoken hints of the registered tools, for the phrase cache.
     tool_hints: Vec<String>,
@@ -570,6 +574,9 @@ impl Runtime {
         let keep = |pick: fn(&Plan) -> bool| plan.as_ref().is_some_and(pick);
         let old = reuse.as_ref();
         let jobs = old.map(|r| r.jobs.clone()).unwrap_or_default();
+        let timers = old
+            .map(|r| r.timers.clone())
+            .unwrap_or_else(|| open_timers(&cfg, needs));
 
         let (stt, tts, player, agent) = tokio::join!(
             async {
@@ -613,7 +620,7 @@ impl Runtime {
             },
             async {
                 if needs.agent {
-                    Some(build_agent(&cfg, needs, old, plan, jobs.clone()).await)
+                    Some(build_agent(&cfg, needs, old, plan, jobs.clone(), timers.clone()).await)
                 } else {
                     None
                 }
@@ -706,6 +713,7 @@ impl Runtime {
             mcp,
             problems,
             jobs,
+            timers,
             providers,
             tool_hints,
             voice_is_new,
@@ -728,6 +736,7 @@ impl Runtime {
             mcp: self.mcp.clone(),
             providers: self.providers.clone(),
             jobs: self.jobs.clone(),
+            timers: self.timers.clone(),
         }
     }
 
@@ -1034,6 +1043,18 @@ fn wants_consolidation(cfg: &Config, needs: Needs) -> bool {
     needs.consolidator && cfg.memory.enabled && cfg.memory.auto_extract
 }
 
+/// The timer registry. Only the voice assistant keeps timers on disk (a one-shot command or a
+/// test must not ring, or consume, the assistant's timers); everything else keeps them in memory.
+fn open_timers(cfg: &Config, needs: Needs) -> TimerRegistry {
+    if cfg.tools.timers
+        && needs.mic
+        && let Some(path) = TimerRegistry::default_path()
+    {
+        return TimerRegistry::open(path);
+    }
+    TimerRegistry::in_memory()
+}
+
 /// Providers, memory, tools and MCP servers, then the agent itself.
 async fn build_agent(
     cfg: &Arc<Config>,
@@ -1041,6 +1062,7 @@ async fn build_agent(
     old: Option<&Reuse>,
     plan: Option<Plan>,
     jobs: JobRegistry,
+    timers: TimerRegistry,
 ) -> Result<AgentParts, Problem> {
     let keep = |pick: fn(&Plan) -> bool| plan.as_ref().is_some_and(pick);
     let fast_profile = cfg.llm.profile(&cfg.llm.fast_profile).map_err(|e| {
@@ -1077,8 +1099,14 @@ async fn build_agent(
         Some(r) if keep(|p| p.memory) => (r.memory.clone(), r.log.clone()),
         _ => open_memory(cfg).await,
     };
-    let mut tools =
-        ToolRegistry::with_builtins_and_jobs(cfg, smart, memory.clone(), log.clone(), jobs);
+    let mut tools = ToolRegistry::with_builtins_jobs_and_timers(
+        cfg,
+        smart,
+        memory.clone(),
+        log.clone(),
+        jobs,
+        timers,
+    );
     let mcp = match old.and_then(|r| r.mcp.clone()) {
         Some(set) if keep(|p| p.mcp) => {
             for tool in &set.tools {
