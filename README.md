@@ -62,6 +62,7 @@ that renames my photos by date."*
 | Your Mac | *"Play some jazz"* · *"Volume to 30"* · *"Open Safari"* · *"Dark mode"* · *"Lock the screen"* · *"Copy that"* · *"What does this error say?"* (reads the text on your screen, on-device) |
 | Any app | *"In Preview, export this as PDF"* · *"Click Back in Safari"*: Emily reads the window and uses its buttons, menus and keys; anything destructive, or inside a dialog, she confirms first, and she never types passwords |
 | Anything else | *"Run my Good Night shortcut"*: any Shortcut you made (smart home, Focus, …) |
+| Files | *"Rename my Desktop screenshots"* · *"Delete old.txt from Downloads"* (asks first, goes to the Trash) · *"Change the title in that file"* |
 | Big tasks | *"Research Vietnamese index funds"* · *"Write a chess program in Python"*: works in the background with live web data |
 
 The first time Emily uses an app, macOS asks whether Emily may control it: choose **OK**. Some abilities need a switch in System Settings → Privacy & Security (turn on **Emily**, then restart her):

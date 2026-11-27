@@ -21,6 +21,7 @@ pub mod command_policy;
 pub mod deep_work;
 pub mod exchange_rate;
 pub mod fetch_url;
+pub mod file_ops;
 pub mod files;
 pub mod get_time;
 pub mod mac;
@@ -320,6 +321,15 @@ impl ToolRegistry {
                 }
                 reg.register(tool);
             }
+            // The conversation's versions of the file tools reach the home folder (asking before
+            // any change) and add edit_file, delete_file and move_file; `deep_work`'s sub-agent
+            // keeps the workspace-only ones above. Same-name tools replace the ones registered.
+            for tool in file_ops::conversation_tools(file_ops::FileEnv::from_env()) {
+                if deep.is_some() && tool.spec().name == "write_file" {
+                    continue;
+                }
+                reg.register(tool);
+            }
             if let Some(profile) = deep {
                 reg.register(Arc::new(deep_work::DeepWork::new(
                     smart,
@@ -560,6 +570,9 @@ mod tests {
                 "read_file",
                 "list_files",
                 "open_file",
+                "edit_file",
+                "delete_file",
+                "move_file",
                 "deep_work",
                 "task_status",
                 "cancel_task",
@@ -712,7 +725,7 @@ mod tests {
         let tmp = crate::testutil::TempDir::new("builtins");
         let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
         let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
-        assert_eq!(reg.len(), 46);
+        assert_eq!(reg.len(), 49);
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(
