@@ -86,6 +86,10 @@ pub fn explain_error(stderr: &str) -> String {
                 then try again."
             .into();
     }
+    if stderr.contains("-25211") || stderr.contains("-1719") || stderr.contains("assistive access")
+    {
+        return "Turn on System Settings → Privacy & Security → Accessibility → Emily.".into();
+    }
     if stderr.contains("-1728") || stderr.contains("Can't get") {
         return format!("not found: {}", last_line(stderr));
     }
@@ -112,6 +116,8 @@ mod tests {
         assert!(explain_error("x (-600)").contains("not running"));
         assert!(explain_error("error: Can't get list \"Foo\". (-1728)").starts_with("not found"));
         assert!(explain_error("boom").contains("boom"));
+        let ax = explain_error("osascript is not allowed assistive access. (-25211)");
+        assert!(ax.contains("Privacy & Security → Accessibility → Emily"));
     }
 
     #[cfg(target_os = "macos")]

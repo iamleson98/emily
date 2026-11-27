@@ -21,11 +21,12 @@ pub mod media;
 pub mod screen;
 pub mod shortcuts;
 pub mod system;
+pub mod ui;
 pub mod volume;
 
 /// The tools of this group.
 pub fn tools() -> Vec<Arc<dyn Tool>> {
-    vec![
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(media::Media),
         Arc::new(volume::Volume),
         Arc::new(apps::Apps),
@@ -37,7 +38,9 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(screen::ScreenContext),
         Arc::new(system::OpenUrl),
         Arc::new(system::ScreenPower),
-    ]
+    ];
+    tools.extend(ui::tools());
+    tools
 }
 
 /// The lower-cased enum field `key` of `input`, checked against `allowed`.
@@ -101,7 +104,7 @@ mod tests {
     fn all_tools_have_valid_unique_names() {
         let tools = tools();
         let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 13);
         for n in &names {
             assert!(crate::tools::is_valid_tool_name(n), "{n}");
         }
@@ -128,6 +131,8 @@ mod tests {
             ("appearance", Lang::AppleScript, appearance::SCRIPT),
             ("screen", Lang::JavaScript, screen::SCRIPT),
             ("lock", Lang::AppleScript, system::LOCK_SCRIPT),
+            ("ui_look", Lang::JavaScript, ui::LOOK_SCRIPT),
+            ("ui_act", Lang::JavaScript, ui::ACT_SCRIPT),
         ];
         let dir = crate::testutil::TempDir::new("osacompile");
         for (name, lang, text) in scripts {
