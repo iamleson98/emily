@@ -384,6 +384,8 @@ const MAC_APP_TOOLS: &[&str] = &[
     "screen_read",
     "open_url",
     "screen_power",
+    "ui_look",
+    "ui_act",
 ];
 
 /// How to act on the user's Mac and its apps, for the tools that are offered.
@@ -426,6 +428,12 @@ it reads the reply back and waits for a yes.\n",
         p.push_str(
             "- For things no other tool covers (smart home, Focus or Do Not Disturb, the user's own\n  \
 automations), check `shortcuts_list` for a matching shortcut and run it with `shortcuts_run`.\n",
+        );
+    }
+    if has(tools, "ui_act") {
+        p.push_str(
+            "- To use an app with no dedicated tool: `ui_look` (menus: true to see what it can do), then\n  \
+`ui_act`. Prefer a menu item or keyboard shortcut over many clicks. Never type passwords.\n",
         );
     }
     if has(tools, "reminders_list") {

@@ -60,6 +60,7 @@ that renames my photos by date."*
 | Notes, contacts, mail | *"Make a note: …"* · *"Find my note about the trip"* · *"What's Lan's number?"* · *"Draft an email to …"* (a draft you send yourself) |
 | Messages | *"Any new messages?"* · *"What did Lan say?"* · *"Text Lan I'm running late"*: Emily reads it back and sends only after you say yes |
 | Your Mac | *"Play some jazz"* · *"Volume to 30"* · *"Open Safari"* · *"Dark mode"* · *"Lock the screen"* · *"Copy that"* · *"What does this error say?"* (reads the text on your screen, on-device) |
+| Any app | *"In Preview, export this as PDF"* · *"Click Back in Safari"*: Emily reads the window and uses its buttons, menus and keys; anything destructive, or inside a dialog, she confirms first, and she never types passwords |
 | Anything else | *"Run my Good Night shortcut"*: any Shortcut you made (smart home, Focus, …) |
 | Big tasks | *"Research Vietnamese index funds"* · *"Write a chess program in Python"*: works in the background with live web data |
 
@@ -67,6 +68,7 @@ The first time Emily uses an app, macOS asks whether Emily may control it: choos
 
 - **Full Disk Access**: to read your messages.
 - **Screen & System Audio Recording**: to read the text on your screen.
+- **Accessibility**: to click and type in other apps.
 
 ## Configuration
 
