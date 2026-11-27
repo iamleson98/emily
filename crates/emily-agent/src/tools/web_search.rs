@@ -1,4 +1,4 @@
-//! `web_search`: web search through Tavily or Brave.
+//! `web_search`: web search through DuckDuckGo (free, no key; the default), Tavily or Brave.
 
 use std::time::Duration;
 
@@ -12,6 +12,10 @@ use crate::error::AgentError;
 
 const TAVILY_URL: &str = "https://api.tavily.com/search";
 const BRAVE_URL: &str = "https://api.search.brave.com/res/v1/web/search";
+const DDG_HTML_URL: &str = "https://html.duckduckgo.com/html/";
+const DDG_LITE_URL: &str = "https://lite.duckduckgo.com/lite/";
+const DDG_LIMITED: &str = "DuckDuckGo is limiting searches right now; try again in a minute or use fetch_url on a site you know";
+const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const MAX_RESULTS: usize = 5;
 const SNIPPET_CHARS: usize = 300;
 
@@ -53,12 +57,31 @@ fn strip_tags(s: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#x27;", "'")
-        .replace("&#39;", "'")
+    decode_entities(&out)
+}
+
+/// Decode the HTML entities that show up in search results.
+#[allow(clippy::expect_used)] // the pattern is a literal, exercised by the tests
+fn decode_entities(s: &str) -> String {
+    static NUMERIC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let numeric = NUMERIC.get_or_init(|| {
+        regex::Regex::new(r"&#(?:[xX]([0-9a-fA-F]{1,6})|([0-9]{1,7}));").expect("static regex")
+    });
+    let s = numeric.replace_all(s, |c: &regex::Captures| {
+        let code = match (c.get(1), c.get(2)) {
+            (Some(h), _) => u32::from_str_radix(h.as_str(), 16).ok(),
+            (_, Some(d)) => d.as_str().parse().ok(),
+            _ => None,
+        };
+        code.and_then(char::from_u32)
+            .map_or_else(|| c[0].to_owned(), String::from)
+    });
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 fn snippet(s: &str) -> String {
@@ -152,8 +175,228 @@ fn status_error(provider: &str, status: reqwest::StatusCode) -> AgentError {
     }
 }
 
+fn re(cell: &'static std::sync::OnceLock<regex::Regex>, pattern: &str) -> &'static regex::Regex {
+    #[allow(clippy::expect_used)] // the patterns are literals, exercised by the tests
+    cell.get_or_init(|| regex::Regex::new(pattern).expect("static regex"))
+}
+
+/// Resolve a DuckDuckGo result link (`//duckduckgo.com/l/?uddg=<encoded>&...`) to the real URL.
+/// `None` for ads (`duckduckgo.com/y.js`) and unusable links.
+fn resolve_ddg_url(href: &str) -> Option<String> {
+    let href = decode_entities(href.trim());
+    let real = match href.split_once("uddg=") {
+        Some((_, rest)) => {
+            let enc = rest.split('&').next().unwrap_or_default();
+            urlencoding::decode(enc).ok()?.into_owned()
+        }
+        None => match href.strip_prefix("//") {
+            Some(rest) => format!("https://{rest}"),
+            None => href,
+        },
+    };
+    if !real.starts_with("http://") && !real.starts_with("https://") {
+        return None;
+    }
+    let after_scheme = real.split_once("://").map_or("", |(_, r)| r);
+    let host_path = after_scheme.split(['?', '#']).next().unwrap_or_default();
+    let (host, path) = host_path.split_once('/').unwrap_or((host_path, ""));
+    let host = host.to_ascii_lowercase();
+    let is_ddg = host == "duckduckgo.com" || host.ends_with(".duckduckgo.com");
+    if is_ddg && (path.starts_with("y.js") || path.starts_with("l/")) {
+        return None;
+    }
+    Some(real)
+}
+
+fn attr_href(tag: &str) -> Option<&str> {
+    static HREF: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    re(&HREF, r#"href\s*=\s*["']([^"']*)["']"#)
+        .captures(tag)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+}
+
+fn flatten(s: &str) -> String {
+    strip_tags(s)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parse `html.duckduckgo.com/html/` result blocks; ads are skipped.
+pub(crate) fn parse_ddg_html(html: &str) -> Vec<SearchResult> {
+    static BLOCK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static TITLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SNIP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let block = re(&BLOCK, r#"<div class="(result [^"]*)""#);
+    let title = re(
+        &TITLE,
+        r#"(?s)(<a\s[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*>)(.*?)</a>"#,
+    );
+    let snip = re(
+        &SNIP,
+        r#"(?s)class="[^"]*\bresult__snippet\b[^"]*"[^>]*>(.*?)</(?:a|div|td|span)>"#,
+    );
+    let starts: Vec<(usize, bool)> = block
+        .captures_iter(html)
+        .filter_map(|c| {
+            let m = c.get(0)?;
+            let classes = c.get(1)?.as_str();
+            Some((m.start(), classes.contains("result--ad")))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (i, (start, is_ad)) in starts.iter().enumerate() {
+        if *is_ad {
+            continue;
+        }
+        let end = starts.get(i + 1).map_or(html.len(), |(s, _)| *s);
+        let chunk = &html[*start..end];
+        let Some(t) = title.captures(chunk) else {
+            continue;
+        };
+        let Some(url) = attr_href(&t[1]).and_then(resolve_ddg_url) else {
+            continue;
+        };
+        let name = flatten(&t[2]);
+        if name.is_empty() {
+            continue;
+        }
+        out.push(SearchResult {
+            title: name,
+            url,
+            snippet: snip
+                .captures(chunk)
+                .map(|c| snippet(&c[1]))
+                .unwrap_or_default(),
+        });
+        if out.len() == MAX_RESULTS {
+            break;
+        }
+    }
+    out
+}
+
+/// Parse `lite.duckduckgo.com/lite/` (table layout); sponsored rows are skipped.
+pub(crate) fn parse_ddg_lite(html: &str) -> Vec<SearchResult> {
+    static LINK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SNIP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let link = re(
+        &LINK,
+        r#"(?s)(<a\s[^>]*class=["']result-link["'][^>]*>)(.*?)</a>"#,
+    );
+    let snip = re(&SNIP, r#"(?s)class=["']result-snippet["'][^>]*>(.*?)</td>"#);
+    let anchors: Vec<_> = link.captures_iter(html).collect();
+    let mut out = Vec::new();
+    for (i, c) in anchors.iter().enumerate() {
+        let (Some(whole), Some(tag), Some(text)) = (c.get(0), c.get(1), c.get(2)) else {
+            continue;
+        };
+        let lead_start = i
+            .checked_sub(1)
+            .and_then(|p| anchors[p].get(0))
+            .map_or(0, |m| m.end());
+        if html[lead_start..whole.start()]
+            .to_ascii_lowercase()
+            .contains("sponsored")
+        {
+            continue;
+        }
+        let Some(url) = attr_href(tag.as_str()).and_then(resolve_ddg_url) else {
+            continue;
+        };
+        let next = anchors
+            .get(i + 1)
+            .and_then(|n| n.get(0))
+            .map_or(html.len(), |m| m.start());
+        let name = flatten(text.as_str());
+        if name.is_empty() {
+            continue;
+        }
+        out.push(SearchResult {
+            title: name,
+            url,
+            snippet: snip
+                .captures(&html[whole.end()..next])
+                .map(|s| snippet(&s[1]))
+                .unwrap_or_default(),
+        });
+        if out.len() == MAX_RESULTS {
+            break;
+        }
+    }
+    out
+}
+
+/// Whether a DuckDuckGo page is a bot challenge rather than results.
+fn is_ddg_challenge(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("anomaly")
+        || lower.contains("unfortunately, bots use duckduckgo")
+        || lower.contains("challenge-form")
+}
+
+/// Whether DuckDuckGo says the query genuinely matched nothing.
+fn is_ddg_no_results(body: &str) -> bool {
+    body.contains("no-results") || body.contains("No results.")
+}
+
+async fn ddg_fetch(
+    base: &str,
+    query: &str,
+    ctx: &ToolContext,
+) -> Result<(reqwest::StatusCode, String), AgentError> {
+    let url = format!("{base}?q={}", urlencoding::encode(query));
+    let resp = ctx
+        .http
+        .get(url)
+        .header(reqwest::header::USER_AGENT, BROWSER_UA)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        )
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| http_error("web search", e))?;
+    let status = resp.status();
+    let body = resp.text().await.map_err(|e| http_error("web search", e))?;
+    Ok((status, body))
+}
+
+async fn ddg_search(query: &str, ctx: &ToolContext) -> Result<String, AgentError> {
+    let mut no_results = false;
+    for base in [DDG_HTML_URL, DDG_LITE_URL] {
+        let (status, body) = ddg_fetch(base, query, ctx).await?;
+        // 202 is DuckDuckGo's "come back later" for automated clients.
+        if status.as_u16() == 202 || !status.is_success() {
+            continue;
+        }
+        let results = if base == DDG_HTML_URL {
+            parse_ddg_html(&body)
+        } else {
+            parse_ddg_lite(&body)
+        };
+        if !results.is_empty() {
+            return Ok(truncate_result(format_results(None, &results)));
+        }
+        // Only an empty page can be a challenge; a result may legitimately mention "anomaly".
+        if !is_ddg_challenge(&body) {
+            no_results |= is_ddg_no_results(&body);
+        }
+    }
+    if no_results {
+        return Ok(format_results(None, &[]));
+    }
+    Err(AgentError::tool(DDG_LIMITED))
+}
+
 impl WebSearch {
     async fn search(&self, query: &str, ctx: &ToolContext) -> Result<String, AgentError> {
+        if self.provider == SearchProvider::DuckDuckGo {
+            return ddg_search(query, ctx).await;
+        }
         let key_id = self.key_id();
         let key = tokio::task::spawn_blocking(move || emily_core::secrets::resolve(key_id, None))
             .await
@@ -213,8 +456,8 @@ impl Tool for WebSearch {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "web_search".into(),
-            description: "Search the web and return a short answer plus the top results (title, \
-                          URL, snippet). Use for news, recent events and facts you cannot answer \
+            description: "Search the web and return the top results (title, URL, snippet; some \
+                          providers add a short answer). Use for news, recent events and facts you cannot answer \
                           confidently from memory. Follow up with fetch_url only when the \
                           snippets are not enough."
                 .into(),
@@ -291,6 +534,112 @@ mod tests {
         assert_eq!(parse_brave(&many).len(), MAX_RESULTS);
         assert!(parse_brave(&json!({})).is_empty());
         assert_eq!(format_results(None, &[]), "No results.");
+    }
+
+    const DDG_HTML: &str = r#"<html><body><div class="serp__results">
+      <div class="result results_links results_links_deep result--ad ">
+        <div class="links_main links_deep result__body">
+          <h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fduckduckgo.com%2Fy.js%3Fad_domain%3Dudemy.com&amp;rut=abc">Learn Rust - Ad</a></h2>
+          <a class="result__snippet" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fduckduckgo.com%2Fy.js%3Fad_domain%3Dudemy.com&amp;rut=abc">Buy a course</a>
+        </div></div>
+      <div class="result results_links results_links_deep web-result ">
+        <div class="links_main links_deep result__body">
+          <h2 class="result__title">
+            <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Frust%2Dlang.org%2F&amp;rut=e13c">Rust Programming <b>Language</b></a>
+          </h2>
+          <a class="result__snippet" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Frust%2Dlang.org%2F&amp;rut=e13c"><b>Rust</b> is blazingly fast &amp; memory-efficient.</a>
+        </div></div>
+      <div class="result results_links results_links_deep web-result ">
+        <div class="links_main links_deep result__body">
+          <h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FRust_(programming_language)&amp;rut=f7df">Rust (programming language) - Wikipedia</a></h2>
+          <a class="result__snippet" href="x">Rust&#x27;s design emphasizes safety.</a>
+        </div></div>
+    </div></body></html>"#;
+
+    const DDG_LITE: &str = r#"<html><body><table>
+      <tr><td>Sponsored</td></tr>
+      <tr><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fduckduckgo.com%2Fy.js%3Fad%3D1" class='result-link'>Ad title</a></td></tr>
+      <tr><td class='result-snippet'>An ad</td></tr>
+      <tr><td>1.&nbsp;</td><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdoc.rust-lang.org%2Fbook%2F&amp;rut=1" class='result-link'>The Rust Book</a></td></tr>
+      <tr><td class='result-snippet'>Learn <b>Rust</b> from the book.</td></tr>
+      <tr><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fcrates.io%2F&amp;rut=2" class='result-link'>crates.io</a></td></tr>
+      <tr><td class='result-snippet'>The Rust package registry.</td></tr>
+    </table></body></html>"#;
+
+    #[test]
+    fn ddg_html_parses_results_and_skips_ads() {
+        let results = parse_ddg_html(DDG_HTML);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "Rust Programming Language");
+        assert_eq!(results[0].url, "https://rust-lang.org/");
+        assert_eq!(
+            results[0].snippet,
+            "Rust is blazingly fast & memory-efficient."
+        );
+        assert_eq!(
+            results[1].url,
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(results[1].snippet, "Rust's design emphasizes safety.");
+        let text = format_results(None, &results);
+        assert!(text.starts_with("1. Rust Programming Language\n   https://rust-lang.org/"));
+    }
+
+    #[test]
+    fn ddg_ad_links_are_dropped_even_without_marker() {
+        let html = DDG_HTML.replace("result--ad", "");
+        assert_eq!(parse_ddg_html(&html).len(), 2);
+    }
+
+    #[test]
+    fn ddg_lite_parses_table_layout() {
+        let results = parse_ddg_lite(DDG_LITE);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "The Rust Book");
+        assert_eq!(results[0].url, "https://doc.rust-lang.org/book/");
+        assert_eq!(results[0].snippet, "Learn Rust from the book.");
+        assert_eq!(results[1].url, "https://crates.io/");
+    }
+
+    #[test]
+    fn ddg_challenge_and_empty_pages() {
+        let challenge = r#"<html><body><div class="anomaly-modal__modal">Unfortunately, bots use DuckDuckGo too.</div></body></html>"#;
+        assert!(parse_ddg_html(challenge).is_empty());
+        assert!(is_ddg_challenge(challenge));
+        assert!(!is_ddg_challenge(DDG_HTML));
+        assert!(is_ddg_no_results(
+            r#"<div class="no-results">No results.</div>"#
+        ));
+        assert!(parse_ddg_html("").is_empty());
+        assert!(parse_ddg_lite("").is_empty());
+    }
+
+    #[test]
+    fn ddg_url_resolution() {
+        assert_eq!(
+            resolve_ddg_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.com%2Fx%3Fq%3D1&amp;rut=z"),
+            Some("https://a.com/x?q=1".into())
+        );
+        assert_eq!(
+            resolve_ddg_url("https://example.com/p"),
+            Some("https://example.com/p".into())
+        );
+        assert_eq!(resolve_ddg_url("//duckduckgo.com/y.js?ad=1"), None);
+        assert_eq!(resolve_ddg_url("javascript:void(0)"), None);
+    }
+
+    #[test]
+    fn ddg_results_are_capped() {
+        let one = DDG_HTML
+            .split("<div class=\"result results_links results_links_deep web-result \">")
+            .nth(1)
+            .unwrap();
+        let html: String = (0..9)
+            .map(|_| {
+                format!("<div class=\"result results_links results_links_deep web-result \">{one}")
+            })
+            .collect();
+        assert_eq!(parse_ddg_html(&html).len(), MAX_RESULTS);
     }
 
     #[test]
