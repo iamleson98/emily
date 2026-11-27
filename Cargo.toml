@@ -44,6 +44,9 @@ eventsource-stream = "0.2.3"
 rmcp = { version = "3.11.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 html2text = "0.17.4"
 
+# memory index (derived cache next to the markdown files)
+rusqlite = { version = "0.32", features = ["bundled"] }
+
 # audio / ML
 cpal = "0.18.2"
 rodio = "0.23.0"

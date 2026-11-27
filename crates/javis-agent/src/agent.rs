@@ -85,10 +85,20 @@ impl UserTurn {
 }
 
 // ---------------------------------------------------------------------------------------------
-/// The tool-result text for a call whose arguments the LLM layer could not parse.
-fn invalid_args_message(input: &serde_json::Value) -> String {
+/// The tool-result text for a call whose arguments the LLM layer could not parse. A registry
+/// with `append_file` belongs to the `deep_work` sub-agent, which can be told how to work in
+/// smaller pieces instead of retrying the same oversized call.
+fn invalid_args_message(input: &serde_json::Value, registry: &ToolRegistry) -> String {
     if input["__truncated"].as_bool().unwrap_or(false) {
-        "Your tool call's arguments were cut off (output token limit) or invalid JSON. Don't retry the same large call; for long content use deep_work.".into()
+        if registry.contains("append_file") {
+            "Your tool call was cut off: your output limit ran out before its arguments were \
+finished, so nothing was written. Do not retry the same large call. Write smaller pieces: split \
+the program into several modules of under about 250 lines, one file per write_file call, and for \
+a single long file write the first part with write_file and continue with append_file."
+                .into()
+        } else {
+            "Your tool call's arguments were cut off (output token limit) or invalid JSON. Don't retry the same large call; for long content use deep_work.".into()
+        }
     } else {
         format!(
             "Invalid tool arguments: {}",
@@ -429,7 +439,7 @@ async fn run_tools(
         let result = match tool {
             None => Err(AgentError::tool(format!("unknown tool `{}`", call.name))),
             Some(_) if call.input.get("__invalid_arguments").is_some() => {
-                Err(AgentError::tool(invalid_args_message(&call.input)))
+                Err(AgentError::tool(invalid_args_message(&call.input, cfg.registry)))
             }
             Some(tool) => {
                 let limit: Duration = tool.timeout();
@@ -1129,6 +1139,40 @@ mod tests {
             panic!()
         };
         assert!(*is_error && content.contains("bad json"));
+    }
+
+    #[tokio::test]
+    async fn truncated_calls_tell_the_sub_agent_to_write_smaller_pieces() {
+        let provider = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![
+                call(
+                    "a",
+                    "echo",
+                    json!({"__invalid_arguments": "EOF", "__truncated": true}),
+                ),
+                done(StopReason::ToolUse),
+            ]),
+            answer("ok"),
+        ]);
+        let reg = registry(vec![
+            Arc::new(Echo { barrier: None }),
+            Arc::new(crate::tools::files::AppendFile),
+        ]);
+        let mut agent = agent_with(Config::default(), provider, reg);
+        let (res, _) = run(&mut agent, "go").await;
+        assert!(res.is_ok());
+        let ContentPart::ToolResult {
+            content, is_error, ..
+        } = &agent.history()[2].content[0]
+        else {
+            panic!()
+        };
+        assert!(*is_error);
+        assert!(content.contains("cut off"), "{content}");
+        assert!(content.contains("append_file"), "{content}");
+        assert!(content.contains("smaller pieces"), "{content}");
+        assert!(content.contains("250 lines"), "{content}");
+        assert!(!content.contains("deep_work"), "{content}");
     }
 
     #[tokio::test]

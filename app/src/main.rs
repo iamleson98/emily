@@ -9,6 +9,7 @@ mod app_icon;
 mod calibrate;
 mod cli;
 mod errors;
+mod eval;
 mod icon;
 mod instance;
 mod lang;
@@ -48,6 +49,7 @@ fn sinks_for(command: &Command) -> Sinks {
         | Command::Say(_)
         | Command::Transcribe(_)
         | Command::Wake { .. }
+        | Command::Eval { .. }
         | Command::Setup
         | Command::Doctor => Sinks::FileQuietConsole,
         Command::Keys { .. }
@@ -81,6 +83,7 @@ async fn run_async(command: Command, ctx: &Ctx) -> Result<ExitCode> {
         Command::Setup => cli::setup::run(ctx).await?,
         Command::Models { cmd } => cli::models::run(cmd, ctx).await?,
         Command::Wake { cmd } => cli::wake_cmd::run(cmd, ctx).await?,
+        Command::Eval { cmd } => eval::run(cmd, ctx).await?,
         Command::Doctor => {
             if !cli::doctor::run(ctx).await? {
                 return Ok(ExitCode::FAILURE);

@@ -159,6 +159,8 @@ pub struct TrayModel {
     pub wake_phrase: String,
     /// What the user is asked to do while Javis learns their voice.
     pub prompt: Option<String>,
+    /// The background task's status line ("Working on: chess program, 2 min").
+    pub task: Option<String>,
 }
 
 /// Everything the menu shows, computed from the model. [`TrayView::refresh`] compares it with
@@ -193,6 +195,7 @@ impl TrayModel {
             hotkey_label: pretty_hotkey(&cfg.hotkey.key),
             wake_phrase: title_case(&cfg.assistant.wake_phrase),
             prompt: None,
+            task: None,
         }
     }
 
@@ -251,6 +254,7 @@ impl TrayModel {
             }
             UiEvent::LastExchange { user, .. } => self.last = Some(user.clone()),
             UiEvent::Notice(text) => self.notice = Some(text.clone()),
+            UiEvent::Task(line) => self.task.clone_from(line),
             UiEvent::AssistantDelta(_)
             | UiEvent::Level(_)
             | UiEvent::Reply(_)
@@ -297,6 +301,10 @@ impl TrayModel {
         }
         match (&self.state, &self.notice) {
             (AssistantState::Idle | AssistantState::Error(_), Some(n)) => n.clone(),
+            // A running background task is more interesting than "Listening for ...".
+            (AssistantState::Idle, None) if self.task.is_some() => {
+                self.task.clone().unwrap_or_default()
+            }
             (AssistantState::Idle, None) => self.standing_by_text(),
             (state, _) => state.label(),
         }
@@ -895,6 +903,32 @@ mod tests {
     fn only_setup_notices_persist() {
         assert!(is_persistent_notice("Setup needed: speech model"));
         assert!(!is_persistent_notice("Config reloaded."));
+    }
+
+    #[test]
+    fn a_running_background_task_shows_in_the_status_line() {
+        let mut m = TrayModel::new(&Config::default(), None);
+        m.apply(&UiEvent::Ready);
+        m.apply(&UiEvent::Wake(WakeStatus::Listening));
+        let standing_by = m.status_text();
+        m.apply(&UiEvent::Task(Some(
+            "Working on: chess program, 2 min".into(),
+        )));
+        assert_eq!(m.status_text(), "Working on: chess program, 2 min");
+        // The conversation's own states take over while it runs, and it does not make the
+        // icon look busy or the Talk item say Stop.
+        m.apply(&UiEvent::State(AssistantState::Listening));
+        assert_ne!(m.status_text(), "Working on: chess program, 2 min");
+        m.apply(&UiEvent::State(AssistantState::Idle));
+        assert_eq!(m.status_text(), "Working on: chess program, 2 min");
+        assert!(!m.is_active());
+        // A notice (a result, a reload message) outranks it; clearing the task restores standby.
+        m.apply(&UiEvent::Notice("Config reloaded.".into()));
+        assert_eq!(m.status_text(), "Config reloaded.");
+        m.apply(&UiEvent::Task(None));
+        m.notice = None;
+        assert_eq!(m.status_text(), standing_by);
+        assert!(affects_tray(&UiEvent::Task(None)));
     }
 
     #[test]

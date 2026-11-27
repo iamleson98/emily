@@ -8,6 +8,7 @@
 
 pub mod agent;
 pub mod error;
+pub mod jobs;
 pub mod mcp;
 pub mod prompt;
 pub mod speech;
@@ -18,4 +19,5 @@ mod testutil;
 
 pub use agent::{Agent, AgentEvent, TurnOutcome, UserTurn};
 pub use error::AgentError;
+pub use jobs::{FinishedJob, JobEvent, JobOutcome, JobRegistry, JobStatus};
 pub use tools::{Tool, ToolContext, ToolProgress, ToolRegistry};

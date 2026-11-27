@@ -1,9 +1,12 @@
 //! Reassurance while a long tool runs.
 //!
-//! A `deep_work` call can take minutes, during which the user hears nothing. After a tool has
-//! been running for [`QUIET_FOR`], Javis says something ("Still working on it.", or the latest
-//! progress report from the tool, in the user's language), then once more after
-//! [`SECOND_AFTER`], and after that every [`REPEAT_EVERY`] so a long job is not chatty.
+//! A slow tool call (a long command, a big download) can leave the user hearing nothing. After a
+//! tool has been running for [`QUIET_FOR`], Javis says something ("Still working on it.", or the
+//! latest progress report from the tool, in the user's language), then once more after
+//! [`SECOND_AFTER`], and after that every [`REPEAT_EVERY`] so a long call is not chatty.
+//!
+//! `deep_work` is not one of those calls any more: it runs in the background and returns at
+//! once, and its progress goes to the menu-bar status line, never to speech.
 
 use std::time::{Duration, Instant};
 

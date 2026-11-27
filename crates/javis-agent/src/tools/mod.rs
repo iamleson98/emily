@@ -11,6 +11,7 @@ use javis_memory::{ConversationLog, MemoryStore};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AgentError;
+use crate::jobs::JobRegistry;
 
 pub mod ask_expert;
 pub mod coding_agent;
@@ -20,9 +21,11 @@ pub mod fetch_url;
 pub mod files;
 pub mod get_time;
 pub mod memory;
+pub mod recall;
 pub mod run_command;
 pub mod stock;
 pub mod system_status;
+pub mod task;
 pub mod weather;
 pub mod web_search;
 
@@ -224,12 +227,25 @@ impl ToolRegistry {
     }
 
     /// Built-ins enabled by config. `deep_work` and `ask_expert` run on the `smart` provider;
-    /// `ask_expert` is only offered when the smart model differs from the fast one.
+    /// `ask_expert` is only offered when the smart model differs from the fast one. Background
+    /// jobs are tracked in a registry of their own; see [`ToolRegistry::with_builtins_and_jobs`].
     pub fn with_builtins(
         cfg: &Config,
         smart: Arc<dyn LlmProvider>,
         memory: Option<Arc<MemoryStore>>,
         log: Option<Arc<ConversationLog>>,
+    ) -> Self {
+        Self::with_builtins_and_jobs(cfg, smart, memory, log, JobRegistry::new())
+    }
+
+    /// Like [`ToolRegistry::with_builtins`], with the registry that tracks `deep_work`'s
+    /// background job (shared with whoever listens for its result, and kept across reloads).
+    pub fn with_builtins_and_jobs(
+        cfg: &Config,
+        smart: Arc<dyn LlmProvider>,
+        memory: Option<Arc<MemoryStore>>,
+        log: Option<Arc<ConversationLog>>,
+        jobs: JobRegistry,
     ) -> Self {
         let mut reg = Self::new();
         let smart_for_expert = Arc::clone(&smart);
@@ -259,15 +275,23 @@ impl ToolRegistry {
                 }
             };
             // With deep_work, the fast model must not write files itself: long content gets cut
-            // off by its output limit. All writing goes through deep_work.
+            // off by its output limit. All writing goes through deep_work. `append_file` is for
+            // the sub-agent only.
             for tool in files::file_tools() {
-                if deep.is_some() && tool.spec().name == "write_file" {
+                let name = tool.spec().name;
+                if name == "append_file" || (deep.is_some() && name == "write_file") {
                     continue;
                 }
                 reg.register(tool);
             }
             if let Some(profile) = deep {
-                reg.register(Arc::new(deep_work::DeepWork::new(smart, profile)));
+                reg.register(Arc::new(deep_work::DeepWork::new(
+                    smart,
+                    profile,
+                    jobs.clone(),
+                )));
+                reg.register(Arc::new(task::TaskStatus::new(jobs.clone())));
+                reg.register(Arc::new(task::CancelTask::new(jobs)));
             }
         }
         if let Some(profile) = expert_profile(cfg) {
@@ -460,6 +484,8 @@ mod tests {
                 "list_files",
                 "open_file",
                 "deep_work",
+                "task_status",
+                "cancel_task",
                 "ask_expert",
                 "system_status",
                 "run_command"
@@ -524,11 +550,15 @@ mod tests {
     fn write_file_only_offered_without_deep_work() {
         let names = builtin_names(&Config::default());
         assert!(names.contains(&"deep_work".into()) && !names.contains(&"write_file".into()));
+        // The job tools come with deep_work; append_file is the sub-agent's alone.
+        assert!(names.contains(&"task_status".into()) && names.contains(&"cancel_task".into()));
+        assert!(!names.contains(&"append_file".into()));
         assert!(names.contains(&"read_file".into()) && names.contains(&"open_file".into()));
         let mut cfg = Config::default();
         cfg.llm.profiles.get_mut("smart").unwrap().tools = false;
         let names = builtin_names(&cfg);
         assert!(names.contains(&"write_file".into()) && !names.contains(&"deep_work".into()));
+        assert!(!names.contains(&"task_status".into()) && !names.contains(&"append_file".into()));
     }
 
     #[test]
@@ -540,7 +570,7 @@ mod tests {
         let tmp = crate::testutil::TempDir::new("builtins");
         let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
         let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
-        assert_eq!(reg.len(), 16);
+        assert_eq!(reg.len(), 18);
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(

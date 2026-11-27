@@ -9,7 +9,7 @@ run **locally on your Mac**; only the text of your request goes to the AI provid
 - **Light:** a single 30 MB Rust binary; ~3% of one CPU core while waiting for "Hey Javis".
 - **Smart:** a fast model chats with you and hands hard questions to a stronger one
   (`ask_expert`) and code or documents to it (`deep_work`, which writes files to `~/Documents/Javis`).
-- **Remembers you:** long-term memory in plain markdown files you can read and edit.
+- **Remembers you:** long-term memory in plain markdown files you can read and edit, with fast local search (a rebuildable SQLite index next to them), short summaries of past conversations, and a weekly tidy that merges duplicates and retires stale notes.
 - **Multilingual:** understands English and Vietnamese (more languages are configurable), and
   answers in your language with a matching voice.
 - **Your providers:** DeepSeek (default), OpenRouter (including free models), Anthropic, OpenAI,
@@ -103,11 +103,43 @@ javis doctor         check keys, models, microphone, provider latency
 javis setup          interactive first-run wizard
 javis keys …         set / list / remove API keys (Keychain)
 javis models …       list / download models
-javis memory …       list / show / search / forget memories, or open the folder
+javis memory …       list / show / search / forget / tidy (`--dry-run`) memories, or open the folder
 javis wake calibrate teach the wake word your pronunciation (3 takes, ~10 s)
 javis install        copy Javis.app to Applications and start it at login
 javis say | transcribe   test the voice or speech recognition
+javis eval …         record your own voice and measure recognition on it
 ```
+
+## Measuring with your voice
+
+Change speech settings (model, languages, vocabulary, silence timing) on data, not on a hunch.
+Record about 30 sentences once, then re-run the same recordings after every change. Everything
+is local: the eval loads only the speech model, and never touches the Keychain or an API key.
+
+```
+javis eval record                  # read 30 English prompts; Enter starts, Enter (or 3 s of quiet) stops
+javis eval record --prompts my.txt # add your own prompts, one per line
+javis eval run --json              # score every recording, and save results/<time>.json
+# ...change ~/.config/javis/config.toml (stt.model, stt.languages, stt.vocabulary, audio.end_silence_ms)...
+javis eval run --json
+javis eval compare A.json B.json   # what got better, what got worse
+```
+
+While recording: Enter records, `s` skips, `q` quits, `r` after a take records it again.
+Takes are kept whole, with your natural pauses and at least 1.5 s of real silence at the end
+(Enter stops, or 3 s of silence does), so they can be replayed through turn-taking timing.
+Quitting is safe: run the same command to resume where you stopped (`--redo` offers recorded
+prompts again; `--set NAME` keeps separate sets). Recordings are saved as 16 kHz mono WAV with a
+`manifest.json` in `~/Library/Application Support/javis/evals/<set>/`. This is your voice, so
+it stays outside the repo.
+
+`eval run` transcribes with the configured model, languages, vocabulary and second-opinion
+logic, as the live app does (only the previous-utterance context is omitted). Per item and in
+total it reports word error rate (lower-cased, punctuation stripped), the detected language,
+confidence, recognition time, and the simulated end-of-turn delay, plus the five worst items. The
+end-of-turn column replays each recording through the voice-activity endpointing without
+sleeping (`javis_audio::replay_endpointing`): it is the wait after your last word, and
+`!cut` marks a recording where a mid-sentence pause was longer than `audio.end_silence_ms`.
 
 ## Privacy
 
@@ -116,7 +148,7 @@ javis say | transcribe   test the voice or speech recognition
 - API keys live in the macOS Keychain, never in files or logs.
 - Web pages and tool results are treated as untrusted. Instructions inside them are ignored, and
   file writes or memory changes need your confirmation in a later turn.
-- Memories: `~/Library/Application Support/javis/memory/` (one markdown file each).
+- Memories: `~/Library/Application Support/javis/memory/` (one markdown file each; the `.javis-index.sqlite` beside them is a cache you can delete). Memory search runs on your Mac; only the few memories relevant to what you said are sent to your LLM provider. The conversation log is trimmed to 90 days (`[memory] log_retention_days`).
   Logs: `~/Library/Logs/javis/`.
 
 ## Development

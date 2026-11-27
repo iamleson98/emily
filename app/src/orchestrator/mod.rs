@@ -11,6 +11,7 @@
 pub mod backoff;
 pub mod intent;
 pub mod machine;
+pub mod notify;
 pub mod progress;
 
 use std::collections::VecDeque;
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use javis_agent::agent::UserTurn;
+use javis_agent::{JobEvent, JobOutcome, JobStatus};
 use javis_audio::{AudioError, Capture, CaptureEvent, CaptureOptions, Cue, MicHub, Utterance};
 use javis_core::config::AssistantMode;
 use javis_core::{AssistantState, Config};
@@ -428,6 +430,14 @@ pub struct Orchestrator {
     shutdown_requested: bool,
     /// Driven from a terminal (`javis listen`): no wake word, no follow-up window.
     terminal: bool,
+    /// Events of the background task (`deep_work`): progress and its result. The task belongs
+    /// to the runtime, not to any conversation, so nothing here ever cancels it.
+    job_events: UnboundedReceiver<JobEvent>,
+    job_tx: UnboundedSender<JobEvent>,
+    /// The status line last shown for the background task.
+    last_task_line: Option<String>,
+    /// Posts the macOS notification for a finished task.
+    notifier: notify::Notifier,
 }
 
 impl Orchestrator {
@@ -442,7 +452,13 @@ impl Orchestrator {
         let (msgs_tx, msgs_rx) = unbounded_channel();
         let policy = Policy::from_config(&rt.cfg, rt.setup_hint());
         let wake_extra = rt.cfg.assistant.wake_extra_keywords.clone();
+        let (job_tx, job_events) = unbounded_channel();
+        rt.jobs.set_listener(job_tx.clone());
         Self {
+            job_events,
+            job_tx,
+            last_task_line: None,
+            notifier: notify::system(),
             wake_extra,
             rt,
             ui,
@@ -544,6 +560,7 @@ impl Orchestrator {
                     self.step(event, Instant::now()).await;
                 }
                 Some(msg) = self.msgs_rx.recv() => self.on_task_msg(msg).await,
+                Some(event) = self.job_events.recv() => self.on_job_event(event).await,
                 () = sleep_until_opt(self.no_speech_deadline) => {
                     self.no_speech_deadline = None;
                     self.step(Event::NoSpeechTimeout, Instant::now()).await;
@@ -557,6 +574,7 @@ impl Orchestrator {
                 event = wake_event(&mut self.wake) => self.on_wake_event(event).await,
                 _ = tick.tick() => {
                     self.check_wake_health();
+                    self.refresh_task_line();
                     self.step(Event::Tick, Instant::now()).await;
                 }
                 Some(done) = self.tasks.join_next() => {
@@ -674,6 +692,44 @@ impl Orchestrator {
         }
         self.apply_parked_reload();
         self.sync_wake();
+    }
+
+    // ---- the background task ------------------------------------------------------------------
+
+    /// Show the background task's status line in the menu bar when it changed.
+    fn refresh_task_line(&mut self) {
+        let line = task_line(&self.rt.jobs.status());
+        if line != self.last_task_line {
+            self.last_task_line.clone_from(&line);
+            self.ui.emit(UiEvent::Task(line));
+        }
+    }
+
+    /// The background task made progress or ended. A result goes to the reducer, which says it
+    /// when the conversation allows; the notification is posted either way.
+    async fn on_job_event(&mut self, event: JobEvent) {
+        match event {
+            JobEvent::Changed => self.refresh_task_line(),
+            JobEvent::Finished(job) => {
+                self.refresh_task_line();
+                tracing::info!(
+                    title = %job.title,
+                    outcome = ?job.outcome,
+                    files = job.files.len(),
+                    secs = job.elapsed.as_secs(),
+                    "background task finished"
+                );
+                if job.outcome != JobOutcome::Cancelled {
+                    (self.notifier)("Javis", &format!("{}: {}", job.title, job.summary));
+                }
+                let event = Event::TaskFinished {
+                    title: job.title,
+                    outcome: job.outcome,
+                    summary: job.summary,
+                };
+                self.step(event, Instant::now()).await;
+            }
+        }
     }
 
     // ---- conversation lifecycle ---------------------------------------------------------------
@@ -1695,6 +1751,8 @@ impl Orchestrator {
             return;
         };
         let old = std::mem::replace(&mut self.rt, *new);
+        // The registry is the same object (a reload keeps it); this makes sure it is ours.
+        self.rt.jobs.set_listener(self.job_tx.clone());
         if let Some(agent) = &old.agent
             && let Ok(mut agent) = agent.try_lock()
             && let Some(history) = agent.end_session()
@@ -1726,6 +1784,10 @@ impl Orchestrator {
     /// [`SHUTDOWN_BUDGET`]) and disconnect tools.
     async fn graceful_shutdown(&mut self) {
         tracing::info!("shutting down");
+        // The one thing besides `cancel_task` and its time budget that stops the background task.
+        if self.rt.jobs.cancel().is_some() {
+            let _ = tokio::time::timeout(WIND_DOWN, self.rt.jobs.wait_idle()).await;
+        }
         self.cancel_job();
         self.cancel_training();
         self.discard_capture();
@@ -1768,6 +1830,24 @@ impl Orchestrator {
             let _ = tokio::time::timeout(Duration::from_secs(3), mcp.shutdown()).await;
         }
     }
+}
+
+/// The menu-bar line for the background task: "Working on: chess program, 2 min, 3 files".
+fn task_line(status: &JobStatus) -> Option<String> {
+    let JobStatus::Running(job) = status else {
+        return None;
+    };
+    let mut line = format!("Working on: {}", job.title);
+    let minutes = job.elapsed.as_secs() / 60;
+    if minutes > 0 {
+        line.push_str(&format!(", {minutes} min"));
+    }
+    match job.files.len() {
+        0 => {}
+        1 => line.push_str(", 1 file"),
+        n => line.push_str(&format!(", {n} files")),
+    }
+    Some(truncate_chars(&line, 80))
 }
 
 /// Everything a turn task needs; moved into the task.
@@ -2193,6 +2273,7 @@ mod tests {
         // Tests must never open the microphone, download a model or touch the real config.
         orchestrator.machine.policy.follow_up = Duration::ZERO;
         orchestrator.models_dir = None;
+        orchestrator.notifier = Arc::new(|_, _| {});
         (orchestrator, ui)
     }
 
@@ -3661,5 +3742,188 @@ mod tests {
         }
         assert!(r.task.is_finished());
         r.finish().await;
+    }
+
+    // ---- the background task ------------------------------------------------------------------
+
+    type Posted = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// Replace the notifier by one that records instead of posting.
+    fn recording_notifier(o: &mut Orchestrator) -> Posted {
+        let posted: Posted = Arc::default();
+        let sink = Arc::clone(&posted);
+        o.notifier = Arc::new(move |title, body| {
+            lock(&sink).push((title.to_owned(), body.to_owned()));
+        });
+        posted
+    }
+
+    async fn next_job_event(o: &mut Orchestrator) -> JobEvent {
+        tokio::time::timeout(Duration::from_secs(2), o.job_events.recv())
+            .await
+            .expect("a job event")
+            .expect("open channel")
+    }
+
+    /// The next `Finished` event, skipping `Changed` ones.
+    async fn next_finished(o: &mut Orchestrator) -> JobEvent {
+        loop {
+            let ev = next_job_event(o).await;
+            if matches!(ev, JobEvent::Finished(_)) {
+                return ev;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_is_shown_notified_and_announced_in_standby() {
+        let (mut o, ui) = orchestrator().await;
+        let posted = recording_notifier(&mut o);
+        let handle = o.rt.jobs.start("chess program").unwrap();
+        let started = next_job_event(&mut o).await;
+        o.on_job_event(started).await;
+        assert!(
+            ui.events()
+                .contains(&UiEvent::Task(Some("Working on: chess program".into())))
+        );
+        // Not speaking: only a status line.
+        assert!(
+            !ui.events()
+                .contains(&UiEvent::State(AssistantState::Speaking))
+        );
+
+        handle.finish(JobOutcome::Done, "I wrote chess dot py.".into());
+        let finished = next_job_event(&mut o).await;
+        o.on_job_event(finished).await;
+        assert_eq!(
+            lock(&posted).clone(),
+            [(
+                "Javis".to_owned(),
+                "chess program: I wrote chess dot py.".to_owned()
+            )]
+        );
+        assert!(ui.events().contains(&UiEvent::Task(None)));
+        // Standing by: the reducer started speaking it.
+        assert!(
+            ui.events()
+                .contains(&UiEvent::State(AssistantState::Speaking))
+        );
+        assert!(matches!(o.machine.phase, Phase::Responding { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_waits_while_the_user_talks_but_is_still_notified() {
+        let (mut o, ui) = orchestrator().await;
+        let posted = recording_notifier(&mut o);
+        o.machine.phase = Phase::Listening {
+            hold: false,
+            pressed_at: Instant::now(),
+            speech_started: true,
+        };
+        o.rt.jobs
+            .start("report")
+            .unwrap()
+            .finish(JobOutcome::Done, "Done.".into());
+        let finished = next_finished(&mut o).await;
+        o.on_job_event(finished).await;
+        assert_eq!(lock(&posted).len(), 1);
+        assert!(matches!(o.machine.phase, Phase::Listening { .. }));
+        assert!(
+            !ui.events()
+                .contains(&UiEvent::State(AssistantState::Speaking))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_task_is_neither_announced_nor_notified() {
+        let (mut o, ui) = orchestrator().await;
+        let posted = recording_notifier(&mut o);
+        o.rt.jobs
+            .start("report")
+            .unwrap()
+            .finish(JobOutcome::Cancelled, "The task was cancelled.".into());
+        let finished = next_finished(&mut o).await;
+        o.on_job_event(finished).await;
+        assert!(lock(&posted).is_empty());
+        assert_eq!(o.machine.phase, Phase::Idle);
+        assert!(ui.events().contains(&UiEvent::Task(None)) || o.last_task_line.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_result_that_arrived_before_the_orchestrator_listened_is_delivered() {
+        let jobs = javis_agent::JobRegistry::new();
+        jobs.start("early")
+            .unwrap()
+            .finish(JobOutcome::Done, "Done.".into());
+        let mut rt = empty_runtime().await;
+        rt.jobs = jobs;
+        let (_inputs, receiver) = input_channel();
+        let ui = Arc::new(RecordingUi::default());
+        let mut o = Orchestrator::new(
+            rt,
+            ui as Arc<dyn UiSink>,
+            receiver,
+            PathBuf::from("/nonexistent/javis-test/config.toml"),
+            Needs::default(),
+        );
+        o.models_dir = None;
+        assert!(matches!(
+            next_job_event(&mut o).await,
+            JobEvent::Finished(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_the_background_task_and_nothing_else_does() {
+        let (mut o, _ui) = orchestrator().await;
+        let handle = o.rt.jobs.start("report").unwrap();
+        let token = handle.cancel_token();
+        let worker = tokio::spawn({
+            let token = token.clone();
+            async move {
+                token.cancelled().await;
+                handle.finish(JobOutcome::Cancelled, String::new());
+            }
+        });
+        // A cancelled turn, a wake word's CancelJob and a reload leave it alone.
+        o.cancel_job();
+        o.step(Event::Input(Input::Cancel), Instant::now()).await;
+        assert!(!token.is_cancelled());
+        assert!(matches!(o.rt.jobs.status(), JobStatus::Running(_)));
+        o.graceful_shutdown().await;
+        assert!(token.is_cancelled());
+        worker.await.unwrap();
+        assert!(matches!(o.rt.jobs.status(), JobStatus::Idle { .. }));
+    }
+
+    #[test]
+    fn the_status_line_shows_title_minutes_and_files() {
+        use javis_agent::jobs::RunningJob;
+        let running = |secs: u64, files: usize| {
+            JobStatus::Running(RunningJob {
+                id: 1,
+                title: "chess program".into(),
+                elapsed: Duration::from_secs(secs),
+                files: (0..files).map(|i| format!("f{i}.py")).collect(),
+                last_progress: None,
+            })
+        };
+        assert_eq!(
+            task_line(&running(10, 0)).as_deref(),
+            Some("Working on: chess program")
+        );
+        assert_eq!(
+            task_line(&running(130, 0)).as_deref(),
+            Some("Working on: chess program, 2 min")
+        );
+        assert_eq!(
+            task_line(&running(130, 1)).as_deref(),
+            Some("Working on: chess program, 2 min, 1 file")
+        );
+        assert_eq!(
+            task_line(&running(130, 3)).as_deref(),
+            Some("Working on: chess program, 2 min, 3 files")
+        );
+        assert_eq!(task_line(&JobStatus::Idle { last: None }), None);
     }
 }

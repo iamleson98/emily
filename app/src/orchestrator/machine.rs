@@ -10,8 +10,10 @@
 //! [`JobId`]; events carrying a stale id are ignored, which is what makes barge-in safe: a
 //! cancelled turn may still be winding down while the next utterance is already being recorded.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use javis_agent::JobOutcome;
 use javis_audio::Cue;
 use javis_core::AssistantState;
 use javis_core::config::{AssistantMode, Config, HotkeyMode};
@@ -32,6 +34,11 @@ pub const NO_SPEECH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const FOLLOW_UP_MIN_CONFIDENCE: f32 = 0.6;
 /// Consecutive "nothing usable was heard" results after which a conversation gives up.
 pub const MAX_MISSES: u8 = 2;
+
+/// Announcements waiting for the conversation to pause; the oldest are dropped beyond this.
+pub const MAX_QUEUED_ANNOUNCEMENTS: usize = 4;
+/// Longest spoken summary in an announcement, in characters.
+const MAX_SPOKEN_SUMMARY_CHARS: usize = 600;
 
 /// Identifies one utterance from the end of recording through the end of the reply.
 pub type JobId = u64;
@@ -139,6 +146,16 @@ pub enum Event {
     JobFinished {
         /// Utterance id.
         job: JobId,
+    },
+    /// The background task (`deep_work`) ended. It is independent of the conversation: nothing
+    /// here starts, stops or is stopped by it. The result is announced when that is polite.
+    TaskFinished {
+        /// Short name of the task ("chess program").
+        title: String,
+        /// How it ended.
+        outcome: JobOutcome,
+        /// The sub-agent's spoken summary (or an honest message).
+        summary: String,
     },
     /// Periodic housekeeping.
     Tick,
@@ -324,6 +341,9 @@ pub struct Machine {
     quiet_start: bool,
     /// The language of fixed phrases: that of the user's last words (see `detect_language`).
     pub lang: Lang,
+    /// Finished background tasks, as the sentences to say, waiting for the conversation to
+    /// pause. They are spoken one at a time, right after the current reply.
+    announcements: VecDeque<String>,
 }
 
 /// Where the conversation goes once a reply (or notice) has been spoken.
@@ -333,6 +353,25 @@ enum After {
     Standby,
     /// Keep the microphone open for a follow-up.
     FollowUp,
+}
+
+/// The sentence that announces a finished task (English only): "Your chess program is ready." and the
+/// sub-agent's summary. A failure says so without reading out the error; a task the user
+/// cancelled is not announced at all.
+pub fn announcement(title: &str, outcome: JobOutcome, summary: &str) -> Option<String> {
+    let (head, with_summary) = match outcome {
+        JobOutcome::Done => (errors::say(Lang::En, Msg::TaskReady(title)), true),
+        JobOutcome::Unfinished => (errors::say(Lang::En, Msg::TaskUnfinished(title)), true),
+        JobOutcome::Failed => (errors::say(Lang::En, Msg::TaskFailed(title)), false),
+        JobOutcome::Cancelled => return None,
+    };
+    let summary: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    let summary: String = summary.chars().take(MAX_SPOKEN_SUMMARY_CHARS).collect();
+    Some(if with_summary && !summary.is_empty() {
+        format!("{head} {summary}")
+    } else {
+        head
+    })
 }
 
 /// What the wake-word detector should be doing right now.
@@ -433,7 +472,14 @@ impl Machine {
             follow_ups: 0,
             quiet_start: false,
             lang: Lang::En,
+            announcements: VecDeque::new(),
         }
+    }
+
+    /// Number of finished-task announcements waiting to be spoken.
+    #[cfg(test)]
+    pub fn queued_announcements(&self) -> usize {
+        self.announcements.len()
     }
 
     /// A fixed phrase in the current language.
@@ -470,6 +516,50 @@ impl Machine {
         self.follow_ups = 0;
         self.quiet_start = false;
         out.push(Action::Publish(AssistantState::Idle));
+    }
+
+    /// A finished background task: say so now when standing by, otherwise wait for the
+    /// conversation to pause (never over the user or over Javis mid-sentence).
+    fn task_finished(
+        &mut self,
+        title: &str,
+        outcome: JobOutcome,
+        summary: &str,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(text) = announcement(title, outcome, summary) else {
+            return;
+        };
+        if self.policy.assistant == AssistantMode::Off {
+            // Javis is switched off: stay quiet (the notification and the menu still tell).
+            return;
+        }
+        if self.announcements.len() >= MAX_QUEUED_ANNOUNCEMENTS {
+            self.announcements.pop_front();
+        }
+        self.announcements.push_back(text);
+        if self.phase == Phase::Idle {
+            self.speak_next_announcement(out);
+        }
+    }
+
+    /// May an announcement be spoken now (Javis is on, so the user has not switched it off)?
+    fn can_announce(&self) -> bool {
+        self.policy.assistant != AssistantMode::Off
+    }
+
+    /// If standing by (or a reply has just ended) and something waits, speak it and keep the
+    /// microphone open for the user's answer afterwards. It is not called when the user cancels
+    /// ("Javis, stop" must be followed by quiet); the next idle tick picks the queue up.
+    fn speak_next_announcement(&mut self, out: &mut Vec<Action>) {
+        if !self.can_announce() || !matches!(self.phase, Phase::Idle | Phase::Responding { .. }) {
+            return;
+        }
+        let Some(text) = self.announcements.pop_front() else {
+            return;
+        };
+        self.notice(text, None, out);
+        self.after_reply = After::FollowUp;
     }
 
     /// May the microphone be reopened after a reply? Not when follow-ups are off, Javis is off
@@ -807,6 +897,7 @@ impl Machine {
             Event::TrainingFinished => {
                 if self.phase == Phase::Training {
                     self.go_idle(out);
+                    self.speak_next_announcement(out);
                 }
             }
             Event::Input(Input::ReloadConfig) => {
@@ -826,8 +917,14 @@ impl Machine {
                     out.push(Action::CancelCapture);
                     out.push(Action::Cue(Cue::ListenStop));
                     self.go_idle(out);
+                    self.speak_next_announcement(out);
                 }
             }
+            Event::TaskFinished {
+                title,
+                outcome,
+                summary,
+            } => self.task_finished(&title, outcome, &summary, out),
             Event::CaptureStarted => match &mut self.phase {
                 Phase::Listening { .. } => {
                     // After the wake word the orb has already pulsed; a beep would be heard
@@ -998,7 +1095,11 @@ impl Machine {
             }
             Event::JobFinished { job } => {
                 if matches!(self.phase, Phase::Responding { job: current, .. } if current == job) {
-                    if self.after_reply == After::FollowUp && self.wants_follow_up() {
+                    if !self.announcements.is_empty() && self.can_announce() {
+                        // A finished task waits: right after this reply, before the microphone
+                        // reopens (the user answers the announcement, if at all).
+                        self.speak_next_announcement(out);
+                    } else if self.after_reply == After::FollowUp && self.wants_follow_up() {
                         self.enter_follow_up(out);
                     } else {
                         self.go_idle(out);
@@ -1008,6 +1109,7 @@ impl Machine {
             Event::Tick => {
                 if self.phase == Phase::Idle {
                     out.push(Action::ExpireSession);
+                    self.speak_next_announcement(out);
                 }
             }
         }
@@ -3194,5 +3296,284 @@ mod tests {
             [Action::Notify(_)]
         ));
         assert!(matches!(s.m.phase, Phase::Responding { .. }));
+    }
+
+    // ---- background task announcements --------------------------------------------------------
+
+    fn task_done(title: &str, summary: &str) -> Event {
+        Event::TaskFinished {
+            title: title.into(),
+            outcome: JobOutcome::Done,
+            summary: summary.into(),
+        }
+    }
+
+    const CHESS_READY: &str = "Your chess program is ready. I wrote chess dot py.";
+
+    fn speak_text(actions: &[Action]) -> Option<&str> {
+        actions.iter().find_map(|a| match a {
+            Action::Speak { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_finished_task_is_announced_in_standby_and_opens_the_follow_up_window() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let a = s.at(1000, task_done("chess program", "I wrote chess dot py."));
+        assert_eq!(speak_text(&a), Some(CHESS_READY));
+        assert_eq!(a[0], Action::Publish(AssistantState::Speaking));
+        assert!(matches!(
+            s.m.phase,
+            Phase::Responding { speaking: true, .. }
+        ));
+        assert_eq!(s.m.queued_announcements(), 0);
+        // When the announcement is over the microphone opens so the user can answer.
+        let job = s.job();
+        let a = s.at(6000, Event::JobFinished { job });
+        assert_eq!(a, FOLLOW_UP_OPEN.to_vec());
+        assert_eq!(s.m.phase, Phase::FollowUp { opened: false });
+    }
+
+    #[test]
+    fn unfinished_and_failed_tasks_are_announced_honestly_and_cancelled_ones_are_not() {
+        let event = |outcome, summary: &str| Event::TaskFinished {
+            title: "report".into(),
+            outcome,
+            summary: summary.into(),
+        };
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let a = s.at(
+            0,
+            event(
+                JobOutcome::Unfinished,
+                "I created a.md in your Javis folder.",
+            ),
+        );
+        assert_eq!(
+            speak_text(&a),
+            Some("Your report isn't finished. I created a.md in your Javis folder.")
+        );
+        // A failure does not read out the error.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let a = s.at(0, event(JobOutcome::Failed, "http 500 {\"error\": ...}"));
+        assert_eq!(
+            speak_text(&a),
+            Some("Sorry, I couldn't finish your report.")
+        );
+        // The user asked for the cancellation: nothing to announce.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        assert!(
+            s.at(0, event(JobOutcome::Cancelled, "cancelled"))
+                .is_empty()
+        );
+        assert_eq!(s.m.phase, Phase::Idle);
+        assert_eq!(s.m.queued_announcements(), 0);
+    }
+
+    #[test]
+    fn a_finished_task_waits_while_javis_is_speaking_and_is_said_right_after() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let job = s.through_a_reply();
+        assert!(matches!(
+            s.m.phase,
+            Phase::Responding { speaking: true, .. }
+        ));
+        // Mid-reply: nothing changes, nothing is said, the reply is not interrupted.
+        let a = s.at(1500, task_done("chess program", "I wrote chess dot py."));
+        assert!(a.is_empty(), "{a:?}");
+        assert_eq!(s.m.queued_announcements(), 1);
+        assert_eq!(
+            s.m.phase,
+            Phase::Responding {
+                job,
+                speaking: true
+            }
+        );
+        // The reply ends: the announcement follows at once, before the microphone reopens.
+        let a = s.at(5000, Event::JobFinished { job });
+        assert_eq!(speak_text(&a), Some(CHESS_READY));
+        assert!(!a.contains(&Action::StartCapture { preroll_from: None }));
+        assert_eq!(s.m.queued_announcements(), 0);
+        // And only then does the follow-up window open.
+        let job = s.job();
+        assert_ne!(job, 0);
+        let a = s.at(9000, Event::JobFinished { job });
+        assert_eq!(a, FOLLOW_UP_OPEN.to_vec());
+    }
+
+    #[test]
+    fn a_finished_task_waits_while_the_user_is_being_heard() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.wake(0);
+        s.at(5, Event::CaptureStarted);
+        assert!(matches!(s.m.phase, Phase::Listening { .. }));
+        let a = s.at(50, task_done("chess program", "I wrote chess dot py."));
+        assert!(a.is_empty(), "{a:?}");
+        assert!(matches!(s.m.phase, Phase::Listening { .. }));
+        // The user's request is handled normally...
+        s.heard(100, "what time is it", 0.9);
+        let job = s.job();
+        s.at(
+            1000,
+            Event::JobProgress {
+                job,
+                state: AssistantState::Speaking,
+            },
+        );
+        assert_eq!(s.m.queued_announcements(), 1);
+        // ...and the announcement comes after its reply.
+        let a = s.at(3000, Event::JobFinished { job });
+        assert_eq!(speak_text(&a), Some(CHESS_READY));
+    }
+
+    #[test]
+    fn a_finished_task_waits_during_the_follow_up_window_and_transcription() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.open_follow_up(5000);
+        assert!(s.at(5100, task_done("chess program", "Done.")).is_empty());
+        assert_eq!(s.m.phase, Phase::FollowUp { opened: true });
+        // Silence ends the window: now it is said.
+        let a = s.at(11_000, Event::FollowUpTimeout);
+        assert_eq!(speak_text(&a), Some("Your chess program is ready. Done."));
+
+        // While transcribing.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.wake(0);
+        s.at(5, Event::CaptureStarted);
+        s.at(100, Event::SpeechStarted);
+        s.at(110, Event::SpeechEnded);
+        let job = s.job();
+        s.at(
+            120,
+            Event::Captured {
+                job,
+                speech_ms: 1200,
+                silent_input: false,
+            },
+        );
+        assert!(matches!(s.m.phase, Phase::Transcribing { .. }));
+        assert!(s.at(130, task_done("chess program", "Done.")).is_empty());
+        assert_eq!(s.m.queued_announcements(), 1);
+    }
+
+    #[test]
+    fn announcements_are_spoken_one_at_a_time_in_order() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let job = s.through_a_reply();
+        s.at(1500, task_done("first", "One."));
+        s.at(1600, task_done("second", "Two."));
+        let a = s.at(5000, Event::JobFinished { job });
+        assert_eq!(speak_text(&a), Some("Your first is ready. One."));
+        let job = s.job();
+        let a = s.at(8000, Event::JobFinished { job });
+        assert_eq!(speak_text(&a), Some("Your second is ready. Two."));
+        let job = s.job();
+        let a = s.at(11_000, Event::JobFinished { job });
+        assert_eq!(a, FOLLOW_UP_OPEN.to_vec());
+    }
+
+    #[test]
+    fn the_queue_is_bounded() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        for i in 0..MAX_QUEUED_ANNOUNCEMENTS + 3 {
+            s.at(1500 + i as u64, task_done(&format!("task {i}"), "Done."));
+        }
+        assert_eq!(s.m.queued_announcements(), MAX_QUEUED_ANNOUNCEMENTS);
+    }
+
+    #[test]
+    fn the_wake_word_does_not_cancel_the_task_and_does_not_lose_its_announcement() {
+        // Standing by: "Hey Javis" starts a conversation; nothing else happens.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let a = s.wake(0);
+        assert!(!a.contains(&Action::CancelJob));
+        assert!(a.iter().all(|x| !matches!(x, Action::Speak { .. })));
+
+        // While a reply is playing it interrupts the reply (the turn), but the finished task is
+        // neither cancelled (there is no action that could) nor forgotten.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.at(1500, task_done("chess program", "I wrote chess dot py."));
+        let a = s.wake(2000);
+        assert_eq!(a[0], Action::CancelJob);
+        assert!(
+            a.iter()
+                .all(|x| !matches!(x, Action::Speak { .. } | Action::Shutdown))
+        );
+        assert!(matches!(s.m.phase, Phase::Listening { .. }));
+        assert_eq!(s.m.queued_announcements(), 1);
+        // The new conversation runs; the announcement comes after its reply.
+        s.at(2005, Event::CaptureStarted);
+        s.heard(2100, "and the weather", 0.9);
+        let job = s.job();
+        let a = s.at(4000, Event::JobFinished { job });
+        assert_eq!(speak_text(&a), Some(CHESS_READY));
+    }
+
+    #[test]
+    fn javis_stop_is_followed_by_quiet_until_the_next_idle_tick() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.at(1500, task_done("chess program", "I wrote chess dot py."));
+        let a = s.wake_with(2000, WakeKind::Stop, false);
+        assert_eq!(a[0], Action::CancelJob);
+        assert!(a.iter().all(|x| !matches!(x, Action::Speak { .. })));
+        assert_eq!(s.m.phase, Phase::Idle);
+        // The queue is picked up by the idle housekeeping.
+        let a = s.at(30_000, Event::Tick);
+        assert_eq!(speak_text(&a), Some(CHESS_READY));
+    }
+
+    #[test]
+    fn nothing_is_announced_when_javis_is_off_and_nothing_is_kept() {
+        let mut s = Sim::siri(AssistantMode::Off);
+        assert!(s.at(0, task_done("chess program", "Done.")).is_empty());
+        assert_eq!(s.m.queued_announcements(), 0);
+        assert_eq!(s.m.phase, Phase::Idle);
+        // Switching Javis off with one waiting stops it being spoken.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let job = s.through_a_reply();
+        s.at(1500, task_done("chess program", "Done."));
+        s.input(2000, Input::SetMode(AssistantMode::Off));
+        assert!(s.at(2100, Event::JobFinished { job }).is_empty());
+        assert!(
+            s.at(30_000, Event::Tick)
+                .iter()
+                .all(|a| !matches!(a, Action::Speak { .. }))
+        );
+    }
+
+    #[test]
+    fn announcements_work_without_follow_ups_and_stop_at_shutdown() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.m.policy.follow_up = Duration::ZERO;
+        let a = s.at(0, task_done("chess program", "Done."));
+        assert!(speak_text(&a).is_some());
+        let job = s.job();
+        assert_eq!(
+            s.at(5000, Event::JobFinished { job }),
+            vec![Action::Publish(AssistantState::Idle)]
+        );
+        // After shutdown everything is ignored.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.input(0, Input::Shutdown);
+        assert!(s.at(10, task_done("chess program", "Done.")).is_empty());
+    }
+
+    #[test]
+    fn long_summaries_are_capped_and_flattened() {
+        let long = format!("Line one.\n\n{}", "word ".repeat(400));
+        let text = announcement("report", JobOutcome::Done, &long).unwrap();
+        assert!(text.starts_with("Your report is ready. Line one. word word"));
+        assert!(!text.contains('\n'));
+        assert!(text.chars().count() <= "Your report is ready. ".len() + MAX_SPOKEN_SUMMARY_CHARS);
+        // An empty summary leaves just the announcement.
+        assert_eq!(
+            announcement("report", JobOutcome::Done, "  ").as_deref(),
+            Some("Your report is ready.")
+        );
     }
 }

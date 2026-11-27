@@ -740,10 +740,13 @@ pub struct MemoryConfig {
     pub auto_extract: bool,
     /// Profile used for extraction/consolidation (a cheap model is fine).
     pub extract_profile: String,
-    /// Character budget for the memory block injected into the system prompt.
+    /// Character budget for the always-on memory block in the system prompt (pinned, profile and
+    /// preference memories; capped at 2500 characters). Other memories are retrieved per turn.
     pub prompt_budget_chars: usize,
     /// Keep a searchable log of past conversations.
     pub conversation_log: bool,
+    /// The weekly tidy trims the conversation log to this many days (0 = keep forever).
+    pub log_retention_days: u32,
 }
 
 impl Default for MemoryConfig {
@@ -754,6 +757,7 @@ impl Default for MemoryConfig {
             extract_profile: "fast".into(),
             prompt_budget_chars: 4000,
             conversation_log: true,
+            log_retention_days: 90,
         }
     }
 }

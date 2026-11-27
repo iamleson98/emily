@@ -1,7 +1,11 @@
-//! `deep_work`: hand a big task to a stronger model that works in the workspace.
+//! `deep_work`: hand a big task to a stronger model that works in the workspace, in the
+//! background.
 //!
-//! The run has a time budget. When it elapses the loop is stopped and a summary of the files
-//! written so far is returned; the same summary is synthesized if the model ends without text.
+//! The tool starts the sub-agent on its own task and returns at once, so the conversation goes
+//! on while it works. The job is tracked in the shared [`JobRegistry`]; it ends with the
+//! sub-agent's summary, at its time budget (a summary of the files written so far is
+//! synthesized), or when `cancel_task` stops it. Nothing the conversation does (wake words,
+//! cancelled turns, follow-up timeouts) cancels it.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,33 +16,43 @@ use javis_llm::{LlmProvider, Message, ToolSpec};
 use serde_json::{Value, json};
 
 use super::files::file_tools;
-use super::{Tool, ToolContext, ToolRegistry, str_field};
+use super::{Tool, ToolContext, ToolProgress, ToolRegistry, str_field};
 use crate::agent::{LoopConfig, LoopEnd, RoundReport, run_loop};
 use crate::error::AgentError;
+use crate::jobs::{JobHandle, JobOutcome, JobRegistry, JobReporter};
 use crate::prompt;
 
-/// Maximum model rounds the sub-agent may take.
-pub const MAX_ROUNDS: u32 = 20;
+/// Maximum model rounds the sub-agent may take. Files are written in pieces, so a program takes
+/// many rounds.
+pub const MAX_ROUNDS: u32 = 40;
 /// Default time budget of one run, in seconds.
 pub const DEFAULT_BUDGET_SECS: u64 = 600;
 /// Largest budget the `budget_secs` argument may request, in seconds.
 pub const MAX_BUDGET_SECS: u64 = 900;
 /// Smallest budget honored, in seconds.
 const MIN_BUDGET_SECS: u64 = 5;
-/// Safety net above the budget (the budget itself ends the run cleanly).
-const TIMEOUT: Duration = Duration::from_secs(MAX_BUDGET_SECS + 60);
 /// File names listed individually in a synthesized summary.
 const MAX_LISTED_FILES: usize = 5;
+/// Longest job title kept, in characters.
+const MAX_TITLE_CHARS: usize = 40;
 
-/// A sub-agent on the smart provider that has only the workspace file tools.
-pub struct DeepWork {
+/// What a job needs to run the sub-agent.
+struct Worker {
     provider: Arc<dyn LlmProvider>,
     model: String,
     max_tokens: u32,
     temperature: Option<f32>,
 }
 
-/// Paths successfully written by `write_file` during one run, in first-write order.
+/// A sub-agent on the smart provider that has only the workspace file tools, run as a
+/// background job.
+pub struct DeepWork {
+    worker: Arc<Worker>,
+    jobs: JobRegistry,
+}
+
+/// Paths successfully written by `write_file` / `append_file` during one run, in first-write
+/// order.
 #[derive(Clone, Default)]
 struct WrittenFiles(Arc<Mutex<Vec<String>>>);
 
@@ -58,7 +72,8 @@ impl WrittenFiles {
     }
 }
 
-/// Delegates to a file tool and records the paths `write_file` writes successfully.
+/// Delegates to a file tool and records the paths `write_file` and `append_file` write
+/// successfully, reporting progress on the first write of each file.
 struct Recording {
     inner: Arc<dyn Tool>,
     written: WrittenFiles,
@@ -95,13 +110,13 @@ impl Tool for Recording {
 }
 
 /// The sub-agent's tools: the file tools minus `open_file` (it has no business opening apps on
-/// the user's desktop), with `write_file` calls recorded into `written`.
+/// the user's desktop), with `write_file` and `append_file` calls recorded into `written`.
 fn sub_agent_registry(written: &WrittenFiles) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     for tool in file_tools() {
         match tool.spec().name.as_str() {
             "open_file" => {}
-            "write_file" => registry.register(Arc::new(Recording {
+            "write_file" | "append_file" => registry.register(Arc::new(Recording {
                 inner: tool,
                 written: written.clone(),
             })),
@@ -112,13 +127,16 @@ fn sub_agent_registry(written: &WrittenFiles) -> ToolRegistry {
 }
 
 impl DeepWork {
-    /// Build the sub-agent from the `smart` profile.
-    pub fn new(provider: Arc<dyn LlmProvider>, profile: &ProfileConfig) -> Self {
+    /// Build the sub-agent from the `smart` profile; its jobs are tracked in `jobs`.
+    pub fn new(provider: Arc<dyn LlmProvider>, profile: &ProfileConfig, jobs: JobRegistry) -> Self {
         Self {
-            provider,
-            model: profile.model.clone(),
-            max_tokens: profile.max_tokens,
-            temperature: profile.temperature,
+            worker: Arc::new(Worker {
+                provider,
+                model: profile.model.clone(),
+                max_tokens: profile.max_tokens,
+                temperature: profile.temperature,
+            }),
+            jobs,
         }
     }
 }
@@ -132,6 +150,19 @@ fn budget_from(input: &Value) -> Duration {
         .unwrap_or(DEFAULT_BUDGET_SECS)
         .clamp(MIN_BUDGET_SECS, MAX_BUDGET_SECS);
     Duration::from_secs(secs)
+}
+
+/// The job title: whitespace collapsed, quotes stripped, at most [`MAX_TITLE_CHARS`] long.
+fn clean_title(raw: &str) -> String {
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = flat.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”'));
+    let title: String = flat.chars().take(MAX_TITLE_CHARS).collect();
+    let title = title.trim();
+    if title.is_empty() {
+        "background task".into()
+    } else {
+        title.to_owned()
+    }
 }
 
 /// "a.py", "a.py and b.md", "a, b, and c", "a, b, c, d, e, and 2 more files".
@@ -161,56 +192,18 @@ fn synthesize_summary(files: &[String], suffix: &str) -> String {
     )
 }
 
-#[async_trait]
-impl Tool for DeepWork {
-    fn sensitive(&self) -> bool {
-        true
-    }
-
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "deep_work".into(),
-            description: "Hand a substantial task to a stronger model that works in the user's \
-                          workspace folder and writes files: code, scripts, documents, reports, \
-                          plans, research write-ups, multi-step analysis. It returns a short \
-                          summary of what it made and where. It cannot hear the conversation, so \
-                          the task must be complete and explicit: goal, requirements, language, \
-                          file names, and any facts it needs. Takes several minutes and stops at \
-                          a time budget (10 minutes by default). Confirm the task with the user \
-                          first."
-                .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task": {"type": "string", "description": "Complete, self-contained task description."},
-                    "budget_secs": {
-                        "type": "integer",
-                        "minimum": MIN_BUDGET_SECS,
-                        "maximum": MAX_BUDGET_SECS,
-                        "description": "Optional time budget in seconds (default 600, max 900). Raise it only for clearly large tasks."
-                    }
-                },
-                "required": ["task"],
-                "additionalProperties": false
-            }),
-        }
-    }
-
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
-        Some("On it. This may take a minute.".into())
-    }
-
-    fn timeout(&self) -> Duration {
-        TIMEOUT
-    }
-
-    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
-        let task = str_field(&input, "task")?;
-        let budget = budget_from(&input);
-        std::fs::create_dir_all(&ctx.workspace)?;
+impl Worker {
+    /// Run the sub-agent to its end and say how it went.
+    async fn run(
+        &self,
+        task: &str,
+        budget: Duration,
+        ctx: &ToolContext,
+        written: &WrittenFiles,
+        reporter: &JobReporter,
+    ) -> (JobOutcome, String) {
         let system = prompt::deep_work_prompt(&ctx.workspace);
-        let written = WrittenFiles::default();
-        let registry = sub_agent_registry(&written);
+        let registry = sub_agent_registry(written);
         let started = std::time::Instant::now();
         let log_round = |r: &RoundReport| {
             tracing::info!(
@@ -221,6 +214,7 @@ impl Tool for DeepWork {
                 output_tokens = r.output_tokens,
                 "deep_work round finished"
             );
+            reporter.progress(Some(written.list()), None);
         };
         let cfg = LoopConfig {
             provider: self.provider.as_ref(),
@@ -236,16 +230,13 @@ impl Tool for DeepWork {
         };
         // The sub-agent works on its own history and does not see the conversation.
         let mut history = vec![Message::user_text(task)];
-        let sub_ctx = ToolContext {
-            recent_history: Arc::new(Vec::new()),
-            ..ctx.clone()
-        };
         // `run_loop` streams, so dropping it at the budget (or on cancellation inside it) stops
         // the model call and any running tool at once.
         let outcome = tokio::select! {
             biased;
+            _ = ctx.cancel.cancelled() => Some(Err(AgentError::Cancelled)),
             _ = tokio::time::sleep(budget) => None,
-            r = run_loop(&cfg, &mut history, &sub_ctx) => Some(r),
+            r = run_loop(&cfg, &mut history, ctx) => Some(r),
         };
         let files = written.list();
         match outcome {
@@ -253,44 +244,155 @@ impl Tool for DeepWork {
                 tracing::info!(files = files.len(), "deep_work reached its time budget");
                 let minutes = budget.as_secs().div_ceil(60);
                 let unit = if minutes == 1 { "minute" } else { "minutes" };
-                Ok(if files.is_empty() {
-                    format!(
-                        "I ran out of time after {minutes} {unit} before writing any files. \
-                         Try a smaller task."
-                    )
-                } else {
-                    synthesize_summary(
-                        &files,
-                        &format!(
-                            ", but I stopped at the {minutes} {unit} time limit, so it may be unfinished."
-                        ),
-                    )
-                })
+                (
+                    JobOutcome::Unfinished,
+                    if files.is_empty() {
+                        format!(
+                            "I ran out of time after {minutes} {unit} before writing any files. \
+                             Try a smaller task."
+                        )
+                    } else {
+                        synthesize_summary(
+                            &files,
+                            &format!(
+                                ", but I stopped at the {minutes} {unit} time limit, so it may be unfinished."
+                            ),
+                        )
+                    },
+                )
             }
-            Some(Ok(LoopEnd::Completed { text, .. })) if !text.trim().is_empty() => Ok(text),
+            Some(Ok(LoopEnd::Completed { text, .. })) if !text.trim().is_empty() => {
+                (JobOutcome::Done, text)
+            }
             Some(Ok(LoopEnd::Completed { .. })) if !files.is_empty() => {
-                Ok(synthesize_summary(&files, "."))
+                (JobOutcome::Done, synthesize_summary(&files, "."))
             }
-            Some(Ok(LoopEnd::Completed { .. })) => Err(AgentError::tool(
-                "the sub-agent finished without a summary or any files",
-            )),
-            Some(Ok(LoopEnd::Cancelled { .. })) => Err(AgentError::Cancelled),
-            Some(Err(AgentError::Cancelled)) => Err(AgentError::Cancelled),
+            Some(Ok(LoopEnd::Completed { .. })) => (
+                JobOutcome::Failed,
+                "the sub-agent finished without a summary or any files".into(),
+            ),
+            Some(Ok(LoopEnd::Cancelled { .. })) | Some(Err(AgentError::Cancelled)) => {
+                (JobOutcome::Cancelled, "The task was cancelled.".into())
+            }
             Some(Err(e)) if !files.is_empty() => {
                 tracing::warn!("deep_work failed after writing files: {e}");
-                Ok(synthesize_summary(
-                    &files,
-                    ", but then I hit an error, so it may be unfinished.",
-                ))
+                (
+                    JobOutcome::Unfinished,
+                    synthesize_summary(
+                        &files,
+                        ", but then I hit an error, so it may be unfinished.",
+                    ),
+                )
             }
-            Some(Err(e)) => Err(e),
+            Some(Err(e)) => {
+                tracing::warn!("deep_work failed: {e}");
+                (JobOutcome::Failed, e.to_string())
+            }
         }
+    }
+}
+
+/// The background task of one job: run the sub-agent, mirror its progress into the registry and
+/// report the end.
+async fn run_job(
+    worker: Arc<Worker>,
+    handle: JobHandle,
+    task: String,
+    budget: Duration,
+    ctx: ToolContext,
+) {
+    let written = WrittenFiles::default();
+    let reporter = handle.reporter();
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<ToolProgress>();
+    let forward = {
+        let (written, reporter) = (written.clone(), reporter.clone());
+        tokio::spawn(async move {
+            while let Some(report) = progress_rx.recv().await {
+                reporter.progress(Some(written.list()), Some(report.message));
+            }
+        })
+    };
+    let sub_ctx = ToolContext {
+        cancel: handle.cancel_token(),
+        progress: Some(progress_tx),
+        recent_history: Arc::new(Vec::new()),
+        user_text: Arc::from(""),
+        ..ctx
+    };
+    let (outcome, summary) = worker
+        .run(&task, budget, &sub_ctx, &written, &reporter)
+        .await;
+    drop(sub_ctx);
+    forward.abort();
+    reporter.progress(Some(written.list()), None);
+    tracing::info!(
+        ?outcome,
+        files = written.list().len(),
+        "deep_work job ended"
+    );
+    handle.finish(outcome, summary);
+}
+
+#[async_trait]
+impl Tool for DeepWork {
+    fn sensitive(&self) -> bool {
+        true
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "deep_work".into(),
+            description: "Hand a substantial task to a stronger model that works in the user's \
+                          workspace folder and writes files: code, scripts, documents, reports, \
+                          plans, research write-ups, multi-step analysis. It runs in the \
+                          BACKGROUND: this call returns at once, the user can keep talking, and \
+                          Javis announces the result when it is done (minutes later). Only one \
+                          such task runs at a time. It cannot hear the conversation, so the task \
+                          must be complete and explicit: goal, requirements, language, file \
+                          names, and any facts it needs. It stops at a time budget (10 minutes \
+                          by default). Confirm the task with the user first."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "description": "Complete, self-contained task description."},
+                    "title": {"type": "string", "description": "Short name of the task, 2 to 5 words, in the user's language, e.g. \"chess program\". Spoken in the announcement (\"Your chess program is ready\")."},
+                    "budget_secs": {
+                        "type": "integer",
+                        "minimum": MIN_BUDGET_SECS,
+                        "maximum": MAX_BUDGET_SECS,
+                        "description": "Optional time budget in seconds (default 600, max 900). Raise it only for clearly large tasks."
+                    }
+                },
+                "required": ["task", "title"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
+        let task = str_field(&input, "task")?.to_owned();
+        let title = clean_title(str_field(&input, "title")?);
+        let budget = budget_from(&input);
+        std::fs::create_dir_all(&ctx.workspace)?;
+        let handle = self.jobs.start(&title).map_err(AgentError::tool)?;
+        tracing::info!(%title, budget_secs = budget.as_secs(), "deep_work started in the background");
+        let worker = Arc::clone(&self.worker);
+        tokio::spawn(run_job(worker, handle, task, budget, ctx.clone()));
+        Ok(format!(
+            "Started working on \"{title}\" in the background. Nothing is ready yet: the result \
+             will be announced when it is done (it can take several minutes). Tell the user in \
+             one short sentence that you have started on the {title} and that they can keep \
+             talking meanwhile. Do not wait for it and do not describe files that do not exist \
+             yet; use task_status if they ask how it is going."
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jobs::{FinishedJob, JobStatus};
     use crate::testutil::{Reply, ScriptedProvider, TempDir, test_ctx};
     use javis_llm::{StopReason, StreamEvent, Usage};
 
@@ -305,64 +407,24 @@ mod tests {
         javis_core::Config::default().llm.profiles["smart"].clone()
     }
 
-    #[tokio::test]
-    async fn sub_agent_writes_files_and_returns_the_summary() {
-        let tmp = TempDir::new("deepwork");
-        let ws = tmp.path().join("ws");
-        let provider = ScriptedProvider::sequence(vec![
-            Reply::ok(vec![
-                StreamEvent::ToolCall {
-                    id: "w1".into(),
-                    name: "write_file".into(),
-                    input: json!({"path": "src/parser.py", "content": "print('hi')\n"}),
-                },
-                done(StopReason::ToolUse),
-            ]),
-            Reply::ok(vec![
-                StreamEvent::TextDelta("I wrote parser dot py.".into()),
-                done(StopReason::EndTurn),
-            ]),
-        ]);
-        let tool = DeepWork::new(provider.clone(), &profile());
-        let out = tool
-            .call(json!({"task": "write a parser"}), &test_ctx(&ws))
-            .await
-            .unwrap();
-        assert_eq!(out, "I wrote parser dot py.");
-        assert_eq!(
-            std::fs::read_to_string(ws.join("src/parser.py")).unwrap(),
-            "print('hi')\n"
-        );
-
-        let reqs = provider.requests();
-        assert_eq!(reqs[0].model, profile().model);
-        assert!(reqs[0].system.contains("sandboxed workspace folder"));
-        assert_eq!(reqs[0].messages[0].text(), "write a parser");
-        let names: Vec<_> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["read_file", "write_file", "list_files"]);
-        assert_eq!(reqs[1].messages.len(), 3);
+    fn tool(provider: Arc<ScriptedProvider>) -> (DeepWork, JobRegistry) {
+        let jobs = JobRegistry::new();
+        (DeepWork::new(provider, &profile(), jobs.clone()), jobs)
     }
 
-    #[tokio::test]
-    async fn cancellation_and_empty_run_are_errors() {
-        let tmp = TempDir::new("deepwork2");
-        let ctx = test_ctx(&tmp.path().join("ws"));
-        let provider = ScriptedProvider::sequence(vec![Reply::ok(vec![done(StopReason::EndTurn)])]);
-        let tool = DeepWork::new(provider, &profile());
-        assert!(tool.call(json!({"task": "x"}), &ctx).await.is_err());
-
-        let provider = ScriptedProvider::sequence(vec![Reply::hanging(vec![])]);
-        let tool = DeepWork::new(provider, &profile());
-        let cancel = ctx.cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            cancel.cancel();
-        });
-        assert!(matches!(
-            tool.call(json!({"task": "x"}), &ctx).await,
-            Err(AgentError::Cancelled)
-        ));
-        assert_eq!(tool.timeout(), Duration::from_secs(960));
+    /// Start a job and wait for its end.
+    async fn run_to_end(
+        tool: &DeepWork,
+        jobs: &JobRegistry,
+        input: Value,
+        ctx: &ToolContext,
+    ) -> FinishedJob {
+        tool.call(input, ctx).await.unwrap();
+        jobs.wait_idle().await;
+        let JobStatus::Idle { last: Some(job) } = jobs.status() else {
+            panic!("the job should have finished");
+        };
+        job
     }
 
     fn write_call(id: &str, path: &str) -> Reply {
@@ -376,8 +438,163 @@ mod tests {
         ])
     }
 
+    fn text_reply(text: &str) -> Reply {
+        Reply::ok(vec![
+            StreamEvent::TextDelta(text.into()),
+            done(StopReason::EndTurn),
+        ])
+    }
+
     fn files(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_call_returns_at_once_while_the_job_runs_in_the_background() {
+        let tmp = TempDir::new("dw-bg");
+        let ws = tmp.path().join("ws");
+        // The model never answers: only a call that does not wait for it returns.
+        let (tool, jobs) = tool(ScriptedProvider::sequence(vec![Reply::hanging(vec![])]));
+        let ctx = test_ctx(&ws);
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            tool.call(json!({"task": "chess", "title": "chess program"}), &ctx),
+        )
+        .await
+        .expect("must not block")
+        .unwrap();
+        assert!(
+            out.contains("Started working on \"chess program\" in the background"),
+            "{out}"
+        );
+        let JobStatus::Running(job) = jobs.status() else {
+            panic!("the job must be running");
+        };
+        assert_eq!(job.title, "chess program");
+
+        // Cancelling the turn does not stop it.
+        ctx.cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(matches!(jobs.status(), JobStatus::Running(_)));
+
+        // Only cancel_task (the registry's token) does.
+        assert_eq!(jobs.cancel().as_deref(), Some("chess program"));
+        jobs.wait_idle().await;
+        let JobStatus::Idle { last: Some(last) } = jobs.status() else {
+            panic!("finished");
+        };
+        assert_eq!(last.outcome, JobOutcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_second_job_is_refused_while_one_runs() {
+        let tmp = TempDir::new("dw-second");
+        let (tool, jobs) = tool(ScriptedProvider::sequence(vec![Reply::hanging(vec![])]));
+        let ctx = test_ctx(&tmp.path().join("ws"));
+        tool.call(json!({"task": "a", "title": "chess program"}), &ctx)
+            .await
+            .unwrap();
+        let err = tool
+            .call(json!({"task": "b", "title": "todo app"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("already running") && err.contains("chess program"),
+            "{err}"
+        );
+        jobs.cancel();
+        jobs.wait_idle().await;
+        // Free again.
+        let provider = ScriptedProvider::sequence(vec![text_reply("Done.")]);
+        let again = DeepWork::new(provider, &profile(), jobs.clone());
+        let job = run_to_end(
+            &again,
+            &jobs,
+            json!({"task": "b", "title": "todo app"}),
+            &ctx,
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Done);
+    }
+
+    #[tokio::test]
+    async fn arguments_are_validated_before_anything_starts() {
+        let tmp = TempDir::new("dw-args");
+        let (tool, jobs) = tool(ScriptedProvider::sequence(vec![]));
+        let ctx = test_ctx(&tmp.path().join("ws"));
+        for bad in [
+            json!({"task": "x"}),
+            json!({"title": "x"}),
+            json!({"task": " ", "title": "t"}),
+        ] {
+            assert!(tool.call(bad, &ctx).await.is_err());
+        }
+        assert_eq!(jobs.status(), JobStatus::Idle { last: None });
+    }
+
+    #[test]
+    fn titles_are_cleaned() {
+        assert_eq!(clean_title("  chess \n program "), "chess program");
+        assert_eq!(clean_title("\"chess program\""), "chess program");
+        assert_eq!(clean_title("\"\""), "background task");
+        assert_eq!(
+            clean_title(&"x".repeat(100)).chars().count(),
+            MAX_TITLE_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn sub_agent_writes_files_and_the_job_holds_the_summary() {
+        let tmp = TempDir::new("deepwork");
+        let ws = tmp.path().join("ws");
+        let provider = ScriptedProvider::sequence(vec![
+            write_call("w1", "src/parser.py"),
+            text_reply("I wrote parser dot py."),
+        ]);
+        let (tool, jobs) = tool(provider.clone());
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "write a parser", "title": "parser"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Done);
+        assert_eq!(job.summary, "I wrote parser dot py.");
+        assert_eq!(job.files, ["src/parser.py"]);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/parser.py")).unwrap(),
+            "x\n"
+        );
+
+        let reqs = provider.requests();
+        assert_eq!(reqs[0].model, profile().model);
+        assert!(reqs[0].system.contains("sandboxed workspace folder"));
+        assert_eq!(reqs[0].messages[0].text(), "write a parser");
+        let names: Vec<_> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["read_file", "write_file", "append_file", "list_files"]
+        );
+        assert_eq!(reqs[1].messages.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_empty_run_fails() {
+        let tmp = TempDir::new("deepwork2");
+        let (tool, jobs) = tool(ScriptedProvider::sequence(vec![Reply::ok(vec![done(
+            StopReason::EndTurn,
+        )])]));
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "x", "title": "x"}),
+            &test_ctx(&tmp.path().join("ws")),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Failed);
+        assert!(job.summary.contains("without a summary"), "{}", job.summary);
     }
 
     #[test]
@@ -446,12 +663,18 @@ mod tests {
             write_call("w4", "a.py"), // rewriting a file lists it once
             Reply::ok(vec![done(StopReason::EndTurn)]),
         ]);
-        let tool = DeepWork::new(provider, &profile());
-        let out = tool
-            .call(json!({"task": "make a thing"}), &test_ctx(&ws))
-            .await
-            .unwrap();
-        assert_eq!(out, "I created a.py and README.md in your Javis folder.");
+        let (tool, jobs) = tool(provider);
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "make a thing", "title": "thing"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(
+            job.summary,
+            "I created a.py and README.md in your Javis folder."
+        );
         assert!(!tmp.path().join("escape.txt").exists());
     }
 
@@ -460,18 +683,20 @@ mod tests {
         let tmp = TempDir::new("deepwork4");
         let provider =
             ScriptedProvider::new(|n, _| write_call(&format!("w{n}"), &format!("f{n}.txt")));
-        let tool = DeepWork::new(provider.clone(), &profile());
-        let out = tool
-            .call(
-                json!({"task": "loop forever"}),
-                &test_ctx(&tmp.path().join("ws")),
-            )
-            .await
-            .unwrap();
+        let (tool, jobs) = tool(provider.clone());
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "loop forever", "title": "loop"}),
+            &test_ctx(&tmp.path().join("ws")),
+        )
+        .await;
         // The final round's tool call is ignored; the summary comes from the files.
         assert!(
-            out.starts_with("I created f0.txt, f1.txt, f2.txt, f3.txt, f4.txt, and "),
-            "{out}"
+            job.summary
+                .starts_with("I created f0.txt, f1.txt, f2.txt, f3.txt, f4.txt, and "),
+            "{}",
+            job.summary
         );
         let reqs = provider.requests();
         assert_eq!(reqs.len(), MAX_ROUNDS as usize);
@@ -500,36 +725,48 @@ mod tests {
             write_call("w1", "draft.md"),
             Reply::hanging(vec![StreamEvent::TextDelta("thinking about".into())]),
         ]);
-        let tool = DeepWork::new(provider.clone(), &profile());
+        let (tool, jobs) = tool(provider.clone());
         let started = tokio::time::Instant::now();
-        let out = tool
-            .call(json!({"task": "write a long report"}), &test_ctx(&ws))
-            .await
-            .unwrap();
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "write a long report", "title": "report"}),
+            &test_ctx(&ws),
+        )
+        .await;
         assert_eq!(started.elapsed(), Duration::from_secs(600));
+        assert_eq!(job.outcome, JobOutcome::Unfinished);
         assert!(
-            out.starts_with("I created draft.md in your Javis folder"),
-            "{out}"
+            job.summary
+                .starts_with("I created draft.md in your Javis folder"),
+            "{}",
+            job.summary
         );
-        assert!(out.contains("10 minutes"), "{out}");
-        assert!(out.contains("unfinished"), "{out}");
+        assert!(job.summary.contains("10 minutes"), "{}", job.summary);
+        assert!(job.summary.contains("unfinished"), "{}", job.summary);
         assert_eq!(provider.requests().len(), 2);
     }
 
     #[test]
-    fn budget_constants_follow_the_spec() {
+    fn spec_follows_the_contract() {
         assert_eq!(DEFAULT_BUDGET_SECS, 600);
         assert_eq!(MAX_BUDGET_SECS, 900);
-        let spec = DeepWork::new(ScriptedProvider::sequence(vec![]), &profile()).spec();
+        let (tool, _) = tool(ScriptedProvider::sequence(vec![]));
+        let spec = tool.spec();
         assert_eq!(
             spec.input_schema["properties"]["budget_secs"]["maximum"],
             900
         );
+        assert_eq!(spec.input_schema["required"], json!(["task", "title"]));
         assert!(spec.description.contains("10 minutes"));
+        assert!(spec.description.contains("BACKGROUND"));
+        // The call itself returns at once, so the default tool timeout applies.
+        assert_eq!(tool.timeout(), super::super::DEFAULT_TOOL_TIMEOUT);
+        assert!(tool.spoken_hint(&json!({})).is_none());
     }
 
     #[tokio::test]
-    async fn each_new_file_reports_progress() {
+    async fn each_new_file_updates_the_job_status() {
         let tmp = TempDir::new("deepwork-progress");
         let ws = tmp.path().join("ws");
         let provider = ScriptedProvider::sequence(vec![
@@ -542,25 +779,80 @@ mod tests {
                 },
                 StreamEvent::ToolCall {
                     id: "w3".into(),
-                    name: "write_file".into(),
+                    name: "append_file".into(),
                     input: json!({"path": "README.md", "content": "hi"}),
                 },
                 done(StopReason::ToolUse),
             ]),
             write_call("w4", "src/parser.py"), // a rewrite is not a new file
-            Reply::ok(vec![
-                StreamEvent::TextDelta("Done.".into()),
-                done(StopReason::EndTurn),
-            ]),
+            Reply::hanging(vec![]),
         ]);
+        let (tool, jobs) = tool(provider);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        jobs.set_listener(tx);
+        tool.call(json!({"task": "write", "title": "parser"}), &test_ctx(&ws))
+            .await
+            .unwrap();
+        // Wait for the third round to hang: both files are known by then.
+        let mut last_progress = None;
+        while last_progress.as_deref() != Some("Wrote README.md") {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("progress")
+                .expect("listener open");
+            if ev == crate::jobs::JobEvent::Changed
+                && let JobStatus::Running(r) = jobs.status()
+            {
+                last_progress = r.last_progress;
+            }
+        }
+        let JobStatus::Running(r) = jobs.status() else {
+            panic!("still running");
+        };
+        assert_eq!(r.files, ["src/parser.py", "README.md"]);
+        jobs.cancel();
+        jobs.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn recording_counts_append_file_and_reports_once_per_file() {
+        let tmp = TempDir::new("deepwork-recording");
+        let ws = tmp.path().join("ws");
+        let written = WrittenFiles::default();
+        let registry = sub_agent_registry(&written);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = ToolContext {
             progress: Some(tx),
             ..test_ctx(&ws)
         };
-        let tool = DeepWork::new(provider, &profile());
-        let out = tool.call(json!({"task": "write"}), &ctx).await.unwrap();
-        assert_eq!(out, "Done.");
+        let call = |name: &'static str, input: Value| {
+            let registry = &registry;
+            let ctx = &ctx;
+            async move { registry.get(name).unwrap().call(input, ctx).await }
+        };
+        call("write_file", json!({"path": "big.py", "content": "a\n"}))
+            .await
+            .unwrap();
+        call("append_file", json!({"path": "big.py", "content": "b\n"}))
+            .await
+            .unwrap();
+        call(
+            "append_file",
+            json!({"path": "src/new.py", "content": "c\n"}),
+        )
+        .await
+        .unwrap();
+        // A failed append is not recorded.
+        assert!(
+            call("append_file", json!({"path": "../x", "content": "c"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(written.list(), ["big.py", "src/new.py"]);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("big.py")).unwrap(),
+            "a\nb\n"
+        );
         drop(ctx);
         let mut got = Vec::new();
         while let Ok(p) = rx.try_recv() {
@@ -569,8 +861,8 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("deep_work".to_owned(), "Wrote parser.py".to_owned()),
-                ("deep_work".to_owned(), "Wrote README.md".to_owned()),
+                ("deep_work".to_owned(), "Wrote big.py".to_owned()),
+                ("deep_work".to_owned(), "Wrote new.py".to_owned()),
             ]
         );
     }
@@ -578,59 +870,68 @@ mod tests {
     #[tokio::test]
     async fn a_closed_progress_receiver_is_harmless() {
         let tmp = TempDir::new("deepwork-progress2");
-        let provider = ScriptedProvider::sequence(vec![
-            write_call("w1", "a.py"),
-            Reply::ok(vec![
-                StreamEvent::TextDelta("ok".into()),
-                done(StopReason::EndTurn),
-            ]),
-        ]);
+        let written = WrittenFiles::default();
+        let registry = sub_agent_registry(&written);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
         let ctx = ToolContext {
             progress: Some(tx),
             ..test_ctx(&tmp.path().join("ws"))
         };
-        let out = DeepWork::new(provider, &profile())
-            .call(json!({"task": "x"}), &ctx)
+        registry
+            .get("write_file")
+            .unwrap()
+            .call(json!({"path": "a.py", "content": "x"}), &ctx)
             .await
             .unwrap();
-        assert_eq!(out, "ok");
+        assert_eq!(written.list(), ["a.py"]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn budget_argument_applies_and_no_files_means_an_honest_message() {
         let tmp = TempDir::new("deepwork6");
-        let provider = ScriptedProvider::sequence(vec![Reply::hanging(vec![])]);
-        let tool = DeepWork::new(provider, &profile());
+        let (tool, jobs) = tool(ScriptedProvider::sequence(vec![Reply::hanging(vec![])]));
         let started = tokio::time::Instant::now();
-        let out = tool
-            .call(
-                json!({"task": "x", "budget_secs": 60}),
-                &test_ctx(&tmp.path().join("ws")),
-            )
-            .await
-            .unwrap();
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "x", "title": "x", "budget_secs": 60}),
+            &test_ctx(&tmp.path().join("ws")),
+        )
+        .await;
         assert_eq!(started.elapsed(), Duration::from_secs(60));
-        assert!(out.contains("1 minute"), "{out}");
-        assert!(out.contains("before writing any files"), "{out}");
+        assert!(job.summary.contains("1 minute"), "{}", job.summary);
+        assert!(
+            job.summary.contains("before writing any files"),
+            "{}",
+            job.summary
+        );
+        assert_eq!(job.outcome, JobOutcome::Unfinished);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn user_cancellation_beats_the_budget() {
+    async fn cancel_task_beats_the_budget_and_keeps_the_files() {
         let tmp = TempDir::new("deepwork7");
-        let ctx = test_ctx(&tmp.path().join("ws"));
+        let ws = tmp.path().join("ws");
         let provider =
             ScriptedProvider::sequence(vec![write_call("w1", "a.py"), Reply::hanging(vec![])]);
-        let tool = DeepWork::new(provider, &profile());
-        let cancel = ctx.cancel.clone();
+        let (tool, jobs) = tool(provider);
+        tool.call(json!({"task": "x", "title": "x"}), &test_ctx(&ws))
+            .await
+            .unwrap();
+        let canceller = jobs.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            cancel.cancel();
+            canceller.cancel();
         });
         let started = tokio::time::Instant::now();
-        let res = tool.call(json!({"task": "x"}), &ctx).await;
-        assert!(matches!(res, Err(AgentError::Cancelled)));
+        jobs.wait_idle().await;
         assert_eq!(started.elapsed(), Duration::from_secs(10));
+        let JobStatus::Idle { last: Some(job) } = jobs.status() else {
+            panic!("finished");
+        };
+        assert_eq!(job.outcome, JobOutcome::Cancelled);
+        assert_eq!(job.files, ["a.py"]);
+        assert!(ws.join("a.py").exists());
     }
 }

@@ -243,6 +243,7 @@ impl OverlayModel {
             | UiEvent::Mode(_)
             | UiEvent::Wake(_)
             | UiEvent::AssistantDelta(_)
+            | UiEvent::Task(_)
             | UiEvent::LastExchange { .. }
             | UiEvent::Notice(_)
             | UiEvent::Quit => Vec::new(),

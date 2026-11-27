@@ -29,12 +29,21 @@ pub enum MemoryError {
     /// A conversation-log record could not be encoded.
     #[error("could not encode record: {0}")]
     Encode(#[from] serde_json::Error),
+    /// The derived SQLite index failed. The index is a cache, so callers log this and carry on.
+    #[error("memory index error: {0}")]
+    Index(String),
     /// The consolidation model call failed.
     #[error("consolidation model call failed: {0}")]
     Llm(#[from] javis_llm::LlmError),
     /// The consolidation model did not return usable JSON.
     #[error("consolidation response was not valid JSON: {0}")]
     InvalidResponse(String),
+}
+
+impl From<rusqlite::Error> for MemoryError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Index(e.to_string())
+    }
 }
 
 impl MemoryError {

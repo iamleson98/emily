@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use futures::future::BoxFuture;
-use javis_agent::{Agent, Tool, ToolRegistry, mcp};
+use javis_agent::{Agent, JobRegistry, Tool, ToolRegistry, mcp};
 use javis_audio::{MicHub, Player};
 use javis_core::Config;
 use javis_core::config::{LlmConfig, ProviderConfig, ProviderKind, TtsBackend};
@@ -135,6 +135,8 @@ impl Needs {
 #[derive(Clone)]
 pub struct Consolidator {
     store: Arc<MemoryStore>,
+    log: Option<Arc<ConversationLog>>,
+    log_retention_days: u32,
     provider: Arc<dyn LlmProvider>,
     model: String,
 }
@@ -152,6 +154,29 @@ impl Consolidator {
                 "memory consolidation finished"
             ),
             Err(e) => tracing::warn!("memory consolidation failed: {e}"),
+        }
+        // Weekly tidy (duplicate merge, stale retirement, log trim); at most once per 7 days.
+        let step = javis_memory::tidy::LlmStep {
+            provider: &*self.provider,
+            model: &self.model,
+        };
+        match javis_memory::tidy::run_if_due(
+            &self.store,
+            self.log.as_deref(),
+            Some(step),
+            self.log_retention_days,
+        )
+        .await
+        {
+            Ok(Some(r)) => tracing::info!(
+                clusters = r.clusters.len(),
+                retired = r.retired.len(),
+                pruned = r.pruned.len(),
+                log_removed = r.log_removed,
+                "memory tidy finished"
+            ),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("memory tidy failed: {e}"),
         }
     }
 }
@@ -437,6 +462,9 @@ pub struct Reuse {
     log: Option<Arc<ConversationLog>>,
     mcp: Option<Arc<McpSet>>,
     providers: ProviderPool,
+    /// The background job's registry always survives a reload: a task that is running keeps
+    /// running, and its result still reaches the orchestrator.
+    jobs: JobRegistry,
 }
 
 impl Reuse {
@@ -495,6 +523,9 @@ pub struct Runtime {
     pub mcp: Option<Arc<McpSet>>,
     /// What is not working.
     pub problems: Vec<Problem>,
+    /// The background job (`deep_work`) and its result, shared with the tools. Owned here so it
+    /// outlives the agent: a config reload rebuilds the tools but not the job.
+    pub jobs: JobRegistry,
     providers: ProviderPool,
     /// Spoken hints of the registered tools, for the phrase cache.
     tool_hints: Vec<String>,
@@ -526,6 +557,7 @@ impl Runtime {
         let plan = reuse.as_ref().map(|r| plan_reuse(&r.cfg, &cfg, r.have()));
         let keep = |pick: fn(&Plan) -> bool| plan.as_ref().is_some_and(pick);
         let old = reuse.as_ref();
+        let jobs = old.map(|r| r.jobs.clone()).unwrap_or_default();
 
         let (stt, tts, player, agent) = tokio::join!(
             async {
@@ -567,7 +599,7 @@ impl Runtime {
             },
             async {
                 if needs.agent {
-                    Some(build_agent(&cfg, needs, old, plan).await)
+                    Some(build_agent(&cfg, needs, old, plan, jobs.clone()).await)
                 } else {
                     None
                 }
@@ -659,6 +691,7 @@ impl Runtime {
             consolidator,
             mcp,
             problems,
+            jobs,
             providers,
             tool_hints,
             voice_is_new,
@@ -679,6 +712,7 @@ impl Runtime {
             log: self.log.clone(),
             mcp: self.mcp.clone(),
             providers: self.providers.clone(),
+            jobs: self.jobs.clone(),
         }
     }
 
@@ -919,6 +953,7 @@ async fn build_agent(
     needs: Needs,
     old: Option<&Reuse>,
     plan: Option<Plan>,
+    jobs: JobRegistry,
 ) -> Result<AgentParts, Problem> {
     let keep = |pick: fn(&Plan) -> bool| plan.as_ref().is_some_and(pick);
     let fast_profile = cfg.llm.profile(&cfg.llm.fast_profile).map_err(|e| {
@@ -960,7 +995,8 @@ async fn build_agent(
         Some(r) if keep(|p| p.memory) => (r.memory.clone(), r.log.clone()),
         _ => open_memory(cfg).await,
     };
-    let mut tools = ToolRegistry::with_builtins(cfg, smart, memory.clone(), log.clone());
+    let mut tools =
+        ToolRegistry::with_builtins_and_jobs(cfg, smart, memory.clone(), log.clone(), jobs);
     let mcp = match old.and_then(|r| r.mcp.clone()) {
         Some(set) if keep(|p| p.mcp) => {
             for tool in &set.tools {
@@ -992,6 +1028,8 @@ async fn build_agent(
                 |profile| match providers.get(&profile.provider, None) {
                     Ok(provider) => Some(Consolidator {
                         store: Arc::clone(store),
+                        log: log.clone(),
+                        log_retention_days: cfg.memory.log_retention_days,
                         provider,
                         model: profile.model.clone(),
                     }),
@@ -1575,6 +1613,7 @@ mod tests {
             pinned,
             created: now,
             updated: now,
+            life: Default::default(),
         }
     }
 

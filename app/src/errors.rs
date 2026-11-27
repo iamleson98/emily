@@ -62,6 +62,12 @@ pub enum Msg<'a> {
     NeedsKey(&'a str),
     /// The keychain could not be read.
     KeychainTrouble,
+    /// A background task finished: the opening of its announcement (the argument is its title).
+    TaskReady(&'a str),
+    /// A background task stopped before it was finished.
+    TaskUnfinished(&'a str),
+    /// A background task produced nothing.
+    TaskFailed(&'a str),
 }
 
 /// The sentence for `msg` in `lang`.
@@ -102,6 +108,9 @@ fn english(msg: Msg<'_>) -> String {
         Msg::BadSettings(p) => format!("The {p} settings look wrong. Run javis doctor."),
         Msg::NeedsKey(p) => format!("I need an API key for {p}. Run javis setup."),
         Msg::KeychainTrouble => "I couldn't read your keychain. Run javis doctor.".into(),
+        Msg::TaskReady(t) => format!("Your {t} is ready."),
+        Msg::TaskUnfinished(t) => format!("Your {t} isn't finished."),
+        Msg::TaskFailed(t) => format!("Sorry, I couldn't finish your {t}."),
     }
 }
 
@@ -135,6 +144,8 @@ fn vietnamese(msg: Msg<'_>) -> String {
         Msg::BadSettings(p) => format!("Cài đặt {p} có vẻ sai. Hãy chạy javis doctor."),
         Msg::NeedsKey(p) => format!("Tôi cần khóa API cho {p}. Hãy chạy javis setup."),
         Msg::KeychainTrouble => "Tôi không đọc được chuỗi khóa của bạn. Hãy chạy javis doctor.".into(),
+        // Task announcements are English only.
+        Msg::TaskReady(_) | Msg::TaskUnfinished(_) | Msg::TaskFailed(_) => english(msg),
     }
 }
 
@@ -529,6 +540,18 @@ mod tests {
         assert!(spoken_audio_error(&AudioError::NoInputDevice, Lang::En).contains("microphone"));
         assert!(
             spoken_audio_error(&AudioError::Device("x".into()), Lang::En).contains("microphone")
+        );
+    }
+
+    #[test]
+    fn task_announcements_are_english_only() {
+        assert_eq!(
+            say(Lang::En, Msg::TaskReady("chess program")),
+            "Your chess program is ready."
+        );
+        assert_eq!(
+            say(Lang::Vi, Msg::TaskFailed("report")),
+            say(Lang::En, Msg::TaskFailed("report"))
         );
     }
 

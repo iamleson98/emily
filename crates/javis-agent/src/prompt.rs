@@ -194,11 +194,22 @@ write files, so give a one or two sentence summary and say so if they want more.
     if deep_work {
         p.push_str(
             "- Use `deep_work` for code, documents, analysis or multi-step reasoning. It\n  \
-runs a stronger model that writes files into the workspace and returns a summary. Then tell\n  \
-the user in one or two sentences what you made and where it is (\"I wrote the script to\n  \
-parser dot py in your Javis folder and opened it.\"). Give `deep_work` a complete, explicit\n  \
-task description: it does not hear the conversation.\n",
+runs a stronger model in the BACKGROUND that writes files into the workspace: the call returns\n  \
+at once with \"started\", the result comes minutes later. Give `deep_work` a complete, explicit\n  \
+task description (it does not hear the conversation) and a `title` of two to five words in the\n  \
+user's language (\"chess program\"). Then say in one short sentence that you have started on it\n  \
+and that they can keep talking meanwhile. Never describe files or results yet: nothing exists\n  \
+until it finishes. When it finishes, the app announces the result aloud by itself, so you do not\n  \
+need to. Only one such task runs at a time: if one is running, tell the user instead of\n  \
+starting another.\n",
         );
+        if has(tools, "task_status") {
+            p.push_str(
+                "- Use `task_status` when the user asks how the background task is going, what\n  \
+it made, or says \"it\" about a task you announced as finished (it holds the result and the file\n  \
+names). Use `cancel_task` when they want it stopped. Answer in a sentence or two.\n",
+            );
+        }
         if !has(tools, "write_file") {
             p.push_str(
                 "- You cannot write files yourself: ALL writing of code or documents goes through\n  \
@@ -283,7 +294,9 @@ keys, card numbers).\n",
             );
         }
         if has(tools, "recall") {
-            p.push_str("- Use `recall` when the user refers to something from the past that isn't below.\n");
+            p.push_str("- Use `recall` when the user refers to something from the past that isn't below (only your\n  \
+always-needed memories are listed; the rest, and summaries of earlier conversations, are searched on\n  \
+demand). Set `about_past` for \"what did we talk about…\" questions.\n");
         }
         if has(tools, "forget") {
             p.push_str(
@@ -315,10 +328,22 @@ pub fn deep_work_prompt(workspace: &Path) -> String {
     format!(
         "You are an expert engineer and writer working inside a sandboxed workspace folder at\n\
 {}. Complete the task fully and to a high standard using the file tools: write\n\
-complete, working, well-structured files (no placeholders or TODOs). Prefer a few\n\
-well-named files. When finished, reply with a two to four sentence plain-text summary for a\n\
-voice assistant to read aloud: what you created, the file names, and anything the user must\n\
-do next. No markdown in the summary.",
+complete, working, well-structured files (no placeholders or TODOs).\n\n\
+How to work:\n\
+1. Plan first. Call list_files once to see what exists, then decide the file layout before\n\
+writing anything. A short plan is enough; do not deliberate at length.\n\
+2. Build in pieces. Your output per turn is limited, and a tool call that gets cut off is lost\n\
+entirely, so never write a whole program in one call. Split programs into modules (for example\n\
+board, pieces, rules, interface, main), keep each file under about 250 lines, and write one file\n\
+per write_file call.\n\
+3. If a single file really must be longer, write its first part with write_file and continue with\n\
+append_file, again in pieces under about 250 lines, in order, one call at a time.\n\
+4. Write the modules that others depend on first and the entry point and README last; keep\n\
+imports and names consistent across files.\n\
+5. If a call comes back cut off or failed, write a smaller piece. Never repeat the same large call.\n\n\
+When finished, reply with a two to four sentence plain-text summary for a voice assistant to\n\
+read aloud: what you created, the file names, and anything the user must do next.\n\
+No markdown in the summary.",
         workspace.display()
     )
 }
@@ -391,6 +416,8 @@ mod tests {
             "read_file",
             "write_file",
             "deep_work",
+            "task_status",
+            "cancel_task",
             "ask_expert",
             "remember",
             "recall",
@@ -569,6 +596,33 @@ mod tests {
         let p = deep_work_prompt(Path::new("/tmp/ws"));
         assert!(p.contains("workspace folder at\n/tmp/ws."));
         assert!(p.contains("No markdown in the summary."));
+        assert!(p.contains("two to four sentence plain-text summary"));
+    }
+
+    #[test]
+    fn deep_work_prompt_teaches_incremental_writing() {
+        let p = deep_work_prompt(Path::new("/tmp/ws"));
+        assert!(p.contains("Plan first"));
+        assert!(p.contains("under about 250 lines"));
+        assert!(p.contains("one file\nper write_file call"));
+        assert!(p.contains("append_file"));
+        assert!(p.contains("cut off"));
+        assert!(!p.contains("Prefer a few"));
+    }
+
+    #[test]
+    fn fast_prompt_describes_the_background_task() {
+        let cfg = Config::default();
+        let p = build(&cfg, &all_tools(), None);
+        assert!(p.contains("BACKGROUND"));
+        assert!(p.contains("`title`"));
+        assert!(p.contains("keep talking"));
+        assert!(p.contains("announces the result aloud"));
+        assert!(p.contains("Use `task_status`") && p.contains("`cancel_task`"));
+        assert!(p.contains("Only one such task runs at a time"));
+        // Without the job tools the prompt does not mention them.
+        let p = build(&cfg, &[spec("read_file"), spec("deep_work")], None);
+        assert!(p.contains("BACKGROUND") && !p.contains("task_status"));
     }
 
     #[test]

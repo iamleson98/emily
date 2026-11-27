@@ -1,18 +1,15 @@
-//! Memory tools: `remember`, `recall`, `forget`.
+//! Memory tools: `remember`, `forget`, and the registration of `recall` (see [`super::recall`]).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use javis_llm::ToolSpec;
-use javis_memory::{ConversationLog, Memory, MemoryDraft, MemoryKind, MemoryStore, TurnRecord};
+use javis_memory::{ConversationLog, MemoryDraft, MemoryKind, MemoryStore};
 use serde_json::{Value, json};
 
+use super::recall::Recall;
 use super::{Tool, ToolContext, str_field};
 use crate::error::AgentError;
-
-const RECALL_MEMORIES: usize = 5;
-const RECALL_TURNS: usize = 3;
-const CONTENT_CHARS: usize = 300;
 
 /// Build the memory tools that the available backends support. `remember` and `forget` need a
 /// [`MemoryStore`]; `recall` works with a store, a log, or both.
@@ -26,41 +23,11 @@ pub fn memory_tools(
             store: Arc::clone(store),
         }));
     }
-    tools.push(Arc::new(Recall {
-        store: store.clone(),
-        log,
-    }));
+    tools.push(Arc::new(Recall::new(store.clone(), log)));
     if let Some(store) = store {
         tools.push(Arc::new(Forget { store }));
     }
     tools
-}
-
-fn clip(text: &str, max: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", &flat[..i]),
-        None => flat,
-    }
-}
-
-fn memory_line(m: &Memory) -> String {
-    format!(
-        "- [{}] ({}) {}: {}",
-        m.id,
-        m.kind.as_str(),
-        m.title,
-        clip(&m.content, CONTENT_CHARS)
-    )
-}
-
-fn turn_line(t: &TurnRecord) -> String {
-    format!(
-        "- {}: user said \"{}\"; you answered \"{}\"",
-        t.at.format("%Y-%m-%d"),
-        clip(&t.user, 200),
-        clip(&t.assistant, 200)
-    )
 }
 
 /// Saves a durable fact about the user.
@@ -129,81 +96,6 @@ impl Tool for Remember {
     }
 }
 
-/// Searches memories and past conversations.
-pub struct Recall {
-    store: Option<Arc<MemoryStore>>,
-    log: Option<Arc<ConversationLog>>,
-}
-
-#[async_trait]
-impl Tool for Recall {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "recall".into(),
-            description:
-                "Search long-term memory and past conversations. Use when the user refers \
-                          to something from earlier that is not in the context, or asks \"what did \
-                          I tell you about…\"."
-                    .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Keywords to search for."}
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }),
-        }
-    }
-
-    async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
-        let query = str_field(&input, "query")?.to_owned();
-        let (store, log) = (self.store.clone(), self.log.clone());
-        tokio::task::spawn_blocking(move || {
-            let memories: Vec<Memory> = store
-                .map(|s| {
-                    s.search(&query, RECALL_MEMORIES)
-                        .into_iter()
-                        .map(|(m, _)| m)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let turns = match log {
-                Some(l) => l.search(&query, RECALL_TURNS)?,
-                None => Vec::new(),
-            };
-            Ok::<_, AgentError>(format_recall(&memories, &turns))
-        })
-        .await
-        .map_err(|e| AgentError::tool(format!("recall failed: {e}")))?
-    }
-}
-
-fn format_recall(memories: &[Memory], turns: &[TurnRecord]) -> String {
-    if memories.is_empty() && turns.is_empty() {
-        return "Nothing found.".into();
-    }
-    let mut out = String::new();
-    if !memories.is_empty() {
-        out.push_str("Memories:\n");
-        out.push_str(
-            &memories
-                .iter()
-                .map(memory_line)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-    }
-    if !turns.is_empty() {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str("Past conversations:\n");
-        out.push_str(&turns.iter().map(turn_line).collect::<Vec<_>>().join("\n"));
-    }
-    out
-}
-
 /// Deletes a memory by id.
 pub struct Forget {
     store: Arc<MemoryStore>,
@@ -254,6 +146,7 @@ impl Tool for Forget {
 mod tests {
     use super::*;
     use crate::testutil::{TempDir, test_ctx};
+    use javis_memory::TurnRecord;
 
     fn setup() -> (TempDir, Arc<MemoryStore>, Arc<ConversationLog>) {
         let tmp = TempDir::new("memtools");
@@ -301,7 +194,10 @@ mod tests {
         .unwrap();
 
         let found = recall.call(json!({"query": "Hanoi"}), &ctx).await.unwrap();
-        assert!(found.contains("Memories:\n- [lives-in-hanoi] (profile) Lives in Hanoi"));
+        assert!(
+            found.contains("Memories:\n- [lives-in-hanoi] (profile) Lives in Hanoi"),
+            "{found}"
+        );
         let found = recall
             .call(json!({"query": "Da Nang trip"}), &ctx)
             .await

@@ -1,4 +1,4 @@
-//! Workspace file tools: `read_file`, `write_file`, `list_files`, `open_file`.
+//! Workspace file tools: `read_file`, `write_file`, `append_file`, `list_files`, `open_file`.
 //!
 //! All paths are relative to the workspace folder. Absolute paths, `..` components and symlinks
 //! that lead outside the workspace are rejected.
@@ -24,11 +24,13 @@ pub const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const READ_WINDOW_CHARS: usize = 7000;
 const LIST_LIMIT: usize = 200;
 
-/// The four workspace file tools.
+/// The workspace file tools. `append_file` is only meant for the `deep_work` sub-agent (the fast
+/// registry leaves it out).
 pub fn file_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ReadFile),
         Arc::new(WriteFile),
+        Arc::new(AppendFile),
         Arc::new(ListFiles),
         Arc::new(OpenFile),
     ]
@@ -264,6 +266,77 @@ impl Tool for WriteFile {
         })
         .await
         .map_err(|e| AgentError::tool(format!("write failed: {e}")))?
+    }
+}
+
+/// Serializes `append_file` calls: they read, extend and replace a file, so two at once on the
+/// same file (a model may issue several calls in one round) would lose one of the pieces.
+static APPEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Appends text to a file in the workspace (creating it if needed).
+pub struct AppendFile;
+
+#[async_trait]
+impl Tool for AppendFile {
+    fn sensitive(&self) -> bool {
+        true
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "append_file".into(),
+            description: "Append text to the end of a file in the workspace folder, creating the \
+                          file (and folders) if it does not exist. Use it to build a long file in \
+                          pieces: write the first part with write_file, then add the following \
+                          parts here, in order, one call at a time. Keep each piece under about \
+                          250 lines. The content is added exactly as given, so start it with a \
+                          newline if the file does not already end with one."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path relative to the workspace, e.g. \"scripts/parse.py\"."},
+                    "content": {"type": "string", "description": "The text to add at the end of the file."}
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
+        let rel = str_field(&input, "path")?;
+        let content = input
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AgentError::tool("missing required string argument `content`"))?
+            .to_owned();
+        let target = resolve_for_write(&ctx.workspace, rel)?;
+        let workspace = ctx.workspace.clone();
+        let _guard = APPEND_LOCK.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let mut bytes = match std::fs::read(&target) {
+                Ok(existing) => existing,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(AgentError::Io(e)),
+            };
+            if bytes.len() + content.len() > MAX_WRITE_BYTES {
+                return Err(AgentError::tool(format!(
+                    "the file would be too large ({} bytes, limit {MAX_WRITE_BYTES}); split the work into more files",
+                    bytes.len() + content.len()
+                )));
+            }
+            bytes.extend_from_slice(content.as_bytes());
+            write_atomic(&target, &bytes)?;
+            Ok::<_, AgentError>(format!(
+                "Appended {} bytes to {} (now {} bytes)",
+                content.len(),
+                display_rel(&workspace, &target),
+                bytes.len()
+            ))
+        })
+        .await
+        .map_err(|e| AgentError::tool(format!("append failed: {e}")))?
     }
 }
 
@@ -692,9 +765,112 @@ mod tests {
         assert_eq!(names, ["same.txt"]);
     }
 
+    #[tokio::test]
+    async fn append_creates_then_extends_a_file() {
+        let tmp = TempDir::new("append");
+        let ws = tmp.path().join("ws");
+        let c = ctx(&ws);
+        let out = AppendFile
+            .call(json!({"path": "pkg/a.py", "content": "one\n"}), &c)
+            .await
+            .unwrap();
+        assert_eq!(out, "Appended 4 bytes to pkg/a.py (now 4 bytes)");
+        WriteFile
+            .call(json!({"path": "b.py", "content": "head\n"}), &c)
+            .await
+            .unwrap();
+        AppendFile
+            .call(json!({"path": "b.py", "content": "tail\n"}), &c)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.join("b.py")).unwrap(),
+            "head\ntail\n"
+        );
+        // Nothing but the file and the folder is left behind (no temp files).
+        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn append_is_sandboxed_like_write() {
+        let tmp = TempDir::new("append-guard");
+        let ws = tmp.path().join("ws");
+        let c = ctx(&ws);
+        for bad in ["../x", "a/../../x", "/etc/passwd", "~/x", "", "."] {
+            assert!(
+                AppendFile
+                    .call(json!({"path": bad, "content": "a"}), &c)
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(!tmp.path().join("x").exists());
+        assert!(
+            AppendFile.call(json!({"path": "a.txt"}), &c).await.is_err(),
+            "content is required"
+        );
+        let huge = "x".repeat(MAX_WRITE_BYTES + 1);
+        let err = AppendFile
+            .call(json!({"path": "big.txt", "content": huge}), &c)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("too large"));
+        assert!(!ws.join("big.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn append_does_not_follow_symlinks_out_of_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new("append-symlink");
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "s").unwrap();
+        symlink(&outside, ws.join("dir_link")).unwrap();
+        symlink(outside.join("secret.txt"), ws.join("file_link")).unwrap();
+        let c = ctx(&ws);
+        for path in ["dir_link/new.txt", "file_link"] {
+            assert!(
+                AppendFile
+                    .call(json!({"path": path, "content": "x"}), &c)
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "s"
+        );
+        assert!(!outside.join("new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn concurrent_appends_keep_every_piece() {
+        let tmp = TempDir::new("append-concurrent");
+        let ws = tmp.path().join("ws");
+        let c = ctx(&ws);
+        let calls = (0..12).map(|i| {
+            let c = c.clone();
+            async move {
+                AppendFile
+                    .call(json!({"path": "log.txt", "content": format!("{i};")}), &c)
+                    .await
+            }
+        });
+        for r in futures::future::join_all(calls).await {
+            r.unwrap();
+        }
+        let text = std::fs::read_to_string(ws.join("log.txt")).unwrap();
+        assert_eq!(text.matches(';').count(), 12, "{text}");
+    }
+
     #[test]
     fn open_and_write_are_sensitive() {
-        assert!(WriteFile.sensitive() && OpenFile.sensitive());
+        assert!(WriteFile.sensitive() && OpenFile.sensitive() && AppendFile.sensitive());
         assert!(!ReadFile.sensitive() && !ListFiles.sensitive());
     }
 }

@@ -49,6 +49,9 @@ pub enum UiEvent {
     },
     /// A long-running tool reported progress ("Wrote parser.py"); shown while Javis is working.
     Progress(String),
+    /// The background task's status line ("Working on: chess program, 2 min"), or `None` when
+    /// no task runs. Not spoken; the menu bar shows it.
+    Task(Option<String>),
     /// A fragment of the assistant's reply as it streams in.
     AssistantDelta(String),
     /// A finished exchange.

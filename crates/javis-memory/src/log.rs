@@ -91,6 +91,87 @@ impl ConversationLog {
             .collect())
     }
 
+    /// Drop every record older than `cutoff`, streaming the file (constant memory) into a
+    /// temp file that atomically replaces it. Lines that cannot be parsed are kept. With
+    /// `dry_run` nothing is written. Returns `(kept, removed)` record counts.
+    pub fn prune_older_than(
+        &self,
+        cutoff: DateTime<Utc>,
+        dry_run: bool,
+    ) -> Result<(usize, usize), MemoryError> {
+        use std::io::{BufRead, BufReader, BufWriter};
+        #[derive(Deserialize)]
+        struct AtOnly {
+            at: DateTime<Utc>,
+        }
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(e) => return Err(MemoryError::io(&self.path, e)),
+        };
+        let tmp = self.path.with_extension("jsonl.prune.tmp");
+        let mut out = if dry_run {
+            None
+        } else {
+            Some(BufWriter::new(
+                std::fs::File::create(&tmp).map_err(|e| MemoryError::io(&tmp, e))?,
+            ))
+        };
+        let (mut kept, mut removed) = (0usize, 0usize);
+        let result = (|| -> std::io::Result<()> {
+            let mut reader = BufReader::new(file);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                if reader.read_until(b'\n', &mut line)? == 0 {
+                    break;
+                }
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                let old = serde_json::from_slice::<AtOnly>(&line).is_ok_and(|r| r.at < cutoff);
+                if old {
+                    removed += 1;
+                    continue;
+                }
+                kept += 1;
+                if let Some(w) = out.as_mut() {
+                    w.write_all(&line)?;
+                    if !line.ends_with(b"\n") {
+                        w.write_all(b"\n")?;
+                    }
+                }
+            }
+            if let Some(mut w) = out.take() {
+                w.flush()?;
+                w.get_ref().sync_all()?;
+            }
+            Ok(())
+        })();
+        if dry_run {
+            return result
+                .map(|()| (kept, removed))
+                .map_err(|e| MemoryError::io(&self.path, e));
+        }
+        match result.and_then(|()| {
+            if removed == 0 {
+                std::fs::remove_file(&tmp)
+            } else {
+                std::fs::rename(&tmp, &self.path)
+            }
+        }) {
+            Ok(()) => Ok((kept, removed)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(MemoryError::io(&self.path, e))
+            }
+        }
+    }
+
     /// The last `n` records in chronological order (oldest first). Only the tail of the file is
     /// read, so this stays cheap for very large logs. Malformed lines are skipped.
     pub fn recent(&self, n: usize) -> Result<Vec<TurnRecord>, MemoryError> {
@@ -151,6 +232,32 @@ mod tests {
             user: user.into(),
             assistant: assistant.into(),
         }
+    }
+
+    #[test]
+    fn prune_drops_old_records_and_keeps_the_rest() {
+        let dir = TempDir::new();
+        let path = dir.path().join("c.jsonl");
+        let log = ConversationLog::open(&path).unwrap();
+        let mut old = rec(1, "ancient", "x");
+        old.at = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        log.append(&old).unwrap();
+        log.append(&rec(2, "recent", "y")).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"not json\n")
+            .unwrap();
+        let cutoff = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(log.prune_older_than(cutoff, true).unwrap(), (2, 1));
+        assert_eq!(log.recent(10).unwrap().len(), 2); // dry run changed nothing
+        assert_eq!(log.prune_older_than(cutoff, false).unwrap(), (2, 1));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("ancient") && text.contains("recent") && text.contains("not json"));
+        assert_eq!(log.prune_older_than(cutoff, false).unwrap(), (2, 0));
+        log.append(&rec(3, "after", "z")).unwrap();
+        assert_eq!(log.recent(10).unwrap().len(), 2);
     }
 
     #[test]

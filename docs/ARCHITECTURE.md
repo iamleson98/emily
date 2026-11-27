@@ -29,7 +29,7 @@ still producing the second one. Speech is never blocked on the full reply.
 | `javis-stt`   | `SpeechToText` trait, whisper backend, model catalog + downloader | core |
 | `javis-tts`   | `TextToSpeech` trait, Kokoro / macOS `say` / OpenAI backends | core |
 | `javis-llm`   | provider-neutral chat types, streaming clients: Anthropic Messages, OpenAI-compatible | core |
-| `javis-memory`| long-term memory (markdown files, BM25 recall), conversation log, LLM consolidation | core, llm |
+| `javis-memory`| long-term memory (markdown files + derived SQLite FTS5/vector index, hybrid recall, episodes, weekly tidy), conversation log, LLM consolidation | core, llm |
 | `javis-agent` | agent loop, tools (builtin, memory, MCP), sentence chunker, speech sanitizer, prompts | core, llm, memory |
 | `javis` (app) | CLI, menu-bar shell (tao/tray-icon/global-hotkey), voice orchestrator | all |
 
@@ -46,8 +46,27 @@ Rules:
 
 Two LLM *profiles* are configured: `fast` (talks to you; low latency) and `smart` (heavy work).
 The fast model has a `deep_work` tool. For code, documents, or multi-step reasoning it hands the
-task to a sub-agent on the `smart` profile that has workspace file tools; the sub-agent writes
-files and returns a short summary, which the fast model speaks. Code is never read aloud.
+task (plus a 2 to 5 word `title`) to a sub-agent on the `smart` profile that has workspace file
+tools, and the call returns at once: the sub-agent runs as a **background job** while the
+conversation goes on. Code is never read aloud.
+
+The sub-agent plans first and builds in pieces: modules of about 250 lines, one file per
+`write_file` call, and `append_file` to continue a longer file (a call cut off at the output limit
+is lost whole, so one giant call is never right). `append_file` is offered to the sub-agent only.
+
+Background jobs live in a `JobRegistry` (javis-agent) owned by the app's `Runtime`, so it survives
+config reloads. One job runs at a time; it records id, title, start time, files written, last
+progress and state. The fast model has `task_status` and `cancel_task`. Only `cancel_task`, the
+time budget (600 s default, 900 max) and app shutdown stop a job: wake words, cancelled turns, the
+end of a conversation and the follow-up timeout do not.
+
+Event flow: the job reports to the registry; the registry sends `JobEvent`s (`Changed`,
+`Finished`) to the orchestrator, which updates the menu-bar status line ("Working on: chess
+program, 2 min"; never spoken), posts a macOS notification (`osascript`, text passed as arguments,
+no shell) and feeds `Event::TaskFinished` to the reducer. In Standby the reducer speaks "Your chess
+program is ready." plus the sub-agent's summary through the notice path and opens the follow-up
+window; during a conversation it queues the announcement and speaks it right after the current
+reply (never over the user or mid-sentence). Announcements are English only.
 
 ## Voice session state machine (app/orchestrator)
 
@@ -68,5 +87,21 @@ Conversation history persists across turns and resets after `agent.session_timeo
 | config | `~/.config/javis/config.toml` (override: `JAVIS_CONFIG`) |
 | models | `~/Library/Application Support/javis/models/` |
 | logs | `~/Library/Logs/javis/javis.log`, conversation log `conversations.jsonl` |
+| memories | `~/Library/Application Support/javis/memory/<id>.md` (source of truth) and `.javis-index.sqlite` (rebuildable cache) |
 | workspace (files the agent writes) | `~/Documents/Javis` (configurable) |
 | API keys | macOS Keychain, service `javis`, account = provider id; env vars override |
+
+## Long-term memory
+
+Markdown files are the source of truth; a derived SQLite file next to them (FTS5 with the porter
+stemmer, plus embedding vectors keyed by content hash and model id) makes retrieval fast and is
+rebuilt from the files whenever it is missing or stale (only changed files are re-read, so opening
+5,000 memories takes about 16 ms warm). Memories have three tiers: `profile` (pinned/profile/
+preference, always in the prompt, at most 2,500 characters), `fact` (retrieved per turn by hybrid
+BM25 + cosine fused with RRF, then small pin/use/recency boosts) and `episode` (a short summary of
+each finished conversation, ranked below facts unless the user asks about the past). Changed facts
+are superseded rather than overwritten; near-duplicates are merged on write; a weekly background
+tidy merges duplicate clusters, retires unused project memories, prunes old superseded files and
+trims the conversation log (`[memory] log_retention_days`, default 90). Embeddings are optional:
+the store takes an `Option<Arc<dyn Embedder>>` that can be set and unset at runtime, and works with
+BM25 alone. See CONTRACTS.md for the schema and scoring formula.

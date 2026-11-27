@@ -86,6 +86,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: MemoryCmd,
     },
+    /// Voice test set: record your own voice and measure speech recognition on it.
+    Eval {
+        /// Subcommand.
+        #[command(subcommand)]
+        cmd: EvalCmd,
+    },
     /// Wake-word tools.
     Wake {
         /// Subcommand.
@@ -212,6 +218,55 @@ pub enum WakeCmd {
     Calibrate,
 }
 
+/// `javis eval ...`
+#[derive(Debug, Clone, Subcommand)]
+pub enum EvalCmd {
+    /// Record yourself reading a list of prompts (resumable).
+    Record(EvalRecordArgs),
+    /// Transcribe the recordings and report word error rate, language, speed and end-of-turn.
+    Run(EvalRunArgs),
+    /// Compare two JSON reports written by `eval run --json`.
+    Compare(EvalCompareArgs),
+}
+
+/// Arguments of `javis eval record`.
+#[derive(Debug, Clone, Args)]
+pub struct EvalRecordArgs {
+    /// Name of the test set (recordings live in `<data dir>/evals/<NAME>/`).
+    #[arg(long, value_name = "NAME", default_value = "default")]
+    pub set: String,
+    /// Extra prompts to add to the built-in list: a text file with one sentence per line and an
+    /// optional `vi|` prefix for Vietnamese (`#` starts a comment).
+    #[arg(long, value_name = "FILE")]
+    pub prompts: Option<PathBuf>,
+    /// Offer every prompt again, even ones already recorded (a new take replaces the old).
+    #[arg(long)]
+    pub redo: bool,
+}
+
+/// Arguments of `javis eval run`.
+#[derive(Debug, Clone, Args)]
+pub struct EvalRunArgs {
+    /// Name of the test set.
+    #[arg(long, value_name = "NAME", default_value = "default")]
+    pub set: String,
+    /// Also write the results as JSON (default path: `<set>/results/<time>.json`).
+    #[arg(long)]
+    pub json: bool,
+    /// Where `--json` writes the report.
+    #[arg(long, value_name = "PATH", requires = "json")]
+    pub out: Option<PathBuf>,
+}
+
+/// Arguments of `javis eval compare`.
+#[derive(Debug, Clone, Args)]
+pub struct EvalCompareArgs {
+    /// The earlier report.
+    pub a: PathBuf,
+    /// The later report.
+    pub b: PathBuf,
+}
+
 /// `javis memory ...`
 #[derive(Debug, Clone, Subcommand)]
 pub enum MemoryCmd {
@@ -227,11 +282,20 @@ pub enum MemoryCmd {
         /// Memory id.
         id: String,
     },
-    /// Search memories (BM25).
+    /// Search memories (BM25, plus embeddings when a model is loaded).
     Search {
         /// Query words.
         #[arg(required = true, num_args = 1.., value_name = "QUERY")]
         query: Vec<String>,
+    },
+    /// Weekly maintenance: merge duplicates, retire stale projects, prune old files and log.
+    Tidy {
+        /// Show what would change and write nothing (needs no API key).
+        #[arg(long)]
+        dry_run: bool,
+        /// Merge duplicate clusters without asking a model (keeps the pinned or oldest one).
+        #[arg(long)]
+        no_llm: bool,
     },
     /// Reveal the memory folder in Finder.
     Open,
@@ -401,6 +465,58 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["javis", "wake"]).is_err());
         assert!(Cli::try_parse_from(["javis", "wake", "frobnicate"]).is_err());
+    }
+
+    #[test]
+    fn eval_subcommands_parse() {
+        match parse(&["eval", "record"]).resolved_command() {
+            Command::Eval {
+                cmd: EvalCmd::Record(a),
+            } => assert_eq!(
+                (a.set.as_str(), a.prompts, a.redo),
+                ("default", None, false)
+            ),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse(&[
+            "eval",
+            "record",
+            "--set",
+            "mine",
+            "--prompts",
+            "p.txt",
+            "--redo",
+        ])
+        .resolved_command()
+        {
+            Command::Eval {
+                cmd: EvalCmd::Record(a),
+            } => {
+                assert_eq!(a.set, "mine");
+                assert_eq!(a.prompts.as_deref(), Some(std::path::Path::new("p.txt")));
+                assert!(a.redo);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            parse(&["eval", "run", "--json", "--out", "r.json"]).resolved_command(),
+            Command::Eval {
+                cmd: EvalCmd::Run(EvalRunArgs {
+                    json: true,
+                    out: Some(_),
+                    ..
+                })
+            }
+        ));
+        assert!(Cli::try_parse_from(["javis", "eval", "run", "--out", "r.json"]).is_err());
+        assert!(matches!(
+            parse(&["eval", "compare", "a.json", "b.json"]).resolved_command(),
+            Command::Eval {
+                cmd: EvalCmd::Compare(_)
+            }
+        ));
+        assert!(Cli::try_parse_from(["javis", "eval", "compare", "a.json"]).is_err());
+        assert!(Cli::try_parse_from(["javis", "eval"]).is_err());
     }
 
     #[test]
