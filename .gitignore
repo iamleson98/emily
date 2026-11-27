@@ -5,3 +5,4 @@
 *.wav
 /evals/recordings/
 __pycache__/
+.claude/worktrees/

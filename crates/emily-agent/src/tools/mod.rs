@@ -303,6 +303,11 @@ impl ToolRegistry {
         if cfg.tools.system_status {
             reg.register(Arc::new(system_status::SystemStatus));
         }
+        if cfg.tools.mac_apps {
+            for tool in mac::mac_tools() {
+                reg.register(tool);
+            }
+        }
         if cfg.tools.run_command != CommandMode::Off {
             reg.register(Arc::new(run_command::RunCommand::new(
                 cfg.tools.run_command,
@@ -323,10 +328,18 @@ impl ToolRegistry {
     }
 }
 
-/// The read-only lookup tools enabled by config (stock prices, web pages, web search), offered
-/// both to the conversation and to `deep_work`'s background research.
+/// The read-only lookup tools enabled by config (stock prices, web pages, web search, exchange
+/// rates, exact arithmetic), offered both to the conversation and to `deep_work`'s background
+/// research.
 fn research_tools(cfg: &Config) -> Vec<Arc<dyn Tool>> {
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+    if cfg.tools.calculator {
+        tools.push(Arc::new(calculate::Calculate));
+        tools.push(Arc::new(calculate::ConvertUnits));
+    }
+    if cfg.tools.exchange_rates {
+        tools.push(Arc::new(exchange_rate::ExchangeRate::new()));
+    }
     if cfg.tools.stocks {
         tools.push(Arc::new(stock::StockQuote));
     }
@@ -494,6 +507,9 @@ mod tests {
             [
                 "get_time",
                 "weather",
+                "calculate",
+                "convert_units",
+                "exchange_rate",
                 "stock_quote",
                 "fetch_url",
                 "web_search",
@@ -505,6 +521,26 @@ mod tests {
                 "cancel_task",
                 "ask_expert",
                 "system_status",
+                "reminders",
+                "calendar_events",
+                "calendar_add",
+                "notes_search",
+                "notes_read",
+                "notes_create",
+                "contacts_find",
+                "mail_draft",
+                "send_message",
+                "media",
+                "volume",
+                "apps",
+                "appearance",
+                "clipboard_read",
+                "clipboard_write",
+                "shortcuts_list",
+                "shortcuts_run",
+                "screen_context",
+                "open_url",
+                "screen_power",
                 "run_command"
             ]
         );
@@ -516,6 +552,9 @@ mod tests {
         cfg.tools.files = false;
         cfg.tools.system_status = false;
         cfg.tools.run_command = CommandMode::Off;
+        cfg.tools.mac_apps = false;
+        cfg.tools.calculator = false;
+        cfg.tools.exchange_rates = false;
         cfg.tools.web_search = SearchProvider::Brave;
         cfg.agent.coding_agent_command = vec!["claude".into(), "-p".into()];
         assert_eq!(
@@ -587,7 +626,7 @@ mod tests {
         let tmp = crate::testutil::TempDir::new("builtins");
         let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
         let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
-        assert_eq!(reg.len(), 18);
+        assert_eq!(reg.len(), 41);
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(
