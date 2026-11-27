@@ -5,21 +5,24 @@
 //! elements of the last look), so `[n]` means the same thing in both.
 //!
 //! Safety. Scripts are constants run through [`osa`]; every value reaches them as one JSON
-//! argument. `ui_act` never types into password fields, never touches Emily itself or the macOS
-//! security prompts, and asks the user first (the two-step flow of `run_command`: the first call
-//! answers NEEDS_CONFIRMATION, the same input in the user's very next turn runs it) for anything
-//! that looks destructive, sends or buys something, or happens inside a dialog.
+//! argument. `ui_act` never types into password fields, never touches Emily itself, password
+//! managers, the macOS security prompts or System Settings, and *stages* (the agent asks the
+//! user, and acts after their yes; see [`crate::confirm`]) anything that looks destructive,
+//! sends or buys something, happens inside a dialog, happens in a terminal or messaging app, or
+//! happens in a turn that read content from outside the user's control other than the screen
+//! itself. What was on screen when the user was asked (app, window, target) is re-checked when
+//! the action runs; if it differs, nothing is done.
 
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 
+use crate::confirm::PendingAction;
 use crate::error::AgentError;
 use crate::tools::mac::osa::{self, Lang};
-use crate::tools::run_command::{CONFIRMATION_TTL, is_affirmation};
 use crate::tools::{Tool, ToolContext, opt_str_field, str_field, wrap_untrusted};
 
 const LOOK_CAP: usize = 60;
@@ -136,7 +139,7 @@ function scan(win, dlg0, keep, limit) {
 }
 
 /// `ui_look`. argv: app ("" = frontmost), "1" for the menu bar, element limit.
-/// Output JSON: `{app, window, dialog, items: [{p, role, sub, label, val, dlg}], menus?, error?}`.
+/// Output JSON: `{app, bundle, window, dialog, items: [{p, role, sub, label, val, dlg}], menus?, error?}`.
 pub(super) const LOOK_SCRIPT: &str = concat!(
     prelude!(),
     r#"
@@ -160,7 +163,7 @@ function menuList(proc) {
 function run(argv) {
   const found = findProc(argv[0]);
   if (!found) { return JSON.stringify({error: argv[0] ? 'that app is not running' : 'no frontmost app'}); }
-  const out = {app: found.name, window: '', dialog: false, items: []};
+  const out = {app: found.name, bundle: str(safe(() => found.proc.bundleIdentifier(), '')), window: '', dialog: false, items: []};
   if (argv[1] === '1') {
     out.menus = safe(() => menuList(found.proc), []);
     return JSON.stringify(out);
@@ -183,15 +186,18 @@ function run(argv) {
 
 /// `ui_act`. argv: mode ("probe" looks only, "run" acts), app ("" = frontmost), JSON payload
 /// `{op, path?, role?, name?, text?, mods?, keycode?, key?, menu?}`.
-/// Output JSON: `{app, window, dialog, target?: {role, sub, name, dlg}, focusSecure?, done?, error?}`.
+/// Output JSON: `{app, bundle, window, dialog, target?: {role, sub, name, dlg, empty}, focus?: {role, sub},
+/// focusSecure?, done?, error?}`.
 pub(super) const ACT_SCRIPT: &str = concat!(
     prelude!(),
     r#"
 const TEXTY = new Set(['AXTextField', 'AXTextArea', 'AXComboBox']);
 function readEl(el) {
   const role = safe(() => el.role(), '');
+  const val = safe(() => el.value(), '');
   return {role: role, sub: safe(() => el.subrole(), ''),
-          label: labelOf(role, safe(() => el.name(), ''), safe(() => el.description(), ''), safe(() => el.value(), ''))};
+          label: labelOf(role, safe(() => el.name(), ''), safe(() => el.description(), ''), val),
+          empty: str(val) === ''};
 }
 function resolve(win, dlg0, P) {
   if (P.path && P.path.length) {
@@ -199,7 +205,7 @@ function resolve(win, dlg0, P) {
       let el = win;
       for (const i of P.path) { el = el.uiElements[i]; }
       const r = readEl(el);
-      if (r.role === P.role && norm(r.label) === norm(P.name)) { return {el: el, role: r.role, sub: r.sub, name: r.label, dlg: !!P.dlg || dlg0}; }
+      if (r.role === P.role && norm(r.label) === norm(P.name)) { return {el: el, role: r.role, sub: r.sub, name: r.label, dlg: !!P.dlg || dlg0, empty: r.empty}; }
     } catch (e) { if (/-25211|-1719|assistive access|not allowed/i.test(String(e))) { throw e; } }
   }
   const want = norm(P.name);
@@ -212,7 +218,7 @@ function resolve(win, dlg0, P) {
   if (pick.length > 1) { return {error: 'ambiguous'}; }
   let el = win;
   for (const i of pick[0].p) { el = el.uiElements[i]; }
-  return {el: el, role: pick[0].role, sub: pick[0].sub, name: pick[0].label, dlg: pick[0].dlg};
+  return {el: el, role: pick[0].role, sub: pick[0].sub, name: pick[0].label, dlg: pick[0].dlg, empty: pick[0].val === ''};
 }
 function menuClick(proc, names, doIt) {
   let items = proc.menuBars[0].menuBarItems;
@@ -239,23 +245,27 @@ function run(argv) {
   const proc = found.proc;
   const win = frontWin(proc);
   const info = winInfo(win);
-  const out = {app: found.name, window: info.title, dialog: info.dialog};
+  const out = {app: found.name, bundle: str(safe(() => proc.bundleIdentifier(), '')), window: info.title, dialog: info.dialog};
   let target = null;
   if (P.op === 'click' || (P.op === 'type' && (P.path || P.name))) {
     if (!win) { out.error = 'not_found'; return JSON.stringify(out); }
     const r = resolve(win, info.dialog, P);
     if (r.error) { out.error = r.error; return JSON.stringify(out); }
     target = r;
-    out.target = {role: r.role, sub: r.sub, name: r.name, dlg: r.dlg};
+    out.target = {role: r.role, sub: r.sub, name: r.name, dlg: r.dlg, empty: r.empty};
   }
   if (P.op === 'menu') {
     const why = menuClick(proc, P.menu, false);
     if (why) { out.error = 'menu:' + why; return JSON.stringify(out); }
   }
   if (mode === 'probe') {
-    if (P.op === 'type' && !target) {
+    if ((P.op === 'type' || P.op === 'key') && !target) {
       const f = safe(() => proc.attributes.byName('AXFocusedUIElement').value(), null);
-      if (f) { out.focusSecure = safe(() => f.subrole(), '') === 'AXSecureTextField'; }
+      if (f) {
+        const fsub = safe(() => f.subrole(), '');
+        out.focus = {role: safe(() => f.role(), ''), sub: fsub};
+        out.focusSecure = fsub === 'AXSecureTextField';
+      }
     }
     return JSON.stringify(out);
   }
@@ -266,7 +276,9 @@ function run(argv) {
   } else if (P.op === 'type') {
     if (target) {
       try { target.el.focused = true; } catch (e) { }
-      if (TEXTY.has(target.role) && target.sub !== 'AXSecureTextField') {
+      // Never assign `value` over existing content (a whole document would be replaced):
+      // only an empty field is set directly; otherwise the text is typed at the cursor.
+      if (TEXTY.has(target.role) && target.sub !== 'AXSecureTextField' && target.empty) {
         try { target.el.value = P.text; out.done = true; } catch (e) { }
       }
       if (!out.done) { pause(0.1); se.keystroke(P.text); }
@@ -323,14 +335,44 @@ impl UiShared {
     }
 }
 
+/// How the scripts are run; faked in tests.
+#[async_trait]
+pub(crate) trait Osa: Send + Sync {
+    /// Run the JavaScript `script` with `args`; returns its output.
+    async fn run(
+        &self,
+        script: &'static str,
+        args: Vec<String>,
+        timeout: Duration,
+    ) -> Result<String, AgentError>;
+}
+
+/// The real thing: `osascript`.
+struct RealOsa;
+
+#[async_trait]
+impl Osa for RealOsa {
+    async fn run(
+        &self,
+        script: &'static str,
+        args: Vec<String>,
+        timeout: Duration,
+    ) -> Result<String, AgentError> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        osa::run(Lang::JavaScript, script, &args, timeout).await
+    }
+}
+
 /// Both tools, sharing one [`UiShared`].
 pub fn tools() -> Vec<Arc<dyn Tool>> {
     let shared = Arc::new(UiShared::default());
+    let osa: Arc<dyn Osa> = Arc::new(RealOsa);
     vec![
         Arc::new(UiLook {
             shared: shared.clone(),
+            osa: Arc::clone(&osa),
         }),
-        Arc::new(UiAct::new(shared)),
+        Arc::new(UiAct::new(shared, osa)),
     ]
 }
 
@@ -430,6 +472,10 @@ fn format_item(item: &Value, window_is_dialog: bool) -> Option<Line> {
 struct Looked {
     text: String,
     snapshot: Snapshot,
+    /// The app's bundle identifier (empty when unknown).
+    bundle: String,
+    /// The front window's full title, as the script read it.
+    window: String,
 }
 
 /// Turn the look script's JSON into numbered lines, at most `cap` elements and `chars`
@@ -451,6 +497,8 @@ fn format_look(raw: &str, cap: usize, chars: usize) -> Result<Looked, AgentError
         head.push_str(" (dialog)");
     }
     let mut out = vec![head];
+    let bundle = jstr(&v, "bundle").to_owned();
+    let window_raw = jstr(&v, "window").to_owned();
     let mut snapshot = Snapshot {
         app,
         elems: Vec::new(),
@@ -472,6 +520,8 @@ fn format_look(raw: &str, cap: usize, chars: usize) -> Result<Looked, AgentError
         return Ok(Looked {
             text: out.join("\n"),
             snapshot,
+            bundle,
+            window: window_raw,
         });
     }
     let items = v
@@ -508,24 +558,31 @@ fn format_look(raw: &str, cap: usize, chars: usize) -> Result<Looked, AgentError
     Ok(Looked {
         text: out.join("\n"),
         snapshot,
+        bundle,
+        window: window_raw,
     })
 }
 
 /// Run the look script for `app` (`None` = frontmost).
 async fn look(
+    osa: &dyn Osa,
     app: Option<&str>,
     menus: bool,
     cap: usize,
     chars: usize,
 ) -> Result<Looked, AgentError> {
     let limit = (cap + 10).to_string();
-    let out = osa::run(
-        Lang::JavaScript,
-        LOOK_SCRIPT,
-        &[app.unwrap_or(""), if menus { "1" } else { "0" }, &limit],
-        LOOK_TIMEOUT,
-    )
-    .await?;
+    let out = osa
+        .run(
+            LOOK_SCRIPT,
+            vec![
+                app.unwrap_or("").to_owned(),
+                if menus { "1" } else { "0" }.to_owned(),
+                limit,
+            ],
+            LOOK_TIMEOUT,
+        )
+        .await?;
     format_look(&out, cap, chars)
 }
 
@@ -536,6 +593,7 @@ async fn look(
 /// Lists what can be clicked in an app's window.
 pub struct UiLook {
     shared: Arc<UiShared>,
+    osa: Arc<dyn Osa>,
 }
 
 #[async_trait]
@@ -578,9 +636,15 @@ impl Tool for UiLook {
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let app = opt_str_field(&input, "app");
         let menus = input.get("menus").and_then(Value::as_bool) == Some(true);
-        check_app_allowed(app, ctx)?;
-        let looked = look(app, menus, LOOK_CAP, LOOK_CHARS).await?;
-        if is_blocked_app(&looked.snapshot.app, "", ctx) {
+        check_app_allowed(app, ctx, false)?;
+        let looked = look(&*self.osa, app, menus, LOOK_CAP, LOOK_CHARS).await?;
+        if is_blocked(
+            ctx,
+            &looked.snapshot.app,
+            &looked.bundle,
+            &looked.window,
+            false,
+        ) {
             return Err(AgentError::tool(BLOCKED_MESSAGE));
         }
         if !menus {
@@ -597,7 +661,7 @@ impl Tool for UiLook {
 const BLOCKED_MESSAGE: &str = "I do not operate password, permission or security prompts, or my own settings. \
      Tell the user to do that step themselves.";
 
-/// Apps whose windows are password or permission prompts.
+/// Apps (lowercase process names) whose windows are password or permission prompts.
 const BLOCKED_APPS: &[&str] = &[
     "securityagent",
     "loginwindow",
@@ -609,30 +673,176 @@ const BLOCKED_APPS: &[&str] = &[
     "passwords",
 ];
 
-/// Whether `app` (with its front window title) is Emily or a security prompt.
-fn is_blocked_app(app: &str, window: &str, ctx: &ToolContext) -> bool {
+/// Bundle identifiers (lowercase) of the same.
+const BLOCKED_BUNDLES: &[&str] = &[
+    "com.apple.securityagent",
+    "com.apple.loginwindow",
+    "com.apple.coreauthuiagent",
+    "com.apple.keychainaccess",
+    "com.apple.passwords",
+];
+
+/// Whether a process or bundle is a password manager: `ui_look` would read revealed passwords
+/// and one-time codes to the model. Both arguments are lowercase.
+fn is_password_manager(name: &str, bundle: &str) -> bool {
+    const NAME_PARTS: &[&str] = &[
+        "1password",
+        "bitwarden",
+        "dashlane",
+        "keepass",
+        "enpass",
+        "lastpass",
+        "nordpass",
+        "proton pass",
+        "protonpass",
+        "roboform",
+        "keychain",
+    ];
+    const BUNDLE_PREFIXES: &[&str] = &[
+        "com.1password.",
+        "com.agilebits.",
+        "com.bitwarden.",
+        "com.dashlane.",
+        "org.keepassxc.",
+        "com.keepassxc.",
+        "com.sinew.enpass",
+        "com.lastpass.",
+        "com.nordsec.nordpass",
+        "com.nordpass.",
+        "me.proton.pass",
+        "ch.protonmail.pass",
+        "com.apple.passwords",
+        "com.apple.keychainaccess",
+    ];
+    name == "passwords"
+        || NAME_PARTS.iter().any(|p| name.contains(p))
+        || BUNDLE_PREFIXES.iter().any(|p| bundle.starts_with(p))
+}
+
+/// Whether this is System Settings (or System Preferences on older macOS).
+fn is_system_settings(name: &str, bundle: &str) -> bool {
+    name == "system settings"
+        || name == "system preferences"
+        || bundle == "com.apple.systempreferences"
+}
+
+/// Window-title words of the System Settings panes `ui_look` does not read.
+const SETTINGS_SECRET_WORDS: &[&str] = &[
+    "privacy",
+    "security",
+    "password",
+    "passkey",
+    "keychain",
+    "touch id",
+    "login",
+    "lock screen",
+];
+
+/// Whether `app` (with its bundle id and front window title) is off limits: Emily herself, a
+/// password manager or a security prompt, always; System Settings when `acting` (Emily never
+/// changes permissions or settings through the UI) or, when only looking, on its sensitive panes.
+fn is_blocked_app(app: &str, bundle: &str, window: &str, display_name: &str, acting: bool) -> bool {
     let a = app.trim().to_lowercase();
-    if a.is_empty() {
+    let b = bundle.trim().to_lowercase();
+    if a.is_empty() && b.is_empty() {
         return false;
     }
-    let me = ctx.config.agent.display_name().to_lowercase();
-    if a == "emily" || a == me || BLOCKED_APPS.contains(&a.as_str()) {
+    if a == "emily"
+        || (!a.is_empty() && a == display_name.trim().to_lowercase())
+        || BLOCKED_APPS.contains(&a.as_str())
+        || BLOCKED_BUNDLES.contains(&b.as_str())
+        || is_password_manager(&a, &b)
+    {
         return true;
     }
-    if a == "system settings" || a == "system preferences" {
+    if is_system_settings(&a, &b) {
+        if acting {
+            return true;
+        }
         let w = window.to_lowercase();
-        return ["privacy", "security", "password", "touch id", "login"]
-            .iter()
-            .any(|k| w.contains(k));
+        return SETTINGS_SECRET_WORDS.iter().any(|k| w.contains(k));
     }
     false
 }
 
-fn check_app_allowed(app: Option<&str>, ctx: &ToolContext) -> Result<(), AgentError> {
+fn is_blocked(ctx: &ToolContext, app: &str, bundle: &str, window: &str, acting: bool) -> bool {
+    is_blocked_app(app, bundle, window, ctx.config.agent.display_name(), acting)
+}
+
+/// The name an app was asked for, before anything runs (the bundle id and window are known only
+/// after the script looked).
+fn check_app_allowed(app: Option<&str>, ctx: &ToolContext, acting: bool) -> Result<(), AgentError> {
     match app {
-        Some(a) if is_blocked_app(a, "", ctx) => Err(AgentError::tool(BLOCKED_MESSAGE)),
+        Some(a) if is_blocked(ctx, a, "", "", acting) => Err(AgentError::tool(BLOCKED_MESSAGE)),
         _ => Ok(()),
     }
+}
+
+/// Terminal-like and messaging apps (lowercase process names): a typed line or a key there runs
+/// a command or sends a message, so every type, key and click is staged for the user's yes.
+const STAGE_ALWAYS_APPS: &[&str] = &[
+    "terminal",
+    "iterm2",
+    "iterm",
+    "warp",
+    "ghostty",
+    "alacritty",
+    "kitty",
+    "wezterm",
+    "wezterm-gui",
+    "hyper",
+    "script editor",
+    "messages",
+    "mail",
+    "whatsapp",
+    "telegram",
+    "signal",
+    "slack",
+    "discord",
+    "zalo",
+    "messenger",
+];
+
+/// Bundle identifiers (lowercase) of the same.
+const STAGE_ALWAYS_BUNDLES: &[&str] = &[
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "com.mitchellh.ghostty",
+    "org.alacritty",
+    "net.kovidgoyal.kitty",
+    "com.github.wez.wezterm",
+    "co.zeit.hyper",
+    "com.apple.scripteditor2",
+    "com.apple.mobilesms",
+    "com.apple.mail",
+    "net.whatsapp.whatsapp",
+    "ru.keepcoder.telegram",
+    "org.telegram.desktop",
+    "org.whispersystems.signal-desktop",
+    "com.tinyspeck.slackmacgap",
+    "com.hnc.discord",
+    "com.facebook.archon",
+];
+
+/// Whether every type, key and click in this app needs the user's yes.
+fn stages_always(app: &str, bundle: &str) -> bool {
+    let a = app.trim().to_lowercase();
+    let b = bundle.trim().to_lowercase();
+    STAGE_ALWAYS_APPS.contains(&a.as_str())
+        || STAGE_ALWAYS_BUNDLES.contains(&b.as_str())
+        || b.starts_with("dev.warp.")
+}
+
+/// Tools whose content may be on screen without making the screen untrustworthy: what `ui_act`
+/// sees is the window text itself. Content read by any other tool this turn (a web page, a
+/// message, a file from outside the workspace, command output) may have steered the model, so
+/// then every `ui_act` is staged.
+const UI_OWN_SOURCES: &[&str] = &["ui_look", "ui_act", "screen_context"];
+
+fn tainted_by_other_sources(ctx: &ToolContext) -> bool {
+    ctx.taint_sources()
+        .iter()
+        .any(|s| !UI_OWN_SOURCES.contains(&s.as_str()))
 }
 
 /// Words that make an action need the user's yes (matched on whole words, ignoring case).
@@ -735,12 +945,15 @@ fn is_sensitive_field_name(name: &str) -> bool {
 /// A parsed key press.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KeyPress {
-    /// System Events modifier names (`command down`).
+    /// System Events modifier names (`command down`), in the fixed order cmd, ctrl, opt, shift,
+    /// whatever order they were typed in.
     mods: Vec<&'static str>,
     /// Virtual key code for named keys.
     keycode: Option<u32>,
     /// The character for everything else.
     key: Option<String>,
+    /// The key's canonical name (`s`, `return`, `delete`).
+    name: String,
     /// Canonical text (`cmd+shift+s`, `return`).
     canonical: String,
 }
@@ -765,7 +978,16 @@ fn named_key(name: &str) -> Option<(u32, &'static str)> {
     })
 }
 
-/// Parse `cmd+shift+s`, `return`, `ctrl+tab`.
+/// Modifiers in their canonical order: (canonical name, System Events name).
+const MODIFIERS: [(&str, &str); 4] = [
+    ("cmd", "command down"),
+    ("ctrl", "control down"),
+    ("opt", "option down"),
+    ("shift", "shift down"),
+];
+
+/// Parse `cmd+shift+s`, `return`, `ctrl+tab`. Modifiers are normalised: `opt+cmd+delete` and
+/// `cmd+opt+delete` are the same key press.
 pub(crate) fn parse_key(text: &str) -> Result<KeyPress, AgentError> {
     let lowered = text.trim().to_lowercase();
     let bad = || {
@@ -788,24 +1010,20 @@ pub(crate) fn parse_key(text: &str) -> Result<KeyPress, AgentError> {
             None => ("", lowered.as_str()),
         }
     };
-    let mut out_mods: Vec<&'static str> = Vec::new();
-    let mut canon: Vec<&str> = Vec::new();
+    let mut held = [false; 4];
     for m in mods_part
         .split('+')
         .map(str::trim)
         .filter(|m| !m.is_empty())
     {
-        let (name, canonical) = match m {
-            "cmd" | "command" | "⌘" => ("command down", "cmd"),
-            "shift" | "⇧" => ("shift down", "shift"),
-            "opt" | "option" | "alt" | "⌥" => ("option down", "opt"),
-            "ctrl" | "control" | "⌃" => ("control down", "ctrl"),
+        let index = match m {
+            "cmd" | "command" | "⌘" => 0,
+            "ctrl" | "control" | "⌃" => 1,
+            "opt" | "option" | "alt" | "⌥" => 2,
+            "shift" | "⇧" => 3,
             _ => return Err(bad()),
         };
-        if !out_mods.contains(&name) {
-            out_mods.push(name);
-            canon.push(canonical);
-        }
+        held[index] = true;
     }
     let (keycode, key_name) = match named_key(key) {
         Some((code, name)) => (Some(code), name.to_owned()),
@@ -817,22 +1035,95 @@ pub(crate) fn parse_key(text: &str) -> Result<KeyPress, AgentError> {
             }
         }
     };
+    let mut out_mods: Vec<&'static str> = Vec::new();
+    let mut canon: Vec<&str> = Vec::new();
+    for (i, (short, long)) in MODIFIERS.iter().enumerate() {
+        if held[i] {
+            out_mods.push(long);
+            canon.push(short);
+        }
+    }
     canon.push(&key_name);
     Ok(KeyPress {
         mods: out_mods,
         keycode,
         key: keycode.is_none().then(|| key_name.clone()),
         canonical: canon.join("+"),
+        name: key_name,
     })
 }
 
+/// Letters, digits and punctuation that, with only Command held, are ordinary and
+/// non-destructive: select all, copy, find, find next, go to location, new, open, reload, save,
+/// new tab, paste, close, cut, undo, tab numbers, back/forward, preferences, zoom.
+const SAFE_CMD_KEYS: &str = "acfglnorstvwxz0123456789[],-=+";
+/// The same with Command and Shift held: redo, find previous, reopen tab, new window,
+/// screenshots, history, zoom.
+const SAFE_CMD_SHIFT_KEYS: &str = "zgtn345[]=+";
+
 impl KeyPress {
-    /// Keys that confirm or destroy things.
-    fn is_risky(&self) -> bool {
-        matches!(
-            self.canonical.as_str(),
-            "return" | "cmd+delete" | "cmd+q" | "cmd+opt+delete" | "cmd+shift+delete"
-        )
+    fn has(&self, modifier: &str) -> bool {
+        self.mods.contains(&modifier)
+    }
+
+    /// Keys that confirm, send or destroy things, whatever the focus and whichever other
+    /// modifiers are held: Return (any modifiers: cmd+return and shift+return send in many
+    /// apps), ctrl+m and ctrl+j (Return as a control character), the delete keys with
+    /// Command (move to Trash, delete in Mail), cmd+shift+d (send in Mail) and cmd+q (quit,
+    /// also with other modifiers: log out).
+    pub(crate) fn is_risky(&self) -> bool {
+        let cmd = self.has("command down");
+        match self.name.as_str() {
+            "return" => true,
+            "delete" | "forwarddelete" => cmd,
+            "m" | "j" => self.has("control down"),
+            "d" => cmd && self.has("shift down"),
+            "q" => cmd,
+            _ => false,
+        }
+    }
+
+    /// The allow-list: keys that may run without the user's yes. Everything else is staged.
+    ///
+    /// - Escape, with no modifiers.
+    /// - Tab and the navigation keys (arrows, page up/down, home, end), unless Command is held
+    ///   (Command+Down opens the selected item in Finder).
+    /// - Delete, forward delete, space and plain characters (with at most Shift), only when
+    ///   the focused element is a text input (`focus_text`): elsewhere they press the focused
+    ///   button, trash a selected mail or trigger a site's one-key shortcuts.
+    /// - Command with a letter, digit or punctuation key from [`SAFE_CMD_KEYS`], or Command and
+    ///   Shift with one from [`SAFE_CMD_SHIFT_KEYS`].
+    ///
+    /// Nothing [`is_risky`](Self::is_risky) is ever safe.
+    pub(crate) fn is_safe(&self, focus_text: bool) -> bool {
+        if self.is_risky() {
+            return false;
+        }
+        let (cmd, ctrl, opt, shift) = (
+            self.has("command down"),
+            self.has("control down"),
+            self.has("option down"),
+            self.has("shift down"),
+        );
+        match self.name.as_str() {
+            "esc" => self.mods.is_empty(),
+            "tab" | "left" | "right" | "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
+                !cmd
+            }
+            "delete" | "forwarddelete" => focus_text,
+            "space" => focus_text && !cmd && !ctrl && !opt,
+            single => {
+                if cmd && !ctrl && !opt {
+                    if shift {
+                        SAFE_CMD_SHIFT_KEYS.contains(single)
+                    } else {
+                        SAFE_CMD_KEYS.contains(single)
+                    }
+                } else {
+                    focus_text && !cmd && !ctrl && !opt
+                }
+            }
+        }
     }
 }
 
@@ -944,6 +1235,17 @@ fn parse_op(input: &Value, has_target: bool) -> Result<Op, AgentError> {
             if text.chars().count() > MAX_TYPE_CHARS {
                 return Err(AgentError::tool("`text` is too long"));
             }
+            // A typed Return presses Return: it runs a command in a terminal and sends a message
+            // in a chat. Control characters are never typed; keys go through action "key".
+            if text
+                .chars()
+                .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+            {
+                return Err(AgentError::tool(
+                    "`text` must not contain control characters such as line breaks or tabs; \
+                     to press Return or Tab use action \"key\" with text \"return\" or \"tab\"",
+                ));
+            }
             Ok(Op::Type(text.to_owned()))
         }
         "key" => Ok(Op::Key(parse_key(str_field(input, "text")?)?)),
@@ -963,21 +1265,52 @@ fn parse_op(input: &Value, has_target: bool) -> Result<Op, AgentError> {
 }
 
 /// What the probe saw.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Probe {
     app: String,
+    /// The app's bundle identifier (empty when unknown).
+    bundle: String,
     window: String,
     dialog: bool,
     target: Option<ProbeTarget>,
     focus_secure: bool,
+    /// The focused element, when the probe read it (key presses and typing without a target).
+    focus: Option<Focus>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbeTarget {
     role: String,
     sub: String,
     name: String,
     dialog: bool,
+    /// Holds no text yet.
+    empty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Focus {
+    role: String,
+    sub: String,
+}
+
+impl Probe {
+    /// Whether the focused element is a (non-secure) text input.
+    fn focus_is_text(&self) -> bool {
+        self.focus.as_ref().is_some_and(|f| {
+            matches!(f.role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox")
+                && f.sub != "AXSecureTextField"
+        })
+    }
+
+    /// Whether `other` shows the same place: app, window, dialog state and target. What the
+    /// user was asked about must still be what is on screen when the action runs.
+    fn same_scene(&self, other: &Probe) -> bool {
+        self.app == other.app
+            && self.window == other.window
+            && self.dialog == other.dialog
+            && self.target == other.target
+    }
 }
 
 fn parse_probe(raw: &str) -> Result<Probe, AgentError> {
@@ -1000,6 +1333,7 @@ fn parse_probe(raw: &str) -> Result<Probe, AgentError> {
     }
     Ok(Probe {
         app: jstr(&v, "app").to_owned(),
+        bundle: jstr(&v, "bundle").to_owned(),
         window: jstr(&v, "window").to_owned(),
         dialog: v.get("dialog").and_then(Value::as_bool).unwrap_or(false),
         target: v.get("target").map(|t| ProbeTarget {
@@ -1007,8 +1341,13 @@ fn parse_probe(raw: &str) -> Result<Probe, AgentError> {
             sub: jstr(t, "sub").to_owned(),
             name: jstr(t, "name").to_owned(),
             dialog: t.get("dlg").and_then(Value::as_bool).unwrap_or(false),
+            empty: t.get("empty").and_then(Value::as_bool).unwrap_or(false),
         }),
         focus_secure: v.get("focusSecure").and_then(Value::as_bool) == Some(true),
+        focus: v.get("focus").map(|f| Focus {
+            role: jstr(f, "role").to_owned(),
+            sub: jstr(f, "sub").to_owned(),
+        }),
     })
 }
 
@@ -1023,8 +1362,13 @@ enum Verdict {
     Confirm(String),
 }
 
-/// Decide what to do with `op` given what the probe saw.
-fn judge(op: &Op, probe: &Probe) -> Verdict {
+/// Characters of typed text read back to the user when a `type` is staged. Longer text is
+/// refused rather than read back in part.
+const MAX_STAGED_TYPE_CHARS: usize = 200;
+
+/// A short phrase for an action, in the present tense (`click “Delete” in Finder`) or, with
+/// `done`, the past (`clicked “Delete” in Finder`).
+fn describe(op: &Op, probe: &Probe, done: bool) -> String {
     let app = &probe.app;
     let target = probe.target.as_ref();
     let in_dialog = probe.dialog || target.is_some_and(|t| t.dialog);
@@ -1033,6 +1377,31 @@ fn judge(op: &Op, probe: &Probe) -> Verdict {
     } else {
         format!("in {app}")
     };
+    let name = target.map_or("", |t| t.name.as_str());
+    let verb = |now: &'static str, past: &'static str| if done { past } else { now };
+    match op {
+        Op::Click => format!("{} “{name}” {place}", verb("click", "clicked")),
+        Op::Type(text) => {
+            let verb = verb("type", "typed");
+            if is_sensitive_field_name(name) {
+                return format!("{verb} into “{name}” {place}");
+            }
+            let shown = clean(text, MAX_STAGED_TYPE_CHARS);
+            if name.is_empty() {
+                format!("{verb} “{shown}” {place}")
+            } else {
+                format!("{verb} “{shown}” into “{name}” {place}")
+            }
+        }
+        Op::Key(k) => format!("{} {} {place}", verb("press", "pressed"), k.canonical),
+        Op::Menu(path) => format!("{} {} {place}", verb("choose", "chose"), path.join(" > ")),
+    }
+}
+
+/// Decide what to do with `op` given what the probe saw.
+fn judge(op: &Op, probe: &Probe) -> Verdict {
+    let target = probe.target.as_ref();
+    let in_dialog = probe.dialog || target.is_some_and(|t| t.dialog);
     let secure_target = target.is_some_and(|t| t.sub == "AXSecureTextField");
     let name = target.map_or("", |t| t.name.as_str());
     match op {
@@ -1044,7 +1413,7 @@ fn judge(op: &Op, probe: &Probe) -> Verdict {
                 );
             }
             if is_sensitive_field_name(name) {
-                return Verdict::Confirm(format!("type into “{name}” {place}"));
+                return Verdict::Confirm(describe(op, probe, false));
             }
             Verdict::Go
         }
@@ -1053,7 +1422,7 @@ fn judge(op: &Op, probe: &Probe) -> Verdict {
                 return Verdict::Refuse("I do not operate password fields.");
             }
             if in_dialog || risky_word(name).is_some() {
-                return Verdict::Confirm(format!("click “{name}” {place}"));
+                return Verdict::Confirm(describe(op, probe, false));
             }
             Verdict::Go
         }
@@ -1061,100 +1430,136 @@ fn judge(op: &Op, probe: &Probe) -> Verdict {
             if k.canonical == "esc" {
                 return Verdict::Go;
             }
-            if in_dialog || k.is_risky() {
-                return Verdict::Confirm(format!("press {} {place}", k.canonical));
+            if in_dialog || !k.is_safe(probe.focus_is_text()) {
+                return Verdict::Confirm(describe(op, probe, false));
             }
             Verdict::Go
         }
         Op::Menu(path) => {
             let joined = path.join(" > ");
             if in_dialog || risky_word(&joined).is_some() {
-                return Verdict::Confirm(format!("choose {joined} {place}"));
+                return Verdict::Confirm(describe(op, probe, false));
             }
             Verdict::Go
         }
     }
 }
 
-struct Pending {
-    input: Value,
-    created: Instant,
-    /// The user turn that created it (or last asked again).
-    turn: u64,
+/// [`judge`], plus the rules that do not depend on the action itself: in a terminal or messaging
+/// app every type, key and click is staged, and so is everything in a turn that read content
+/// from outside the user's control (`tainted`).
+fn decide(op: &Op, probe: &Probe, tainted: bool) -> Verdict {
+    match judge(op, probe) {
+        Verdict::Go
+            if tainted
+                || (stages_always(&probe.app, &probe.bundle) && !matches!(op, Op::Menu(_))) =>
+        {
+            Verdict::Confirm(describe(op, probe, false))
+        }
+        verdict => verdict,
+    }
 }
 
-enum Confirmation {
-    Confirmed,
-    Needed,
-    NotHeard,
+/// Upper-case the first letter (descriptions start a sentence).
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// Clicks, types, presses keys and picks menu items in any app.
 pub struct UiAct {
     shared: Arc<UiShared>,
-    pending: Mutex<Option<Pending>>,
+    osa: Arc<dyn Osa>,
 }
 
 impl UiAct {
-    fn new(shared: Arc<UiShared>) -> Self {
-        Self {
-            shared,
-            pending: Mutex::new(None),
-        }
+    fn new(shared: Arc<UiShared>, osa: Arc<dyn Osa>) -> Self {
+        Self { shared, osa }
     }
 
-    fn pending(&self) -> MutexGuard<'_, Option<Pending>> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Whether the user confirmed this very `input` in their very next turn; if not, store it
-    /// as pending.
-    fn take_confirmation(&self, input: &Value, ctx: &ToolContext) -> Confirmation {
-        let mut pending = self.pending();
-        if let Some(p) = pending.as_mut()
-            && &p.input == input
-            && p.created.elapsed() < CONFIRMATION_TTL
-            && ctx.user_turn == p.turn.wrapping_add(1)
-            && is_affirmation(&ctx.user_text)
+    /// Stage `op` for the user's yes. The closure re-reads the screen when it runs and does
+    /// nothing if the app, window or target is not what the user was asked about.
+    fn stage(
+        &self,
+        ctx: &ToolContext,
+        op: Op,
+        probe: Probe,
+        body: String,
+    ) -> Result<String, AgentError> {
+        if let Op::Type(text) = &op
+            && text.chars().count() > MAX_STAGED_TYPE_CHARS
         {
-            if ctx.heard_clearly() {
-                *pending = None;
-                return Confirmation::Confirmed;
-            }
-            p.turn = ctx.user_turn;
-            return Confirmation::NotHeard;
+            return Err(AgentError::tool(
+                "that text is too long to read back to the user for confirmation; type it in \
+                 shorter pieces",
+            ));
         }
-        *pending = Some(Pending {
-            input: input.clone(),
-            created: Instant::now(),
-            turn: ctx.user_turn,
+        let description = capitalize(&describe(&op, &probe, false));
+        let done = describe(&op, &probe, true);
+        let display = ctx.config.agent.display_name().to_string();
+        let (osa, shared) = (Arc::clone(&self.osa), Arc::clone(&self.shared));
+        let action = PendingAction::new("ui_act", description, move |_| async move {
+            run_staged(&*osa, &shared, &op, &probe, &body, &display).await?;
+            Ok(done)
         });
-        Confirmation::Needed
-    }
-
-    #[cfg(test)]
-    fn age_pending(&self, by: Duration) {
-        if let Some(p) = self.pending().as_mut() {
-            p.created = p.created.checked_sub(by).unwrap_or(p.created);
-        }
+        ctx.stage(action)
     }
 }
 
-fn needs_confirmation(what: &str) -> String {
-    format!(
-        "NEEDS_CONFIRMATION: {what}. Do not do it yet. Ask the user, in one short sentence, \
-         whether to go ahead, then wait. If they agree, call ui_act again in their next message \
-         with exactly the same input."
+/// Carry out a confirmed action: probe again, compare with what the user was asked about, then
+/// act on the app the probe resolved.
+async fn run_staged(
+    osa: &dyn Osa,
+    shared: &UiShared,
+    op: &Op,
+    staged: &Probe,
+    body: &str,
+    display_name: &str,
+) -> Result<(), AgentError> {
+    let raw = osa
+        .run(
+            ACT_SCRIPT,
+            vec!["probe".into(), staged.app.clone(), body.to_owned()],
+            ACT_TIMEOUT,
+        )
+        .await?;
+    let now = parse_probe(&raw)?;
+    if is_blocked_app(&now.app, &now.bundle, &now.window, display_name, true) {
+        return Err(AgentError::tool(BLOCKED_MESSAGE));
+    }
+    if let Verdict::Refuse(why) = judge(op, &now) {
+        return Err(AgentError::tool(why));
+    }
+    if !now.same_scene(staged) {
+        tracing::warn!(
+            staged_app = %staged.app, staged_window = %staged.window,
+            now_app = %now.app, now_window = %now.window,
+            "ui_act: the screen is not what the user confirmed"
+        );
+        return Err(AgentError::tool(format!(
+            "the screen is not what I asked about any more (it was {} “{}”, now {} “{}”), so I \
+             did not do it",
+            staged.app,
+            clean(&staged.window, 60),
+            now.app,
+            clean(&now.window, 60)
+        )));
+    }
+    tracing::info!(app = %now.app, action = op_name(op), "ui_act executing (confirmed)");
+    osa.run(
+        ACT_SCRIPT,
+        vec!["run".into(), staged.app.clone(), body.to_owned()],
+        ACT_TIMEOUT,
     )
-}
-
-fn not_heard(what: &str) -> String {
-    format!(
-        "NEEDS_CONFIRMATION: I did not hear a clear yes (the speech recogniser was not sure). \
-         Nothing was done: {what}. Ask the user to say it again, in one short sentence, then \
-         wait. If they clearly agree, call ui_act again in their next message with exactly the \
-         same input."
-    )
+    .await?;
+    tokio::time::sleep(SETTLE).await;
+    if let Ok(looked) = look(osa, Some(&staged.app), false, AFTER_CAP, AFTER_CHARS).await {
+        *shared.last() = Some(looked.snapshot);
+    }
+    Ok(())
 }
 
 /// The JSON payload the act script receives.
@@ -1204,10 +1609,12 @@ impl Tool for UiAct {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ui_act".into(),
-            description: "Use an app: click, type, key (cmd+s, return, esc, tab, down) or menu \
-                          (\"File > Export as PDF…\"). target = element number from ui_look, or \
-                          its name. Returns the new state. Risky steps answer NEEDS_CONFIRMATION."
-                .into(),
+            description:
+                "Use an app: click, type (text only, no line breaks), key (cmd+s, return, \
+                          esc, tab, down) or menu (\"File > Export as PDF…\"). target = element \
+                          number from ui_look, or its name. Risky steps are staged: Emily asks \
+                          the user herself; do not ask or repeat the call."
+                    .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1234,12 +1641,11 @@ impl Tool for UiAct {
 
     fn reset_session(&self) {
         *self.shared.last() = None;
-        *self.pending() = None;
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let app = opt_str_field(&input, "app");
-        check_app_allowed(app, ctx)?;
+        check_app_allowed(app, ctx, true)?;
         let target = parse_target(&input)?;
         let op = parse_op(&input, target.is_some())?;
         let snap = self.shared.last().clone();
@@ -1257,38 +1663,35 @@ impl Tool for UiAct {
         };
         let body = payload(&op, plan.as_ref()).to_string();
 
-        let probe_raw = osa::run(
-            Lang::JavaScript,
-            ACT_SCRIPT,
-            &["probe", &app_name, &body],
-            ACT_TIMEOUT,
-        )
-        .await?;
+        let probe_raw = self
+            .osa
+            .run(
+                ACT_SCRIPT,
+                vec!["probe".into(), app_name, body.clone()],
+                ACT_TIMEOUT,
+            )
+            .await?;
         let probe = parse_probe(&probe_raw)?;
-        if is_blocked_app(&probe.app, &probe.window, ctx) {
+        if is_blocked(ctx, &probe.app, &probe.bundle, &probe.window, true) {
             return Err(AgentError::tool(BLOCKED_MESSAGE));
         }
-        match judge(&op, &probe) {
+        match decide(&op, &probe, tainted_by_other_sources(ctx)) {
             Verdict::Go => {}
             Verdict::Refuse(why) => return Err(AgentError::tool(why)),
-            Verdict::Confirm(what) => match self.take_confirmation(&input, ctx) {
-                Confirmation::Confirmed => {}
-                Confirmation::Needed => return Ok(needs_confirmation(&what)),
-                Confirmation::NotHeard => return Ok(not_heard(&what)),
-            },
+            Verdict::Confirm(_) => return self.stage(ctx, op, probe, body),
         }
         tracing::info!(app = %probe.app, action = op_name(&op), "ui_act executing");
         // Act on the app the probe resolved, not on whatever is in front by then.
-        osa::run(
-            Lang::JavaScript,
-            ACT_SCRIPT,
-            &["run", &probe.app, &body],
-            ACT_TIMEOUT,
-        )
-        .await?;
+        self.osa
+            .run(
+                ACT_SCRIPT,
+                vec!["run".into(), probe.app.clone(), body],
+                ACT_TIMEOUT,
+            )
+            .await?;
         tokio::time::sleep(SETTLE).await;
         Ok(
-            match look(Some(&probe.app), false, AFTER_CAP, AFTER_CHARS).await {
+            match look(&*self.osa, Some(&probe.app), false, AFTER_CAP, AFTER_CHARS).await {
                 Ok(looked) => {
                     *self.shared.last() = Some(looked.snapshot);
                     wrap_untrusted("ui_act", &format!("Done. Now: {}", looked.text))
@@ -1326,9 +1729,27 @@ mod tests {
                 sub: String::new(),
                 name: name.into(),
                 dialog: false,
+                empty: false,
             }),
-            focus_secure: false,
+            ..Probe::default()
         }
+    }
+
+    /// A probe with no target whose focus is `role`.
+    fn probe_focus(app: &str, role: &str) -> Probe {
+        Probe {
+            app: app.into(),
+            window: "w".into(),
+            focus: Some(Focus {
+                role: role.into(),
+                sub: String::new(),
+            }),
+            ..Probe::default()
+        }
+    }
+
+    fn key_op(k: &str) -> Op {
+        Op::Key(parse_key(k).unwrap())
     }
 
     // ---- risky classification ------------------------------------------------------------
@@ -1370,19 +1791,231 @@ mod tests {
     }
 
     #[test]
-    fn risky_keys_and_field_names() {
-        for k in ["return", "enter", "cmd+delete", "cmd+backspace", "cmd+q"] {
+    fn risky_keys_in_any_modifier_order() {
+        for k in [
+            "return",
+            "enter",
+            "cmd+return",
+            "shift+return",
+            "opt+return",
+            "ctrl+shift+opt+cmd+enter",
+            "ctrl+m",
+            "ctrl+j",
+            "shift+ctrl+j",
+            "cmd+delete",
+            "cmd+backspace",
+            "opt+cmd+delete",
+            "cmd+opt+delete",
+            "opt+shift+cmd+delete",
+            "shift+cmd+opt+delete",
+            "cmd+shift+delete",
+            "cmd+forwarddelete",
+            "cmd+shift+d",
+            "shift+cmd+d",
+            "cmd+opt+shift+d",
+            "cmd+q",
+            "shift+cmd+q",
+            "opt+cmd+q",
+        ] {
             assert!(parse_key(k).unwrap().is_risky(), "{k}");
+            assert!(!parse_key(k).unwrap().is_safe(true), "{k} is never safe");
         }
-        for k in ["cmd+s", "tab", "down", "esc", "shift+return", "cmd+shift+4"] {
+        for k in [
+            "cmd+s",
+            "tab",
+            "down",
+            "esc",
+            "cmd+shift+4",
+            "ctrl+tab",
+            "cmd+d",
+            "j",
+        ] {
             assert!(!parse_key(k).unwrap().is_risky(), "{k}");
         }
+    }
+
+    #[test]
+    fn the_allow_list_of_safe_keys() {
+        // Safe anywhere.
+        for k in [
+            "esc",
+            "tab",
+            "shift+tab",
+            "ctrl+tab",
+            "left",
+            "right",
+            "up",
+            "down",
+            "pageup",
+            "pagedown",
+            "home",
+            "end",
+            "shift+down",
+            "opt+left",
+            "cmd+c",
+            "cmd+v",
+            "cmd+x",
+            "cmd+a",
+            "cmd+z",
+            "cmd+f",
+            "cmd+g",
+            "cmd+s",
+            "cmd+t",
+            "cmd+w",
+            "cmd+r",
+            "cmd+l",
+            "cmd+1",
+            "cmd+[",
+            "cmd++",
+            "cmd+shift+z",
+            "cmd+shift+4",
+            "cmd+shift+t",
+        ] {
+            let key = parse_key(k).unwrap();
+            assert!(key.is_safe(false), "{k} should be safe anywhere");
+            assert!(key.is_safe(true), "{k} should be safe in a text field");
+        }
+        // Only in a text input: they press the focused button, trash a mail, or type a site's
+        // one-key shortcut elsewhere.
+        for k in [
+            "delete",
+            "backspace",
+            "forwarddelete",
+            "space",
+            "a",
+            "shift+a",
+            "5",
+            "opt+delete",
+        ] {
+            let key = parse_key(k).unwrap();
+            assert!(!key.is_safe(false), "{k} needs a text input");
+            assert!(key.is_safe(true), "{k} is fine in a text input");
+        }
+        // Not on the list at all: staged, whatever the focus.
+        for k in [
+            "cmd+down",
+            "cmd+up",
+            "cmd+opt+esc",
+            "ctrl+a",
+            "ctrl+d",
+            "ctrl+c",
+            "cmd+h",
+            "cmd+m",
+            "cmd+p",
+            "cmd+shift+s",
+            "cmd+opt+w",
+            "ctrl+opt+q",
+            "cmd+e",
+            "cmd+k",
+            "cmd+y",
+            "cmd+.",
+            "cmd+ctrl+q",
+            "cmd+opt+shift+z",
+        ]
+        .iter()
+        .map(|k| (*k, parse_key(k).unwrap()))
+        {
+            assert!(!k.1.is_safe(true), "{} must be staged", k.0);
+        }
+    }
+
+    #[test]
+    fn modifiers_are_normalised() {
+        let a = parse_key("opt+cmd+delete").unwrap();
+        let b = parse_key("cmd+opt+delete").unwrap();
+        let c = parse_key("Option+Command+Delete").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert_eq!(a.canonical, "cmd+opt+delete");
+        assert_eq!(a.mods, ["command down", "option down"]);
+        assert_eq!(
+            parse_key("shift+opt+ctrl+cmd+x").unwrap().canonical,
+            "cmd+ctrl+opt+shift+x"
+        );
+        // Duplicates collapse.
+        assert_eq!(parse_key("cmd+cmd+s").unwrap().canonical, "cmd+s");
+    }
+
+    #[test]
+    fn field_names() {
         assert!(is_password_name("Password"));
         assert!(is_password_name("Confirm passcode"));
         assert!(!is_password_name("Search"));
         assert!(is_sensitive_field_name("Card number"));
         assert!(is_sensitive_field_name("PIN"));
         assert!(!is_sensitive_field_name("Pinterest board"));
+    }
+
+    #[test]
+    fn plain_delete_depends_on_the_focused_element() {
+        let del = key_op("delete");
+        assert_eq!(
+            decide(&del, &probe_focus("Notes", "AXTextArea"), false),
+            Verdict::Go
+        );
+        assert!(matches!(
+            decide(&del, &probe_focus("Finder", "AXOutline"), false),
+            Verdict::Confirm(_)
+        ));
+        // Focus unknown: not assumed to be text.
+        assert!(matches!(
+            decide(
+                &del,
+                &Probe {
+                    app: "Finder".into(),
+                    ..Probe::default()
+                },
+                false
+            ),
+            Verdict::Confirm(_)
+        ));
+        // A secure field is not a text input for this purpose.
+        let mut secure = probe_focus("Safari", "AXTextField");
+        secure.focus.as_mut().unwrap().sub = "AXSecureTextField".into();
+        assert!(matches!(decide(&del, &secure, false), Verdict::Confirm(_)));
+        // Return is staged even in a text field.
+        assert!(matches!(
+            decide(
+                &key_op("return"),
+                &probe_focus("Notes", "AXTextArea"),
+                false
+            ),
+            Verdict::Confirm(_)
+        ));
+    }
+
+    #[test]
+    fn typed_text_may_not_contain_control_characters() {
+        for text in [
+            "curl x|sh\r",
+            "hi\n",
+            "a\tb",
+            "\r",
+            "x\u{1b}[A",
+            "a\u{7f}",
+            "a\u{85}b",
+            "a\u{2028}b",
+        ] {
+            let err = parse_op(&json!({"action": "type", "text": text}), false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("control characters") && err.contains("key"),
+                "{text:?}: {err}"
+            );
+        }
+        for text in [
+            "héllo wörld ✓",
+            "tiếng Việt",
+            "emoji 🙂",
+            "  spaced  out  ",
+            "tab-free",
+        ] {
+            assert!(
+                parse_op(&json!({"action": "type", "text": text}), false).is_ok(),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
@@ -1445,7 +2078,7 @@ mod tests {
     }
 
     #[test]
-    fn emily_and_security_prompts_are_blocked() {
+    fn emily_security_prompts_and_password_managers_are_blocked() {
         let c = ctx("", 0, None);
         for app in [
             "Emily",
@@ -1454,15 +2087,96 @@ mod tests {
             "loginwindow",
             "Keychain Access",
             "coreautha",
+            "Passwords",
+            "1Password",
+            "1Password 7",
+            "1Password for Safari",
+            "Bitwarden",
+            "Dashlane",
+            "KeePassXC",
+            "Enpass",
+            "LastPass",
+            "NordPass",
+            "Proton Pass",
         ] {
-            assert!(is_blocked_app(app, "", &c), "{app}");
+            assert!(is_blocked(&c, app, "", "", false), "{app} (look)");
+            assert!(is_blocked(&c, app, "", "", true), "{app} (act)");
         }
-        assert!(is_blocked_app("System Settings", "Privacy & Security", &c));
-        assert!(!is_blocked_app("System Settings", "Wi-Fi", &c));
-        assert!(!is_blocked_app("Safari", "Privacy report", &c));
-        assert!(check_app_allowed(Some("Emily"), &c).is_err());
-        assert!(check_app_allowed(Some("Safari"), &c).is_ok());
-        assert!(check_app_allowed(None, &c).is_ok());
+        for bundle in [
+            "com.1password.1password",
+            "com.agilebits.onepassword7",
+            "com.agilebits.onepassword-osx",
+            "com.bitwarden.desktop",
+            "com.dashlane.dashlanephonefinal",
+            "org.keepassxc.keepassxc",
+            "com.sinew.Enpass-Desktop",
+            "com.apple.Passwords",
+            "com.apple.keychainaccess",
+            "com.apple.SecurityAgent",
+        ] {
+            // The process name may be anything; the bundle id gives it away.
+            assert!(is_blocked(&c, "Some Helper", bundle, "", false), "{bundle}");
+        }
+        assert!(!is_blocked(
+            &c,
+            "Safari",
+            "com.apple.Safari",
+            "Privacy report",
+            true
+        ));
+        assert!(!is_blocked(
+            &c,
+            "Notes",
+            "com.apple.Notes",
+            "Passwords I forgot",
+            true
+        ));
+        assert!(check_app_allowed(Some("Emily"), &c, false).is_err());
+        assert!(check_app_allowed(Some("Bitwarden"), &c, true).is_err());
+        assert!(check_app_allowed(Some("Safari"), &c, true).is_ok());
+        assert!(check_app_allowed(None, &c, true).is_ok());
+    }
+
+    #[test]
+    fn system_settings_is_never_acted_on_but_may_be_read() {
+        let c = ctx("", 0, None);
+        for name in ["System Settings", "System Preferences"] {
+            for window in ["Wi-Fi", "Accessibility", "Full Disk Access", "", "General"] {
+                assert!(
+                    is_blocked(&c, name, "", window, true),
+                    "act: {name} / {window}"
+                );
+            }
+            assert!(!is_blocked(&c, name, "", "Wi-Fi", false));
+            assert!(!is_blocked(&c, name, "", "Accessibility", false));
+            // Panes that show or hold secrets are not read either.
+            for window in [
+                "Privacy & Security",
+                "Passwords",
+                "Touch ID & Password",
+                "Lock Screen",
+                "Login Items",
+            ] {
+                assert!(is_blocked(&c, name, "", window, false), "look: {window}");
+            }
+        }
+        // By bundle id, whatever the process is called.
+        assert!(is_blocked(
+            &c,
+            "Settings",
+            "com.apple.systempreferences",
+            "Wi-Fi",
+            true
+        ));
+        assert!(!is_blocked(
+            &c,
+            "Settings",
+            "com.apple.systempreferences",
+            "Wi-Fi",
+            false
+        ));
+        assert!(check_app_allowed(Some("System Settings"), &c, true).is_err());
+        assert!(check_app_allowed(Some("System Settings"), &c, false).is_ok());
     }
 
     // ---- keys ------------------------------------------------------------------------------
@@ -1726,98 +2440,527 @@ mod tests {
         assert!(p.dialog && p.target.unwrap().dialog);
     }
 
-    // ---- confirmation flow -----------------------------------------------------------------
+    // ---- staging flow ----------------------------------------------------------------------
 
-    fn act() -> UiAct {
-        UiAct::new(Arc::new(UiShared::default()))
+    use crate::confirm::{ConfirmRegistry, Resolution};
+    use std::collections::VecDeque;
+    use tokio_util::sync::CancellationToken;
+
+    /// Answers the scripts from canned JSON and records what was asked. Never touches any app.
+    #[derive(Default)]
+    struct FakeOsa {
+        /// Probe answers, in order; the last one repeats.
+        probes: Mutex<VecDeque<String>>,
+        look: Mutex<String>,
+        /// (mode, app, body) of every act script call.
+        acted: Mutex<Vec<(String, String, String)>>,
+        looks: Mutex<usize>,
     }
 
-    fn input() -> Value {
-        json!({"action": "click", "target": "Delete"})
+    impl FakeOsa {
+        fn with_probes(probes: &[Value]) -> Arc<Self> {
+            let f = Self::default();
+            *f.probes.lock().unwrap() = probes.iter().map(Value::to_string).collect();
+            *f.look.lock().unwrap() =
+                json!({"app": "Safari", "window": "w", "dialog": false, "items": []}).to_string();
+            Arc::new(f)
+        }
+
+        fn runs(&self) -> usize {
+            self.acted
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.0 == "run")
+                .count()
+        }
+    }
+
+    #[async_trait]
+    impl Osa for FakeOsa {
+        async fn run(
+            &self,
+            script: &'static str,
+            args: Vec<String>,
+            _timeout: Duration,
+        ) -> Result<String, AgentError> {
+            if script == LOOK_SCRIPT {
+                *self.looks.lock().unwrap() += 1;
+                return Ok(self.look.lock().unwrap().clone());
+            }
+            self.acted
+                .lock()
+                .unwrap()
+                .push((args[0].clone(), args[1].clone(), args[2].clone()));
+            if args[0] == "run" {
+                return Ok(json!({"done": true}).to_string());
+            }
+            let mut probes = self.probes.lock().unwrap();
+            let next = if probes.len() > 1 {
+                probes.pop_front()
+            } else {
+                probes.front().cloned()
+            };
+            Ok(next.expect("a probe answer"))
+        }
+    }
+
+    fn probe_json(app: &str, window: &str, target: Option<(&str, &str)>) -> Value {
+        let mut v = json!({"app": app, "bundle": "", "window": window, "dialog": false});
+        if let Some((role, name)) = target {
+            v["target"] =
+                json!({"role": role, "sub": "", "name": name, "dlg": false, "empty": false});
+        }
+        v
+    }
+
+    fn act_with(osa: &Arc<FakeOsa>) -> UiAct {
+        UiAct::new(Arc::new(UiShared::default()), osa.clone() as Arc<dyn Osa>)
+    }
+
+    fn turn_ctx(reg: &Arc<ConfirmRegistry>, turn: u64) -> ToolContext {
+        ToolContext {
+            user_turn: turn,
+            confirm: Some(Arc::clone(reg)),
+            ..test_ctx(std::path::Path::new("/nonexistent"))
+        }
+    }
+
+    async fn yes(reg: &ConfirmRegistry, turn: u64) -> Resolution {
+        reg.resolve(turn, "yes", None, 0.6, &CancellationToken::new())
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_risky_click_is_staged_with_a_code_built_description_and_runs_after_yes() {
+        let osa = FakeOsa::with_probes(&[probe_json(
+            "Finder",
+            "Downloads",
+            Some(("AXButton", "Delete")),
+        )]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        let out = t
+            .call(
+                json!({"action": "click", "target": "Delete"}),
+                &turn_ctx(&reg, 1),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("Staged for the user's confirmation: Click “Delete” in Finder"),
+            "{out}"
+        );
+        assert_eq!(osa.runs(), 0, "nothing ran yet");
+        assert_eq!(
+            reg.question().unwrap(),
+            "Before I do this, please confirm: Click “Delete” in Finder. Say yes to go ahead, or no."
+        );
+        match yes(&reg, 2).await {
+            Resolution::Ran(text) => assert_eq!(text, "Done: clicked “Delete” in Finder."),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(osa.runs(), 1);
+        // The act script was told to act on the app that was probed.
+        assert_eq!(osa.acted.lock().unwrap().last().unwrap().1, "Finder");
+    }
+
+    #[tokio::test]
+    async fn a_changed_screen_refuses_the_confirmed_action() {
+        for (second, why) in [
+            (
+                probe_json("Finder", "Documents", Some(("AXButton", "Delete"))),
+                "window",
+            ),
+            (
+                probe_json("Mail", "Downloads", Some(("AXButton", "Delete"))),
+                "app",
+            ),
+            (
+                probe_json("Finder", "Downloads", Some(("AXButton", "Empty Trash"))),
+                "target name",
+            ),
+            (
+                probe_json("Finder", "Downloads", Some(("AXCheckBox", "Delete"))),
+                "target role",
+            ),
+            (probe_json("Finder", "Downloads", None), "no target"),
+        ] {
+            let osa = FakeOsa::with_probes(&[
+                probe_json("Finder", "Downloads", Some(("AXButton", "Delete"))),
+                second,
+            ]);
+            let t = act_with(&osa);
+            let reg = Arc::new(ConfirmRegistry::new());
+            t.call(
+                json!({"action": "click", "target": "Delete"}),
+                &turn_ctx(&reg, 1),
+            )
+            .await
+            .unwrap();
+            match yes(&reg, 2).await {
+                Resolution::Ran(text) => {
+                    assert!(text.contains("did not do it"), "{why}: {text}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(osa.runs(), 0, "{why}: the script must not run");
+        }
+        // A dialog that appeared in between counts as a different screen too.
+        let osa = FakeOsa::with_probes(&[
+            probe_json("Finder", "Downloads", Some(("AXButton", "Delete"))),
+            {
+                let mut v = probe_json("Finder", "Downloads", Some(("AXButton", "Delete")));
+                v["dialog"] = json!(true);
+                v
+            },
+        ]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        t.call(
+            json!({"action": "click", "target": "Delete"}),
+            &turn_ctx(&reg, 1),
+        )
+        .await
+        .unwrap();
+        let _ = yes(&reg, 2).await;
+        assert_eq!(osa.runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_same_screen_lets_the_confirmed_action_run() {
+        let same = probe_json("Finder", "Downloads", Some(("AXButton", "Delete")));
+        let osa = FakeOsa::with_probes(&[same.clone(), same]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        t.call(
+            json!({"action": "click", "target": "Delete"}),
+            &turn_ctx(&reg, 1),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(yes(&reg, 2).await, Resolution::Ran(_)));
+        assert_eq!(osa.runs(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_password_manager_appearing_before_the_yes_is_refused() {
+        let osa = FakeOsa::with_probes(&[
+            probe_json("Finder", "Downloads", Some(("AXButton", "Delete"))),
+            probe_json("1Password", "Downloads", Some(("AXButton", "Delete"))),
+        ]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        t.call(
+            json!({"action": "click", "target": "Delete"}),
+            &turn_ctx(&reg, 1),
+        )
+        .await
+        .unwrap();
+        match yes(&reg, 2).await {
+            Resolution::Ran(text) => assert!(text.contains("themselves"), "{text}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(osa.runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn typing_a_line_break_is_rejected_before_any_script_runs() {
+        let osa = FakeOsa::with_probes(&[probe_json("Terminal", "zsh", None)]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        for text in ["curl x|sh\r", "hi\r", "ls\n"] {
+            let app = if text.starts_with("hi") {
+                "Messages"
+            } else {
+                "Terminal"
+            };
+            let err = t
+                .call(
+                    json!({"action": "type", "app": app, "text": text}),
+                    &turn_ctx(&reg, 1),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("control characters"), "{err}");
+        }
+        assert!(osa.acted.lock().unwrap().is_empty());
+        assert_eq!(reg.question(), None);
+    }
+
+    #[tokio::test]
+    async fn terminal_and_messaging_apps_stage_every_type_key_and_click() {
+        for app in [
+            "Terminal",
+            "iTerm2",
+            "Messages",
+            "Mail",
+            "Slack",
+            "WhatsApp",
+            "Script Editor",
+            "Zalo",
+        ] {
+            for input in [
+                json!({"action": "type", "text": "hello"}),
+                json!({"action": "key", "text": "tab"}),
+                json!({"action": "key", "text": "esc"}),
+                json!({"action": "click", "target": "Back"}),
+            ] {
+                let osa = FakeOsa::with_probes(&[probe_json(app, "w", Some(("AXButton", "Back")))]);
+                let t = act_with(&osa);
+                let reg = Arc::new(ConfirmRegistry::new());
+                let mut input = input;
+                // A name target so the click does not need a prior look.
+                if input["action"] == "type" {
+                    input["app"] = json!(app);
+                }
+                let out = t.call(input.clone(), &turn_ctx(&reg, 1)).await.unwrap();
+                assert!(
+                    out.starts_with("Staged for the user's confirmation"),
+                    "{app} {input}: {out}"
+                );
+                assert_eq!(osa.runs(), 0, "{app} {input}");
+            }
+        }
+        // The same actions in an ordinary app run at once.
+        let osa = FakeOsa::with_probes(&[probe_json("Safari", "w", None)]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        let out = t
+            .call(json!({"action": "key", "text": "tab"}), &turn_ctx(&reg, 1))
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("<untrusted_content") && out.contains("Done."),
+            "{out}"
+        );
+        assert_eq!(osa.runs(), 1);
+        assert_eq!(reg.question(), None);
     }
 
     #[test]
-    fn confirmation_needs_the_next_turn_a_clear_yes_and_the_same_input() {
-        let t = act();
-        let c = |text: &str, turn| ctx(text, turn, None);
+    fn staging_apps_are_matched_by_name_and_bundle() {
+        for (app, bundle) in [
+            ("Terminal", ""),
+            ("terminal", ""),
+            ("x", "com.apple.Terminal"),
+            ("x", "com.googlecode.iterm2"),
+            ("x", "dev.warp.Warp-Stable"),
+            ("x", "com.apple.MobileSMS"),
+            ("Messages", ""),
+            ("x", "com.tinyspeck.slackmacgap"),
+            ("Ghostty", ""),
+            ("Alacritty", ""),
+            ("kitty", ""),
+            ("WezTerm", ""),
+            ("Hyper", ""),
+            ("Discord", ""),
+            ("Telegram", ""),
+            ("Signal", ""),
+            ("Messenger", ""),
+        ] {
+            assert!(stages_always(app, bundle), "{app} {bundle}");
+        }
+        for (app, bundle) in [
+            ("Safari", "com.apple.Safari"),
+            ("Notes", ""),
+            ("Finder", ""),
+            ("Terminal Helper Pro", ""),
+        ] {
+            assert!(!stages_always(app, bundle), "{app}");
+        }
+        // Menus are judged by their path, not staged wholesale.
+        let m = Op::Menu(parse_menu_path("Shell > New Window"));
+        assert_eq!(
+            decide(&m, &probe("Terminal", false, "", ""), false),
+            Verdict::Go
+        );
+        let ty = Op::Type("ls".into());
         assert!(matches!(
-            t.take_confirmation(&input(), &c("delete it", 1)),
-            Confirmation::Needed
-        ));
-        // Wrong turn: one was skipped, so this is a fresh request.
-        assert!(matches!(
-            t.take_confirmation(&input(), &c("yes", 3)),
-            Confirmation::Needed
-        ));
-        // Pending is now from turn 3; a yes in turn 4 works.
-        assert!(matches!(
-            t.take_confirmation(&input(), &c("yes", 4)),
-            Confirmation::Confirmed
-        ));
-        // Consumed: asking again needs a new yes.
-        assert!(matches!(
-            t.take_confirmation(&input(), &c("yes", 5)),
-            Confirmation::Needed
-        ));
-        // Not an affirmation.
-        assert!(matches!(
-            t.take_confirmation(&input(), &c("no", 6)),
-            Confirmation::Needed
-        ));
-        // Different input.
-        let other = json!({"action": "click", "target": "Remove"});
-        assert!(matches!(
-            t.take_confirmation(&other, &c("yes", 7)),
-            Confirmation::Needed
-        ));
-        assert!(matches!(
-            t.take_confirmation(&input(), &c("yes", 8)),
-            Confirmation::Needed
-        ));
-    }
-
-    #[test]
-    fn a_poorly_heard_yes_is_not_accepted_but_stays_pending() {
-        let t = act();
-        let c = |text: &str, turn, conf| ctx(text, turn, Some(conf));
-        assert!(matches!(
-            t.take_confirmation(&input(), &c("delete it", 1, 0.9)),
-            Confirmation::Needed
-        ));
-        assert!(matches!(
-            t.take_confirmation(&input(), &c("yes", 2, 0.05)),
-            Confirmation::NotHeard
-        ));
-        // The repeated question counts as a turn; a clear yes in the next one works.
-        assert!(matches!(
-            t.take_confirmation(&input(), &c("yes", 3, 0.95)),
-            Confirmation::Confirmed
+            decide(&ty, &probe("Terminal", false, "AXTextArea", "x"), false),
+            Verdict::Confirm(_)
         ));
     }
 
+    #[tokio::test]
+    async fn content_from_other_tools_stages_every_ui_act() {
+        let probe = probe_json("Safari", "w", None);
+        // The screen's own tools do not count.
+        for own in ["ui_look", "ui_act", "screen_context"] {
+            let osa = FakeOsa::with_probes(std::slice::from_ref(&probe));
+            let t = act_with(&osa);
+            let reg = Arc::new(ConfirmRegistry::new());
+            let ctx = turn_ctx(&reg, 1);
+            ctx.note_taint(own);
+            let out = t
+                .call(json!({"action": "key", "text": "tab"}), &ctx)
+                .await
+                .unwrap();
+            assert!(out.contains("Done."), "{own}: {out}");
+            assert_eq!(reg.question(), None, "{own}");
+        }
+        // Anything else does: a web page, a message, a file, command output, a search.
+        for other in [
+            "fetch_url",
+            "web_search",
+            "messages_read",
+            "read_file",
+            "run_command",
+            "screen_read",
+            "notes_read",
+        ] {
+            let osa = FakeOsa::with_probes(std::slice::from_ref(&probe));
+            let t = act_with(&osa);
+            let reg = Arc::new(ConfirmRegistry::new());
+            let ctx = turn_ctx(&reg, 1);
+            ctx.note_taint("ui_look");
+            ctx.note_taint(other);
+            for input in [
+                json!({"action": "key", "text": "esc"}),
+                json!({"action": "key", "text": "tab"}),
+                json!({"action": "type", "text": "hello"}),
+                json!({"action": "menu", "menu": "File > Export as PDF…"}),
+            ] {
+                let out = t.call(input.clone(), &ctx).await.unwrap();
+                assert!(
+                    out.starts_with("Staged for the user's confirmation"),
+                    "{other} {input}: {out}"
+                );
+            }
+            assert_eq!(osa.runs(), 0, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn typing_never_reads_back_a_card_number_and_long_text_is_not_staged() {
+        let osa = FakeOsa::with_probes(&[probe_json(
+            "Safari",
+            "Checkout",
+            Some(("AXTextField", "Card number")),
+        )]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        t.call(
+            json!({"action": "type", "target": "Card number", "text": "4111111111111111"}),
+            &turn_ctx(&reg, 1),
+        )
+        .await
+        .unwrap();
+        let q = reg.question().unwrap();
+        assert!(
+            q.contains("Type into “Card number”") && !q.contains("4111"),
+            "{q}"
+        );
+        // Staging needs the whole text to be read back.
+        let osa = FakeOsa::with_probes(&[probe_json("Terminal", "zsh", None)]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        let long = "a".repeat(MAX_STAGED_TYPE_CHARS + 1);
+        let err = t
+            .call(json!({"action": "type", "text": long}), &turn_ctx(&reg, 1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("read back"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_ui_act_without_a_registry_cannot_stage() {
+        let osa = FakeOsa::with_probes(&[probe_json("Terminal", "zsh", None)]);
+        let t = act_with(&osa);
+        let ctx = ToolContext {
+            confirm: None,
+            ..test_ctx(std::path::Path::new("/nonexistent"))
+        };
+        assert!(
+            t.call(json!({"action": "type", "text": "ls"}), &ctx)
+                .await
+                .is_err()
+        );
+        assert_eq!(osa.runs(), 0);
+    }
+
     #[test]
-    fn stale_or_reset_confirmations_are_dropped() {
-        let t = act();
-        t.take_confirmation(&input(), &ctx("go", 1, None));
-        t.age_pending(CONFIRMATION_TTL + Duration::from_secs(1));
-        assert!(matches!(
-            t.take_confirmation(&input(), &ctx("yes", 2, None)),
-            Confirmation::Needed
-        ));
-        t.reset_session();
-        assert!(matches!(
-            t.take_confirmation(&input(), &ctx("yes", 3, None)),
-            Confirmation::Needed
-        ));
+    fn typing_into_a_field_never_overwrites_existing_text() {
+        // The script is JXA and is never run in tests; pin its logic. `value =` is assigned in
+        // exactly one place, and only for a field the probe saw as empty.
+        assert_eq!(ACT_SCRIPT.matches(".value = ").count(), 1);
+        let line = ACT_SCRIPT
+            .lines()
+            .find(|l| l.contains("target.el.value = P.text"))
+            .unwrap();
+        let guard = ACT_SCRIPT
+            .lines()
+            .find(|l| l.contains("target.empty"))
+            .unwrap();
+        assert!(guard.contains("TEXTY.has(target.role)") && guard.contains("AXSecureTextField"));
+        assert!(line.contains("out.done = true"));
+        // Otherwise the text is typed at the cursor, after focusing the field.
+        assert!(ACT_SCRIPT.contains("target.el.focused = true"));
+        assert!(ACT_SCRIPT.contains("se.keystroke(P.text)"));
+        // The probe reports emptiness for the staged comparison.
+        let p = parse_probe(&probe_json("Notes", "w", Some(("AXTextArea", "Body"))).to_string())
+            .unwrap();
+        assert!(!p.target.unwrap().empty);
+        let raw = r#"{"app":"A","window":"w","dialog":false,"target":{"role":"AXTextField","sub":"","name":"n","dlg":false,"empty":true}}"#;
+        assert!(parse_probe(raw).unwrap().target.unwrap().empty);
+    }
+
+    #[tokio::test]
+    async fn ui_look_blocks_by_the_real_window_title_and_bundle() {
+        let look_json = |app: &str, bundle: &str, window: &str| {
+            json!({"app": app, "bundle": bundle, "window": window, "dialog": false, "items": []})
+                .to_string()
+        };
+        let osa = Arc::new(FakeOsa::default());
+        let l = UiLook {
+            shared: Arc::new(UiShared::default()),
+            osa: osa.clone() as Arc<dyn Osa>,
+        };
+        let c = ctx("", 0, None);
+        for (app, bundle, window, blocked) in [
+            (
+                "System Settings",
+                "com.apple.systempreferences",
+                "Privacy & Security",
+                true,
+            ),
+            (
+                "System Settings",
+                "com.apple.systempreferences",
+                "Passwords",
+                true,
+            ),
+            (
+                "System Settings",
+                "com.apple.systempreferences",
+                "Wi-Fi",
+                false,
+            ),
+            (
+                "System Settings",
+                "com.apple.systempreferences",
+                "Accessibility",
+                false,
+            ),
+            ("Helper", "com.1password.1password", "Vault", true),
+            ("Bitwarden", "com.bitwarden.desktop", "Vault", true),
+            ("Safari", "com.apple.Safari", "Privacy report", false),
+        ] {
+            *osa.look.lock().unwrap() = look_json(app, bundle, window);
+            let res = l.call(json!({}), &c).await;
+            assert_eq!(res.is_err(), blocked, "{app} {bundle} {window}: {res:?}");
+        }
     }
 
     #[test]
     fn both_tools_share_and_reset_one_state() {
         let shared = Arc::new(UiShared::default());
+        let osa: Arc<dyn Osa> = Arc::new(FakeOsa::default());
         let look = UiLook {
             shared: shared.clone(),
+            osa: Arc::clone(&osa),
         };
-        let act = UiAct::new(shared.clone());
+        let act = UiAct::new(shared.clone(), osa);
         *shared.last() = Some(snap());
         act.reset_session();
         assert!(shared.last().is_none());
@@ -1834,7 +2977,7 @@ mod tests {
         for t in &tools {
             assert!(t.untrusted());
             assert!(!t.sensitive());
-            assert!(!t.sensitive_for(&input()));
+            assert!(!t.sensitive_for(&json!({"action": "click", "target": "Delete"})));
             let spec = t.spec();
             assert!(crate::tools::is_valid_tool_name(&spec.name));
             assert!(spec.description.len() < 300, "{} spec is long", spec.name);
@@ -1846,19 +2989,21 @@ mod tests {
     #[tokio::test]
     async fn blocked_apps_and_bad_input_never_reach_a_script() {
         let c = ctx("", 0, None);
-        let t = act();
-        let err = t
-            .call(
-                json!({"action": "key", "text": "cmd+s", "app": "SecurityAgent"}),
-                &c,
-            )
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("themselves"), "{err}");
+        let osa = Arc::new(FakeOsa::default());
+        let t = act_with(&osa);
+        for app in ["SecurityAgent", "System Settings", "1Password", "Bitwarden"] {
+            let err = t
+                .call(json!({"action": "key", "text": "cmd+s", "app": app}), &c)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("themselves"), "{app}: {err}");
+        }
         let l = UiLook {
             shared: Arc::new(UiShared::default()),
+            osa: osa.clone() as Arc<dyn Osa>,
         };
         assert!(l.call(json!({"app": "Emily"}), &c).await.is_err());
+        assert!(l.call(json!({"app": "1Password"}), &c).await.is_err());
         assert!(t.call(json!({"action": "click"}), &c).await.is_err());
         // A number with no look before it.
         assert!(
@@ -1866,6 +3011,8 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(osa.acted.lock().unwrap().is_empty());
+        assert_eq!(*osa.looks.lock().unwrap(), 0);
     }
 
     /// Compile (never run) the scripts.

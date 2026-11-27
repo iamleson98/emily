@@ -50,6 +50,8 @@ pub(crate) fn test_ctx(workspace: &Path) -> ToolContext {
         user_turn: 0,
         stt_confidence: None,
         progress: None,
+        confirm: Some(Arc::new(crate::confirm::ConfirmRegistry::new())),
+        taint: Arc::default(),
     }
 }
 

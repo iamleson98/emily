@@ -395,6 +395,9 @@ async fn run_job(
         user_text: Arc::from(""),
         user_turn: 0,
         stt_confidence: None,
+        // A sub-agent can never ask the user anything, so nothing it does may be staged.
+        confirm: None,
+        taint: Arc::default(),
         ..ctx
     };
     let (outcome, summary) = worker
@@ -461,6 +464,11 @@ impl Tool for DeepWork {
         let title = clean_title(str_field(&input, "title")?);
         let budget = budget_from(&input);
         std::fs::create_dir_all(&ctx.workspace)?;
+        // Its file tools reach the whole workspace: never start in the home folder itself or a
+        // protected place.
+        if let Some(env) = super::file_ops::FileEnv::from_env() {
+            super::file_ops::validate_workspace(&ctx.workspace.canonicalize()?, &env)?;
+        }
         let handle = self.jobs.start(&title).map_err(AgentError::tool)?;
         tracing::info!(%title, budget_secs = budget.as_secs(), "deep_work started in the background");
         let worker = Arc::clone(&self.worker);

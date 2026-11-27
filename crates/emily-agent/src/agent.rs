@@ -14,6 +14,7 @@ use futures::future::join_all;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
+use crate::confirm::{ConfirmRegistry, Resolution};
 use crate::error::AgentError;
 use crate::prompt;
 use crate::tools::{
@@ -23,6 +24,8 @@ use crate::tools::{
 
 /// How many not-yet-shown memories are injected into a user turn.
 const RELEVANT_MEMORY_LIMIT: usize = 3;
+/// Put in front of the user's message when their answer dropped a pending action.
+const PENDING_CANCELLED_NOTE: &str = "[The pending action was cancelled]";
 /// Marker appended to a reply that was cut off by the user.
 const INTERRUPTED: &str = "[interrupted]";
 
@@ -496,8 +499,34 @@ async fn run_loop_counting(
                     role: Role::User,
                     content: results,
                 });
+                // Something needs the user's yes: end the turn here. The question is built by
+                // code from what was staged (the model cannot reword, drop or add to it), and
+                // the answer is handled at the start of the next turn without the model.
+                if let Some(question) = ctx
+                    .confirm
+                    .as_ref()
+                    .filter(|c| c.staged_in(ctx.user_turn))
+                    .and_then(|c| c.question())
+                {
+                    cfg.emit(AgentEvent::TextDelta(if spoken.is_empty() {
+                        question.clone()
+                    } else {
+                        format!(" {question}")
+                    }));
+                    history.push(Message::assistant_text(question.clone()));
+                    spoken.push(question);
+                    return Ok(LoopEnd::Completed {
+                        text: spoken.join(" "),
+                        final_text_empty: false,
+                        tools_ran,
+                    });
+                }
             }
             None => {
+                if let Some(c) = &ctx.confirm {
+                    // The user interrupted: nothing staged this turn may be confirmed later.
+                    c.clear();
+                }
                 let cancelled = round
                     .calls
                     .iter()
@@ -634,8 +663,16 @@ async fn run_tools(
     }
     let untrusted: Vec<bool> = tools
         .iter()
-        .map(|t| t.as_ref().is_some_and(|t| t.untrusted()))
+        .zip(calls)
+        .map(|(t, call)| t.as_ref().is_some_and(|t| t.untrusted_for(&call.input)))
         .collect();
+    // Record the sources before any call of this round runs: a call that looks at where the
+    // turn's content came from (`ui_act`) must also see its siblings from the same round.
+    for (call, untrusted) in calls.iter().zip(&untrusted) {
+        if *untrusted {
+            ctx.note_taint(&call.name);
+        }
+    }
     let futures = calls.iter().zip(tools).zip(blocked).map(|((call, tool), blocked)| async move {
         if blocked {
             tracing::warn!(tool = %call.name, "sensitive tool blocked after untrusted content");
@@ -770,6 +807,8 @@ pub struct Agent {
     progress: Option<UnboundedSender<ToolProgress>>,
     /// User turns so far (never reset: a confirmation must come from the very next turn).
     user_turns: u64,
+    /// Actions staged by tools that need the user's yes (see [`crate::confirm`]).
+    confirm: Arc<ConfirmRegistry>,
 }
 
 /// Spoken when the model ends a turn without any final text after tools ran or failed.
@@ -805,6 +844,7 @@ impl Agent {
             last_activity: None,
             progress: None,
             user_turns: 0,
+            confirm: Arc::new(ConfirmRegistry::new()),
         }
     }
 
@@ -871,6 +911,7 @@ impl Agent {
         self.session = None;
         self.session_id = new_session_id();
         self.last_activity = None;
+        self.confirm.clear();
         self.tools.reset_session();
     }
 
@@ -924,6 +965,28 @@ impl Agent {
         events: UnboundedSender<AgentEvent>,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
+        // An action waiting for the user's yes is settled by code, before (and often without) the
+        // model: a plain yes runs it, anything else drops it.
+        self.user_turns += 1;
+        let resolution = self
+            .confirm
+            .resolve(
+                self.user_turns,
+                &turn.text,
+                turn.stt_confidence,
+                self.cfg.stt.low_confidence,
+                &cancel,
+            )
+            .await;
+        let mut cancelled_note = false;
+        match resolution {
+            Resolution::Idle => {}
+            Resolution::Cancelled => cancelled_note = true,
+            Resolution::Expired(text) | Resolution::NotHeard(text) | Resolution::Ran(text) => {
+                return Ok(self.answer_without_model(&turn, text, &events));
+            }
+        }
+
         let profile = self.cfg.llm.profile(&self.cfg.llm.fast_profile)?.clone();
         let offer_tools = profile.tools && !self.tools.is_empty();
         let session = self.session_prompt(offer_tools);
@@ -932,14 +995,16 @@ impl Agent {
             Some(m) => m.relevant_block(&turn.text, &session.block_ids, RELEVANT_MEMORY_LIMIT),
             None => String::new(),
         };
-        let wrapped = prompt::wrap_user_turn(&turn, &relevant, self.cfg.stt.low_confidence);
+        let mut wrapped = prompt::wrap_user_turn(&turn, &relevant, self.cfg.stt.low_confidence);
+        if cancelled_note {
+            wrapped = format!("{PENDING_CANCELLED_NOTE}\n{wrapped}");
+        }
 
         trim_history(&mut self.history, self.cfg.agent.max_history_messages);
         let turn_start = self.history.len();
         self.history.push(Message::user_text(wrapped));
         self.last_activity = Some(Instant::now());
 
-        self.user_turns += 1;
         let ctx = ToolContext {
             workspace: self.cfg.workspace_dir(),
             http: self.http.clone(),
@@ -950,6 +1015,8 @@ impl Agent {
             user_turn: self.user_turns,
             stt_confidence: turn.stt_confidence,
             progress: self.progress.clone(),
+            confirm: Some(Arc::clone(&self.confirm)),
+            taint: Arc::default(),
         };
         let loop_cfg = LoopConfig {
             provider: self.fast.as_ref(),
@@ -1019,6 +1086,26 @@ impl Agent {
                 Err(e)
             }
         }
+    }
+
+    /// Finish a turn with a reply built by code (the outcome of a confirmation), without the
+    /// model. Both messages go into the history so the next turn knows what was said and done.
+    fn answer_without_model(
+        &mut self,
+        turn: &UserTurn,
+        text: String,
+        events: &UnboundedSender<AgentEvent>,
+    ) -> TurnOutcome {
+        trim_history(&mut self.history, self.cfg.agent.max_history_messages);
+        let wrapped = prompt::wrap_user_turn(turn, "", self.cfg.stt.low_confidence);
+        self.history.push(Message::user_text(wrapped));
+        self.history.push(Message::assistant_text(text.clone()));
+        self.last_activity = Some(Instant::now());
+        // The same path as a model reply, so the speech pipeline and the display get it alike.
+        let _ = events.send(AgentEvent::TextDelta(text.clone()));
+        self.log_turn(&turn.text, &text);
+        trim_history(&mut self.history, self.cfg.agent.max_history_messages);
+        TurnOutcome::Completed { text }
     }
 
     fn log_turn(&self, user: &str, assistant: &str) {
@@ -2159,6 +2246,460 @@ mod tests {
             tool_results(&last)
                 .iter()
                 .any(|(c, e)| c == "written" && !e)
+        );
+    }
+
+    // ---- confirmations: staged actions end the turn, a yes runs them without the model --------
+
+    use crate::confirm::PendingAction;
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+    /// Stages an action described by `desc`; running it bumps a counter.
+    struct Stager {
+        ran: Arc<AtomicU32>,
+    }
+
+    #[async_trait]
+    impl Tool for Stager {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "stager".into(),
+                description: "stages".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn sensitive(&self) -> bool {
+            true
+        }
+        fn sensitive_for(&self, _: &Value) -> bool {
+            false
+        }
+        async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
+            let desc = input["desc"].as_str().unwrap_or("Do it").to_owned();
+            let ran = Arc::clone(&self.ran);
+            let done = format!("did {}", desc.to_lowercase());
+            ctx.stage(PendingAction::new("stager", desc, move |_| async move {
+                ran.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(done)
+            }))
+        }
+    }
+
+    fn stage_call(id: &str, desc: &str) -> StreamEvent {
+        call(id, "stager", json!({"desc": desc}))
+    }
+
+    fn tool_turn_reply(calls: Vec<StreamEvent>) -> Reply {
+        let mut events = calls;
+        events.push(done(StopReason::ToolUse));
+        Reply::ok(events)
+    }
+
+    fn texts(events: &[AgentEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn staged_agent(
+        replies: Vec<Reply>,
+        extra: Vec<Arc<dyn Tool>>,
+    ) -> (Agent, Arc<ScriptedProvider>, Arc<AtomicU32>) {
+        let ran = Arc::new(AtomicU32::new(0));
+        let provider = ScriptedProvider::sequence(replies);
+        let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Stager { ran: ran.clone() })];
+        tools.extend(extra);
+        let agent = agent_with(Config::default(), provider.clone(), registry(tools));
+        (agent, provider, ran)
+    }
+
+    #[tokio::test]
+    async fn staging_ends_the_turn_with_the_code_built_question_and_no_second_model_call() {
+        let (mut agent, provider, ran) = staged_agent(
+            vec![tool_turn_reply(vec![stage_call(
+                "a",
+                "Send “ok” to Lan Nguyen (+84 90…)",
+            )])],
+            vec![],
+        )
+        .await;
+        let (res, events) = run(&mut agent, "text Lan ok").await;
+        let question = "Before I do this, please confirm: Send “ok” to Lan Nguyen (+84 90…). Say yes to go ahead, or no.";
+        assert_eq!(
+            res.unwrap(),
+            TurnOutcome::Completed {
+                text: question.into()
+            }
+        );
+        // The same path as a model reply: the speech pipeline and the display get a TextDelta.
+        assert_eq!(texts(&events), [question]);
+        assert_eq!(provider.requests().len(), 1, "no second model call");
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+        assert_valid(agent.history());
+        assert_eq!(agent.history().last().unwrap().text(), question);
+        // The tool result the model would have seen is paired in the history.
+        let results = tool_results(&ChatRequest {
+            messages: agent.history().to_vec(),
+            ..provider.requests()[0].clone()
+        });
+        assert!(
+            results[0]
+                .0
+                .starts_with("Staged for the user's confirmation")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_yes_runs_the_batch_without_calling_the_model() {
+        let (mut agent, provider, ran) = staged_agent(
+            vec![tool_turn_reply(vec![stage_call("a", "Move a to b")])],
+            vec![],
+        )
+        .await;
+        run(&mut agent, "move a").await.0.unwrap();
+        let (res, events) = run(&mut agent, "Yes, go ahead").await;
+        assert_eq!(
+            res.unwrap(),
+            TurnOutcome::Completed {
+                text: "Done: did move a to b.".into()
+            }
+        );
+        assert_eq!(texts(&events), ["Done: did move a to b."]);
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "the yes never reached the model"
+        );
+        assert_valid(agent.history());
+        let h = agent.history();
+        assert_eq!(h[h.len() - 2].text(), "Yes, go ahead");
+        assert_eq!(h.last().unwrap().text(), "Done: did move a to b.");
+        // Consumed: another yes goes to the model like any message.
+    }
+
+    #[tokio::test]
+    async fn parallel_stages_are_one_batch_one_question_one_yes() {
+        let (mut agent, provider, ran) = staged_agent(
+            vec![tool_turn_reply(vec![
+                stage_call("a", "Move a"),
+                stage_call("b", "Delete b"),
+            ])],
+            vec![],
+        )
+        .await;
+        let (res, _) = run(&mut agent, "do both").await;
+        let TurnOutcome::Completed { text } = res.unwrap() else {
+            panic!()
+        };
+        assert!(
+            text.starts_with("I'd like to do 2 things: ")
+                && text.contains("Move a")
+                && text.contains("Delete b")
+                && text.ends_with("Say yes to do both, or no."),
+            "{text}"
+        );
+        let (res, _) = run(&mut agent, "yes").await;
+        let TurnOutcome::Completed { text } = res.unwrap() else {
+            panic!()
+        };
+        assert!(
+            text.contains("Done: did move a.") && text.contains("Done: did delete b."),
+            "{text}"
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn spoken_text_before_the_tools_is_kept_in_front_of_the_question() {
+        let (mut agent, _, _) = staged_agent(
+            vec![Reply::ok(vec![
+                text("Sure, one moment."),
+                stage_call("a", "Do it"),
+                done(StopReason::ToolUse),
+            ])],
+            vec![],
+        )
+        .await;
+        let (res, events) = run(&mut agent, "go").await;
+        let TurnOutcome::Completed { text } = res.unwrap() else {
+            panic!()
+        };
+        assert!(
+            text.starts_with("Sure, one moment. Before I do this"),
+            "{text}"
+        );
+        let all = texts(&events).join("");
+        assert!(all.contains("Sure, one moment. Before I do this"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn anything_but_a_yes_drops_the_batch_and_runs_the_turn_normally() {
+        let (mut agent, provider, ran) = staged_agent(
+            vec![
+                tool_turn_reply(vec![stage_call("a", "Do it")]),
+                answer("Okay, cancelled."),
+                answer("Nothing is pending."),
+            ],
+            vec![],
+        )
+        .await;
+        run(&mut agent, "do it").await.0.unwrap();
+        let (res, _) = run(&mut agent, "no, wait").await;
+        assert_eq!(
+            res.unwrap(),
+            TurnOutcome::Completed {
+                text: "Okay, cancelled.".into()
+            }
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+        // The model is told, in the user message.
+        let req = &provider.requests()[1];
+        let last = req.messages.last().unwrap().text();
+        assert!(
+            last.starts_with("[The pending action was cancelled]\n") && last.ends_with("no, wait"),
+            "{last}"
+        );
+        // A later yes finds nothing pending and is an ordinary message.
+        run(&mut agent, "yes").await.0.unwrap();
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+        assert!(
+            !provider.requests()[2]
+                .messages
+                .last()
+                .unwrap()
+                .text()
+                .contains("cancelled")
+        );
+        assert_valid(agent.history());
+    }
+
+    #[tokio::test]
+    async fn an_unclear_yes_keeps_the_batch_and_asks_again_without_the_model() {
+        let (mut agent, provider, ran) = staged_agent(
+            vec![tool_turn_reply(vec![stage_call("a", "Do it")])],
+            vec![],
+        )
+        .await;
+        run(&mut agent, "do it").await.0.unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let unsure = UserTurn {
+            text: "yes".into(),
+            stt_confidence: Some(0.05),
+            language: None,
+        };
+        let res = agent
+            .run_turn(unsure, tx, CancellationToken::new())
+            .await
+            .unwrap();
+        let TurnOutcome::Completed { text } = res else {
+            panic!()
+        };
+        assert!(
+            text.starts_with(
+                "I didn't catch that clearly. Before I do this, please confirm: Do it"
+            ),
+            "{text}"
+        );
+        assert_eq!(texts(&drain(&mut rx)), [text]);
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(provider.requests().len(), 1);
+        // A clear yes right after runs it.
+        let (res, _) = run(&mut agent, "yes").await;
+        assert_eq!(
+            res.unwrap(),
+            TurnOutcome::Completed {
+                text: "Done: did do it.".into()
+            }
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(provider.requests().len(), 1);
+        assert_valid(agent.history());
+    }
+
+    #[tokio::test]
+    async fn an_expired_batch_is_not_run_and_the_yes_is_answered_by_code() {
+        let (mut agent, provider, ran) = staged_agent(
+            vec![tool_turn_reply(vec![stage_call("a", "Do it")])],
+            vec![],
+        )
+        .await;
+        run(&mut agent, "do it").await.0.unwrap();
+        agent
+            .confirm
+            .age(crate::tools::run_command::CONFIRMATION_TTL + Duration::from_secs(1));
+        let (res, _) = run(&mut agent, "yes").await;
+        let TurnOutcome::Completed { text } = res.unwrap() else {
+            panic!()
+        };
+        assert!(
+            text.contains("expired") && text.contains("did not do it"),
+            "{text}"
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn staging_in_a_later_turn_replaces_the_old_batch() {
+        let (mut agent, provider, ran) = staged_agent(
+            vec![
+                tool_turn_reply(vec![stage_call("a", "First thing")]),
+                tool_turn_reply(vec![stage_call("b", "Second thing")]),
+            ],
+            vec![],
+        )
+        .await;
+        run(&mut agent, "first").await.0.unwrap();
+        // Not an answer to the question: the old batch is dropped, the model stages another.
+        let (res, _) = run(&mut agent, "actually do the second thing").await;
+        let TurnOutcome::Completed { text } = res.unwrap() else {
+            panic!()
+        };
+        assert!(
+            text.contains("Second thing") && !text.contains("First thing"),
+            "{text}"
+        );
+        let (res, _) = run(&mut agent, "yes").await;
+        assert_eq!(
+            res.unwrap(),
+            TurnOutcome::Completed {
+                text: "Done: did second thing.".into()
+            }
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(provider.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reset_forgets_a_pending_batch() {
+        let (mut agent, _, ran) = staged_agent(
+            vec![
+                tool_turn_reply(vec![stage_call("a", "Do it")]),
+                answer("What would you like?"),
+            ],
+            vec![],
+        )
+        .await;
+        run(&mut agent, "do it").await.0.unwrap();
+        agent.reset();
+        run(&mut agent, "yes").await.0.unwrap();
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn staging_works_in_a_tainted_turn_and_the_user_hears_what_will_happen() {
+        // A web page made the model stage something; the user is asked, in code-built words.
+        let (mut agent, provider, ran) = staged_agent(
+            vec![
+                tool_turn_reply(vec![call("w", "web", json!({}))]),
+                tool_turn_reply(vec![stage_call("a", "Send “pay me” to Mallory (+1 555…)")]),
+            ],
+            vec![Arc::new(Web)],
+        )
+        .await;
+        let (res, _) = run(&mut agent, "read that page").await;
+        let TurnOutcome::Completed { text } = res.unwrap() else {
+            panic!()
+        };
+        assert!(
+            text.contains("Send “pay me” to Mallory (+1 555…)") && text.contains("Say yes"),
+            "{text}"
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(provider.requests().len(), 2);
+        // The user can simply say no.
+        assert!(matches!(
+            agent
+                .confirm
+                .resolve(2, "no", None, 0.6, &CancellationToken::new())
+                .await,
+            crate::confirm::Resolution::Cancelled
+        ));
+    }
+
+    // ---- per-call taint --------------------------------------------------------------------
+
+    /// Untrusted only when called with `{"outside": true}`; reports what the context knows.
+    struct Reader;
+
+    #[async_trait]
+    impl Tool for Reader {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "reader".into(),
+                description: "reader".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn untrusted_for(&self, input: &Value) -> bool {
+            input["outside"] == true
+        }
+        async fn call(&self, _: Value, ctx: &ToolContext) -> Result<String, AgentError> {
+            Ok(format!("sources:{}", ctx.taint_sources().join(",")))
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_for_taints_only_the_calls_that_need_it() {
+        let runs = Arc::new(AtomicU32::new(0));
+        let provider = ScriptedProvider::sequence(vec![
+            // Inside the workspace: not untrusted, so the sensitive tool still works.
+            tool_turn_reply(vec![call("a", "reader", json!({"outside": false}))]),
+            tool_turn_reply(vec![call("b", "writer", json!({}))]),
+            // Outside: untrusted, wrapped, and it blocks the sensitive tool.
+            tool_turn_reply(vec![call("c", "reader", json!({"outside": true}))]),
+            tool_turn_reply(vec![call("d", "writer", json!({}))]),
+            answer("done"),
+        ]);
+        let tools = registry(vec![Arc::new(Reader), Arc::new(Writer(runs.clone()))]);
+        let mut agent = agent_with(Config::default(), provider.clone(), tools);
+        run(&mut agent, "go").await.0.unwrap();
+        let results = tool_results(&provider.requests()[4]);
+        assert_eq!(results[0], ("sources:".to_owned(), false));
+        assert_eq!(results[1], ("written".to_owned(), false));
+        assert!(
+            results[2]
+                .0
+                .starts_with("<untrusted_content source=\"reader\">")
+                && results[2].0.contains("sources:reader"),
+            "{results:?}"
+        );
+        assert_eq!(results[3], (BLOCKED_BY_TAINT.to_owned(), true));
+        assert_eq!(runs.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_round_records_its_taint_sources_before_any_of_its_calls_run() {
+        // `ui_act` (here: `reader`) in the same round as a web fetch must see the fetch.
+        let provider = ScriptedProvider::sequence(vec![
+            tool_turn_reply(vec![
+                call("a", "reader", json!({"outside": false})),
+                call("b", "web", json!({})),
+            ]),
+            answer("done"),
+        ]);
+        let tools = registry(vec![Arc::new(Reader), Arc::new(Web)]);
+        let mut agent = agent_with(Config::default(), provider.clone(), tools);
+        run(&mut agent, "go").await.0.unwrap();
+        let results = tool_results(&provider.requests()[1]);
+        assert_eq!(results[0], ("sources:web".to_owned(), false));
+        // A new turn starts clean.
+        let provider2 = ScriptedProvider::sequence(vec![
+            tool_turn_reply(vec![call("a", "reader", json!({"outside": false}))]),
+            answer("done"),
+        ]);
+        let tools = registry(vec![Arc::new(Reader), Arc::new(Web)]);
+        let mut agent = agent_with(Config::default(), provider2.clone(), tools);
+        run(&mut agent, "go").await.0.unwrap();
+        assert_eq!(
+            tool_results(&provider2.requests()[1])[0],
+            ("sources:".to_owned(), false)
         );
     }
 

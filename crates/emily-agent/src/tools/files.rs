@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 
-use super::file_ops::{FileOps, Mode};
+use super::file_ops::{FileOps, Mode, is_workspace_relative};
 use super::{Tool, ToolContext, opt_str_field, str_field};
 use crate::error::AgentError;
 
@@ -140,8 +140,24 @@ fn display_rel(workspace: &Path, full: &Path) -> String {
 /// Reads a text file from the workspace (or, with [`FileOps`], from under the home folder).
 pub struct ReadFile(pub(crate) Option<FileOps>);
 
+/// Whether `path` in `input` names something outside the workspace (`~/...` or absolute): a
+/// download, a mail attachment, a file somebody else wrote. A relative path cannot leave the
+/// workspace.
+fn path_outside_workspace(input: &Value) -> bool {
+    input
+        .get("path")
+        .and_then(Value::as_str)
+        .is_some_and(|p| !is_workspace_relative(p))
+}
+
 #[async_trait]
 impl Tool for ReadFile {
+    /// A file from outside the workspace may carry text that addresses the model: its content
+    /// counts as untrusted (wrapped, and it taints the turn). Workspace files are the user's own.
+    fn untrusted_for(&self, input: &Value) -> bool {
+        self.0.is_some() && path_outside_workspace(input)
+    }
+
     fn spec(&self) -> ToolSpec {
         let (description, path_help) = if self.0.is_some() {
             (
@@ -174,24 +190,14 @@ impl Tool for ReadFile {
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let rel = str_field(&input, "path")?;
         let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let (full, outside) = match &self.0 {
-            None => (resolve_existing(&ctx.workspace, rel)?, false),
-            Some(ops) => {
-                let r = ops.resolve(ctx, rel, Mode::Existing)?;
-                (r.full, !r.in_workspace)
-            }
+        let full = match &self.0 {
+            None => resolve_existing(&ctx.workspace, rel)?,
+            Some(ops) => ops.resolve(ctx, rel, Mode::Existing)?.full,
         };
         let text = tokio::task::spawn_blocking(move || read_text(&full))
             .await
             .map_err(|e| AgentError::tool(format!("read failed: {e}")))??;
-        let out = window(&text, offset);
-        // A file from outside the workspace (a download, a mail attachment) may carry text that
-        // addresses the model: mark it as data.
-        Ok(if outside {
-            super::wrap_untrusted("file", &out)
-        } else {
-            out
-        })
+        Ok(window(&text, offset))
     }
 }
 
@@ -244,10 +250,11 @@ impl Tool for WriteFile {
         true
     }
 
-    fn reset_session(&self) {
-        if let Some(ops) = &self.0 {
-            ops.confirm.clear();
-        }
+    /// With home-folder reach, a write outside the workspace is only staged (the user hears it
+    /// and must say yes), so only workspace-relative writes, which happen at once, are blocked
+    /// after untrusted content was read.
+    fn sensitive_for(&self, input: &Value) -> bool {
+        self.0.is_none() || !path_outside_workspace(input)
     }
 
     fn spec(&self) -> ToolSpec {
@@ -430,6 +437,11 @@ pub struct ListFiles(pub(crate) Option<FileOps>);
 
 #[async_trait]
 impl Tool for ListFiles {
+    /// File names from outside the workspace are data too (see `read_file`).
+    fn untrusted_for(&self, input: &Value) -> bool {
+        self.0.is_some() && path_outside_workspace(input)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "list_files".into(),
@@ -457,22 +469,13 @@ impl Tool for ListFiles {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let rel = opt_str_field(&input, "path").unwrap_or(".").to_owned();
-        let (full, outside) = match &self.0 {
-            None => (resolve_existing(&ctx.workspace, &rel)?, false),
-            Some(ops) => {
-                let r = ops.resolve(ctx, &rel, Mode::Existing)?;
-                (r.full, !r.in_workspace)
-            }
+        let full = match &self.0 {
+            None => resolve_existing(&ctx.workspace, &rel)?,
+            Some(ops) => ops.resolve(ctx, &rel, Mode::Existing)?.full,
         };
-        let out = tokio::task::spawn_blocking(move || list_dir(&full))
+        tokio::task::spawn_blocking(move || list_dir(&full))
             .await
-            .map_err(|e| AgentError::tool(format!("list failed: {e}")))??;
-        // File names from outside the workspace are data too (see `read_file`).
-        Ok(if outside {
-            super::wrap_untrusted("folder listing", &out)
-        } else {
-            out
-        })
+            .map_err(|e| AgentError::tool(format!("list failed: {e}")))?
     }
 }
 

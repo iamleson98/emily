@@ -7,6 +7,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod agent;
+pub mod confirm;
 pub mod error;
 pub mod jobs;
 pub mod mcp;
@@ -18,6 +19,7 @@ pub mod tools;
 mod testutil;
 
 pub use agent::{Agent, AgentEvent, TurnOutcome, UserTurn};
+pub use confirm::{ConfirmRegistry, PendingAction};
 pub use error::AgentError;
 pub use jobs::{FinishedJob, JobEvent, JobOutcome, JobRegistry, JobStatus};
 pub use tools::timers::{TimerEvent, TimerKind, TimerRegistry};

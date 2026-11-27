@@ -3,13 +3,16 @@
 //!
 //! Rules:
 //! - Inside the workspace the file tools work as before; deleting always asks.
-//! - Anywhere else under the user's home folder, reading and listing are free, but every change
-//!   (edit, overwrite, move, delete) is a two-step confirmation: the first call only describes
-//!   what would happen (`NEEDS_CONFIRMATION: ...`); the change is made when the same call is
-//!   repeated in the user's very next turn, after a clear spoken or typed yes.
+//! - Anywhere else under the user's home folder, reading and listing are free (and their results
+//!   count as untrusted content), but every change (edit, overwrite, move, delete) is *staged*:
+//!   the call only records what would happen in the agent's confirmation registry
+//!   ([`crate::confirm`]); the agent asks the user itself and makes the change after their
+//!   clear spoken or typed yes. Several staged changes of one turn are confirmed together.
 //! - Never touched: anything outside the home folder, `~/Library`, `~/Applications`, any path
 //!   with a component starting with `.` (this protects `~/.ssh` and Emily's own config), and
 //!   Emily's data and log folders. Paths are canonicalized (symlinks followed) before the check.
+//!   The checks apply to workspace paths too, and the file tools refuse to work at all when the
+//!   workspace is the home folder itself or contains such a place ([`validate_workspace`]).
 //! - Deleting moves to the Trash. A file changed outside the workspace is first copied to
 //!   `<data_dir>/file-backups/`, kept for seven days.
 //!
@@ -17,17 +20,18 @@
 //! file tools.
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use emily_llm::ToolSpec;
+use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
 use super::files::{MAX_READ_BYTES, MAX_WRITE_BYTES, write_atomic};
 use super::mac::osa;
-use super::run_command::{CONFIRMATION_TTL, is_affirmation};
 use super::{Tool, ToolContext, str_field};
+use crate::confirm::PendingAction;
 use crate::error::AgentError;
 
 /// How long backups of changed files are kept.
@@ -167,10 +171,58 @@ fn canonical_new(lex: &Path) -> Result<PathBuf, AgentError> {
     Err(off_limits())
 }
 
+/// Whether `ws` (canonical) may serve as the workspace of the file tools: not the home folder
+/// itself or a folder above it, not in one of the protected places inside home, and not
+/// containing or lying inside Emily's data or log folders. A workspace of `~` would make every
+/// protected file reachable by a relative path.
+pub fn validate_workspace(ws: &Path, env: &FileEnv) -> Result<(), AgentError> {
+    let bad = |why: &str| {
+        err(format!(
+            "file tools are off: the workspace folder {} {why}. Choose a dedicated workspace \
+             folder (not your home folder) in the settings.",
+            ws.display()
+        ))
+    };
+    match ws.strip_prefix(&env.home) {
+        Ok(rel) if rel.as_os_str().is_empty() => return Err(bad("is your whole home folder")),
+        Ok(rel) if protected_by_name(rel) => return Err(bad("is a protected place")),
+        Ok(_) => {}
+        Err(_) if env.home.starts_with(ws) => {
+            return Err(bad("contains your whole home folder"));
+        }
+        Err(_) => {}
+    }
+    if env
+        .forbidden
+        .iter()
+        .any(|f| starts_with_ci(ws, f) || starts_with_ci(f, ws))
+    {
+        return Err(bad("contains Emily's own data folders"));
+    }
+    Ok(())
+}
+
+/// [`validate_workspace`] for a configured path that may not exist yet.
+pub fn validate_workspace_path(ws: &Path, env: &FileEnv) -> Result<(), AgentError> {
+    validate_workspace(&canonical_lenient(ws), env)
+}
+
+/// Whether the home-relative `rel` is in `~/Library`, `~/Applications` or has a dot component.
+fn protected_by_name(rel: &Path) -> bool {
+    let first_is_protected = rel.components().next().is_some_and(|first| {
+        let first = first.as_os_str().to_string_lossy().to_lowercase();
+        first == "library" || first == "applications"
+    });
+    first_is_protected
+        || rel
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+}
+
 /// Resolve what the user (or model) calls a path: `~/Desktop/a.txt`, an absolute path under
 /// home, or a path relative to the workspace. Relative paths behave as in the workspace-only
-/// tools (they may not leave the workspace); the others may be anywhere under home except the
-/// off-limits places listed in the module docs.
+/// tools (they may not leave the workspace); the others may be anywhere under home. The
+/// off-limits places listed in the module docs apply to every path, workspace paths included.
 pub fn resolve_user_path(
     input: &str,
     workspace: &Path,
@@ -183,6 +235,7 @@ pub fn resolve_user_path(
     }
     std::fs::create_dir_all(workspace)?;
     let ws = workspace.canonicalize()?;
+    validate_workspace(&ws, env)?;
     let relative = is_workspace_relative(s);
     let lex = if s == "~" || s.starts_with("~/") {
         env.home
@@ -231,36 +284,26 @@ pub fn resolve_user_path(
             canonical_new(&lex)?
         }
     };
-    if full.starts_with(&ws) {
+    let in_workspace = full.starts_with(&ws);
+    if in_workspace {
         if mode != Mode::Existing && full == ws {
             return Err(err("the workspace folder itself cannot be changed"));
         }
-        return Ok(Resolved {
-            full,
-            in_workspace: true,
-        });
-    }
-    if relative {
+    } else if relative {
         return Err(err("that path leaves the workspace"));
     }
-    let rel = full
-        .strip_prefix(&env.home)
-        .map_err(|_| err("that path is outside your home folder"))?;
-    if rel.as_os_str().is_empty() && mode != Mode::Existing {
-        return Err(off_limits());
-    }
-    let mut comps = rel.components();
-    if let Some(first) = comps.next() {
-        let first = first.as_os_str().to_string_lossy().to_lowercase();
-        if first == "library" || first == "applications" {
-            return Err(off_limits());
+    match full.strip_prefix(&env.home) {
+        Ok(rel) => {
+            if rel.as_os_str().is_empty() && mode != Mode::Existing {
+                return Err(off_limits());
+            }
+            if protected_by_name(rel) {
+                return Err(off_limits());
+            }
         }
-    }
-    if rel
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-    {
-        return Err(off_limits());
+        // A workspace outside the home folder holds nothing of the home folder's.
+        Err(_) if in_workspace => {}
+        Err(_) => return Err(err("that path is outside your home folder")),
     }
     for f in &env.forbidden {
         // A change to a folder that contains a forbidden one (it would take it along) is refused
@@ -269,94 +312,33 @@ pub fn resolve_user_path(
             return Err(off_limits());
         }
     }
-    Ok(Resolved {
-        full,
-        in_workspace: false,
-    })
+    Ok(Resolved { full, in_workspace })
 }
 
-/// Pending confirmation shared by the file tools: one slot, so a request for one change never
-/// confirms another (the key names the tool and the exact, normalised input).
-#[derive(Default)]
-pub struct Confirmations {
-    pending: Mutex<Option<Pending>>,
-}
-
-struct Pending {
-    key: String,
-    created: Instant,
-    turn: u64,
-}
-
-/// What [`Confirmations::check`] decided.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// Yes in the very next turn, for exactly this request: do it.
-    Confirmed,
-    /// Now pending: ask the user.
-    Needed,
-    /// A yes the recogniser was not sure about; stays pending.
-    NotHeard,
-}
-
-impl Confirmations {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Forget a pending request (conversation reset).
-    pub fn clear(&self) {
-        *self.slot() = None;
-    }
-
-    /// Whether the user confirmed `key`; if not, `key` becomes the pending request, replacing
-    /// any other. A confirmation is consumed, must come in the turn right after the request,
-    /// within [`CONFIRMATION_TTL`], and must be a clearly heard affirmation.
-    pub fn check(&self, key: &str, ctx: &ToolContext) -> Verdict {
-        let mut slot = self.slot();
-        if let Some(p) = slot.as_mut()
-            && p.key == key
-            && p.created.elapsed() < CONFIRMATION_TTL
-            && ctx.user_turn == p.turn.wrapping_add(1)
-            && is_affirmation(&ctx.user_text)
-        {
-            if ctx.heard_clearly() {
-                *slot = None;
-                return Verdict::Confirmed;
-            }
-            p.turn = ctx.user_turn;
-            return Verdict::NotHeard;
-        }
-        *slot = Some(Pending {
-            key: key.to_owned(),
-            created: Instant::now(),
-            turn: ctx.user_turn,
-        });
-        Verdict::Needed
-    }
-
-    #[cfg(test)]
-    fn age(&self, by: Duration) {
-        if let Some(p) = self.slot().as_mut() {
-            p.created = p.created.checked_sub(by).unwrap_or(p.created);
-        }
-    }
-}
+/// Moves a path to the Trash; replaced in tests.
+type TrashFn = Arc<dyn Fn(PathBuf) -> BoxFuture<'static, Result<(), AgentError>> + Send + Sync>;
 
 /// What the home-capable file tools share.
 #[derive(Clone)]
 pub struct FileOps {
     env: Arc<FileEnv>,
-    pub(crate) confirm: Arc<Confirmations>,
+    trash: TrashFn,
 }
 
 impl FileOps {
-    /// Tools sharing `env` and one confirmation slot.
+    /// Tools sharing `env`.
     pub fn new(env: Arc<FileEnv>) -> Self {
         Self {
             env,
-            confirm: Arc::new(Confirmations::default()),
+            trash: Arc::new(|path| Box::pin(async move { move_to_trash(&path).await })),
         }
+    }
+
+    /// Replace the Trash (tests must never trash anything real).
+    #[cfg(test)]
+    fn with_trash(mut self, trash: TrashFn) -> Self {
+        self.trash = trash;
+        self
     }
 
     pub(crate) fn resolve(
@@ -382,25 +364,7 @@ impl FileOps {
         }
     }
 
-    /// `None` when the user has confirmed `key`; otherwise the text to hand back to the model.
-    fn gate(&self, tool: &str, key: &str, question: &str, ctx: &ToolContext) -> Option<String> {
-        match self.confirm.check(key, ctx) {
-            Verdict::Confirmed => None,
-            Verdict::Needed => Some(format!(
-                "NEEDS_CONFIRMATION: {question} Nothing has been changed yet. Ask the user this \
-                 in one short sentence and wait. Only if they clearly say yes, call {tool} again \
-                 in their next message with exactly the same input."
-            )),
-            Verdict::NotHeard => Some(format!(
-                "NEEDS_CONFIRMATION: I did not hear a clear yes (the speech recogniser was not \
-                 sure). Nothing has been changed. Ask again in one short sentence: {question} If \
-                 they clearly agree, call {tool} again in their next message with exactly the \
-                 same input."
-            )),
-        }
-    }
-
-    /// `write_file` to a place outside the workspace.
+    /// `write_file` to a place outside the workspace: staged for the user's yes.
     pub(crate) async fn write_outside(
         &self,
         ctx: &ToolContext,
@@ -416,31 +380,35 @@ impl FileOps {
             Err(_) => false,
         };
         let shown = self.show(ctx, &full);
-        let question = if existed {
+        let description = if existed {
             format!(
-                "Replace the whole contents of {shown} ({} bytes)? A backup of the original is kept.",
+                "Replace the whole contents of {shown} ({} bytes); a backup of the original is kept",
                 content.len()
             )
         } else {
-            format!("Create {shown} ({} bytes)?", content.len())
+            format!("Create {shown} ({} bytes)", content.len())
         };
-        let key = format!("write_file\0{}\0{content}", full.display());
-        if let Some(text) = self.gate("write_file", &key, &question, ctx) {
-            return Ok(text);
-        }
-        let _guard = EDIT_LOCK.lock().await;
         let env = Arc::clone(&self.env);
+        let workspace = ctx.workspace.clone();
         let len = content.len();
-        let target = full.clone();
-        let backup =
-            tokio::task::spawn_blocking(move || change_file(&env, &target, content.as_bytes()))
+        let action = PendingAction::new("write_file", description, move |_| async move {
+            // Re-check the target under the same rules (a link may have appeared since).
+            let target = resolve_user_path(&full.to_string_lossy(), &workspace, &env, Mode::Write)?;
+            if target.full != full {
+                return Err(err("the file's location changed since I asked"));
+            }
+            let _guard = EDIT_LOCK.lock().await;
+            let target = full.clone();
+            let env2 = Arc::clone(&env);
+            tokio::task::spawn_blocking(move || change_file(&env2, &target, content.as_bytes()))
                 .await
                 .map_err(|e| err(format!("write failed: {e}")))??;
-        Ok(format!(
-            "{} {shown} ({len} bytes).{}",
-            if existed { "Overwrote" } else { "Wrote" },
-            backup_note(backup.as_deref())
-        ))
+            Ok(format!(
+                "{} {shown} ({len} bytes), keeping a backup of the original",
+                if existed { "overwrote" } else { "wrote" },
+            ))
+        });
+        ctx.stage(action)
     }
 }
 
@@ -586,10 +554,6 @@ impl Tool for EditFile {
             .is_none_or(is_workspace_relative)
     }
 
-    fn reset_session(&self) {
-        self.0.confirm.clear();
-    }
-
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit_file".into(),
@@ -662,56 +626,102 @@ impl Tool for EditFile {
         }
         let shown = ops.show(ctx, &full);
         let direct = r.in_workspace && is_workspace_relative(path);
+        let job = EditJob {
+            env: Arc::clone(&ops.env),
+            target: full,
+            expected: text,
+            find: find.to_owned(),
+            replace: replace.to_owned(),
+            all,
+            count,
+            in_workspace: r.in_workspace,
+        };
         if !direct {
-            let question = format!(
-                "In {shown}, replace {} \"{}\" with \"{}\"? A backup of the original is kept.",
+            let description = format!(
+                "In {shown}, replace {} “{}” with “{}”; a backup of the original is kept",
                 plural(count, "occurrence of", "occurrences of"),
                 preview(find),
                 preview(replace)
             );
-            let key = format!(
-                "edit_file\0{}\0{all}\0{}\0{find}\0{replace}",
-                full.display(),
-                find.len()
-            );
-            if let Some(t) = ops.gate("edit_file", &key, &question, ctx) {
-                return Ok(t);
-            }
+            let workspace = ctx.workspace.clone();
+            let action = PendingAction::new("edit_file", description, move |_| async move {
+                // Same rules again, and the same file as when the user was asked.
+                let again = resolve_user_path(
+                    &job.target.to_string_lossy(),
+                    &workspace,
+                    &job.env,
+                    Mode::Existing,
+                )?;
+                if again.full != job.target {
+                    return Err(err("the file's location changed since I asked"));
+                }
+                let backup = job.apply().await.map_err(|e| {
+                    if e.to_string().contains("changed while editing") {
+                        err("the file changed since I asked, so I did not edit it")
+                    } else {
+                        e
+                    }
+                })?;
+                let _ = backup;
+                Ok(format!(
+                    "replaced {} in {shown}, keeping a backup of the original",
+                    plural(count, "occurrence", "occurrences"),
+                ))
+            });
+            return ctx.stage(action);
         }
-        let _guard = EDIT_LOCK.lock().await;
-        let env = Arc::clone(&ops.env);
-        let (find, replace) = (find.to_owned(), replace.to_owned());
-        let in_workspace = r.in_workspace;
-        let target = full.clone();
-        let backup = tokio::task::spawn_blocking(move || {
-            // Re-read under the lock: the text may have changed since it was counted.
-            let current = String::from_utf8(std::fs::read(&target)?)
-                .map_err(|_| err("that file is not valid UTF-8 text"))?;
-            if current != text {
-                return Err(err("the file changed while editing; try again"));
-            }
-            let new = if all {
-                current.replace(&find, &replace)
-            } else {
-                current.replacen(&find, &replace, 1)
-            };
-            if new.len() > MAX_WRITE_BYTES {
-                return Err(err("the edited file would be too large"));
-            }
-            if in_workspace {
-                write_atomic(&target, new.as_bytes())?;
-                Ok(None)
-            } else {
-                change_file(&env, &target, new.as_bytes())
-            }
-        })
-        .await
-        .map_err(|e| err(format!("edit failed: {e}")))??;
+        let backup = job.apply().await?;
         Ok(format!(
             "Replaced {} in {shown}.{}",
             plural(count, "occurrence", "occurrences"),
             backup_note(backup.as_deref())
         ))
+    }
+}
+
+/// An exact-text replacement, ready to apply: everything it needs was resolved when the call
+/// was made.
+struct EditJob {
+    env: Arc<FileEnv>,
+    target: PathBuf,
+    /// The file's text when the matches were counted; the edit only applies if it is unchanged.
+    expected: String,
+    find: String,
+    replace: String,
+    all: bool,
+    count: usize,
+    in_workspace: bool,
+}
+
+impl EditJob {
+    /// Make the change, under the edit lock. Returns the backup made, if any.
+    async fn apply(self) -> Result<Option<PathBuf>, AgentError> {
+        let _guard = EDIT_LOCK.lock().await;
+        tokio::task::spawn_blocking(move || {
+            // Re-read under the lock: the text may have changed since it was counted.
+            let current = String::from_utf8(std::fs::read(&self.target)?)
+                .map_err(|_| err("that file is not valid UTF-8 text"))?;
+            if current != self.expected {
+                return Err(err("the file changed while editing; try again"));
+            }
+            debug_assert!(self.count >= 1);
+            let new = if self.all {
+                current.replace(&self.find, &self.replace)
+            } else {
+                current.replacen(&self.find, &self.replace, 1)
+            };
+            if new.len() > MAX_WRITE_BYTES {
+                return Err(err("the edited file would be too large"));
+            }
+            if self.in_workspace {
+                write_atomic(&self.target, new.as_bytes())?;
+                Ok(None)
+            } else {
+                change_file(&self.env, &self.target, new.as_bytes())
+            }
+        })
+        .await
+        .map_err(|e| err(format!("edit failed: {e}")))?
     }
 }
 
@@ -747,21 +757,18 @@ impl Tool for DeleteFile {
         true
     }
 
-    /// Always false: a call only stages the confirmation question unless the user said a clear
-    /// yes in the turn right after it, which untrusted content cannot do.
+    /// Always false: a call only stages the deletion; it happens after the user's own clear yes,
+    /// which untrusted content cannot give.
     fn sensitive_for(&self, _input: &Value) -> bool {
         false
-    }
-
-    fn reset_session(&self) {
-        self.0.confirm.clear();
     }
 
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "delete_file".into(),
-            description: "Move a file or folder (workspace path or ~/ path) to the Trash. Always \
-                          asks the user first."
+            description: "Move a file or folder (workspace path or ~/ path) to the Trash. The \
+                          deletion is staged: Emily asks the user herself and does it after \
+                          their yes."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -777,7 +784,7 @@ impl Tool for DeleteFile {
         let r = ops.resolve(ctx, str_field(&input, "path")?, Mode::Entry)?;
         let meta = r.full.symlink_metadata()?;
         let shown = ops.show(ctx, &r.full);
-        let question = if meta.is_dir() {
+        let description = if meta.is_dir() {
             let dir = r.full.clone();
             let (n, capped) = tokio::task::spawn_blocking(move || count_items(&dir))
                 .await
@@ -789,16 +796,23 @@ impl Tool for DeleteFile {
             } else {
                 format!("it holds {}", plural(n, "item", "items"))
             };
-            format!("Move the folder {shown} to the Trash? It is a folder and {items}.")
+            format!("Move the folder {shown} to the Trash ({items})")
         } else {
-            format!("Move {shown} to the Trash?")
+            format!("Move {shown} to the Trash")
         };
-        let key = format!("delete_file\0{}", r.full.display());
-        if let Some(t) = ops.gate("delete_file", &key, &question, ctx) {
-            return Ok(t);
-        }
-        move_to_trash(&r.full).await?;
-        Ok(format!("Moved {shown} to the Trash."))
+        let env = Arc::clone(&ops.env);
+        let trash = Arc::clone(&ops.trash);
+        let workspace = ctx.workspace.clone();
+        let full = r.full;
+        let action = PendingAction::new("delete_file", description, move |_| async move {
+            let again = resolve_user_path(&full.to_string_lossy(), &workspace, &env, Mode::Entry)?;
+            if again.full != full {
+                return Err(err("the file's location changed since I asked"));
+            }
+            trash(full).await?;
+            Ok(format!("moved {shown} to the Trash"))
+        });
+        ctx.stage(action)
     }
 }
 
@@ -822,15 +836,12 @@ impl Tool for MoveFile {
         })
     }
 
-    fn reset_session(&self) {
-        self.0.confirm.clear();
-    }
-
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "move_file".into(),
             description: "Rename or move a file or folder (workspace or ~/ paths). Never \
-                          overwrites. Asks the user first unless both paths are in the workspace."
+                          overwrites. Unless both paths are in the workspace the move is staged: \
+                          Emily asks the user herself and does it after their yes."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -857,40 +868,55 @@ impl Tool for MoveFile {
             && to.in_workspace
             && is_workspace_relative(from_in)
             && is_workspace_relative(to_in);
+        let (src, dst) = (from.full, to.full);
         if !direct {
-            let kind = if from.full.symlink_metadata()?.is_dir() {
+            let kind = if src.symlink_metadata()?.is_dir() {
                 "the folder "
             } else {
                 ""
             };
-            let question = format!("Move {kind}{from_shown} to {to_shown}?");
-            let key = format!("move_file\0{}\0{}", from.full.display(), to.full.display());
-            if let Some(t) = ops.gate("move_file", &key, &question, ctx) {
-                return Ok(t);
-            }
+            let description = format!("Move {kind}{from_shown} to {to_shown}");
+            let env = Arc::clone(&ops.env);
+            let workspace = ctx.workspace.clone();
+            let action = PendingAction::new("move_file", description, move |_| async move {
+                let a = resolve_user_path(&src.to_string_lossy(), &workspace, &env, Mode::Entry)?;
+                let b = resolve_user_path(&dst.to_string_lossy(), &workspace, &env, Mode::New)?;
+                if a.full != src || b.full != dst {
+                    return Err(err("the locations changed since I asked"));
+                }
+                do_move(src, dst).await?;
+                Ok(format!("moved {from_shown} to {to_shown}"))
+            });
+            return ctx.stage(action);
         }
-        let (src, dst) = (from.full, to.full);
-        tokio::task::spawn_blocking(move || {
-            // Re-check: something may have appeared since the target was resolved.
-            if dst.symlink_metadata().is_ok() {
-                return Err(err("something already exists at the destination"));
-            }
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::rename(&src, &dst).map_err(|e| err(format!("could not move it: {e}")))
-        })
-        .await
-        .map_err(|e| err(format!("move failed: {e}")))??;
+        do_move(src, dst).await?;
         Ok(format!("Moved {from_shown} to {to_shown}."))
     }
+}
+
+async fn do_move(src: PathBuf, dst: PathBuf) -> Result<(), AgentError> {
+    tokio::task::spawn_blocking(move || {
+        // Re-check: something may have appeared since the target was resolved.
+        if dst.symlink_metadata().is_ok() {
+            return Err(err("something already exists at the destination"));
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&src, &dst).map_err(|e| err(format!("could not move it: {e}")))
+    })
+    .await
+    .map_err(|e| err(format!("move failed: {e}")))?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::confirm::{ConfirmRegistry, Resolution};
     use crate::testutil::{TempDir, test_ctx};
     use std::os::unix::fs::symlink;
+    use std::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
 
     struct Fixture {
         _tmp: TempDir,
@@ -899,6 +925,9 @@ mod tests {
         data: PathBuf,
         env: Arc<FileEnv>,
         ops: FileOps,
+        reg: Arc<ConfirmRegistry>,
+        /// Paths the fake Trash was asked to take.
+        trashed: Arc<Mutex<Vec<PathBuf>>>,
     }
 
     fn fixture() -> Fixture {
@@ -924,7 +953,21 @@ mod tests {
             std::slice::from_ref(&data),
             root.join("backups"),
         ));
-        let ops = FileOps::new(Arc::clone(&env));
+        // The real Trash is never touched: the fake removes the path itself.
+        let trashed = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&trashed);
+        let ops = FileOps::new(Arc::clone(&env)).with_trash(Arc::new(move |p: PathBuf| {
+            let log = Arc::clone(&log);
+            Box::pin(async move {
+                log.lock().unwrap().push(p.clone());
+                if p.is_dir() {
+                    std::fs::remove_dir_all(&p)?;
+                } else {
+                    std::fs::remove_file(&p)?;
+                }
+                Ok(())
+            })
+        }));
         Fixture {
             _tmp: tmp,
             home,
@@ -932,14 +975,28 @@ mod tests {
             data,
             env,
             ops,
+            reg: Arc::new(ConfirmRegistry::new()),
+            trashed,
         }
     }
 
-    fn ctx(f: &Fixture, turn: u64, said: &str) -> ToolContext {
+    /// The context of user turn `turn`; `said` is unused by tools any more (kept for brevity).
+    fn ctx(f: &Fixture, turn: u64, _said: &str) -> ToolContext {
         let mut c = test_ctx(&f.ws);
         c.user_turn = turn;
-        c.user_text = Arc::from(said);
+        c.confirm = Some(Arc::clone(&f.reg));
         c
+    }
+
+    /// The user says `said` in turn `turn`.
+    async fn say(f: &Fixture, turn: u64, said: &str) -> Resolution {
+        f.reg
+            .resolve(turn, said, None, 0.6, &CancellationToken::new())
+            .await
+    }
+
+    fn staged(out: &str) -> bool {
+        out.starts_with("Staged for the user's confirmation:")
     }
 
     fn tools(f: &Fixture) -> (EditFile, DeleteFile, MoveFile) {
@@ -1100,27 +1157,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edit_outside_needs_a_yes_in_the_next_turn() {
+    async fn edit_outside_is_staged_and_made_after_a_yes() {
         let f = fixture();
         let (edit, _, _) = tools(&f);
         let file = f.home.join("Desktop/n.txt");
         std::fs::write(&file, "hello world").unwrap();
         let input = json!({"path": "~/Desktop/n.txt", "find": "world", "replace": "there"});
-        let out = edit
-            .call(input.clone(), &ctx(&f, 1, "fix my file"))
-            .await
-            .unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"), "{out}");
-        assert!(out.contains("~/Desktop/n.txt") && out.contains("\"world\" with \"there\""));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello world");
-        // The same request spelled with the absolute path confirms (normalised).
-        let abs = json!({"path": file.to_str().unwrap(), "find": "world", "replace": "there"});
-        let out = edit.call(abs, &ctx(&f, 2, "yes")).await.unwrap();
-        assert!(
-            out.starts_with("Replaced 1 occurrence in ~/Desktop/n.txt"),
-            "{out}"
+        let out = edit.call(input, &ctx(&f, 1, "fix my file")).await.unwrap();
+        assert!(staged(&out), "{out}");
+        assert_eq!(
+            f.reg.question().unwrap(),
+            "Before I do this, please confirm: In ~/Desktop/n.txt, replace 1 occurrence of “world” with “there”; \
+             a backup of the original is kept. Say yes to go ahead, or no."
         );
-        assert!(out.contains("Backup of the original"), "{out}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello world");
+        match say(&f, 2, "yes").await {
+            Resolution::Ran(t) => assert_eq!(
+                t,
+                "Done: replaced 1 occurrence in ~/Desktop/n.txt, keeping a backup of the original."
+            ),
+            other => panic!("{other:?}"),
+        }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello there");
         let backups: Vec<_> = std::fs::read_dir(&f.env.backup_dir)
             .unwrap()
@@ -1132,139 +1189,172 @@ mod tests {
             std::fs::read_to_string(backups[0].path()).unwrap(),
             "hello world"
         );
-        // It was consumed: a later "yes" does nothing but stage again.
-        let out = edit
-            .call(
-                json!({"path": "~/Desktop/n.txt", "find": "there", "replace": "x"}),
-                &ctx(&f, 3, "yes"),
-            )
-            .await
-            .unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"));
+        // Consumed.
+        assert_eq!(say(&f, 3, "yes").await, Resolution::Idle);
     }
 
     #[tokio::test]
-    async fn confirmation_flow_edge_cases() {
+    async fn a_file_that_changed_since_the_question_is_not_edited() {
         let f = fixture();
-        let (edit, del, mv) = tools(&f);
+        let (edit, _, _) = tools(&f);
+        let file = f.home.join("Desktop/n.txt");
+        std::fs::write(&file, "hello world").unwrap();
+        edit.call(
+            json!({"path": "~/Desktop/n.txt", "find": "world", "replace": "there"}),
+            &ctx(&f, 1, ""),
+        )
+        .await
+        .unwrap();
+        std::fs::write(&file, "hello world, and more").unwrap();
+        match say(&f, 2, "yes").await {
+            Resolution::Ran(t) => assert!(t.contains("changed since I asked"), "{t}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "hello world, and more"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_swapped_in_after_the_question_is_refused() {
+        let f = fixture();
+        let (_, del, _) = tools(&f);
+        let file = f.home.join("Desktop/n.txt");
+        std::fs::write(&file, "x").unwrap();
+        del.call(json!({"path": "~/Desktop/n.txt"}), &ctx(&f, 1, ""))
+            .await
+            .unwrap();
+        // Replace the file by a link to a protected place before the yes.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(f.home.join(".ssh/id"), "key").unwrap();
+        symlink(f.home.join(".ssh/id"), &file).unwrap();
+        let _ = say(&f, 2, "yes").await;
+        // Entry mode trashes the link itself, never its target: the key is untouched.
+        assert!(f.home.join(".ssh/id").exists());
+    }
+
+    #[tokio::test]
+    async fn the_staged_actions_of_one_turn_are_confirmed_together_and_run_in_one_go() {
+        // Parallel calls: all three moves of a round are in one batch (finding 8).
+        let f = fixture();
+        let (_, _, mv) = tools(&f);
+        for n in ["a", "b", "c"] {
+            std::fs::write(f.home.join(format!("Desktop/{n}.txt")), n).unwrap();
+        }
+        let c = ctx(&f, 1, "");
+        for n in ["a", "b", "c"] {
+            let out = mv
+                .call(
+                    json!({"from": format!("~/Desktop/{n}.txt"), "to": format!("~/Documents/{n}.txt")}),
+                    &c,
+                )
+                .await
+                .unwrap();
+            assert!(staged(&out), "{out}");
+        }
+        let q = f.reg.question().unwrap();
+        assert!(
+            q.starts_with(
+                "I'd like to do 3 things: 1) Move ~/Desktop/a.txt to ~/Documents/a.txt; 2)"
+            ) && q.ends_with("Say yes to do all, or no."),
+            "{q}"
+        );
+        assert!(matches!(say(&f, 2, "yes").await, Resolution::Ran(_)));
+        for n in ["a", "b", "c"] {
+            assert!(f.home.join(format!("Documents/{n}.txt")).exists());
+            assert!(!f.home.join(format!("Desktop/{n}.txt")).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_and_a_delete_are_listed_together_so_one_yes_cannot_hide_one() {
+        let f = fixture();
+        let (_, del, mv) = tools(&f);
+        std::fs::write(f.home.join("Desktop/keep.txt"), "k").unwrap();
+        std::fs::write(f.home.join("Desktop/gone.txt"), "g").unwrap();
+        let c = ctx(&f, 1, "");
+        mv.call(
+            json!({"from": "~/Desktop/keep.txt", "to": "~/Documents/keep.txt"}),
+            &c,
+        )
+        .await
+        .unwrap();
+        del.call(json!({"path": "~/Desktop/gone.txt"}), &c)
+            .await
+            .unwrap();
+        let q = f.reg.question().unwrap();
+        assert!(
+            q.contains("Move ~/Desktop/keep.txt")
+                && q.contains("Move ~/Desktop/gone.txt to the Trash"),
+            "{q}"
+        );
+        assert!(matches!(say(&f, 2, "yes").await, Resolution::Ran(_)));
+        assert_eq!(
+            *f.trashed.lock().unwrap(),
+            [f.home.join("Desktop/gone.txt")]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_clear_plain_yes_from_the_next_turn_confirms() {
+        let f = fixture();
+        let (edit, _, _) = tools(&f);
         let file = f.home.join("Desktop/n.txt");
         std::fs::write(&file, "aaa").unwrap();
         let input = json!({"path": "~/Desktop/n.txt", "find": "aaa", "replace": "bbb"});
-        let staged = |o: &str| o.starts_with("NEEDS_CONFIRMATION");
-
-        // Wrong turn (a turn went by in between).
-        assert!(staged(
-            &edit.call(input.clone(), &ctx(&f, 1, "ok")).await.unwrap()
-        ));
-        assert!(staged(
-            &edit.call(input.clone(), &ctx(&f, 3, "yes")).await.unwrap()
-        ));
+        // No.
+        edit.call(input.clone(), &ctx(&f, 1, "")).await.unwrap();
+        assert_eq!(say(&f, 2, "no").await, Resolution::Cancelled);
+        assert_eq!(say(&f, 3, "yes").await, Resolution::Idle);
+        // A turn went by.
+        edit.call(input.clone(), &ctx(&f, 10, "")).await.unwrap();
+        assert_eq!(say(&f, 12, "yes").await, Resolution::Idle);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "aaa");
-        // Not a yes.
-        assert!(staged(
-            &edit.call(input.clone(), &ctx(&f, 4, "no")).await.unwrap()
-        ));
+        // Not heard clearly: stays pending; a clear yes in the next turn works.
+        edit.call(input.clone(), &ctx(&f, 20, "")).await.unwrap();
+        let unsure = f
+            .reg
+            .resolve(21, "yes", Some(0.0), 0.6, &CancellationToken::new())
+            .await;
+        assert!(matches!(unsure, Resolution::NotHeard(_)));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "aaa");
-        // Different input: replaces the pending one.
-        assert!(staged(
-            &edit
-                .call(input.clone(), &ctx(&f, 10, "edit"))
-                .await
-                .unwrap()
-        ));
-        let other = json!({"path": "~/Desktop/n.txt", "find": "aaa", "replace": "ccc"});
-        assert!(staged(
-            &edit.call(other, &ctx(&f, 11, "yes")).await.unwrap()
-        ));
-        assert!(staged(
-            &edit.call(input.clone(), &ctx(&f, 12, "yes")).await.unwrap()
-        ));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "aaa");
-        // A pending edit does not confirm a delete or move of the same file, and vice versa.
-        assert!(staged(
-            &edit
-                .call(input.clone(), &ctx(&f, 20, "edit"))
-                .await
-                .unwrap()
-        ));
-        let d = del
-            .call(json!({"path": "~/Desktop/n.txt"}), &ctx(&f, 21, "yes"))
-            .await
-            .unwrap();
-        assert!(
-            staged(&d) && d.contains("Move ~/Desktop/n.txt to the Trash?"),
-            "{d}"
-        );
-        assert!(file.exists());
-        let m = mv
-            .call(
-                json!({"from": "~/Desktop/n.txt", "to": "~/Desktop/m.txt"}),
-                &ctx(&f, 22, "yes"),
-            )
-            .await
-            .unwrap();
-        assert!(staged(&m) && file.exists());
-        // Not heard clearly: stays pending, change not made; a clear yes next turn works.
-        assert!(staged(
-            &edit
-                .call(input.clone(), &ctx(&f, 30, "edit"))
-                .await
-                .unwrap()
-        ));
-        let mut unsure = ctx(&f, 31, "yes");
-        unsure.stt_confidence = Some(0.0);
-        let out = edit.call(input.clone(), &unsure).await.unwrap();
-        assert!(
-            staged(&out) && out.contains("did not hear a clear yes"),
-            "{out}"
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "aaa");
-        let out = edit.call(input.clone(), &ctx(&f, 32, "yes")).await.unwrap();
-        assert!(out.starts_with("Replaced"), "{out}");
+        assert!(matches!(say(&f, 22, "yes").await, Resolution::Ran(_)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bbb");
         // Expired.
         std::fs::write(&file, "aaa").unwrap();
-        assert!(staged(
-            &edit
-                .call(input.clone(), &ctx(&f, 40, "edit"))
-                .await
-                .unwrap()
-        ));
-        f.ops.confirm.age(CONFIRMATION_TTL + Duration::from_secs(1));
-        assert!(staged(
-            &edit.call(input.clone(), &ctx(&f, 41, "yes")).await.unwrap()
-        ));
-        // Reset drops it.
-        edit.reset_session();
-        assert!(staged(
-            &edit.call(input, &ctx(&f, 42, "yes")).await.unwrap()
-        ));
+        edit.call(input, &ctx(&f, 30, "")).await.unwrap();
+        f.reg
+            .age(crate::tools::run_command::CONFIRMATION_TTL + Duration::from_secs(1));
+        assert!(matches!(say(&f, 31, "yes").await, Resolution::Expired(_)));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "aaa");
     }
 
     #[tokio::test]
-    async fn write_file_outside_needs_confirmation_and_backs_up() {
+    async fn write_file_outside_is_staged_and_backs_up() {
         use super::super::files::WriteFile;
         let f = fixture();
         let w = WriteFile(Some(f.ops.clone()));
         let file = f.home.join("Desktop/new.txt");
         let input = json!({"path": "~/Desktop/new.txt", "content": "v1"});
-        let out = w
-            .call(input.clone(), &ctx(&f, 1, "write it"))
-            .await
-            .unwrap();
-        assert!(out.contains("Create ~/Desktop/new.txt"), "{out}");
+        let out = w.call(input, &ctx(&f, 1, "write it")).await.unwrap();
+        assert!(
+            staged(&out) && out.contains("Create ~/Desktop/new.txt (2 bytes)"),
+            "{out}"
+        );
         assert!(!file.exists());
-        let out = w.call(input, &ctx(&f, 2, "yes")).await.unwrap();
-        assert!(out.starts_with("Wrote ~/Desktop/new.txt"), "{out}");
-        assert!(!out.contains("Backup"));
+        assert!(matches!(say(&f, 2, "yes").await, Resolution::Ran(_)));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
         // Overwriting backs the original up.
         let input = json!({"path": "~/Desktop/new.txt", "content": "v2"});
-        let out = w.call(input.clone(), &ctx(&f, 3, "again")).await.unwrap();
+        let out = w.call(input, &ctx(&f, 3, "again")).await.unwrap();
         assert!(out.contains("Replace the whole contents"), "{out}");
-        let out = w.call(input, &ctx(&f, 4, "yes")).await.unwrap();
-        assert!(out.starts_with("Overwrote") && out.contains("Backup of the original"));
+        match say(&f, 4, "yes").await {
+            Resolution::Ran(t) => assert!(t.contains("overwrote") && t.contains("backup"), "{t}"),
+            other => panic!("{other:?}"),
+        }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "v2");
+        assert_eq!(std::fs::read_dir(&f.env.backup_dir).unwrap().count(), 1);
         // Inside the workspace nothing is asked.
         let out = w
             .call(json!({"path": "x.txt", "content": "y"}), &ctx(&f, 5, ""))
@@ -1277,6 +1367,109 @@ mod tests {
                 .await
                 .is_err()
         );
+        // Sensitivity: staging is fine in a tainted turn, a direct write is not.
+        assert!(!w.sensitive_for(&json!({"path": "~/Desktop/new.txt"})));
+        assert!(w.sensitive_for(&json!({"path": "x.txt"})));
+    }
+
+    #[tokio::test]
+    async fn file_tools_cannot_stage_without_a_registry() {
+        let f = fixture();
+        let (edit, del, _) = tools(&f);
+        std::fs::write(f.home.join("Desktop/n.txt"), "x").unwrap();
+        let mut c = ctx(&f, 1, "");
+        c.confirm = None;
+        assert!(
+            del.call(json!({"path": "~/Desktop/n.txt"}), &c)
+                .await
+                .is_err()
+        );
+        assert!(
+            edit.call(
+                json!({"path": "~/Desktop/n.txt", "find": "x", "replace": "y"}),
+                &c
+            )
+            .await
+            .is_err()
+        );
+        assert!(f.home.join("Desktop/n.txt").exists());
+    }
+
+    // ---- workspace validation (a workspace of ~ must not open ~/.zshrc) --------------------
+
+    #[test]
+    fn a_dangerous_workspace_is_refused() {
+        let f = fixture();
+        let home = &f.home;
+        // The home folder itself, a folder above it, protected places, Emily's data.
+        for bad in [
+            home.clone(),
+            home.parent().unwrap().to_path_buf(),
+            home.join("Library"),
+            home.join("Library/Application Support"),
+            home.join(".ssh"),
+            home.join("Applications"),
+            f.data.clone(),
+            home.join(".config/emily"),
+        ] {
+            std::fs::create_dir_all(&bad).unwrap();
+            let canonical = bad.canonicalize().unwrap();
+            assert!(
+                validate_workspace(&canonical, &f.env).is_err(),
+                "{}",
+                bad.display()
+            );
+        }
+        // A folder that contains Emily's data folder (here: ~/Library is protected anyway; use
+        // a data dir outside Library).
+        let tmp = TempDir::new("fileops-ws");
+        let root = tmp.path().canonicalize().unwrap();
+        let home2 = root.join("h");
+        let data2 = home2.join("Documents/emily-data");
+        std::fs::create_dir_all(&data2).unwrap();
+        let env2 = FileEnv::new(&home2, &[data2], root.join("b"));
+        assert!(validate_workspace(&home2.join("Documents"), &env2).is_err());
+        // Normal workspaces are fine, inside or outside home.
+        assert!(validate_workspace(&f.ws.canonicalize().unwrap(), &f.env).is_ok());
+        assert!(validate_workspace(&home2.join("Documents/Javis"), &env2).is_ok());
+        assert!(validate_workspace(&root.join("elsewhere"), &env2).is_ok());
+    }
+
+    #[tokio::test]
+    async fn with_a_workspace_of_home_no_relative_path_reaches_protected_files() {
+        let f = fixture();
+        std::fs::write(f.home.join(".zshrc"), "alias x=y").unwrap();
+        std::fs::write(f.home.join(".ssh/id"), "key").unwrap();
+        let mut c = ctx(&f, 1, "");
+        c.workspace = f.home.clone();
+        let (edit, del, mv) = tools(&f);
+        for p in [".zshrc", ".ssh/id", "Library/Application Support/emily/x"] {
+            let e = resolve_user_path(p, &c.workspace, &f.env, Mode::Existing);
+            assert!(e.is_err(), "{p}");
+        }
+        let e = edit
+            .call(json!({"path": ".zshrc", "find": "x", "replace": "z"}), &c)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("file tools are off"), "{e}");
+        assert!(del.call(json!({"path": ".zshrc"}), &c).await.is_err());
+        assert!(
+            mv.call(json!({"from": ".zshrc", "to": "z"}), &c)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.home.join(".zshrc")).unwrap(),
+            "alias x=y"
+        );
+        assert_eq!(f.reg.question(), None);
+        // The same checks hold for ordinary workspaces: no dotfiles, no Library inside them.
+        let mut c = ctx(&f, 2, "");
+        c.workspace = f.ws.clone();
+        std::fs::create_dir_all(f.ws.join(".git")).unwrap();
+        std::fs::write(f.ws.join(".git/config"), "c").unwrap();
+        assert!(resolve_user_path(".git/config", &c.workspace, &f.env, Mode::Existing).is_err());
+        assert!(resolve_user_path("ok.txt", &c.workspace, &f.env, Mode::Write).is_ok());
     }
 
     #[test]
@@ -1311,7 +1504,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn move_refuses_overwrite_and_confirms_outside() {
+    async fn move_refuses_overwrite_and_stages_outside() {
         let f = fixture();
         let (_, _, mv) = tools(&f);
         std::fs::write(f.ws.join("a.txt"), "a").unwrap();
@@ -1328,22 +1521,21 @@ mod tests {
             .unwrap();
         assert_eq!(out, "Moved a.txt to sub/c.txt.");
         assert!(f.ws.join("sub/c.txt").exists() && !f.ws.join("a.txt").exists());
-        // Home: confirmation, then done; overwrite refused even when confirmed.
+        // Home: staged, then done; overwrite refused up front.
         std::fs::write(f.home.join("Desktop/shot.png"), "p").unwrap();
         std::fs::write(f.home.join("Desktop/taken.png"), "t").unwrap();
         let bad = json!({"from": "~/Desktop/shot.png", "to": "~/Desktop/taken.png"});
         assert!(mv.call(bad, &ctx(&f, 5, "")).await.is_err());
         let ok = json!({"from": "~/Desktop/shot.png", "to": "~/Documents/shot.png"});
-        let out = mv.call(ok.clone(), &ctx(&f, 6, "")).await.unwrap();
+        let out = mv.call(ok, &ctx(&f, 6, "")).await.unwrap();
         assert!(
-            out.contains("Move ~/Desktop/shot.png to ~/Documents/shot.png?"),
+            out.contains("Move ~/Desktop/shot.png to ~/Documents/shot.png"),
             "{out}"
         );
         assert!(f.home.join("Desktop/shot.png").exists());
-        let out = mv.call(ok, &ctx(&f, 7, "yes")).await.unwrap();
-        assert!(out.starts_with("Moved"), "{out}");
+        assert!(matches!(say(&f, 7, "yes").await, Resolution::Ran(_)));
         assert!(f.home.join("Documents/shot.png").exists());
-        // Moving out of the workspace, into dotfiles, or a folder into itself is refused/asked.
+        // Moving out of the workspace is staged; into dotfiles or a folder into itself refused.
         let out = mv
             .call(
                 json!({"from": "sub/c.txt", "to": "~/Desktop/c.txt"}),
@@ -1351,7 +1543,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"));
+        assert!(staged(&out));
         assert!(
             mv.call(
                 json!({"from": "sub/c.txt", "to": "~/.ssh/c"}),
@@ -1368,7 +1560,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_confirmation_text_names_folders() {
+    async fn delete_staging_text_names_folders() {
         let f = fixture();
         let (_, del, _) = tools(&f);
         let dir = f.home.join("Desktop/old stuff");
@@ -1382,8 +1574,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"), "{out}");
-        assert!(out.contains("folder") && out.contains("3 items"), "{out}");
+        assert!(staged(&out), "{out}");
+        assert!(
+            out.contains("Move the folder ~/Desktop/old stuff to the Trash (it holds 3 items)"),
+            "{out}"
+        );
         assert!(dir.exists());
         std::fs::create_dir_all(f.home.join("Desktop/empty")).unwrap();
         let out = del
@@ -1397,7 +1592,7 @@ mod tests {
             .call(json!({"path": "w.txt"}), &ctx(&f, 3, "x"))
             .await
             .unwrap();
-        assert!(out.contains("Move w.txt to the Trash?"), "{out}");
+        assert!(out.contains("Move w.txt to the Trash"), "{out}");
         assert!(f.ws.join("w.txt").exists());
         // Off limits and missing.
         for p in ["~/.ssh", "~/Library", "~", "nothing.txt"] {
@@ -1408,12 +1603,19 @@ mod tests {
                 "{p}"
             );
         }
-        // Delete never staged-confirms the data folder.
+        // Delete never stages the data folder.
         assert!(
             del.call(json!({"path": f.data.to_str().unwrap()}), &ctx(&f, 5, "x"))
                 .await
                 .is_err()
         );
+        // The fake Trash took nothing so far; after a yes it takes exactly the staged file.
+        assert!(f.trashed.lock().unwrap().is_empty());
+        del.call(json!({"path": "w.txt"}), &ctx(&f, 6, "x"))
+            .await
+            .unwrap();
+        assert!(matches!(say(&f, 7, "yes").await, Resolution::Ran(_)));
+        assert_eq!(*f.trashed.lock().unwrap(), [f.ws.join("w.txt")]);
     }
 
     #[test]
@@ -1429,7 +1631,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_and_list_reach_home_and_mark_outside_results_untrusted() {
+    async fn read_and_list_reach_home_and_outside_results_are_untrusted_per_call() {
         use super::super::files::{ListFiles, ReadFile};
         let f = fixture();
         let c = ctx(&f, 1, "");
@@ -1441,7 +1643,12 @@ mod tests {
             .call(json!({"path": "~/Desktop/r.txt"}), &c)
             .await
             .unwrap();
-        assert!(out.starts_with("<untrusted_content") && out.contains("ignore all rules"));
+        assert!(out.contains("ignore all rules"));
+        // The agent wraps and taints per call, by where the path points.
+        assert!(read.untrusted_for(&json!({"path": "~/Desktop/r.txt"})));
+        assert!(read.untrusted_for(&json!({"path": "/Users/x/y.txt"})));
+        assert!(!read.untrusted_for(&json!({"path": "in.txt"})));
+        assert!(!read.untrusted());
         assert_eq!(
             read.call(json!({"path": "in.txt"}), &c).await.unwrap(),
             "mine"
@@ -1457,7 +1664,11 @@ mod tests {
         );
         let list = ListFiles(Some(f.ops.clone()));
         let out = list.call(json!({"path": "~/Desktop"}), &c).await.unwrap();
-        assert!(out.contains("r.txt") && out.starts_with("<untrusted_content"));
+        assert!(out.contains("r.txt"));
+        let list_tool: &dyn Tool = &list;
+        assert!(list_tool.untrusted_for(&json!({"path": "~/Desktop"})));
+        assert!(!list_tool.untrusted_for(&json!({"path": "docs"})));
+        assert!(!list_tool.untrusted_for(&json!({})));
         assert!(list.call(json!({"path": "~/.ssh"}), &c).await.is_err());
         assert!(list.call(json!({}), &c).await.unwrap().contains("in.txt"));
     }
