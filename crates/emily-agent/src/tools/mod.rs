@@ -10,6 +10,7 @@ use emily_llm::{LlmProvider, Message, ToolSpec};
 use emily_memory::{ConversationLog, MemoryStore};
 use tokio_util::sync::CancellationToken;
 
+use crate::confirm::{ConfirmRegistry, PendingAction};
 use crate::error::AgentError;
 use crate::jobs::JobRegistry;
 use timers::TimerRegistry;
@@ -70,9 +71,48 @@ pub struct ToolContext {
     /// Where tools may report progress of long work ("Wrote parser.py"); `None` when nobody
     /// listens. Sending never blocks and a closed receiver is fine.
     pub progress: Option<tokio::sync::mpsc::UnboundedSender<ToolProgress>>,
+    /// Where tools that need the user's yes stage their action ([`ToolContext::stage`]); `None`
+    /// for sub-agents (`deep_work` can never ask the user anything) and some tests.
+    pub confirm: Option<Arc<ConfirmRegistry>>,
+    /// Which tools returned content from outside the user's control this turn (see
+    /// [`ToolContext::taint_sources`]). Shared by every clone of the context of one turn.
+    pub taint: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl ToolContext {
+    /// Stage `action` for the user's confirmation. The agent ends the turn after the round,
+    /// asks the user itself and runs the action after their yes. Returns the text for the model.
+    /// An error when no registry is attached (a sub-agent): such a context can never ask.
+    pub fn stage(&self, action: PendingAction) -> Result<String, AgentError> {
+        let Some(confirm) = &self.confirm else {
+            return Err(AgentError::tool(
+                "this action needs the user's confirmation, which is not possible here; do not \
+                 try it",
+            ));
+        };
+        let description = action.description.clone();
+        confirm.stage(self.user_turn, action);
+        Ok(format!(
+            "Staged for the user's confirmation: {description}. Emily asks the user herself and \
+             does it after their yes; do not ask, do not repeat the call, and do not say it is \
+             done."
+        ))
+    }
+
+    /// Record that `tool` returned untrusted content this turn.
+    pub fn note_taint(&self, tool: &str) {
+        let mut sources = self.taint.lock().unwrap_or_else(|e| e.into_inner());
+        if !sources.iter().any(|s| s == tool) {
+            sources.push(tool.to_owned());
+        }
+    }
+
+    /// Names of the tools that returned untrusted content so far this turn (including calls of
+    /// the round now running).
+    pub fn taint_sources(&self) -> Vec<String> {
+        self.taint.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Was this turn typed, or heard with at least the configured low-confidence threshold? A
     /// confirmation (`send_message`, `run_command`) from a poorly heard turn is not accepted.
     pub fn heard_clearly(&self) -> bool {
@@ -125,6 +165,13 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether the result of this specific call is untrusted. Defaults to
+    /// [`untrusted`](Tool::untrusted); tools whose source depends on the arguments (reading a
+    /// file inside or outside the workspace) override it.
+    fn untrusted_for(&self, _input: &serde_json::Value) -> bool {
+        self.untrusted()
+    }
+
     /// Whether the tool has lasting side effects (writes files, opens apps, changes memory,
     /// delegates work) and so must not run in a turn that has read untrusted content.
     fn sensitive(&self) -> bool {
@@ -138,7 +185,7 @@ pub trait Tool: Send + Sync {
     }
 
     /// Called when the conversation is reset or its session ends; tools holding per-session
-    /// state (pending confirmations) drop it here.
+    /// state drop it here.
     fn reset_session(&self) {}
 
     /// Returns text for the model. Errors become `is_error` tool results (the model sees them).
@@ -299,7 +346,8 @@ impl ToolRegistry {
         for tool in &research {
             reg.register(Arc::clone(tool));
         }
-        if cfg.tools.files {
+        let files_ok = cfg.tools.files && workspace_is_safe(cfg);
+        if files_ok {
             let deep = match cfg.llm.profile(&cfg.llm.smart_profile) {
                 Ok(profile) if profile.tools => Some(profile),
                 Ok(_) => {
@@ -383,6 +431,21 @@ impl ToolRegistry {
             )));
         }
         reg
+    }
+}
+
+/// Whether the configured workspace may host the file tools (see
+/// [`file_ops::validate_workspace`]); logs why not.
+fn workspace_is_safe(cfg: &Config) -> bool {
+    let Some(env) = file_ops::FileEnv::from_env() else {
+        return true;
+    };
+    match file_ops::validate_workspace_path(&cfg.workspace_dir(), &env) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("{e}");
+            false
+        }
     }
 }
 

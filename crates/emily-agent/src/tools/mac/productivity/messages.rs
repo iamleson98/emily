@@ -1,14 +1,13 @@
 //! `send_message`: send an iMessage or SMS with the Messages app, only after the user agreed.
 //!
-//! Same flow as `run_command`'s confirmation: the first call resolves the recipient to a
-//! concrete phone number or email, stores `{recipient, text}` as pending and tells the model to
-//! read it back and ask. A later call executes only when the raw text of that later user turn
-//! is an affirmation ([`is_affirmation`]) and recipient and text are identical to the pending
-//! ones, within [`CONFIRMATION_TTL`]. The check is made in code against
-//! [`ToolContext::user_text`], so the model cannot confirm for the user.
+//! The call resolves the recipient to a concrete phone number or email and *stages* the send in
+//! the agent's [`ConfirmRegistry`](crate::confirm): the agent reads `Send “text” to Name
+//! (handle)` back to the user itself and sends after the user's own clear yes. The model never
+//! confirms and never repeats the call; the handle and text that were read back are exactly
+//! the ones sent.
 
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use emily_llm::ToolSpec;
@@ -17,12 +16,14 @@ use serde_json::{Value, json};
 use super::super::osa::{self, Lang};
 use super::clip;
 use super::contacts::{self, Lookup, Person};
+use crate::confirm::PendingAction;
 use crate::error::AgentError;
-use crate::tools::run_command::{CONFIRMATION_TTL, is_affirmation};
 use crate::tools::{Tool, ToolContext, opt_str_field, str_field};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_TEXT_CHARS: usize = 5000;
+/// Longest message that is staged: it is read back to the user in full.
+const MAX_STAGED_TEXT_CHARS: usize = 600;
 
 /// Constant script: handle, text and service all arrive as argv.
 const SEND_SCRIPT: &str = r#"
@@ -265,94 +266,20 @@ fn names_of(people: &[Person]) -> String {
         .join("; ")
 }
 
-/// A message waiting for the user's yes.
-struct Pending {
-    handle: String,
-    text: String,
-    service: Service,
-    created: Instant,
-    /// The user turn that created it (or last asked again): the confirmation must come from the
-    /// very next one.
-    turn: u64,
-}
-
-/// The `send_message` tool. One instance per agent session: it owns the pending message.
+/// The `send_message` tool.
 pub struct SendMessage {
-    backend: Box<dyn Backend>,
-    pending: Mutex<Option<Pending>>,
+    backend: Arc<dyn Backend>,
 }
 
 impl SendMessage {
     /// The tool, talking to the real Contacts and Messages apps.
     pub fn new() -> Self {
-        Self::with_backend(Box::new(OsaBackend))
+        Self::with_backend(Arc::new(OsaBackend))
     }
 
-    fn with_backend(backend: Box<dyn Backend>) -> Self {
-        Self {
-            backend,
-            pending: Mutex::new(None),
-        }
+    fn with_backend(backend: Arc<dyn Backend>) -> Self {
+        Self { backend }
     }
-
-    fn pending(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Pretend the pending message was created `by` earlier.
-    #[cfg(test)]
-    fn age_pending(&self, by: Duration) {
-        if let Some(p) = self.pending().as_mut() {
-            p.created = p.created.checked_sub(by).unwrap_or(p.created);
-        }
-    }
-
-    /// Whether the user has confirmed sending `text` to `handle`; if not, store it as pending.
-    /// A confirmation is consumed when used. It must come from the very next user turn: a
-    /// pending message that any other turn went by is dropped and treated as a fresh request.
-    fn take_confirmation(
-        &self,
-        handle: &str,
-        text: &str,
-        service: Service,
-        ctx: &ToolContext,
-    ) -> Confirmation {
-        let mut pending = self.pending();
-        if let Some(p) = pending.as_mut()
-            && p.handle == handle
-            && p.text == text
-            && p.service == service
-            && p.created.elapsed() < CONFIRMATION_TTL
-            && ctx.user_turn == p.turn.wrapping_add(1)
-            && is_affirmation(&ctx.user_text)
-        {
-            if ctx.heard_clearly() {
-                *pending = None;
-                return Confirmation::Confirmed;
-            }
-            // Keep it, and let the answer to the repeated question count as the next turn.
-            p.turn = ctx.user_turn;
-            return Confirmation::NotHeard;
-        }
-        *pending = Some(Pending {
-            handle: handle.to_owned(),
-            text: text.to_owned(),
-            service,
-            created: Instant::now(),
-            turn: ctx.user_turn,
-        });
-        Confirmation::Needed
-    }
-}
-
-/// What [`SendMessage::take_confirmation`] decided.
-enum Confirmation {
-    /// The user said yes in the very next turn: send it.
-    Confirmed,
-    /// Not confirmed; the message is now pending (ask the user).
-    Needed,
-    /// A yes that the speech recogniser was not sure about; the message stays pending.
-    NotHeard,
 }
 
 impl Default for SendMessage {
@@ -368,9 +295,8 @@ impl Tool for SendMessage {
             name: "send_message".into(),
             description: "Send a text message (iMessage, or SMS) with the Messages app. `to` is \
                           a contact name, phone number or email. Nothing is sent right away: \
-                          the first call answers NEEDS_CONFIRMATION; read the recipient and \
-                          message back to the user and ask. If they say yes, call again in \
-                          their next message with exactly the same `to` and `text`."
+                          the message is staged, Emily reads it back and asks the user herself, \
+                          and sends it after their yes. Do not ask and do not repeat the call."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -386,7 +312,7 @@ impl Tool for SendMessage {
     }
 
     fn spoken_hint(&self, _input: &Value) -> Option<String> {
-        // The first call only prepares the question; speaking here would talk over it.
+        // The call only prepares the question; speaking here would talk over it.
         None
     }
 
@@ -398,17 +324,12 @@ impl Tool for SendMessage {
         true
     }
 
-    /// Never blocked by the untrusted-content guard. The staging call only reads the message
-    /// back to the user, and the call that sends needs the user's own clear yes, checked in code
-    /// ([`SendMessage::take_confirmation`]), to exactly the text that was read back, so
-    /// tainted content cannot send anything by itself. Blocking either call would only make
-    /// the user confirm a second time after reading their messages.
+    /// Never blocked by the untrusted-content guard. The call only stages the send; the user
+    /// hears the exact recipient and text and must say a clear yes of their own, so tainted
+    /// content cannot send anything by itself. Blocking it would only make the user confirm a
+    /// second time after reading their messages.
     fn sensitive_for(&self, _input: &Value) -> bool {
         false
-    }
-
-    fn reset_session(&self) {
-        *self.pending() = None;
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
@@ -417,53 +338,39 @@ impl Tool for SendMessage {
         if text.chars().count() > MAX_TEXT_CHARS {
             return Err(AgentError::tool("the message is too long"));
         }
+        if text.chars().count() > MAX_STAGED_TEXT_CHARS {
+            return Err(AgentError::tool(
+                "the message is too long to read back to the user; shorten it",
+            ));
+        }
         let service = Service::parse(opt_str_field(&input, "service"))?;
         let recipient = self.backend.resolve(to, service).await?;
-        match self.take_confirmation(&recipient.handle, text, service, ctx) {
-            Confirmation::Confirmed => {}
-            Confirmation::NotHeard => {
-                return Ok(format!(
-                    "NEEDS_CONFIRMATION: I did not hear a clear yes (the speech recogniser was \
-                     not sure what was said). The message to {} has NOT been sent. Ask the user \
-                     to say it again, in one short sentence, then wait. If they clearly agree, \
-                     call send_message again in their next message with exactly the same `to` \
-                     and `text`.",
-                    recipient.display
-                ));
-            }
-            Confirmation::Needed => {
-                let who = match &recipient.name {
-                    Some(name) => format!(
-                        "Resolved contact: \"{name}\", handle {}. Read the full name \"{name}\" \
-                         back to the user exactly as written, so they can catch a wrong person",
-                        recipient.handle
-                    ),
-                    None => format!(
-                        "Recipient: {} (a number or address the user gave, not a contact)",
-                        recipient.handle
-                    ),
-                };
-                return Ok(format!(
-                    "NEEDS_CONFIRMATION: Read the message and recipient back to the user and ask \
-                     if you should send it. Do not send until they say yes in their next \
-                     message. {who}. Message: \"{text}\". If they agree, call send_message \
-                     again in their next message with exactly the same `to` and `text`."
-                ));
-            }
-        }
-        tracing::info!(recipient = %recipient.handle, "send_message sending");
-        self.backend.send(&recipient, text, service).await?;
-        Ok(format!("Sent to {}.", recipient.display))
+        let by = match service {
+            Service::IMessage => "",
+            Service::Sms => " by SMS",
+        };
+        let shown = text.replace(['\n', '\r'], " ");
+        let description = format!("Send “{shown}”{by} to {}", recipient.display);
+        let backend = Arc::clone(&self.backend);
+        let text = text.to_owned();
+        let action = PendingAction::new("send_message", description, move |_| async move {
+            tracing::info!(recipient = %recipient.handle, "send_message sending");
+            backend.send(&recipient, &text, service).await?;
+            Ok(format!("sent your message to {}", recipient.display))
+        });
+        ctx.stage(action)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio_util::sync::CancellationToken;
 
     use super::contacts::Entry;
     use super::*;
+    use crate::confirm::{ConfirmRegistry, Resolution};
     use crate::testutil::test_ctx;
 
     /// Resolves names to a fixed handle and counts sends. Never touches any app.
@@ -489,31 +396,40 @@ mod tests {
 
     fn tool() -> (SendMessage, Arc<AtomicUsize>) {
         let sent = Arc::new(AtomicUsize::new(0));
-        let t = SendMessage::with_backend(Box::new(Fake {
+        let t = SendMessage::with_backend(Arc::new(Fake {
             sent: Arc::clone(&sent),
         }));
         (t, sent)
     }
 
-    thread_local! {
-        static TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// One conversation: a registry shared by all turns and a turn counter.
+    struct Rig {
+        reg: Arc<ConfirmRegistry>,
+        turn: std::cell::Cell<u64>,
     }
 
-    /// A context for the next user turn of this test (each call is a new turn).
-    fn ctx(said: &str) -> ToolContext {
-        let turn = TURN.with(|t| {
-            t.set(t.get() + 1);
-            t.get()
-        });
-        ctx_turn(said, turn, None)
-    }
+    impl Rig {
+        fn new() -> Self {
+            Self {
+                reg: Arc::new(ConfirmRegistry::new()),
+                turn: std::cell::Cell::new(0),
+            }
+        }
 
-    fn ctx_turn(said: &str, turn: u64, confidence: Option<f32>) -> ToolContext {
-        let mut c = test_ctx(&std::env::temp_dir());
-        c.user_text = Arc::from(said);
-        c.user_turn = turn;
-        c.stt_confidence = confidence;
-        c
+        fn ctx(&self) -> ToolContext {
+            self.turn.set(self.turn.get() + 1);
+            let mut c = test_ctx(&std::env::temp_dir());
+            c.user_turn = self.turn.get();
+            c.confirm = Some(Arc::clone(&self.reg));
+            c
+        }
+
+        async fn say(&self, said: &str, conf: Option<f32>) -> Resolution {
+            self.turn.set(self.turn.get() + 1);
+            self.reg
+                .resolve(self.turn.get(), said, conf, 0.6, &CancellationToken::new())
+                .await
+        }
     }
 
     fn found(people: Vec<Person>) -> Lookup {
@@ -700,171 +616,134 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_call_only_asks() {
+    async fn the_call_only_stages_and_the_question_is_built_by_code() {
         let (t, sent) = tool();
+        let rig = Rig::new();
         let out = t
-            .call(
-                args("Ann", "running late"),
-                &ctx("text Ann I'm running late"),
-            )
+            .call(args("Ann", "running late"), &rig.ctx())
             .await
             .unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"), "{out}");
-        assert!(out.contains("+14155550100") && out.contains("running late"));
         assert!(
-            out.contains("\"Ann\"") && out.contains("exactly as written"),
-            "the resolved full name is to be read back: {out}"
+            out.starts_with("Staged for the user's confirmation:"),
+            "{out}"
+        );
+        assert_eq!(
+            rig.reg.question().unwrap(),
+            "Before I do this, please confirm: Send “running late” to Ann (+14155550100). \
+             Say yes to go ahead, or no."
         );
         assert_eq!(sent.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn a_later_yes_sends_once() {
+    async fn a_yes_in_the_next_turn_sends_once() {
         let (t, sent) = tool();
-        t.call(args("Ann", "hi"), &ctx("message Ann hi"))
-            .await
-            .unwrap();
-        let out = t.call(args("Ann", "hi"), &ctx("yes")).await.unwrap();
-        assert!(out.starts_with("Sent to"), "{out}");
+        let rig = Rig::new();
+        t.call(args("Ann", "hi"), &rig.ctx()).await.unwrap();
+        match rig.say("yes", None).await {
+            Resolution::Ran(text) => {
+                assert_eq!(text, "Done: sent your message to Ann (+14155550100).")
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(sent.load(Ordering::SeqCst), 1);
-        // Consumed: asking again needs a new confirmation.
-        let again = t.call(args("Ann", "hi"), &ctx("yes")).await.unwrap();
-        assert!(again.starts_with("NEEDS_CONFIRMATION"));
+        // Consumed.
+        assert_eq!(rig.say("yes", None).await, Resolution::Idle);
         assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_plain_yes_counts() {
+        for said in ["no", "yes but change it", "send it to Bob", ""] {
+            let (t, sent) = tool();
+            let rig = Rig::new();
+            t.call(args("Ann", "hi"), &rig.ctx()).await.unwrap();
+            assert_eq!(rig.say(said, None).await, Resolution::Cancelled, "{said}");
+            assert_eq!(sent.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
     async fn a_yes_after_an_intervening_turn_does_not_send() {
         let (t, sent) = tool();
-        t.call(args("Ann", "hi"), &ctx_turn("message Ann hi", 10, None))
-            .await
-            .unwrap();
-        // "No, don't" in between; the model may call the tool again or not.
-        let out = t
-            .call(args("Ann", "hi"), &ctx_turn("no, don't", 11, None))
-            .await
-            .unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"), "{out}");
-        // A turn went by since the question: this yes is not an answer to it.
-        let out = t
-            .call(args("Ann", "hi"), &ctx_turn("yes", 13, None))
-            .await
-            .unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"), "{out}");
+        let rig = Rig::new();
+        t.call(args("Ann", "hi"), &rig.ctx()).await.unwrap();
+        assert_eq!(rig.say("no, don't", None).await, Resolution::Cancelled);
+        assert_eq!(rig.say("yes", None).await, Resolution::Idle);
         assert_eq!(sent.load(Ordering::SeqCst), 0);
-        // The very next turn after a fresh question does confirm.
-        let out = t
-            .call(args("Ann", "hi"), &ctx_turn("yes", 14, None))
-            .await
-            .unwrap();
-        assert!(out.starts_with("Sent to"), "{out}");
     }
 
     #[tokio::test]
     async fn a_poorly_heard_yes_is_not_accepted() {
         let (t, sent) = tool();
-        t.call(args("Ann", "hi"), &ctx_turn("message Ann hi", 1, Some(0.9)))
-            .await
-            .unwrap();
-        let out = t
-            .call(args("Ann", "hi"), &ctx_turn("yes", 2, Some(0.2)))
-            .await
-            .unwrap();
-        assert!(out.contains("did not hear a clear yes"), "{out}");
-        assert_eq!(sent.load(Ordering::SeqCst), 0);
-        // Asked again, a clear yes in the next turn sends.
-        let out = t
-            .call(args("Ann", "hi"), &ctx_turn("yes", 3, Some(0.9)))
-            .await
-            .unwrap();
-        assert!(out.starts_with("Sent to"), "{out}");
-        assert_eq!(sent.load(Ordering::SeqCst), 1);
-        // Typed input has no confidence and always counts.
-        t.call(args("Ann", "hi"), &ctx_turn("again", 4, None))
-            .await
-            .unwrap();
-        let out = t
-            .call(args("Ann", "hi"), &ctx_turn("yes", 5, None))
-            .await
-            .unwrap();
-        assert!(out.starts_with("Sent to"), "{out}");
-    }
-
-    #[tokio::test]
-    async fn the_same_turn_cannot_confirm_itself() {
-        let (t, sent) = tool();
-        let c = ctx("yes");
-        let first = t.call(args("Ann", "hi"), &c).await.unwrap();
-        let second = t.call(args("Ann", "hi"), &c).await.unwrap();
-        assert!(first.starts_with("NEEDS_CONFIRMATION"));
-        assert!(second.starts_with("NEEDS_CONFIRMATION"));
-        assert_eq!(sent.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn only_a_plain_yes_counts() {
-        let (t, sent) = tool();
-        t.call(args("Ann", "hi"), &ctx("message Ann"))
-            .await
-            .unwrap();
-        for said in ["no", "yes but change it", "send it to Bob", ""] {
-            let out = t.call(args("Ann", "hi"), &ctx(said)).await.unwrap();
-            assert!(out.starts_with("NEEDS_CONFIRMATION"), "{said}");
+        let rig = Rig::new();
+        t.call(args("Ann", "hi"), &rig.ctx()).await.unwrap();
+        match rig.say("yes", Some(0.2)).await {
+            Resolution::NotHeard(text) => {
+                assert!(
+                    text.contains("didn't catch that clearly") && text.contains("“hi”"),
+                    "{text}"
+                )
+            }
+            other => panic!("{other:?}"),
         }
         assert_eq!(sent.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn different_text_or_recipient_is_not_covered() {
-        let (t, sent) = tool();
-        t.call(args("Ann", "hi"), &ctx("message Ann"))
-            .await
-            .unwrap();
-        let out = t.call(args("Ann", "hi there"), &ctx("yes")).await.unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"));
-        // The changed request replaced the pending one, so even the old text needs asking again.
-        let out = t.call(args("Ann", "hi"), &ctx("yes")).await.unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"));
-
-        t.call(args("+1 415 555 0199", "hi"), &ctx("message"))
-            .await
-            .unwrap();
-        let out = t
-            .call(args("+1 415 555 0100", "hi"), &ctx("yes"))
-            .await
-            .unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"));
-        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            rig.say("yes", Some(0.9)).await,
+            Resolution::Ran(_)
+        ));
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        // Typed input has no confidence and always counts.
+        t.call(args("Ann", "hi"), &rig.ctx()).await.unwrap();
+        assert!(matches!(rig.say("yes", None).await, Resolution::Ran(_)));
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
     async fn confirmation_expires() {
         let (t, sent) = tool();
-        t.call(args("Ann", "hi"), &ctx("message Ann"))
-            .await
-            .unwrap();
-        t.age_pending(CONFIRMATION_TTL + Duration::from_secs(1));
-        let out = t.call(args("Ann", "hi"), &ctx("yes")).await.unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"));
+        let rig = Rig::new();
+        t.call(args("Ann", "hi"), &rig.ctx()).await.unwrap();
+        rig.reg
+            .age(crate::tools::run_command::CONFIRMATION_TTL + Duration::from_secs(1));
+        assert!(matches!(rig.say("yes", None).await, Resolution::Expired(_)));
         assert_eq!(sent.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn reset_session_drops_the_pending_message() {
+    async fn two_messages_in_one_round_are_one_batch_and_one_yes_sends_both() {
         let (t, sent) = tool();
-        t.call(args("Ann", "hi"), &ctx("message Ann"))
-            .await
-            .unwrap();
-        t.reset_session();
-        let out = t.call(args("Ann", "hi"), &ctx("yes")).await.unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"));
-        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        let rig = Rig::new();
+        let c = rig.ctx();
+        t.call(args("Ann", "one"), &c).await.unwrap();
+        t.call(args("Bob", "two"), &c).await.unwrap();
+        let q = rig.reg.question().unwrap();
+        assert!(
+            q.contains("1) Send “one” to Ann") && q.contains("2) Send “two” to Bob"),
+            "{q}"
+        );
+        assert!(q.ends_with("Say yes to do both, or no."), "{q}");
+        assert!(matches!(rig.say("yes", None).await, Resolution::Ran(_)));
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_turn_replaces_the_staged_message() {
+        let (t, sent) = tool();
+        let rig = Rig::new();
+        t.call(args("Ann", "old"), &rig.ctx()).await.unwrap();
+        t.call(args("Bob", "new"), &rig.ctx()).await.unwrap();
+        assert_eq!(rig.reg.descriptions().len(), 1);
+        assert!(rig.reg.question().unwrap().contains("“new”"));
+        let _ = rig.say("yes", None).await;
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn arguments_are_validated() {
         let (t, sent) = tool();
-        let c = ctx("hello");
+        let rig = Rig::new();
+        let c = rig.ctx();
         assert!(t.call(json!({"to": "Ann"}), &c).await.is_err());
         assert!(t.call(json!({"text": "hi"}), &c).await.is_err());
         assert!(
@@ -874,22 +753,35 @@ mod tests {
         );
         let long = "x".repeat(MAX_TEXT_CHARS + 1);
         assert!(t.call(args("Ann", &long), &c).await.is_err());
+        let medium = "x".repeat(MAX_STAGED_TEXT_CHARS + 1);
+        let err = t.call(args("Ann", &medium), &c).await.unwrap_err();
+        assert!(err.to_string().contains("read back"), "{err}");
+        assert_eq!(rig.reg.question(), None);
         assert_eq!(sent.load(Ordering::SeqCst), 0);
         assert!(t.sensitive() && !t.untrusted());
     }
 
     #[tokio::test]
-    async fn taint_never_blocks_staging_or_the_confirmed_send() {
+    async fn taint_never_blocks_staging_and_a_sub_agent_cannot_stage() {
         let (t, sent) = tool();
         let a = args("Ann", "hi");
         assert!(!t.sensitive_for(&a));
-        t.call(a.clone(), &ctx("reply to Ann")).await.unwrap();
-        assert!(!t.sensitive_for(&a));
-        // Without the user's own yes the code still refuses to send.
-        let out = t.call(a.clone(), &ctx("what time is it")).await.unwrap();
-        assert!(out.starts_with("NEEDS_CONFIRMATION"));
+        let mut c = test_ctx(&std::env::temp_dir());
+        c.confirm = None;
+        assert!(t.call(a, &c).await.is_err());
         assert_eq!(sent.load(Ordering::SeqCst), 0);
-        t.call(a, &ctx("yes")).await.unwrap();
-        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sms_is_said_in_the_question() {
+        let (t, _) = tool();
+        let rig = Rig::new();
+        t.call(
+            json!({"to": "Ann", "text": "hi", "service": "sms"}),
+            &rig.ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(rig.reg.question().unwrap().contains("“hi” by SMS to Ann"));
     }
 }
