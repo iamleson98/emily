@@ -30,8 +30,10 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(volume::Volume),
         Arc::new(apps::Apps),
         Arc::new(appearance::Appearance),
-        Arc::new(clipboard::Clipboard),
-        Arc::new(shortcuts::Shortcuts),
+        Arc::new(clipboard::ClipboardRead),
+        Arc::new(clipboard::ClipboardWrite),
+        Arc::new(shortcuts::ShortcutsList),
+        Arc::new(shortcuts::ShortcutsRun),
         Arc::new(screen::ScreenContext),
         Arc::new(system::OpenUrl),
         Arc::new(system::ScreenPower),
@@ -99,7 +101,7 @@ mod tests {
     fn all_tools_have_valid_unique_names() {
         let tools = tools();
         let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 11);
         for n in &names {
             assert!(crate::tools::is_valid_tool_name(n), "{n}");
         }
