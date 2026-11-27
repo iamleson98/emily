@@ -154,6 +154,15 @@ pub enum Event {
         /// The sub-agent's spoken summary (or an honest message).
         summary: String,
     },
+    /// Something to say when the conversation allows (a timer or alarm rang): queued like a
+    /// task result, never over the user or over Emily mid-sentence. `attention` plays a cue
+    /// first.
+    Announce {
+        /// The sentence to say.
+        text: String,
+        /// Play an attention cue before speaking.
+        attention: bool,
+    },
     /// Periodic housekeeping.
     Tick,
 }
@@ -342,7 +351,7 @@ pub struct Machine {
     quiet_start: bool,
     /// Finished background tasks, as the sentences to say, waiting for the conversation to
     /// pause. They are spoken one at a time, right after the current reply.
-    announcements: VecDeque<String>,
+    announcements: VecDeque<(String, Option<Cue>)>,
 }
 
 /// Where the conversation goes once a reply (or notice) has been spoken.
@@ -523,6 +532,12 @@ impl Machine {
         let Some(text) = announcement(title, outcome, summary) else {
             return;
         };
+        self.announce(text, None, out);
+    }
+
+    /// Queue a sentence to say (with an optional cue before it) and speak it at once when
+    /// standing by.
+    fn announce(&mut self, text: String, cue: Option<Cue>, out: &mut Vec<Action>) {
         if self.policy.assistant == AssistantMode::Off {
             // Emily is switched off: stay quiet (the notification and the menu still tell).
             return;
@@ -530,7 +545,7 @@ impl Machine {
         if self.announcements.len() >= MAX_QUEUED_ANNOUNCEMENTS {
             self.announcements.pop_front();
         }
-        self.announcements.push_back(text);
+        self.announcements.push_back((text, cue));
         if self.phase == Phase::Idle {
             self.speak_next_announcement(out);
         }
@@ -548,10 +563,10 @@ impl Machine {
         if !self.can_announce() || !matches!(self.phase, Phase::Idle | Phase::Responding { .. }) {
             return;
         }
-        let Some(text) = self.announcements.pop_front() else {
+        let Some((text, cue)) = self.announcements.pop_front() else {
             return;
         };
-        self.notice(text, None, out);
+        self.notice(text, cue, out);
         self.after_reply = After::FollowUp;
     }
 
@@ -922,6 +937,9 @@ impl Machine {
                 outcome,
                 summary,
             } => self.task_finished(&title, outcome, &summary, out),
+            Event::Announce { text, attention } => {
+                self.announce(text, attention.then_some(Cue::ListenStart), out);
+            }
             Event::CaptureStarted => match &mut self.phase {
                 Phase::Listening { .. } => {
                     // After the wake word the orb has already pulsed; a beep would be heard
@@ -3197,6 +3215,38 @@ mod tests {
     }
 
     // ---- background task announcements --------------------------------------------------------
+
+    #[test]
+    fn a_fired_timer_is_announced_in_standby_with_a_cue_and_queued_in_a_conversation() {
+        let ring = |text: &str| Event::Announce {
+            text: text.into(),
+            attention: true,
+        };
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let a = s.at(1000, ring("Your pasta timer is done."));
+        assert_eq!(speak_text(&a), Some("Your pasta timer is done."));
+        assert_eq!(a[0], Action::Cue(Cue::ListenStart));
+        assert!(matches!(
+            s.m.phase,
+            Phase::Responding { speaking: true, .. }
+        ));
+
+        // Mid-reply it waits and is said right after, still with its cue.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let job = s.through_a_reply();
+        let a = s.at(1500, ring("It's 7:00 AM, your alarm."));
+        assert!(a.is_empty(), "{a:?}");
+        assert_eq!(s.m.queued_announcements(), 1);
+        let a = s.at(5000, Event::JobFinished { job });
+        assert_eq!(speak_text(&a), Some("It's 7:00 AM, your alarm."));
+        assert!(a.contains(&Action::Cue(Cue::ListenStart)));
+        assert_eq!(s.m.queued_announcements(), 0);
+
+        // Off: nothing is spoken or queued.
+        let mut s = Sim::siri(AssistantMode::Off);
+        assert!(s.at(0, ring("Your timer is done.")).is_empty());
+        assert_eq!(s.m.queued_announcements(), 0);
+    }
 
     fn task_done(title: &str, summary: &str) -> Event {
         Event::TaskFinished {

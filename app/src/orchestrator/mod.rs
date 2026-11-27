@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use emily_agent::agent::UserTurn;
-use emily_agent::{JobEvent, JobOutcome, JobStatus};
+use emily_agent::{JobEvent, JobOutcome, JobStatus, TimerEvent};
 use emily_audio::{AudioError, Capture, CaptureEvent, CaptureOptions, Cue, MicHub, Utterance};
 use emily_core::config::AssistantMode;
 use emily_core::{AssistantState, Config};
@@ -430,6 +430,9 @@ pub struct Orchestrator {
     /// to the runtime, not to any conversation, so nothing here ever cancels it.
     job_events: UnboundedReceiver<JobEvent>,
     job_tx: UnboundedSender<JobEvent>,
+    /// Timers and alarms ringing (or missed while Emily was not running).
+    timer_events: UnboundedReceiver<TimerEvent>,
+    timer_tx: UnboundedSender<TimerEvent>,
     /// The status line last shown for the background task.
     last_task_line: Option<String>,
     /// Posts the macOS notification for a finished task.
@@ -450,9 +453,13 @@ impl Orchestrator {
         let wake_extra = rt.cfg.assistant.wake_extra_keywords.clone();
         let (job_tx, job_events) = unbounded_channel();
         rt.jobs.set_listener(job_tx.clone());
+        let (timer_tx, timer_events) = unbounded_channel();
+        rt.timers.set_listener(timer_tx.clone());
         Self {
             job_events,
             job_tx,
+            timer_events,
+            timer_tx,
             last_task_line: None,
             notifier: notify::system(),
             wake_extra,
@@ -557,6 +564,7 @@ impl Orchestrator {
                 }
                 Some(msg) = self.msgs_rx.recv() => self.on_task_msg(msg).await,
                 Some(event) = self.job_events.recv() => self.on_job_event(event).await,
+                Some(event) = self.timer_events.recv() => self.on_timer_event(event).await,
                 () = sleep_until_opt(self.no_speech_deadline) => {
                     self.no_speech_deadline = None;
                     self.step(Event::NoSpeechTimeout, Instant::now()).await;
@@ -728,6 +736,17 @@ impl Orchestrator {
                 self.step(event, Instant::now()).await;
             }
         }
+    }
+
+    /// A timer or alarm rang, or one was missed while Emily was not running: post the
+    /// notification either way, and let the reducer say it when the conversation allows.
+    async fn on_timer_event(&mut self, event: TimerEvent) {
+        let Some(text) = event.spoken() else { return };
+        tracing::info!(%text, "timer event");
+        (self.notifier)(self.rt.cfg.agent.display_name(), &text);
+        let attention = matches!(event, TimerEvent::Fired { .. });
+        self.step(Event::Announce { text, attention }, Instant::now())
+            .await;
     }
 
     // ---- conversation lifecycle ---------------------------------------------------------------
@@ -1760,6 +1779,7 @@ impl Orchestrator {
         let old = std::mem::replace(&mut self.rt, *new);
         // The registry is the same object (a reload keeps it); this makes sure it is ours.
         self.rt.jobs.set_listener(self.job_tx.clone());
+        self.rt.timers.set_listener(self.timer_tx.clone());
         if let Some(agent) = &old.agent
             && let Ok(mut agent) = agent.try_lock()
             && let Some(history) = agent.end_session()
@@ -3875,6 +3895,28 @@ mod tests {
                 .contains(&UiEvent::State(AssistantState::Speaking))
         );
         assert!(matches!(o.machine.phase, Phase::Responding { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_fired_timer_is_notified_and_announced_in_standby() {
+        let (mut o, ui) = orchestrator().await;
+        let posted = recording_notifier(&mut o);
+        o.on_timer_event(TimerEvent::Changed).await;
+        assert!(lock(&posted).is_empty());
+        o.on_timer_event(TimerEvent::Fired {
+            label: "pasta".into(),
+            kind: emily_agent::TimerKind::Timer,
+            scheduled: chrono::Utc::now(),
+        })
+        .await;
+        assert_eq!(
+            lock(&posted).clone(),
+            [("Emily".to_owned(), "Your pasta timer is done.".to_owned())]
+        );
+        assert!(
+            ui.events()
+                .contains(&UiEvent::State(AssistantState::Speaking))
+        );
     }
 
     #[tokio::test]
