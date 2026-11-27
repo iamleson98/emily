@@ -1205,7 +1205,9 @@ mod tests {
                 .collect();
             assert!(feeder.push_at(&tone, end));
         }
-        wait_for("resampled chunks", || hub.published() >= 40);
+        // Wait for the chunks up to 900 ms (checked below): 45 of the 50, the rest may still
+        // be inside the resampler. Waiting for fewer made this test race the feeder thread.
+        wait_for("resampled chunks", || hub.published() >= 45);
         let chunks: Vec<MicChunk> = sub.try_iter().collect();
         let total: usize = chunks.iter().map(|c| c.samples.len()).sum();
         // 1 s at 16 kHz, minus what the resampler still holds back.
