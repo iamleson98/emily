@@ -115,6 +115,28 @@ fn remove_legacy_cli(home: &Path) -> bool {
     }
 }
 
+/// Point `~/.local/bin/emily` at the installed app's executable, so `emily` works in a terminal.
+/// An existing link of ours is replaced; any other file at that path is left alone.
+fn link_cli(home: &Path, exe: &Path) -> Result<PathBuf, String> {
+    let bin = home.join(".local").join("bin");
+    let link = bin.join("emily");
+    if std::fs::read_link(&link).ok().as_deref() == Some(exe) {
+        return Ok(link);
+    }
+    if std::fs::symlink_metadata(&link).is_ok() {
+        if !is_legacy_binary(&link) {
+            return Err(format!("{} exists and is not ours", link.display()));
+        }
+        std::fs::remove_file(&link)
+            .map_err(|e| format!("could not replace {}: {e}", link.display()))?;
+    }
+    std::fs::create_dir_all(&bin)
+        .map_err(|e| format!("could not create {}: {e}", bin.display()))?;
+    std::os::unix::fs::symlink(exe, &link)
+        .map_err(|e| format!("could not create {}: {e}", link.display()))?;
+    Ok(link)
+}
+
 /// Can files be created in `dir`? (Checked by trying: group permissions and ACLs make the mode
 /// bits unreliable, and `/Applications` is writable for administrators only.)
 fn is_writable(dir: &Path) -> bool {
@@ -202,6 +224,23 @@ pub fn run(args: InstallArgs) -> Result<()> {
     }
 
     let exe = dest.join("Contents/MacOS/emily");
+    match link_cli(&home, &exe) {
+        Ok(link) => {
+            println!("The `emily` command is {}.", link.display());
+            let bin = link.parent().map(Path::to_path_buf).unwrap_or_default();
+            let on_path = std::env::var_os("PATH")
+                .is_some_and(|p| std::env::split_paths(&p).any(|d| d == bin));
+            if !on_path {
+                println!(
+                    "Add it to your PATH: echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc"
+                );
+            }
+        }
+        Err(e) => eprintln!(
+            "Could not add the `emily` command ({e}). Run {} instead.",
+            exe.display()
+        ),
+    }
     match login_item::install_for(&exe) {
         Ok(()) => println!("Emily will start at every login (and is starting now)."),
         Err(e) => {
@@ -219,6 +258,26 @@ pub fn run(args: InstallArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_command_links_to_the_app_and_leaves_foreign_files_alone() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let exe = home.path().join("Emily.app/Contents/MacOS/emily");
+        let link = link_cli(home.path(), &exe).expect("link");
+        assert_eq!(std::fs::read_link(&link).expect("read_link"), exe);
+        // Again: still fine, same target.
+        assert_eq!(link_cli(home.path(), &exe).expect("relink"), link);
+        // An old link of ours is replaced.
+        std::fs::remove_file(&link).expect("rm");
+        std::os::unix::fs::symlink("/old/Emily.app/Contents/MacOS/emily", &link).expect("symlink");
+        link_cli(home.path(), &exe).expect("replace");
+        assert_eq!(std::fs::read_link(&link).expect("read_link"), exe);
+        // Someone else's file stays.
+        std::fs::remove_file(&link).expect("rm");
+        std::fs::write(&link, "#!/bin/sh\n").expect("write");
+        assert!(link_cli(home.path(), &exe).is_err());
+        assert!(link.is_file());
+    }
 
     #[test]
     fn the_old_app_is_found_next_to_the_new_one_only() {
