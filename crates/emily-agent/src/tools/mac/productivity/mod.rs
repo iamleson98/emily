@@ -16,6 +16,7 @@ mod calendar;
 mod contacts;
 mod mail;
 mod messages;
+mod messages_read;
 mod notes;
 mod reminders;
 
@@ -32,6 +33,7 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(contacts::ContactsFind),
         Arc::new(mail::MailDraft),
         Arc::new(messages::SendMessage::new()),
+        Arc::new(messages_read::MessagesRead::new()),
     ]
 }
 
@@ -225,6 +227,7 @@ mod tests {
         assert_eq!(flags("contacts_find"), (false, false));
         assert_eq!(flags("mail_draft"), (false, true));
         assert_eq!(flags("send_message"), (false, true));
+        assert_eq!(flags("messages_read"), (true, false));
         assert_eq!(flags("reminders"), (false, true));
     }
 }

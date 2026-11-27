@@ -398,6 +398,15 @@ impl Tool for SendMessage {
         true
     }
 
+    /// Never blocked by the untrusted-content guard. The staging call only reads the message
+    /// back to the user, and the call that sends needs the user's own clear yes, checked in code
+    /// ([`SendMessage::take_confirmation`]), to exactly the text that was read back, so
+    /// tainted content cannot send anything by itself. Blocking either call would only make
+    /// the user confirm a second time after reading their messages.
+    fn sensitive_for(&self, _input: &Value) -> bool {
+        false
+    }
+
     fn reset_session(&self) {
         *self.pending() = None;
     }
@@ -867,5 +876,20 @@ mod tests {
         assert!(t.call(args("Ann", &long), &c).await.is_err());
         assert_eq!(sent.load(Ordering::SeqCst), 0);
         assert!(t.sensitive() && !t.untrusted());
+    }
+
+    #[tokio::test]
+    async fn taint_never_blocks_staging_or_the_confirmed_send() {
+        let (t, sent) = tool();
+        let a = args("Ann", "hi");
+        assert!(!t.sensitive_for(&a));
+        t.call(a.clone(), &ctx("reply to Ann")).await.unwrap();
+        assert!(!t.sensitive_for(&a));
+        // Without the user's own yes the code still refuses to send.
+        let out = t.call(a.clone(), &ctx("what time is it")).await.unwrap();
+        assert!(out.starts_with("NEEDS_CONFIRMATION"));
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        t.call(a, &ctx("yes")).await.unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
     }
 }

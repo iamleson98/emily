@@ -575,6 +575,7 @@ mod tests {
                 "contacts_find",
                 "mail_draft",
                 "send_message",
+                "messages_read",
                 "media",
                 "volume",
                 "apps",
@@ -708,7 +709,7 @@ mod tests {
         let tmp = crate::testutil::TempDir::new("builtins");
         let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
         let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
-        assert_eq!(reg.len(), 42);
+        assert_eq!(reg.len(), 43);
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(

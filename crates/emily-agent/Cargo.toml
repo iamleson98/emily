@@ -25,6 +25,7 @@ tracing.workspace = true
 urlencoding.workspace = true
 regex.workspace = true
 sysinfo.workspace = true
+rusqlite.workspace = true
 
 [lints]
 workspace = true
