@@ -1,7 +1,7 @@
 //! A small BM25 index, built per query over a small corpus.
 //!
 //! Tokenization is Unicode-aware: text is split on non-alphanumeric characters and lowercased,
-//! so Vietnamese and other non-ASCII letters stay intact. A short English stopword list is
+//! so accented and other non-ASCII letters stay intact. A short English stopword list is
 //! dropped from both documents and queries.
 
 use std::collections::HashMap;
@@ -169,8 +169,8 @@ mod tests {
     }
 
     #[test]
-    fn vietnamese_matches() {
-        let idx = Bm25Index::new(["Tôi sống ở Thành phố Hồ Chí Minh", "Likes coffee"]);
-        assert_eq!(idx.rank("thành phố", 5)[0].0, 0);
+    fn non_ascii_letters_match() {
+        let idx = Bm25Index::new(["Lives near Zürich, in the Zürcher Oberland", "Likes coffee"]);
+        assert_eq!(idx.rank("zürich", 5)[0].0, 0);
     }
 }

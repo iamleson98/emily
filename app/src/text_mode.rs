@@ -76,7 +76,7 @@ async fn run_one(
             // The details go to the log; the person gets one friendly sentence, printed here
             // and also spoken when the answers are.
             tracing::warn!(error = %e, "the question failed");
-            match errors::spoken_agent_error(&e, &rt.fast_provider_id, crate::lang::Lang::En) {
+            match errors::spoken_agent_error(&e, &rt.fast_provider_id) {
                 Some(message) => {
                     if let Some((sink, gate)) = &sink {
                         gate.cue(Cue::Error);

@@ -115,16 +115,11 @@ impl EndPhrases {
     }
 }
 
-/// Is this a thank-you ("thanks", "thank you very much", "many thanks", "cảm ơn")?
+/// Is this a thank-you ("thanks", "thank you very much", "many thanks")?
 fn is_thanks(words: &[String]) -> bool {
-    // Vietnamese: "cảm ơn" / "cám ơn", also as a recogniser writes it without the marks.
-    let vietnamese = words.windows(2).any(|pair| {
-        matches!(pair[0].as_str(), "cảm" | "cám" | "cam") && matches!(pair[1].as_str(), "ơn" | "on")
-    });
-    vietnamese
-        || words
-            .iter()
-            .any(|w| w == "thanks" || w == "thank" || w == "thx")
+    words
+        .iter()
+        .any(|w| w == "thanks" || w == "thank" || w == "thx")
 }
 
 #[cfg(test)]
@@ -219,32 +214,6 @@ mod tests {
             Some(EndIntent::Thanks)
         );
         assert_eq!(p.classify("stop"), None);
-    }
-
-    #[test]
-    fn vietnamese_thanks_is_a_thank_you_and_other_vietnamese_phrases_are_quiet() {
-        let p = EndPhrases::new(
-            &[
-                "cảm ơn".to_owned(),
-                "cám ơn bạn".to_owned(),
-                "cảm ơn javis".to_owned(),
-                "tạm biệt".to_owned(),
-                "dừng lại".to_owned(),
-            ],
-            "hey javis",
-        );
-        for thanks in [
-            "Cảm ơn.",
-            "cám ơn bạn!",
-            "Cảm ơn, Javis.",
-            "Hey Javis, cảm ơn",
-        ] {
-            assert_eq!(p.classify(thanks), Some(EndIntent::Thanks), "{thanks}");
-        }
-        for quiet in ["Tạm biệt.", "dừng lại", "Javis, dừng lại"] {
-            assert_eq!(p.classify(quiet), Some(EndIntent::Quiet), "{quiet}");
-        }
-        assert_eq!(p.classify("cảm ơn vì tất cả những điều đó"), None);
     }
 
     #[test]

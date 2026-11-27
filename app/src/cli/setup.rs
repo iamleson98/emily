@@ -122,7 +122,7 @@ pub fn parse_languages(input: &str) -> Result<Vec<String>> {
         let code = part.to_ascii_lowercase();
         if code.len() != 2 || !code.chars().all(|c| c.is_ascii_lowercase()) {
             bail!(
-                "`{part}` is not a two-letter language code such as `en` or `vi` (or use `auto`)"
+                "`{part}` is not a two-letter language code such as `en` or `fr` (or use `auto`)"
             );
         }
         if !out.contains(&code) {
@@ -354,7 +354,7 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
     // 5. Location and language.
     println!("\n5. About you");
     let home_location = prompter.ask(
-        "Home location for weather, e.g. \"Ho Chi Minh City\" (Enter to skip)",
+        "Home location for weather, e.g. \"London\" (Enter to skip)",
         Some(&cfg.agent.home_location),
     )?;
     let languages = loop {
@@ -364,7 +364,7 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
             cfg.stt.languages.join(",")
         };
         let answer = prompter.ask(
-            "Language(s) you speak: auto, en, or several like en,vi",
+            "Language you speak: en, another two-letter code like fr, or auto",
             Some(&current),
         )?;
         match parse_languages(&answer) {
@@ -448,7 +448,7 @@ mod tests {
             smart_model: "claude-sonnet-5-5".into(),
             web_search: SearchProvider::Tavily,
             home_location: "  Hanoi ".into(),
-            languages: vec!["en".into(), "vi".into()],
+            languages: vec!["en".into(), "fr".into()],
         }
     }
 
@@ -472,7 +472,7 @@ mod tests {
         assert_eq!(smart.max_tokens, 4321, "token limits survive");
         assert_eq!(cfg.tools.web_search, SearchProvider::Tavily);
         assert_eq!(cfg.agent.home_location, "Hanoi");
-        assert_eq!(cfg.stt.languages, vec!["en", "vi"]);
+        assert_eq!(cfg.stt.languages, vec!["en", "fr"]);
         assert_eq!(cfg.hotkey.key, "Cmd+Shift+K");
     }
 
@@ -544,8 +544,8 @@ mod tests {
         assert_eq!(parse_languages("").expect("empty"), Vec::<String>::new());
         assert_eq!(parse_languages("en").expect("en"), vec!["en"]);
         assert_eq!(
-            parse_languages("EN, vi,en").expect("many"),
-            vec!["en", "vi"]
+            parse_languages("EN, fr,en").expect("many"),
+            vec!["en", "fr"]
         );
         assert!(parse_languages("english").is_err());
         assert!(parse_languages("e1").is_err());

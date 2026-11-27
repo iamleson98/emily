@@ -40,7 +40,6 @@ use machine::{
 use self::backoff::{Backoff, Failure};
 use crate::calibrate::{self, Recorder, Step, TrainError};
 use crate::errors::{self, Msg};
-use crate::lang::Lang;
 use crate::mode_store;
 use crate::runtime::{Needs, Runtime, stt_vocabulary};
 use crate::speak::{
@@ -642,7 +641,6 @@ impl Orchestrator {
                     empty: heard.text.trim().is_empty(),
                     confidence: heard.confidence,
                     text: heard.text.clone(),
-                    language: heard.language.clone(),
                 };
                 self.stt_cancel = None;
                 if self.machine.phase == (Phase::Transcribing { job })
@@ -1391,7 +1389,7 @@ impl Orchestrator {
             }
             Err(e) => {
                 tracing::warn!("could not start recording: {e}");
-                let spoken = errors::spoken_audio_error(&e, self.machine.lang);
+                let spoken = errors::spoken_audio_error(&e);
                 let event = match finish {
                     Some(job) => Event::CaptureLost { job, spoken },
                     None => Event::CaptureFailed { spoken },
@@ -1418,7 +1416,7 @@ impl Orchestrator {
             }
             CaptureSlot::Idle => Some(Event::CaptureLost {
                 job,
-                spoken: errors::say(self.machine.lang, Msg::Generic),
+                spoken: errors::say(Msg::Generic),
             }),
         }
     }
@@ -1473,7 +1471,7 @@ impl Orchestrator {
                 tracing::warn!("could not finish recording: {e}");
                 Event::CaptureLost {
                     job,
-                    spoken: errors::spoken_audio_error(&e, self.machine.lang),
+                    spoken: errors::spoken_audio_error(&e),
                 }
             }
         };
@@ -1486,18 +1484,17 @@ impl Orchestrator {
 
     /// Start speech recognition in the background; the result arrives as a [`TaskMsg`].
     fn transcribe(&mut self, job: JobId) -> Option<Event> {
-        let lang = self.machine.lang;
         let (Some(stt), Some(utterance)) = (self.rt.stt.clone(), self.utterance.take()) else {
             return Some(Event::TranscribeFailed {
                 job,
-                spoken: errors::say(lang, Msg::SttMissing),
+                spoken: errors::say(Msg::SttMissing),
             });
         };
         let cfg = Arc::clone(&self.rt.cfg);
         let memory = self.rt.memory.clone();
         let previous_text = self.last_user_text.clone();
-        // Always the configured order: a language detected last time is not a hint (one Vietnamese
-        // turn made every later English one come back as Vietnamese).
+        // Always the configured order: a language detected last time is not a hint (one turn in
+        // another language would make every later one come back labelled with it).
         let languages = cfg.stt.languages.clone();
         let tx = self.msgs_tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1529,21 +1526,21 @@ impl Orchestrator {
                     tracing::debug!("transcription cancelled");
                     TaskMsg::TranscribeFailed {
                         job,
-                        spoken: errors::say(lang, Msg::SttFailure),
+                        spoken: errors::say(Msg::SttFailure),
                     }
                 }
                 Ok(Err(e)) => {
                     tracing::warn!("transcription failed: {e}");
                     TaskMsg::TranscribeFailed {
                         job,
-                        spoken: errors::say(lang, Msg::SttFailure),
+                        spoken: errors::say(Msg::SttFailure),
                     }
                 }
                 Err(e) => {
                     tracing::error!("transcription task failed: {e}");
                     TaskMsg::TranscribeFailed {
                         job,
-                        spoken: errors::say(lang, Msg::SttFailure),
+                        spoken: errors::say(Msg::SttFailure),
                     }
                 }
             };
@@ -1572,7 +1569,6 @@ impl Orchestrator {
         tracing::info!(
             confidence = heard.confidence,
             language = heard.language.as_deref().unwrap_or("?"),
-            replying_in = self.machine.lang.code(),
             stt_ms = heard.stt_ms,
             "heard"
         );
@@ -1615,7 +1611,6 @@ impl Orchestrator {
             timing,
             provider_id: self.rt.fast_provider_id.clone(),
             earcons: self.rt.cfg.audio.earcons,
-            lang: self.machine.lang,
         };
         self.tasks.spawn(run_turn_job(ctx));
     }
@@ -1863,8 +1858,6 @@ struct TurnCtx {
     timing: JobTiming,
     provider_id: String,
     earcons: bool,
-    /// The language of the turn: error notices are spoken in it.
-    lang: Lang,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1967,14 +1960,13 @@ struct ReassureCfg {
     pacing: progress::Pacing,
     /// How often to check whether it is time.
     tick: Duration,
-    lang: Lang,
     /// What to say when the tool has reported no progress.
     phrase: String,
 }
 
 /// While a tool runs for a long time, say now and then that Javis is still on it, but never over
 /// other speech: the tool's latest progress report when there is a new one, else `phrase`
-/// ("Still working on it.", in the user's language). Backs off per [`progress::Pacing`]. Checks
+/// ("Still working on it."). Backs off per [`progress::Pacing`]. Checks
 /// every `tick`.
 async fn reassure_while_working(
     say: SayHandle,
@@ -1986,7 +1978,6 @@ async fn reassure_while_working(
     let ReassureCfg {
         pacing,
         tick,
-        lang,
         phrase,
     } = cfg;
     let mut ticker = tokio::time::interval(tick);
@@ -2005,7 +1996,7 @@ async fn reassure_while_working(
                 .filter(|r| last_report.as_ref() != Some(r));
             let text = report
                 .as_deref()
-                .and_then(|r| progress::spoken_progress(lang, r))
+                .and_then(progress::spoken_progress)
                 .unwrap_or_else(|| phrase.clone());
             if !say.say(text).await {
                 break;
@@ -2049,7 +2040,6 @@ async fn run_turn_job(ctx: TurnCtx) {
         timing,
         provider_id,
         earcons,
-        lang,
     } = ctx;
     // Always reports `Finished`, even if this task panics or is dropped.
     let _finished = FinishGuard {
@@ -2093,8 +2083,7 @@ async fn run_turn_job(ctx: TurnCtx) {
         ReassureCfg {
             pacing: progress::Pacing::default(),
             tick: Duration::from_secs(1),
-            lang,
-            phrase: errors::say(lang, Msg::StillWorking),
+            phrase: errors::say(Msg::StillWorking),
         },
     )));
     let mut progress = TurnProgress {
@@ -2143,7 +2132,7 @@ async fn run_turn_job(ctx: TurnCtx) {
         Ok(javis_agent::TurnOutcome::Cancelled { .. }) => {}
         Err(e) => {
             tracing::error!(error = %e, "turn failed");
-            if let Some(message) = errors::spoken_agent_error(e, &provider_id, lang) {
+            if let Some(message) = errors::spoken_agent_error(e, &provider_id) {
                 if earcons {
                     gate.cue(Cue::Error);
                 }
@@ -2310,7 +2299,7 @@ mod tests {
         // (There is no voice in this runtime, so the notice ends at once.)
         pump(&mut o).await;
         assert_eq!(o.machine.phase, Phase::Idle);
-        assert!(errors::say(Lang::En, Msg::MicPermission).contains("Microphone"));
+        assert!(errors::say(Msg::MicPermission).contains("Microphone"));
     }
 
     /// Answers at once.
@@ -2354,17 +2343,17 @@ mod tests {
     #[tokio::test]
     async fn the_recogniser_always_gets_the_configured_language_order() {
         let (mut o, _ui) = orchestrator().await;
-        let stt = Arc::new(RecordsOpts(Mutex::new(Vec::new()), "xin chào", "vi"));
+        let stt = Arc::new(RecordsOpts(Mutex::new(Vec::new()), "konnichiwa", "ja"));
         o.rt.stt = Some(stt.clone());
         let mut cfg = (*o.rt.cfg).clone();
-        cfg.stt.languages = vec!["en".into(), "vi".into()];
+        cfg.stt.languages = vec!["en".into(), "ja".into()];
         o.rt.cfg = Arc::new(cfg);
         for job in [3, 4] {
             o.machine.phase = Phase::Finishing { job };
             let now = Instant::now();
             o.on_capture_finished(job, now, Ok(silence(1500, false)), now)
                 .await;
-            // The transcript of the first turn arrives (label vi) before the second is heard.
+            // The transcript of the first turn arrives (label ja) before the second is heard.
             while let Ok(Some(msg)) =
                 tokio::time::timeout(Duration::from_secs(2), o.msgs_rx.recv()).await
             {
@@ -2377,7 +2366,7 @@ mod tests {
         }
         assert_eq!(
             *lock(&stt.0),
-            vec![vec!["en".to_owned(), "vi".to_owned()]; 2],
+            vec![vec!["en".to_owned(), "ja".to_owned()]; 2],
             "no last-language hint reorders the set"
         );
     }
@@ -2666,7 +2655,6 @@ mod tests {
             },
             provider_id: "deepseek".into(),
             earcons: false,
-            lang: Lang::En,
         };
         Turn {
             ctx,
@@ -3548,10 +3536,10 @@ mod tests {
     }
 
     fn reassuring(quiet_ms: u64, repeat_ms: u64) -> Reassuring {
-        reassuring_with(quiet_ms, repeat_ms, repeat_ms, Lang::En)
+        reassuring_with(quiet_ms, repeat_ms, repeat_ms)
     }
 
-    fn reassuring_with(quiet_ms: u64, second_ms: u64, repeat_ms: u64, lang: Lang) -> Reassuring {
+    fn reassuring_with(quiet_ms: u64, second_ms: u64, repeat_ms: u64) -> Reassuring {
         let out = FakeOut::new();
         let gate = PlayGate::new(Arc::clone(&out) as Arc<dyn AudioOut>);
         let tts = LenTts::new(None);
@@ -3575,8 +3563,7 @@ mod tests {
                     repeat_every: Duration::from_millis(repeat_ms),
                 },
                 tick: Duration::from_millis(5),
-                lang,
-                phrase: errors::say(lang, Msg::StillWorking),
+                phrase: errors::say(Msg::StillWorking),
             },
         ));
         Reassuring {
@@ -3625,7 +3612,7 @@ mod tests {
     #[tokio::test]
     async fn reassurances_back_off_and_say_the_latest_progress_once() {
         // Quiet 40 ms, second 120 ms after the first, then every 240 ms.
-        let r = reassuring_with(40, 120, 240, Lang::En);
+        let r = reassuring_with(40, 120, 240);
         *lock(&r.latest) = Some("Wrote parser.py".into());
         *lock(&r.running) = Some(("deep_work".into(), Instant::now()));
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -3644,16 +3631,6 @@ mod tests {
         assert_eq!(r.spoken(), 2, "third one is 240 ms after the second");
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(r.texts()[2], "Wrote test parser dot py so far.");
-        r.finish().await;
-    }
-
-    #[tokio::test]
-    async fn progress_is_worded_in_the_users_language() {
-        let r = reassuring_with(10, 50, 50, Lang::Vi);
-        *lock(&r.latest) = Some("Wrote parser.py".into());
-        *lock(&r.running) = Some(("deep_work".into(), Instant::now()));
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(r.texts(), ["Tiến độ: Wrote parser chấm py."]);
         r.finish().await;
     }
 

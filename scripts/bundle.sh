@@ -76,8 +76,6 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/javis"
 chmod 755 "$app/Contents/MacOS/javis"
-# The VieNeu-TTS sidecar script, found next to the binary at Contents/Resources/.
-cp "$root/scripts/vieneu_server.py" "$app/Contents/Resources/vieneu_server.py"
 
 echo "==> drawing the app icon"
 icon_key=""

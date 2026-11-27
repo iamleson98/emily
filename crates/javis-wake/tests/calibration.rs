@@ -1,8 +1,7 @@
 //! Personal wake-word calibration on synthesized speech.
 //!
-//! `Linh` is a Vietnamese voice reading English: the model hears its "Hey Javis" as something
-//! like "HIGH LA V Y ' S", so the built-in lines miss it, which is exactly the case calibration
-//! exists for.
+//! `Kathy` is a US English voice whose "Hey Javis" the model hears as something like "CHANGE OF
+//! IS", so the built-in lines miss it, which is exactly the case calibration exists for.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -32,7 +31,7 @@ fn calibration_teaches_the_detector_a_voice_it_missed() {
     let Some(dir) = common::model_dir() else {
         return;
     };
-    let Some(clips) = takes("Linh") else { return };
+    let Some(clips) = takes("Kathy") else { return };
     for c in &clips {
         println!("model hears: {}", transcribe(c, &dir).unwrap());
     }
@@ -66,7 +65,7 @@ fn calibrated_lines_are_distinct_well_formed_and_not_built_in() {
         .iter()
         .map(|l| l.split(" :").next().unwrap().to_owned())
         .collect();
-    for voice in ["Linh", "Rishi", "Samantha", "Karen"] {
+    for voice in ["Kathy", "Rishi", "Samantha", "Karen"] {
         let Some(clips) = takes(voice) else { continue };
         let lines = calibrate(&clips, &dir, PHRASE).unwrap();
         println!("{voice}: {lines:?}");
@@ -126,11 +125,11 @@ fn calibrated_lines_do_not_cause_false_triggers() {
     let Some(dir) = common::model_dir() else {
         return;
     };
-    let Some(clips) = takes("Linh") else { return };
+    let Some(clips) = takes("Kathy") else { return };
     let lines = calibrate(&clips, &dir, PHRASE).unwrap();
     let mut det = Detector::with_extra(&dir, PHRASE, SENSITIVITY, &lines).unwrap();
     let mut total = 0;
-    for voice in ["Samantha", "Daniel", "Karen", "Linh"] {
+    for voice in ["Samantha", "Daniel", "Karen", "Kathy"] {
         for sentence in common::NEGATIVES {
             let Some(clip) = common::synth(voice, sentence) else {
                 continue;

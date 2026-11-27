@@ -384,27 +384,6 @@ impl SpeechToText for WhisperStt {
             }
         }
 
-        // Sanity check on the label: forcing Vietnamese onto English speech yields confident,
-        // wrong text. A `vi` result that is plain ASCII English with no Vietnamese letters is
-        // re-decoded as English (only when English is among the allowed languages).
-        let english_allowed = allowed.is_empty() || allowed.iter().any(|l| l == "en");
-        if self.ctx.is_multilingual()
-            && english_allowed
-            && best.language.as_deref() == Some("vi")
-            && support::looks_english(&best.text)
-        {
-            tracing::info!(
-                confidence = best.confidence,
-                "result labeled vi reads as English; re-decoding as en"
-            );
-            if cancelled() {
-                return Err(SttError::Cancelled);
-            }
-            let alt = decode(&mut state, Some("en"), beam)?;
-            if !alt.text.is_empty() && !alt.poor_fit && support::looks_english(&alt.text) {
-                best = alt;
-            }
-        }
         drop(state);
 
         let Pass {
@@ -577,7 +556,7 @@ mod tests {
             .map(|s| f32::from(s.expect("sample")) / 32768.0)
             .collect();
         let opts = TranscribeOptions {
-            languages: vec!["en".into(), "vi".into()],
+            languages: vec!["en".into(), "ja".into()],
             ..TranscribeOptions::default()
         };
         let t = stt.transcribe(&audio, &opts).expect("transcribe");
@@ -592,103 +571,8 @@ mod tests {
         assert!(matches!(t.language.as_deref(), Some("fr" | "de")));
     }
 
-    #[test]
-    fn primary_first_picks_vietnamese_without_slowing_english() {
-        let Some(stt) = real_model() else {
-            eprintln!("skipping: model not installed");
-            return;
-        };
-        let dir = tempfile::tempdir().expect("tempdir");
-        let wav = dir.path().join("vi.wav");
-        let spoken = std::process::Command::new("say")
-            .args(["-v", "Linh", "-o"])
-            .arg(&wav)
-            .args([
-                "--data-format=LEI16@16000",
-                "Thời tiết ở Hà Nội hôm nay thế nào?",
-            ])
-            .status();
-        if !spoken.is_ok_and(|s| s.success()) {
-            eprintln!("skipping: voice Linh not installed");
-            return;
-        }
-        let mut reader = hound::WavReader::open(&wav).expect("wav");
-        let audio: Vec<f32> = reader
-            .samples::<i16>()
-            .map(|s| f32::from(s.expect("sample")) / 32768.0)
-            .collect();
-        let opts = TranscribeOptions {
-            languages: vec!["en".into(), "vi".into()],
-            ..TranscribeOptions::default()
-        };
-        let t = stt.transcribe(&audio, &opts).expect("transcribe");
-        assert_eq!(t.language.as_deref(), Some("vi"), "{}", t.text);
-        assert!(t.text.contains("Hà Nội"), "{}", t.text);
-    }
-
-    fn read_wav(path: &Path) -> Vec<f32> {
-        let mut reader = hound::WavReader::open(path).expect("wav");
-        reader
-            .samples::<i16>()
-            .map(|s| f32::from(s.expect("sample")) / 32768.0)
-            .collect()
-    }
-
-    /// Forced Vietnamese over English speech is caught by the script sanity check, and real
-    /// Vietnamese is left alone. Needs the model and `JAVIS_TEST_AUDIO_DIR` (WAVs as in
-    /// `measure_audio_dir`).
-    #[test]
-    fn forced_vi_over_english_is_relabeled_en_and_vietnamese_stays_vi() {
-        let (Some(stt), Some(dir)) = (real_model(), std::env::var_os("JAVIS_TEST_AUDIO_DIR"))
-        else {
-            eprintln!("skipping: model or JAVIS_TEST_AUDIO_DIR missing");
-            return;
-        };
-        let dir = Path::new(&dir);
-        let english = read_wav(&dir.join("native_weather.wav"));
-        let vietnamese = read_wav(&dir.join("vi_weather.wav"));
-        let forced_vi = TranscribeOptions {
-            languages: vec!["vi".into(), "en".into()],
-            ..TranscribeOptions::default()
-        };
-        let _ = stt.transcribe(&english, &forced_vi); // Metal kernel warm-up
-        let t = stt.transcribe(&english, &forced_vi).expect("transcribe");
-        eprintln!(
-            "MEASURE forced-vi native_weather {} ms lang={:?} conf={:.2} {:?}",
-            t.elapsed.as_millis(),
-            t.language,
-            t.confidence,
-            t.text
-        );
-        assert_eq!(t.language.as_deref(), Some("en"), "{}", t.text);
-        assert!(t.text.to_lowercase().contains("weather"), "{}", t.text);
-
-        let en_vi = TranscribeOptions {
-            languages: vec!["en".into(), "vi".into()],
-            ..TranscribeOptions::default()
-        };
-        let t = stt.transcribe(&vietnamese, &en_vi).expect("transcribe");
-        eprintln!(
-            "MEASURE en,vi vi_weather {} ms lang={:?} conf={:.2} {:?}",
-            t.elapsed.as_millis(),
-            t.language,
-            t.confidence,
-            t.text
-        );
-        assert_eq!(t.language.as_deref(), Some("vi"), "{}", t.text);
-        let t = stt.transcribe(&english, &en_vi).expect("transcribe");
-        eprintln!(
-            "MEASURE en,vi native_weather {} ms lang={:?} conf={:.2} {:?}",
-            t.elapsed.as_millis(),
-            t.language,
-            t.confidence,
-            t.text
-        );
-        assert_eq!(t.language.as_deref(), Some("en"), "{}", t.text);
-    }
-
     /// Timing probe over a directory of WAVs (`JAVIS_TEST_AUDIO_DIR`, files named `native_*`,
-    /// `vi_*`, `accent_*`); prints text, confidence and milliseconds. Run with `--nocapture`.
+    /// `accent_*`); prints text, confidence and milliseconds. Run with `--nocapture`.
     #[test]
     fn measure_audio_dir() {
         let (Some(stt), Some(dir)) = (real_model(), std::env::var_os("JAVIS_TEST_AUDIO_DIR"))
@@ -701,15 +585,12 @@ mod tests {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
                 let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                n.ends_with(".wav")
-                    && ["native_", "vi_", "accent_"]
-                        .iter()
-                        .any(|k| n.starts_with(k))
+                n.ends_with(".wav") && ["native_", "accent_"].iter().any(|k| n.starts_with(k))
             })
             .collect();
         files.sort();
         let opts = TranscribeOptions {
-            languages: vec!["en".into(), "vi".into()],
+            languages: vec!["en".into()],
             beam_size: 5,
             ..TranscribeOptions::default()
         };

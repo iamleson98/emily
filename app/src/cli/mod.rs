@@ -154,10 +154,6 @@ pub struct SayArgs {
     /// What to say.
     #[arg(required = true, num_args = 1.., value_name = "TEXT")]
     pub text: Vec<String>,
-    /// Wait for the voice routed to this language (e.g. `vi`) to finish loading before
-    /// speaking. VieNeu takes ~25 s to start; without this the macOS fallback voice speaks.
-    #[arg(long, value_name = "LANG")]
-    pub lang: Option<String>,
 }
 
 /// Arguments of `javis transcribe`.
@@ -236,7 +232,7 @@ pub struct EvalRecordArgs {
     #[arg(long, value_name = "NAME", default_value = "default")]
     pub set: String,
     /// Extra prompts to add to the built-in list: a text file with one sentence per line and an
-    /// optional `vi|` prefix for Vietnamese (`#` starts a comment).
+    /// (`#` starts a comment).
     #[arg(long, value_name = "FILE")]
     pub prompts: Option<PathBuf>,
     /// Offer every prompt again, even ones already recorded (a new take replaces the old).

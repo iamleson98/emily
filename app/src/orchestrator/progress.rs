@@ -10,8 +10,6 @@
 
 use std::time::{Duration, Instant};
 
-use crate::lang::Lang;
-
 /// A tool must have run this long before the first reassurance.
 pub const QUIET_FOR: Duration = Duration::from_secs(20);
 /// Time between the first and the second reassurance.
@@ -67,15 +65,10 @@ pub fn reassurance_due(
 /// Longest progress report that is spoken.
 const MAX_SPOKEN_CHARS: usize = 120;
 
-/// A tool's progress report ("Wrote src/parser.py") as a short sentence for speech, in the
-/// user's language: paths shrink to their file name, a dot inside a name is spoken ("parser dot
+/// A tool's progress report ("Wrote src/parser.py") as a short sentence for speech: paths shrink to their file name, a dot inside a name is spoken ("parser dot
 /// py"), markup and underscores go, and the sentence says it is the state so far. `None` when
 /// nothing speakable is left.
-pub fn spoken_progress(lang: Lang, message: &str) -> Option<String> {
-    let dot = match lang {
-        Lang::Vi => " chấm ",
-        Lang::En => " dot ",
-    };
+pub fn spoken_progress(message: &str) -> Option<String> {
     let words: Vec<String> = message
         .split_whitespace()
         .map(|word| {
@@ -95,7 +88,7 @@ pub fn spoken_progress(lang: Lang, message: &str) -> Option<String> {
                     && chars.get(i + 1).is_some_and(|n| n.is_alphanumeric())
                     && chars[i - 1].is_alphanumeric();
                 if *c == '.' && inside_name {
-                    out.push_str(dot);
+                    out.push_str(" dot ");
                 } else {
                     out.push(*c);
                 }
@@ -111,10 +104,7 @@ pub fn spoken_progress(lang: Lang, message: &str) -> Option<String> {
     }
     let text: String = text.chars().take(MAX_SPOKEN_CHARS).collect();
     let text = text.trim();
-    Some(match lang {
-        Lang::En => format!("{text} so far."),
-        Lang::Vi => format!("Tiến độ: {text}."),
-    })
+    Some(format!("{text} so far."))
 }
 
 /// A tool name for people: `deep_work` becomes `deep work`.
@@ -227,7 +217,7 @@ mod tests {
 
     #[test]
     fn progress_is_spoken_in_a_sanitized_form() {
-        let en = |m| spoken_progress(Lang::En, m);
+        let en = spoken_progress;
         assert_eq!(
             en("Wrote parser.py").as_deref(),
             Some("Wrote parser dot py so far.")
@@ -239,10 +229,6 @@ mod tests {
         assert_eq!(
             en("**Created** `tests/test_it.py`.").as_deref(),
             Some("Created test it dot py so far.")
-        );
-        assert_eq!(
-            spoken_progress(Lang::Vi, "Wrote parser.py").as_deref(),
-            Some("Tiến độ: Wrote parser chấm py.")
         );
         assert_eq!(en("  \n "), None);
         assert_eq!(en("... ///"), None);

@@ -10,8 +10,8 @@ run **locally on your Mac**; only the text of your request goes to the AI provid
 - **Smart:** a fast model chats with you and hands hard questions to a stronger one
   (`ask_expert`) and code or documents to it (`deep_work`, which writes files to `~/Documents/Javis`).
 - **Remembers you:** long-term memory in plain markdown files you can read and edit, with fast local search (a rebuildable SQLite index next to them), short summaries of past conversations, and a weekly tidy that merges duplicates and retires stale notes.
-- **Multilingual:** understands English and Vietnamese (more languages are configurable), and
-  answers in your language with a matching voice.
+- **English:** speech recognition, the voice and Javis's own phrases are English. Other
+  languages for recognition are configurable.
 - **Your providers:** DeepSeek (default), OpenRouter (including free models), Anthropic, OpenAI,
   Gemini, Groq, Meta (Muse Spark), xAI, Mistral, Ollama, or any OpenAI-compatible server.
 
@@ -37,7 +37,7 @@ Then open **Javis** from Applications (or log out and in). A dot appears in the 
 | Start | Say **"Hey Javis"**, click the menu-bar icon, or hold **⌥ Space** |
 | Follow up | Just keep talking within ~6 s after it answers. No wake word needed |
 | Interrupt | Say **"Javis, stop"** or "Hey Javis" while it speaks, click the orb, or press ⌥ Space |
-| Finish | Say **"stop"**, **"thanks"**, **"that's all"** (or **"thôi"**, **"dừng lại"**, **"cảm ơn"**), click the orb, or stay quiet |
+| Finish | Say **"stop"**, **"thanks"**, **"that's all"**, click the orb, or stay quiet |
 | Wake word misses you? | Menu bar → **Train Wake Word for My Voice…** (or `javis wake calibrate`): say "Hey Javis" 3 times |
 | Pause listening | Menu bar → Mode → **Click / hotkey only** or **Off** (the mic fully closes) |
 
@@ -47,7 +47,7 @@ doing anything costly.
 
 Examples: *"What's the weather today?"* · *"How is Nvidia's stock doing?"* · *"Remember that
 my sister's name is Lan."* · *"Think harder: should I rent or buy?"* · *"Write a Python script
-that renames my photos by date."* · *"Thời tiết hôm nay thế nào?"*
+that renames my photos by date."*
 
 ## Configuration
 
@@ -64,19 +64,11 @@ provider = "openrouter"
 model = "google/gemma-4-31b-it:free"
 
 [stt]
-languages = ["en", "vi"]       # first = primary; others are tried when it sounds wrong
+languages = ["en"]             # one entry forces that language; several restrict auto-detection
 vocabulary = ["Nvidia", "Saigon"]
 
-[tts.voices]                   # per-language voices: "kokoro:<voice>", "system:<macOS voice>", "vieneu:<voice>"
-vi = "vieneu:Kim Thanh"        # falls back to the macOS voice Linh until VieNeu is installed/loaded
+[tts.voices]                   # voices for other languages: "kokoro:<voice>", "system:<macOS voice>", "openai:<voice>"
 ja = "system:Kyoko"
-
-[tts.vieneu]                   # Vietnamese voice sidecar (private venv, see docs/research/vieneu.md)
-python = "~/Library/Application Support/javis/vieneu/venv/bin/python"
-script = ""                    # empty = Javis.app/Contents/Resources, else <repo>/scripts
-port = 8771
-idle_shutdown_mins = 15        # frees ~1.5 GB when idle; 0 = never
-speed = 1.35                   # 0.8-1.6, pitch-preserving
 
 [assistant]
 mode = "wake"                  # wake | click | off
@@ -87,7 +79,7 @@ follow_up_secs = 6
 home_location = "Hanoi"
 ```
 
-For better Vietnamese/Japanese voices, download the **Enhanced** versions in System Settings →
+For better system voices, download the **Enhanced** versions in System Settings →
 Accessibility → Spoken Content → System Voice → Manage Voices.
 
 Optional keys: `javis keys set finnhub` (free, for reliable stock prices), `javis keys set

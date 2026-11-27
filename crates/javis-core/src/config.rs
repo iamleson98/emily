@@ -37,6 +37,24 @@ pub struct Config {
     pub assistant: AssistantConfig,
 }
 
+/// Old configs may carry a `[tts.vieneu]` table (the removed Vietnamese voice). Drop it and warn
+/// once; returns `None` when there is nothing to drop so ordinary configs keep exact error spans.
+fn strip_legacy_vieneu(text: &str) -> Option<toml::Table> {
+    if !text.contains("vieneu") {
+        return None;
+    }
+    let mut table: toml::Table = text.parse().ok()?;
+    table
+        .get_mut("tts")
+        .and_then(toml::Value::as_table_mut)?
+        .remove("vieneu")?;
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!("ignoring the [tts.vieneu] config table: Vietnamese support was removed");
+    });
+    Some(table)
+}
+
 impl Config {
     /// Load from the default location ([`paths::config_file`]). A missing file yields defaults.
     pub fn load() -> Result<Self, CoreError> {
@@ -63,10 +81,14 @@ impl Config {
 
     /// Parse and validate TOML text.
     pub fn from_toml(text: &str) -> Result<Self, CoreError> {
-        let cfg: Config = toml::from_str(text).map_err(|e| CoreError::ConfigParse {
+        let parse_err = |e: toml::de::Error| CoreError::ConfigParse {
             path: PathBuf::new(),
             message: e.to_string(),
-        })?;
+        };
+        let cfg: Config = match strip_legacy_vieneu(text) {
+            Some(table) => table.try_into().map_err(parse_err)?,
+            None => toml::from_str(text).map_err(parse_err)?,
+        };
         cfg.validate()?;
         Ok(cfg)
     }
@@ -129,24 +151,8 @@ impl Config {
                 "assistant.wake_phrase must not be empty".into(),
             ));
         }
-        for (lang, spec) in &self.tts.voices {
-            let ok = spec.split_once(':').is_some_and(|(b, v)| {
-                matches!(b, "kokoro" | "system" | "openai" | "vieneu") && !v.is_empty()
-            });
-            if !ok {
-                return Err(CoreError::Invalid(format!(
-                    "tts.voices.{lang} = `{spec}` must look like \"system:Linh\" (backend kokoro|system|openai|vieneu)"
-                )));
-            }
-        }
-        if self.tts.vieneu.port == 0 {
-            return Err(CoreError::Invalid("tts.vieneu.port must be > 0".into()));
-        }
-        if !(0.8..=1.6).contains(&self.tts.vieneu.speed) {
-            return Err(CoreError::Invalid(
-                "tts.vieneu.speed must be between 0.8 and 1.6".into(),
-            ));
-        }
+        // `tts.voices` entries with an unknown backend prefix (old `vieneu:` voices) are not an
+        // error: the speech router ignores them with a warning.
         if !(0.5..=2.0).contains(&self.tts.speed) {
             return Err(CoreError::Invalid(
                 "tts.speed must be between 0.5 and 2.0".into(),
@@ -252,7 +258,7 @@ impl Default for AudioConfig {
 pub struct SttConfig {
     /// Model id from the catalog (see `javis models list`) or an absolute path to a ggml file.
     pub model: String,
-    /// Languages you speak, as ISO-639-1 codes (`["en"]`, `["en", "vi"]`). One entry forces that
+    /// Languages you speak, as ISO-639-1 codes (`["en"]`, `["en", "ja"]`). One entry forces that
     /// language; several restrict auto-detection to that set (prevents accented English from being
     /// mis-detected as another language). Empty = unrestricted auto-detect.
     pub languages: Vec<String>,
@@ -293,8 +299,6 @@ pub enum TtsBackend {
     System,
     /// OpenAI cloud TTS (needs `openai` key).
     Openai,
-    /// Local VieNeu-TTS Vietnamese voice, run as a sidecar process (see [`VieneuConfig`]).
-    Vieneu,
 }
 
 /// Text-to-speech settings.
@@ -315,45 +319,6 @@ pub struct TtsConfig {
     /// language (ISO-639-1 key). Backends: `kokoro`, `system` (macOS `say`), `openai`.
     /// Languages not listed use `backend`/`voice` above.
     pub voices: BTreeMap<String, String>,
-    /// The VieNeu-TTS sidecar (`vieneu:<voice>` entries).
-    pub vieneu: VieneuConfig,
-}
-
-/// Settings of the VieNeu-TTS sidecar, `[tts.vieneu]`.
-///
-/// Javis starts `<python> <script> --port <port>` on first use and stops it after
-/// `idle_shutdown_mins` without requests to free its ~1.5 GB of memory. Until it is up,
-/// Vietnamese is spoken by the macOS system voice, so a reply never waits for the model.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct VieneuConfig {
-    /// Python of the private venv that has `vieneu` installed (`~` is expanded).
-    pub python: String,
-    /// Path of `vieneu_server.py`. Empty = next to the app (`Contents/Resources`), else the
-    /// repository's `scripts/` directory during development.
-    pub script: String,
-    /// Loopback port of the sidecar.
-    pub port: u16,
-    /// Stop the sidecar after this many idle minutes (0 = never).
-    pub idle_shutdown_mins: u32,
-    /// Speaking rate sent with every request (0.8-1.6, pitch-preserving). 1.0 = the model's
-    /// natural pace.
-    pub speed: f32,
-}
-
-/// Default VieNeu speaking rate (daily-speech pace). One constant so it is easy to retune.
-pub const VIENEU_DEFAULT_SPEED: f32 = 1.35;
-
-impl Default for VieneuConfig {
-    fn default() -> Self {
-        Self {
-            python: "~/Library/Application Support/javis/vieneu/venv/bin/python".into(),
-            script: String::new(),
-            port: 8771,
-            idle_shutdown_mins: 15,
-            speed: VIENEU_DEFAULT_SPEED,
-        }
-    }
 }
 
 impl Default for TtsConfig {
@@ -365,12 +330,9 @@ impl Default for TtsConfig {
             kokoro_model: "kokoro-multi-lang".into(),
             openai_model: "gpt-4o-mini-tts".into(),
             voices: BTreeMap::from([
-                // Falls back to the macOS voice Linh while VieNeu is not installed or still loading.
-                ("vi".to_string(), "vieneu:Kim Thanh".to_string()),
                 ("ja".to_string(), "system:Kyoko".to_string()),
                 ("zh".to_string(), "kokoro:zf_xiaoxiao".to_string()),
             ]),
-            vieneu: VieneuConfig::default(),
         }
     }
 }
@@ -821,20 +783,6 @@ impl Default for AssistantConfig {
                 "bye",
                 "stop listening",
                 "go to sleep",
-                // Vietnamese, with and without tone marks (whisper sometimes drops them).
-                "thôi",
-                "thoi",
-                "dừng lại",
-                "dung lai",
-                "dừng",
-                "cảm ơn",
-                "cám ơn",
-                "cam on",
-                "cảm ơn javis",
-                "tạm biệt",
-                "tam biet",
-                "thôi được rồi",
-                "được rồi",
             ]
             .iter()
             .map(|s| (*s).to_string())
@@ -849,11 +797,44 @@ impl Default for AssistantConfig {
 mod tests {
     use super::*;
 
+    /// A config written when Javis still supported Vietnamese must keep loading.
     #[test]
-    fn vietnamese_end_phrases_present() {
+    fn old_vietnamese_config_still_loads() {
+        let cfg = Config::from_toml(
+            r#"
+            [stt]
+            languages = ["en", "vi"]
+
+            [tts]
+            backend = "kokoro"
+
+            [tts.voices]
+            vi = "vieneu:Kim Thanh"
+            ja = "system:Kyoko"
+
+            [tts.vieneu]
+            python = "~/Library/Application Support/javis/vieneu/venv/bin/python"
+            script = ""
+            port = 8771
+            idle_shutdown_mins = 15
+            speed = 1.35
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.stt.languages, ["en", "vi"]);
+        assert_eq!(cfg.tts.voices["vi"], "vieneu:Kim Thanh");
+        // The dead table is dropped, not re-saved.
+        assert!(!cfg.to_toml().unwrap().contains("[tts.vieneu]"));
+        // Other typos in the same file are still rejected.
+        assert!(Config::from_toml("[tts.vieneu]\nport = 1\n[tts]\nbogus = 1").is_err());
+    }
+
+    #[test]
+    fn defaults_are_english_only() {
         let cfg = Config::default();
-        assert!(cfg.assistant.end_phrases.iter().any(|p| p == "dừng lại"));
-        assert!(cfg.assistant.end_phrases.iter().any(|p| p == "cảm ơn"));
+        assert_eq!(cfg.stt.languages, ["en"]);
+        assert!(!cfg.tts.voices.contains_key("vi"));
+        assert!(cfg.assistant.end_phrases.iter().all(|p| p.is_ascii()));
     }
 
     #[test]

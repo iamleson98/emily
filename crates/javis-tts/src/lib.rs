@@ -14,7 +14,6 @@ pub mod models;
 mod openai;
 mod routed;
 mod system;
-mod vieneu;
 
 use std::path::Path;
 
@@ -26,7 +25,6 @@ pub use lang::detect_language;
 pub use openai::OpenAiTts;
 pub use routed::RoutedTts;
 pub use system::SystemTts;
-pub use vieneu::{VieneuSidecar, VieneuTts};
 
 /// Synthesised audio: mono f32 samples in -1..1.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,13 +44,6 @@ pub trait TextToSpeech: Send + Sync {
     /// backends) so it does not pay for it. Best effort and never fails; the default does
     /// nothing.
     fn warm(&self) {}
-
-    /// Block up to `timeout` until slow-starting backends (the VieNeu sidecar) can speak, and
-    /// report whether they can. For tools such as `javis say` and `javis doctor`; the speaking
-    /// path never calls it. The default is immediately ready.
-    fn await_ready(&self, _timeout: std::time::Duration) -> bool {
-        true
-    }
 }
 
 /// Does `voice` look like a Kokoro voice id (`af_heart`)? Used to ignore the default Kokoro voice
@@ -62,8 +53,8 @@ fn looks_like_kokoro_voice(voice: &str) -> bool {
     b.len() > 3 && b[2] == b'_' && b[..2].iter().all(u8::is_ascii_lowercase)
 }
 
-/// Build the speech engine for `cfg`: a [`RoutedTts`] that speaks Vietnamese, Japanese and
-/// Chinese with the voices in `cfg.voices` and everything else with `cfg.backend`/`cfg.voice`.
+/// Build the speech engine for `cfg`: a [`RoutedTts`] that speaks Japanese and Chinese with
+/// the voices in `cfg.voices` and everything else with `cfg.backend`/`cfg.voice`.
 ///
 /// The Kokoro model directory is resolved under `models_dir` and the OpenAI key via
 /// `javis_core::secrets::resolve("openai", None)`. If the default backend is Kokoro its files are
@@ -144,7 +135,6 @@ mod tests {
         assert::<SystemTts>();
         assert::<OpenAiTts>();
         assert::<RoutedTts>();
-        assert::<VieneuTts>();
         assert::<Box<dyn TextToSpeech>>();
     }
 }

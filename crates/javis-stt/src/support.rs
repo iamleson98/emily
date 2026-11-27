@@ -135,7 +135,7 @@ pub(crate) fn needs_second_opinion(pass: &crate::Pass) -> bool {
 /// * at least four words, most of them one or two characters (syllables of another language
 ///   chopped into fragments), or
 /// * `language` is English and the text contains two or more accented/non-ASCII letters, which
-///   happens when whisper "translates" Vietnamese or French speech and keeps the names.
+///   happens when whisper "translates" French or German speech and keeps the names.
 pub(crate) fn looks_poor_fit(text: &str, language: Option<&str>) -> bool {
     if language == Some("en")
         && text
@@ -155,38 +155,6 @@ pub(crate) fn looks_poor_fit(text: &str, language: Option<&str>) -> bool {
         .filter(|w| w.chars().filter(|c| c.is_alphanumeric()).count() <= 2)
         .count();
     short * 100 >= words.len() * 60
-}
-
-/// Common English words that are not also common Vietnamese words written without diacritics.
-const ENGLISH_WORDS: &[&str] = &[
-    "i", "is", "it", "of", "the", "and", "are", "you", "what", "whats", "how", "who", "why",
-    "when", "where", "for", "with", "this", "that", "there", "have", "has", "will", "would",
-    "could", "should", "please", "my", "your", "tell", "show", "open", "from", "about", "today",
-    "tomorrow", "weather", "time", "thanks", "thank", "hello", "hey", "yes", "not", "just", "like",
-    "want", "need", "was", "been", "can", "me", "play", "stop", "start", "write",
-];
-
-/// Does `text` read as English? It has no letters outside ASCII (so no Vietnamese-specific
-/// letters or tone marks) and at least 30% of its words are common English words.
-///
-/// Used to catch a decode forced to Vietnamese over English speech: whisper then answers with
-/// confident but wrong text, which is mostly plain ASCII English-looking words with none of
-/// Vietnamese's marks. Real Vietnamese always carries `ă â đ ê ô ơ ư` or tone marks except
-/// when typed without diacritics, which does not contain English function words.
-pub(crate) fn looks_english(text: &str) -> bool {
-    if text.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
-        return false;
-    }
-    let words: Vec<String> = text
-        .split(|c: char| !(c.is_ascii_alphabetic() || c == '\''))
-        .filter(|w| !w.is_empty())
-        .map(|w| w.replace('\'', "").to_ascii_lowercase())
-        .collect();
-    let hits = words
-        .iter()
-        .filter(|w| ENGLISH_WORDS.contains(&w.as_str()))
-        .count();
-    hits >= 1 && hits * 10 >= words.len() * 3
 }
 
 /// Transcript confidence in `0.0..=1.0`:
@@ -219,21 +187,6 @@ pub fn confidence(token_probs: &[f32], no_speech_probs: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn english_text_is_told_from_vietnamese() {
-        use super::looks_english as e;
-        assert!(e("What's the weather like in Hanoi today?"));
-        assert!(e("Please open the browser"));
-        assert!(e("Thanks"));
-        // Vietnamese letters or tone marks: never English.
-        assert!(!e("Thời tiết ở Hà Nội hôm nay thế nào?"));
-        assert!(!e("What is the thời tiết"));
-        // Vietnamese typed without diacritics has no English function words.
-        assert!(!e("toi muon biet thoi tiet ha noi hom nay"));
-        assert!(!e(""));
-        assert!(!e("12345 ..."));
-    }
-
-    #[test]
     fn poor_fit_detects_fragmented_text() {
         assert!(super::looks_poor_fit("ti we o ha no to ay", None));
         assert!(!super::looks_poor_fit(
@@ -242,13 +195,13 @@ mod tests {
         ));
         assert!(!super::looks_poor_fit("I am ok", Some("en")));
         assert!(!super::looks_poor_fit("", None));
-        // Vietnamese names kept in an English "translation" are a tell; one accent is not.
+        // Foreign names kept in an English "translation" are a tell; one accent is not.
         assert!(super::looks_poor_fit(
-            "The weather in Hà Nội today is how?",
+            "Meet me at Zürich café today",
             Some("en")
         ));
         assert!(!super::looks_poor_fit("Let's meet at the café", Some("en")));
-        assert!(!super::looks_poor_fit("Thời tiết hôm nay", Some("vi")));
+        assert!(!super::looks_poor_fit("Das Wetter in Zürich", Some("de")));
         // CJK text has no spaces, so it is a single "word" and never flagged.
         assert!(!super::looks_poor_fit("今天天气怎么样", Some("zh")));
     }
@@ -352,8 +305,8 @@ mod tests {
     fn language_normalisation() {
         assert!(normalize_languages(&[]).is_empty());
         assert_eq!(
-            normalize_languages(&v(&["EN", " vi ", "en"])),
-            v(&["en", "vi"])
+            normalize_languages(&v(&["EN", " ja ", "en"])),
+            v(&["en", "ja"])
         );
         assert!(normalize_languages(&v(&["en", "auto"])).is_empty());
         assert_eq!(
@@ -364,13 +317,13 @@ mod tests {
 
     #[test]
     fn picks_best_allowed_language() {
-        // id 0=en, 1=vi, 2=zh, 3=de
-        let ids = |c: &str| ["en", "vi", "zh", "de"].iter().position(|x| *x == c);
+        // id 0=en, 1=ja, 2=zh, 3=de
+        let ids = |c: &str| ["en", "ja", "zh", "de"].iter().position(|x| *x == c);
         let probs = [0.10, 0.25, 0.05, 0.60];
         // de is the global winner but not allowed.
         assert_eq!(
-            pick_language(&probs, &v(&["en", "vi"]), ids).as_deref(),
-            Some("vi")
+            pick_language(&probs, &v(&["en", "ja"]), ids).as_deref(),
+            Some("ja")
         );
         assert_eq!(
             pick_language(&probs, &v(&["en", "de"]), ids).as_deref(),
@@ -379,8 +332,8 @@ mod tests {
         assert_eq!(pick_language(&probs, &v(&["xx"]), ids), None);
         assert_eq!(pick_language(&[], &v(&["en"]), ids), None);
         assert_eq!(
-            pick_language(&[f32::NAN, 0.1], &v(&["en", "vi"]), ids).as_deref(),
-            Some("vi")
+            pick_language(&[f32::NAN, 0.1], &v(&["en", "ja"]), ids).as_deref(),
+            Some("ja")
         );
     }
 

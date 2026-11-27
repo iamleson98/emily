@@ -148,7 +148,6 @@ pub async fn run(ctx: &Ctx) -> Result<bool> {
     emit(check_model_request(&cfg, keys_ok).await, &mut all);
     emit(check_stt_model(&cfg, &models_dir), &mut all);
     emit(check_tts(&cfg, &models_dir), &mut all);
-    emit(check_vieneu(&cfg).await, &mut all);
     emit(check_wake_word(&cfg, &models_dir), &mut all);
     emit(check_microphone(&cfg).await, &mut all);
     emit(check_output(&cfg).await, &mut all);
@@ -401,7 +400,6 @@ pub fn check_tts(cfg: &Config, models_dir: &Path) -> Check {
                 )
             }
         }
-        TtsBackend::Vieneu => Check::pass(name, "VieNeu (see the VieNeu check)"),
         TtsBackend::Openai => match secrets::source("openai", None) {
             SecretSource::Missing => Check::fail(
                 name,
@@ -410,49 +408,6 @@ pub fn check_tts(cfg: &Config, models_dir: &Path) -> Check {
             ),
             _ => Check::pass(name, format!("OpenAI {}", cfg.tts.openai_model)),
         },
-    }
-}
-
-/// Is the VieNeu Vietnamese voice usable? Starts the sidecar and waits up to 120 s for it.
-/// Not a failure when absent: Vietnamese then uses the macOS voice (Linh).
-async fn check_vieneu(cfg: &Config) -> Check {
-    let name = "VieNeu voice";
-    let used = cfg.tts.backend == TtsBackend::Vieneu
-        || cfg.tts.voices.values().any(|v| v.starts_with("vieneu:"));
-    if !used {
-        return Check::info(name, "not used (no `vieneu:` voice configured)", None);
-    }
-    let vcfg = cfg.tts.vieneu.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let sidecar = javis_tts::VieneuSidecar::new(&vcfg);
-        if let Some(problem) = sidecar.install_problem() {
-            return Err(problem);
-        }
-        let started = std::time::Instant::now();
-        sidecar
-            .wait_ready(std::time::Duration::from_secs(120))
-            .map_err(|e| e.to_string())?;
-        let voices = sidecar.health_voices().map_err(|e| e.to_string())?;
-        Ok((started.elapsed(), voices.len()))
-    })
-    .await;
-    match result {
-        Ok(Ok((took, voices))) => Check::pass(
-            name,
-            format!(
-                "sidecar healthy after {:.1} s, {voices} voices",
-                took.as_secs_f32()
-            ),
-        ),
-        Ok(Err(why)) => Check::info(
-            name,
-            format!("{why}; Vietnamese uses the macOS voice (Linh) instead"),
-            Some(format!(
-                "install: python3 -m venv '{}/../..' && its pip install vieneu fastapi uvicorn (see docs/research/vieneu.md); log: ~/Library/Logs/javis/vieneu.log",
-                cfg.tts.vieneu.python
-            )),
-        ),
-        Err(e) => Check::info(name, format!("check failed: {e}"), None),
     }
 }
 

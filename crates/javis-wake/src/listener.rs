@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn extra_keywords_are_used_by_the_listener() {
         let Some(model) = model_dir() else { return };
-        let Some(speech) = synth("Linh", "Hey Javis.") else {
+        let Some(speech) = synth("Albert", "Hey Javis.") else {
             return;
         };
         let (hub, feeder) = MicHub::with_feeder(16_000);

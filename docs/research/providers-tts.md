@@ -54,7 +54,7 @@ Caution: the contributor tier trains on your code/data. Use `muse-spark-1.3`, no
 | Params | ~100M (smaller English variants 18.2M, 6.9M, 1.9M) | https://huggingface.co/kyutai/pocket-tts , https://raw.githubusercontent.com/kyutai-labs/pocket-tts/main/README.md |
 | License | Model card: cc-by-4.0 (one secondary source says MIT; the card is primary). Repo license not stated on README | https://huggingface.co/kyutai/pocket-tts |
 | Access | Gated HF repo: must accept conditions | https://huggingface.co/kyutai/pocket-tts |
-| Languages | Card: English, French, German, Portuguese, Italian, Spanish. README adds Dutch; community adds Czech, Hindi, Korean, Persian, Japanese. Vietnamese: not listed (UNCONFIRMED) | README and card above |
+| Languages | Card: English, French, German, Portuguese, Italian, Spanish. README adds Dutch; community adds Czech, Hindi, Korean, Persian, Japanese. | README and card above |
 | Voice cloning | Yes; `--voice` takes WAV; voice states exportable to safetensors | https://raw.githubusercontent.com/kyutai-labs/pocket-tts/main/README.md |
 | Streaming | Yes (audio streaming) | same |
 | Latency | ~200 ms to first audio chunk; ~6x real-time on MacBook Air M4 CPU, 2 cores. GPU gave no speedup for batch 1 per README (T4 ~2.6x in one measurement) | README |
@@ -68,14 +68,14 @@ Caution: the contributor tier trains on your code/data. Use `muse-spark-1.3`, no
 | Release | v1.0 released 2025 Jan 27 (8 languages, 54 voices). v0.19 Dec 25, 2024 (1 language, 10 voices) | https://huggingface.co/hexgrad/Kokoro-82M |
 | Params | 82M | model name |
 | License | Apache-2.0 weights; inference code MIT. Dependency espeak-ng is GPLv3 (phonemizer) | https://huggingface.co/hexgrad/Kokoro-82M ; ONNX export https://huggingface.co/christopherthompson81/kokoro-82m-onnx |
-| Languages | 8 languages in v1.0 (codes not listed on fetched page). Vietnamese: NOT confirmed. Treat as unsupported until VOICES.md is checked | https://huggingface.co/hexgrad/Kokoro-82M |
+| Languages | 8 languages in v1.0 (codes not listed on fetched page). | https://huggingface.co/hexgrad/Kokoro-82M |
 | Voices | 54 in v1.0 (full list in VOICES.md). Speed parameter: not on fetched card (standard in the inference API; UNCONFIRMED here) | same |
 | sherpa-onnx | Kokoro support in sherpa-onnx not confirmed from its README fetch. Project already builds via sherpa-rs 0.6.8 per user | https://github.com/k2-fsa/sherpa-onnx |
 
 ## Recommendation (low latency, sentence-by-sentence streaming)
 
-- Kokoro-82M is the lower-risk choice for Rust today: already builds via sherpa-rs 0.6.8, small (82M), Apache-2.0 weights, sentence-level chunking fits. Its weakness is the GPL espeak-ng dependency and unconfirmed Vietnamese.
+- Kokoro-82M is the lower-risk choice for Rust today: already builds via sherpa-rs 0.6.8, small (82M), Apache-2.0 weights, sentence-level chunking fits. Its weakness is the GPL espeak-ng dependency.
 - Pocket TTS has better stated latency (~200 ms first chunk) and voice cloning, but its official Rust port is CPU-only, has no published streaming-chunk API, and its weights are gated. Integration risk is higher.
-- Verdict: keep Kokoro for the first release and benchmark Pocket TTS's Rust port on your M2 Pro before switching. Confirm Vietnamese support before committing either.
+- Verdict: keep Kokoro for the first release and benchmark Pocket TTS's Rust port on your M2 Pro before switching.
 
 Sources are inline in the tables above.

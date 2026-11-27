@@ -4,6 +4,8 @@ Javis is a local, voice-first AI agent for macOS. You hold a hotkey, speak, rele
 transcribes locally, asks an LLM provider of your choice (with tools), and speaks the answer
 back while the model is still generating.
 
+Javis is English-only; Vietnamese (including the VieNeu TTS sidecar) was removed on 2026-11-27 for weight.
+
 ```
  hotkey ─▶ Capture (cpal, 16 kHz mono, VAD) ─▶ STT (whisper.cpp, Metal)
                                                    │ transcript

@@ -14,8 +14,7 @@ use crate::lang::split_spans;
 use crate::mix;
 use crate::system::strip_say_commands;
 use crate::{
-    KokoroTts, OpenAiTts, Speech, SystemTts, TextToSpeech, VieneuSidecar, VieneuTts,
-    looks_like_kokoro_voice, models,
+    KokoroTts, OpenAiTts, Speech, SystemTts, TextToSpeech, looks_like_kokoro_voice, models,
 };
 
 /// Shown once when a configured macOS voice is not installed.
@@ -35,14 +34,13 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    /// Parse `"backend:voice"` (`kokoro:zf_xiaoxiao`, `system:Linh`, `openai:alloy`, `vieneu:Kim Thanh`).
+    /// Parse `"backend:voice"` (`kokoro:zf_xiaoxiao`, `system:Kyoko`, `openai:alloy`).
     pub(crate) fn parse(spec: &str) -> Option<Self> {
         let (backend, voice) = spec.split_once(':')?;
         let backend = match backend.trim().to_ascii_lowercase().as_str() {
             "kokoro" => TtsBackend::Kokoro,
             "system" => TtsBackend::System,
             "openai" => TtsBackend::Openai,
-            "vieneu" => TtsBackend::Vieneu,
             _ => return None,
         };
         Some(Self {
@@ -56,7 +54,7 @@ impl Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InstalledVoice {
     pub(crate) name: String,
-    /// Locale such as `vi_VN`.
+    /// Locale such as `ja_JP`.
     pub(crate) locale: String,
 }
 
@@ -92,7 +90,6 @@ fn installed_say_voices() -> Vec<InstalledVoice> {
 /// The locale prefix of voices that can speak `lang`.
 fn locale_prefix(lang: &str) -> &'static str {
     match lang {
-        "vi" => "vi_",
         "ja" => "ja_",
         "zh" => "zh_",
         "en" => "en_",
@@ -133,9 +130,6 @@ struct Backends {
     kokoro: Mutex<Option<Arc<KokoroTts>>>,
     system: Mutex<HashMap<String, Arc<SystemTts>>>,
     openai: Mutex<HashMap<String, Arc<OpenAiTts>>>,
-    /// One sidecar manager shared by all VieNeu voices; created (not started) on first need.
-    vieneu_sidecar: OnceLock<Arc<VieneuSidecar>>,
-    vieneu: Mutex<HashMap<String, Arc<VieneuTts>>>,
     /// Backends that failed to set up, with the time and message of the failure.
     failed: Mutex<HashMap<BackendKey, (Instant, String)>>,
     failure_ttl: Duration,
@@ -250,23 +244,8 @@ impl Backends {
         Ok(tts)
     }
 
-    fn sidecar(&self) -> Arc<VieneuSidecar> {
-        Arc::clone(
-            self.vieneu_sidecar
-                .get_or_init(|| Arc::new(VieneuSidecar::new(&self.cfg.vieneu))),
-        )
-    }
-
-    fn vieneu(&self, voice: &str) -> Result<Arc<VieneuTts>, TtsError> {
-        let mut map = self.vieneu.lock().map_err(|_| poisoned())?;
-        Ok(Arc::clone(map.entry(voice.to_owned()).or_insert_with(
-            || Arc::new(VieneuTts::new(self.sidecar(), voice, self.cfg.vieneu.speed)),
-        )))
-    }
-
     fn speak(&self, target: &Target, text: &str) -> Result<Speech, TtsError> {
         match target.backend {
-            TtsBackend::Vieneu => self.vieneu(&target.voice)?.synthesize(text),
             TtsBackend::Kokoro => {
                 let engine = self.kokoro()?;
                 if target.voice.is_empty() {
@@ -281,7 +260,7 @@ impl Backends {
     }
 }
 
-/// Text-to-speech that picks the voice by the language of each chunk (see [`detect_language`]).
+/// Text-to-speech that picks the voice by the language of each chunk (see [`crate::detect_language`]).
 ///
 /// Chunks in a language with an entry in [`TtsConfig::voices`] use that `backend:voice`; all
 /// others use the default backend and voice. Backends are created on first use and cached, and
@@ -318,6 +297,17 @@ impl RoutedTts {
                 Some(t) => {
                     voices.insert(lang.trim().to_ascii_lowercase(), t);
                 }
+                None if spec
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("vieneu:") =>
+                {
+                    tracing::warn!(
+                        language = lang.as_str(),
+                        spec = spec.as_str(),
+                        "ignoring tts voice: the VieNeu backend (Vietnamese) was removed"
+                    );
+                }
                 None => tracing::warn!(
                     language = lang.as_str(),
                     spec = spec.as_str(),
@@ -331,8 +321,6 @@ impl RoutedTts {
             kokoro: Mutex::new(None),
             system: Mutex::new(HashMap::new()),
             openai: Mutex::new(HashMap::new()),
-            vieneu_sidecar: OnceLock::new(),
-            vieneu: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             failure_ttl: FAILURE_TTL,
         };
@@ -343,7 +331,7 @@ impl RoutedTts {
             TtsBackend::Openai => {
                 backends.openai(&default.voice)?;
             }
-            TtsBackend::System | TtsBackend::Vieneu => {}
+            TtsBackend::System => {}
         }
         Ok(Self {
             default,
@@ -401,14 +389,6 @@ impl RoutedTts {
         }
     }
 
-    fn uses_vieneu(&self) -> bool {
-        self.default.backend == TtsBackend::Vieneu
-            || self
-                .voices
-                .values()
-                .any(|t| t.backend == TtsBackend::Vieneu)
-    }
-
     fn hint_once(&self) {
         if !self.hinted.swap(true, Ordering::Relaxed) {
             tracing::warn!("{INSTALL_HINT}");
@@ -435,44 +415,11 @@ impl RoutedTts {
     /// backend cannot be set up.
     fn speak_chunk(&self, target: &Target, text: &str) -> Result<Speech, TtsError> {
         match self.backends.speak(target, text) {
-            // VieNeu loads in the background and can crash: any failure (not only "not ready")
-            // is answered with the system voice for the language, so speech never stalls.
-            Err(e) if target.backend == TtsBackend::Vieneu => {
-                let fallback = self.vieneu_fallback(target);
-                tracing::info!(error = %e, ?fallback, "VieNeu unavailable; using the fallback voice");
-                self.backends.speak(&fallback, text)
-            }
             Err(e) if *target != self.default && is_unavailable(&e) => {
                 tracing::warn!(error = %e, ?target, "routed voice unavailable; using the default");
                 self.backends.speak(&self.default, text)
             }
             other => other,
-        }
-    }
-
-    /// The voice used while VieNeu is not available: the macOS voice for the language the
-    /// `vieneu:` entry serves (Linh for Vietnamese), else the default voice.
-    fn vieneu_fallback(&self, target: &Target) -> Target {
-        let lang = self
-            .voices
-            .iter()
-            .find(|(_, t)| *t == target)
-            .map(|(l, _)| l.as_str());
-        let wanted = match lang {
-            Some("vi") => "Linh",
-            Some("ja") => "Kyoko",
-            _ => "",
-        };
-        let installed = self.installed.get_or_init(self.list_installed);
-        match lang.filter(|_| !wanted.is_empty()) {
-            Some(lang) => pick_system_voice(installed, wanted, lang).map_or_else(
-                || self.default.clone(),
-                |voice| Target {
-                    backend: TtsBackend::System,
-                    voice,
-                },
-            ),
-            None => self.default.clone(),
         }
     }
 
@@ -511,18 +458,7 @@ impl TextToSpeech for RoutedTts {
         }
     }
 
-    fn await_ready(&self, timeout: Duration) -> bool {
-        match self.backends.vieneu_sidecar.get() {
-            Some(sidecar) => sidecar.wait_ready(timeout).is_ok(),
-            None => !self.uses_vieneu() || self.backends.sidecar().wait_ready(timeout).is_ok(),
-        }
-    }
-
     fn warm(&self) {
-        if self.uses_vieneu() {
-            // Starts in the background; speech falls back until it answers.
-            self.backends.sidecar().ensure_started();
-        }
         let installed = self.installed.get_or_init(self.list_installed);
         let targets = std::iter::once((&self.default, None))
             .chain(self.voices.iter().map(|(l, t)| (t, Some(l.as_str()))));
@@ -536,7 +472,7 @@ impl TextToSpeech for RoutedTts {
                 }
                 // Loading the model is expensive: only the default engine is created eagerly
                 // (in `new`); routed Kokoro voices load on first use.
-                TtsBackend::Kokoro | TtsBackend::Vieneu => {}
+                TtsBackend::Kokoro => {}
                 TtsBackend::Openai => {
                     if let Err(e) = self.backends.openai(&target.voice) {
                         tracing::warn!(error = %e, "OpenAI TTS not available");
@@ -573,7 +509,6 @@ mod tests {
     const SAY_OUTPUT: &str = "\
 Eddy (Japanese (Japan)) ja_JP    # こんにちは! 私の名前はEddyです。
 Kyoko               ja_JP    # こんにちは! 私の名前はKyokoです。
-Linh                vi_VN    # Xin chào! Tên tôi là Linh.
 Samantha            en_US    # Hello! My name is Samantha.
 Tingting            zh_CN    # 你好！我叫婷婷。
 garbage line without locale
@@ -582,94 +517,41 @@ garbage line without locale
     #[test]
     fn parses_say_listing() {
         let v = parse_say_voices(SAY_OUTPUT);
-        assert_eq!(v.len(), 5);
+        assert_eq!(v.len(), 4);
         assert_eq!(v[0], voice("Eddy (Japanese (Japan))", "ja_JP"));
-        assert_eq!(v[2], voice("Linh", "vi_VN"));
+        assert_eq!(v[2], voice("Samantha", "en_US"));
         assert!(parse_say_voices("").is_empty());
     }
 
     #[test]
     fn target_parsing() {
-        let t = Target::parse("system:Linh").unwrap();
-        assert_eq!((t.backend, t.voice.as_str()), (TtsBackend::System, "Linh"));
+        let t = Target::parse("system:Kyoko").unwrap();
+        assert_eq!((t.backend, t.voice.as_str()), (TtsBackend::System, "Kyoko"));
         assert_eq!(
             Target::parse(" Kokoro : zf_xiaoxiao ").unwrap().backend,
             TtsBackend::Kokoro
         );
-        assert!(Target::parse("linh").is_none());
+        assert!(Target::parse("kyoko").is_none());
         assert!(Target::parse("espeak:x").is_none());
     }
 
     #[test]
-    fn vieneu_prefix_parses() {
-        let t = Target::parse("vieneu:Kim Thanh").unwrap();
-        assert_eq!(
-            (t.backend, t.voice.as_str()),
-            (TtsBackend::Vieneu, "Kim Thanh")
-        );
-        assert_eq!(Target::parse("VieNeu:").unwrap().voice, "");
-    }
-
-    fn vieneu_cfg(port: u16, python: &str) -> TtsConfig {
+    fn removed_vieneu_prefix_is_ignored() {
+        // Old configs may still say `vi = "vieneu:Kim Thanh"`: no backend, just a warning.
+        assert!(Target::parse("vieneu:Kim Thanh").is_none());
         let mut cfg = system_cfg();
-        cfg.voice = String::new();
         cfg.voices.insert("vi".into(), "vieneu:Kim Thanh".into());
-        cfg.vieneu.port = port;
-        cfg.vieneu.python = python.into();
-        cfg
-    }
-
-    #[test]
-    fn vieneu_fallback_is_the_system_voice_for_the_language() {
-        let r = router(&vieneu_cfg(1, "/nonexistent/python"), all_voices);
-        let vi = r.route("Xin chào, bạn khỏe không?");
-        assert_eq!(vi.backend, TtsBackend::Vieneu);
-        let fb = r.vieneu_fallback(&vi);
-        assert_eq!(
-            (fb.backend, fb.voice.as_str()),
-            (TtsBackend::System, "Linh")
-        );
-    }
-
-    #[test]
-    fn not_installed_vieneu_speaks_with_the_fallback_without_blocking() {
-        let r = router(&vieneu_cfg(1, "/nonexistent/python"), all_voices);
-        let t = Instant::now();
-        let speech = r.synthesize("Xin chào, bạn khỏe không?").unwrap();
-        assert!(!speech.samples.is_empty());
-        assert!(t.elapsed() < Duration::from_secs(20));
-        r.warm(); // must not start anything or fail
-    }
-
-    #[test]
-    fn failing_vieneu_server_falls_back_too() {
-        // A fake sidecar that is "ready" but answers 500.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            if let Ok((mut s, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
-                let _ = s.write_all(
-                    b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\nconnection: close\r\n\r\nboom",
-                );
-            }
-        });
-        let r = router(&vieneu_cfg(port, "/nonexistent/python"), all_voices);
-        let sc = crate::vieneu::tests::ready_sidecar(port);
-        r.backends.vieneu_sidecar.set(sc).unwrap();
-        let speech = r.synthesize("Xin chào, bạn khỏe không?").unwrap();
-        assert!(!speech.samples.is_empty());
-        server.join().unwrap();
+        let r = router(&cfg, all_voices);
+        assert!(!r.voices.contains_key("vi"));
+        assert_eq!(r.route("Xin chào").voice, "Samantha");
     }
 
     #[test]
     fn missing_voice_falls_back_within_the_locale() {
         let installed = parse_say_voices(SAY_OUTPUT);
         assert_eq!(
-            pick_system_voice(&installed, "linh", "vi").as_deref(),
-            Some("Linh")
+            pick_system_voice(&installed, "kyoko", "ja").as_deref(),
+            Some("Kyoko")
         );
         // Kyoko requested but absent: the plain-named ja voice beats the novelty "Eddy (...)".
         let without_kyoko: Vec<_> = installed
@@ -686,14 +568,10 @@ garbage line without locale
             Some("Kyoko")
         );
         assert_eq!(
-            pick_system_voice(&installed, "Nobody", "vi").as_deref(),
-            Some("Linh")
-        );
-        assert_eq!(
-            pick_system_voice(&[voice("Samantha", "en_US")], "Linh", "vi"),
+            pick_system_voice(&[voice("Samantha", "en_US")], "Kyoko", "ja"),
             None
         );
-        assert_eq!(pick_system_voice(&installed, "", "vi").as_deref(), Some(""));
+        assert_eq!(pick_system_voice(&installed, "", "ja").as_deref(), Some(""));
     }
 
     fn router(cfg: &TtsConfig, installed: fn() -> Vec<InstalledVoice>) -> RoutedTts {
@@ -701,13 +579,11 @@ garbage line without locale
     }
 
     fn system_cfg() -> TtsConfig {
-        let mut cfg = TtsConfig {
+        TtsConfig {
             backend: TtsBackend::System,
             voice: "Samantha".into(),
             ..TtsConfig::default()
-        };
-        cfg.voices.insert("vi".into(), "system:Linh".into());
-        cfg
+        }
     }
 
     fn all_voices() -> Vec<InstalledVoice> {
@@ -723,11 +599,7 @@ garbage line without locale
         };
         assert_eq!(r.route("What is the weather today?"), default);
         assert_eq!(r.route("Let's get a café."), default);
-        let vi = r.route("Thời tiết ở Hà Nội hôm nay thế nào?");
-        assert_eq!(
-            (vi.backend, vi.voice.as_str()),
-            (TtsBackend::System, "Linh")
-        );
+        assert_eq!(r.route("Thời tiết ở Hà Nội"), default);
         let ja = r.route("今日の天気はどうですか？");
         assert_eq!(
             (ja.backend, ja.voice.as_str()),
@@ -743,25 +615,25 @@ garbage line without locale
     #[test]
     fn language_without_an_entry_uses_the_default() {
         let mut cfg = system_cfg();
-        cfg.voices.remove("vi");
+        cfg.voices.remove("ja");
         let r = router(&cfg, all_voices);
-        assert_eq!(r.route("Xin chào, bạn khỏe không?").voice, "Samantha");
+        assert_eq!(r.route("今日の天気はどうですか？").voice, "Samantha");
     }
 
     #[test]
     fn missing_system_voice_uses_locale_fallback_then_default() {
-        fn no_vi() -> Vec<InstalledVoice> {
+        fn no_ja() -> Vec<InstalledVoice> {
             vec![voice("Samantha", "en_US"), voice("Tingting", "zh_CN")]
         }
-        let r = router(&system_cfg(), no_vi);
-        // No vi voice at all: default backend, and the hint fires once.
-        assert_eq!(r.route("Xin chào, bạn khỏe không?").voice, "Samantha");
+        let r = router(&system_cfg(), no_ja);
+        // No ja voice at all: default backend, and the hint fires once.
+        assert_eq!(r.route("今日の天気").voice, "Samantha");
         assert!(r.hinted.load(Ordering::Relaxed));
-        fn other_vi() -> Vec<InstalledVoice> {
-            vec![voice("Samantha", "en_US"), voice("Mai", "vi_VN")]
+        fn other_ja() -> Vec<InstalledVoice> {
+            vec![voice("Samantha", "en_US"), voice("Otoya", "ja_JP")]
         }
-        let r = router(&system_cfg(), other_vi);
-        assert_eq!(r.route("Xin chào, bạn khỏe không?").voice, "Mai");
+        let r = router(&system_cfg(), other_ja);
+        assert_eq!(r.route("今日の天気").voice, "Otoya");
     }
 
     #[test]
@@ -774,8 +646,8 @@ garbage line without locale
         }
         let r = router(&system_cfg(), counted);
         for _ in 0..3 {
-            r.route("Xin chào, bạn khỏe không?");
             r.route("今日の天気");
+            r.route("今日の天気は");
         }
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     }
@@ -783,9 +655,9 @@ garbage line without locale
     #[test]
     fn invalid_voice_specs_are_ignored() {
         let mut cfg = system_cfg();
-        cfg.voices.insert("vi".into(), "nonsense".into());
+        cfg.voices.insert("ja".into(), "nonsense".into());
         let r = router(&cfg, all_voices);
-        assert_eq!(r.route("Xin chào, bạn khỏe không?").voice, "Samantha");
+        assert_eq!(r.route("今日の天気").voice, "Samantha");
     }
 
     #[test]
@@ -813,19 +685,19 @@ garbage line without locale
         assert!(r.synthesize("  ").unwrap().samples.is_empty());
     }
 
-    fn linh_installed() -> bool {
-        installed_say_voices().iter().any(|v| v.name == "Linh")
+    fn kyoko_installed() -> bool {
+        installed_say_voices().iter().any(|v| v.name == "Kyoko")
     }
 
-    /// Real macOS `say -v Linh` on a Vietnamese sentence.
+    /// Real macOS `say -v Kyoko` on a Japanese sentence, through the router.
     #[test]
-    fn linh_speaks_vietnamese() {
-        if !linh_installed() {
-            eprintln!("skipping: voice Linh is not installed");
+    fn kyoko_speaks_japanese() {
+        if !kyoko_installed() {
+            eprintln!("skipping: voice Kyoko is not installed");
             return;
         }
-        let text = "Thời tiết ở Hà Nội hôm nay thế nào?";
-        let direct = SystemTts::new(Some("Linh".into()), 1.0)
+        let text = "今日の天気はどうですか？";
+        let direct = SystemTts::new(Some("Kyoko".into()), 1.0)
             .synthesize(text)
             .unwrap();
         assert!(
@@ -835,11 +707,10 @@ garbage line without locale
         );
         assert!(direct.samples.iter().any(|s| s.abs() > 0.01), "silent");
 
-        // Through the router with the default config (Linh is the vi voice).
         let mut cfg = system_cfg();
         cfg.voice = String::new();
         let r = RoutedTts::new(&cfg, Path::new("/nonexistent")).unwrap();
-        assert_eq!(r.route(text).voice, "Linh");
+        assert_eq!(r.route(text).voice, "Kyoko");
         let routed = r.synthesize(text).unwrap();
         assert_eq!(routed.sample_rate, direct.sample_rate);
         let ratio = routed.samples.len() as f32 / direct.samples.len() as f32;
@@ -857,7 +728,7 @@ garbage line without locale
     fn plan_splits_mixed_sentences_by_voice() {
         let r = router(&system_cfg(), all_voices);
         let en = target(TtsBackend::System, "Samantha");
-        let vi = target(TtsBackend::System, "Linh");
+        let ja = target(TtsBackend::System, "Kyoko");
         assert_eq!(
             r.plan("The weather in Đà Nẵng is 31 degrees"),
             vec![(
@@ -866,18 +737,14 @@ garbage line without locale
             )]
         );
         assert_eq!(
-            r.plan("Good morning, Lê Minh"),
-            vec![(en.clone(), "Good morning, Lê Minh".to_owned())]
+            r.plan("今日の天気は?"),
+            vec![(ja.clone(), "今日の天気は?".to_owned())]
         );
         assert_eq!(
-            r.plan("Tôi muốn mở Spotify và nghe nhạc"),
-            vec![(vi.clone(), "Tôi muốn mở Spotify và nghe nhạc".to_owned())]
-        );
-        assert_eq!(
-            r.plan("Please say hello. Xin chào, tôi là Javis"),
+            r.plan("Please say hello. こんにちは"),
             vec![
                 (en, "Please say hello.".to_owned()),
-                (vi, "Xin chào, tôi là Javis".to_owned()),
+                (ja, "こんにちは".to_owned()),
             ]
         );
         assert!(r.plan("   ").is_empty());
@@ -886,11 +753,11 @@ garbage line without locale
     #[test]
     fn spans_without_a_configured_voice_merge_into_the_default() {
         let mut cfg = system_cfg();
-        cfg.voices.remove("vi");
+        cfg.voices.remove("ja");
         let r = router(&cfg, all_voices);
-        let plan = r.plan("Please say hello. Xin chào, tôi là Javis");
+        let plan = r.plan("Please say hello. こんにちは");
         assert_eq!(plan.len(), 1, "{plan:?}");
-        assert_eq!(plan[0].1, "Please say hello. Xin chào, tôi là Javis");
+        assert_eq!(plan[0].1, "Please say hello. こんにちは");
     }
 
     #[test]
@@ -906,8 +773,6 @@ garbage line without locale
             kokoro: Mutex::new(None),
             system: Mutex::new(HashMap::new()),
             openai: Mutex::new(HashMap::new()),
-            vieneu_sidecar: OnceLock::new(),
-            vieneu: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             failure_ttl: ttl,
         }
@@ -976,34 +841,33 @@ garbage line without locale
         let r = router(&system_cfg(), counted);
         r.warm();
         r.warm();
-        r.route("Xin chào, bạn khỏe không?");
+        r.route("今日の天気");
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
         let backends = r.backends.system.lock().unwrap();
         assert!(backends.contains_key("Samantha"));
-        assert!(backends.contains_key("Linh"));
         assert!(backends.contains_key("Kyoko"));
     }
 
-    /// Real `say`: an English sentence with a Vietnamese clause is longer than either part and
+    /// Real `say`: an English sentence with a Japanese clause is longer than either part and
     /// comes out at one sample rate.
     #[test]
     fn mixed_language_speech_is_concatenated() {
-        if !linh_installed() {
-            eprintln!("skipping: voice Linh is not installed");
+        if !kyoko_installed() {
+            eprintln!("skipping: voice Kyoko is not installed");
             return;
         }
         let mut cfg = system_cfg();
         cfg.voice = String::new();
         let r = RoutedTts::new(&cfg, Path::new("/nonexistent")).unwrap();
-        let text = "Please say hello. Xin chào, tôi là Javis";
+        let text = "Please say hello. こんにちは、私はジャービスです";
         assert!(r.plan(text).len() == 2);
         let mixed = r.synthesize(text).unwrap();
         let en = r.synthesize("Please say hello.").unwrap();
-        let vi = r.synthesize("Xin chào, tôi là Javis").unwrap();
+        let ja = r.synthesize("こんにちは、私はジャービスです").unwrap();
         assert_eq!(mixed.sample_rate, en.sample_rate);
         assert!(mixed.samples.len() > en.samples.len());
         let expected = en.samples.len() as f32
-            + vi.samples.len() as f32 * en.sample_rate as f32 / vi.sample_rate as f32
+            + ja.samples.len() as f32 * en.sample_rate as f32 / ja.sample_rate as f32
             + en.sample_rate as f32 * 0.04;
         let ratio = mixed.samples.len() as f32 / expected;
         assert!((0.95..1.05).contains(&ratio), "ratio {ratio}");

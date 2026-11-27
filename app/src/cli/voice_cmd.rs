@@ -22,21 +22,6 @@ pub async fn say(ctx: &Ctx, args: SayArgs) -> Result<()> {
         .map_err(|p| anyhow!(p.detail))?;
     let player = open_player(&cfg).await?;
 
-    if let Some(lang) = &args.lang {
-        // Start any slow backend (VieNeu) and wait for it, so this tests the real voice.
-        eprintln!("waiting for the `{lang}` voice to be ready (first start takes ~25 s)...");
-        let engine = tts.clone();
-        let ready = tokio::task::spawn_blocking(move || {
-            engine.warm();
-            engine.await_ready(Duration::from_secs(120))
-        })
-        .await
-        .context("voice warm-up task failed")?;
-        if !ready {
-            eprintln!("warning: the voice is not ready; the fallback voice will speak");
-        }
-    }
-
     let started = Instant::now();
     let engine = tts.clone();
     let speech = tokio::task::spawn_blocking(move || engine.synthesize(&text))

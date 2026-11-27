@@ -20,10 +20,8 @@ const PHRASE: &str = "hey javis";
 /// accents.
 const REQUIRED_VOICES: &[&str] = &["Samantha", "Daniel", "Karen", "Moira", "Tessa"];
 /// Reported, not asserted. "Rishi" (IN) is borderline: some synthesis runs are transcribed as
-/// "JAVAS", others as "JOBIUS". "Linh" is a Vietnamese voice reading English text: the model
-/// itself, used as a plain recognizer, transcribes it as "I LOVE IS ...", so no keyword line can
-/// match it without matching unrelated speech. "Fred" is a robotic voice heard as "HEY JOHN IS".
-const REPORTED_VOICES: &[&str] = &["Rishi", "Linh", "Fred"];
+/// "JAVAS", others as "JOBIUS". "Fred" is a robotic voice heard as "HEY JOHN IS".
+const REPORTED_VOICES: &[&str] = &["Rishi", "Fred"];
 
 const POSITIVE: &str = "Hey Javis, what time is it?";
 
@@ -75,7 +73,7 @@ fn does_not_trigger_on_other_speech() {
     };
     let mut det = detector(&dir, SENSITIVITY);
     let mut total = 0;
-    for voice in ["Samantha", "Daniel", "Karen", "Linh"] {
+    for voice in ["Samantha", "Daniel", "Karen", "Kathy"] {
         for sentence in common::NEGATIVES {
             let Some(clip) = common::synth(voice, sentence) else {
                 continue;

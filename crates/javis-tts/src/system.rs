@@ -45,7 +45,7 @@ impl SystemTts {
         }
         // Only override the rate when the user changed the speed: each voice has its own
         // natural default, and a fixed words-per-minute value is wrong for syllabic languages
-        // (Vietnamese counts every syllable as a word, so 175 wpm sounds very slow).
+        // (every syllable counts as a word, so 175 wpm sounds very slow).
         if (self.speed - 1.0).abs() > 0.01 {
             args.push("-r".into());
             args.push(self.wpm().to_string().into());

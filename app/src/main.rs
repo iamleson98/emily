@@ -12,7 +12,6 @@ mod errors;
 mod eval;
 mod icon;
 mod instance;
-mod lang;
 mod listen;
 mod logging;
 mod mode_store;

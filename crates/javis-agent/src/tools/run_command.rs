@@ -89,12 +89,11 @@ impl RunCommand {
 // Affirmation detection
 // ---------------------------------------------------------------------------------------------
 
-/// Lowercase, strip Vietnamese tone marks and combining marks, and turn everything that is not
-/// a letter or digit into a space.
+/// Lowercase, drop combining marks, and turn everything that is not a letter or digit into a
+/// space.
 fn normalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars().flat_map(char::to_lowercase) {
-        let c = fold_vietnamese(c);
         if ('\u{300}'..='\u{36f}').contains(&c) {
             continue; // combining marks (decomposed input)
         }
@@ -105,23 +104,6 @@ fn normalize(text: &str) -> String {
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Map a lowercase Vietnamese letter to its unmarked ASCII base.
-fn fold_vietnamese(c: char) -> char {
-    const GROUPS: &[(&str, char)] = &[
-        ("àáảãạăằắẳẵặâầấẩẫậ", 'a'),
-        ("èéẻẽẹêềếểễệ", 'e'),
-        ("ìíỉĩị", 'i'),
-        ("òóỏõọôồốổỗộơờớởỡợ", 'o'),
-        ("ùúủũụưừứửữự", 'u'),
-        ("ỳýỷỹỵ", 'y'),
-        ("đ", 'd'),
-    ];
-    GROUPS
-        .iter()
-        .find(|(set, _)| set.contains(c))
-        .map_or(c, |(_, base)| *base)
 }
 
 /// Phrases (normalized) that count as "yes".
@@ -142,30 +124,17 @@ const YES_PHRASES: &[&str] = &[
     "confirm",
     "confirmed",
     "affirmative",
-    // Vietnamese, tone marks folded: có, được, ừ, ừm, vâng, dạ, đồng ý, làm đi, chạy đi.
-    "co",
-    "duoc",
-    "u",
-    "um",
-    "vang",
-    "da",
-    "dong y",
-    "lam di",
-    "chay di",
-    "ok roi",
-    "duoc roi",
 ];
 
 /// Words that may surround a yes without changing its meaning.
 const FILLER: &[&str] = &[
-    "please", "pls", "javis", "jarvis", "now", "thanks", "thank", "you", "nhe", "nha", "a", "ah",
-    "then",
+    "please", "pls", "javis", "jarvis", "now", "thanks", "thank", "you", "ah", "then",
 ];
 
 /// Words that turn an utterance into a refusal or a question.
 const NEGATIVE: &[&str] = &[
-    "no", "not", "nope", "dont", "don", "never", "stop", "cancel", "wait", "hold", "khong", "dung",
-    "thoi", "but", "what", "why", "how", "which", "sao", "gi", "nao",
+    "no", "not", "nope", "dont", "don", "never", "stop", "cancel", "wait", "hold", "but", "what",
+    "why", "how", "which",
 ];
 
 /// Whether `text` (the user's raw words this turn) is a short, plain "yes".
@@ -569,7 +538,7 @@ mod tests {
     // ---- affirmation ----------------------------------------------------------------------
 
     #[test]
-    fn affirmations_in_english_and_vietnamese() {
+    fn affirmations_in_english() {
         for yes in [
             "yes",
             "Yes.",
@@ -590,22 +559,6 @@ mod tests {
             "ok go ahead",
             "Yes Javis",
             "yeah sure",
-            "có",
-            "Có.",
-            "co",
-            "được",
-            "duoc",
-            "ừ",
-            "u",
-            "ừm",
-            "đồng ý",
-            "dong y",
-            "Đồng ý nhé",
-            "làm đi",
-            "lam di",
-            "Làm đi nha",
-            "vâng",
-            "dạ",
         ] {
             assert!(is_affirmation(yes), "should be an affirmation: {yes:?}");
         }
@@ -626,10 +579,6 @@ mod tests {
             "stop",
             "wait",
             "cancel",
-            "không",
-            "khong",
-            "đừng",
-            "thôi",
             "what does it do",
             "yes what will it do",
             "tell me more",
@@ -648,9 +597,8 @@ mod tests {
     }
 
     #[test]
-    fn normalize_folds_marks_and_punctuation() {
-        assert_eq!(normalize("  Đồng   Ý!! "), "dong y");
-        assert_eq!(normalize("Làm đi."), "lam di");
+    fn normalize_drops_marks_and_punctuation() {
+        assert_eq!(normalize("  Go   AHEAD!! "), "go ahead");
         assert_eq!(normalize("Yes, please?"), "yes please");
         // Decomposed (NFD) input.
         assert_eq!(normalize("co\u{301}"), "co");

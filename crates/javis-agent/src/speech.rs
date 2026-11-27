@@ -768,8 +768,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            chunks(&["Hôm nay trời đẹp. Ngày mai sẽ mưa?"]),
-            ["Hôm nay trời đẹp.", "Ngày mai sẽ mưa?"]
+            chunks(&["It is sunny today. It will rain tomorrow?"]),
+            ["It is sunny today.", "It will rain tomorrow?"]
         );
         assert_eq!(
             chunks(&["Es ist schön. Möchten Sie mehr? Ça va très bien."]),
@@ -902,8 +902,8 @@ mod tests {
         assert_eq!(sanitize_for_speech("```\ncode only\n```"), "");
         assert_eq!(sanitize_for_speech("…"), "");
         assert_eq!(
-            sanitize_for_speech("Hôm nay **trời** đẹp"),
-            "Hôm nay trời đẹp"
+            sanitize_for_speech("It is **really** sunny"),
+            "It is really sunny"
         );
         assert_eq!(
             sanitize_for_speech("今日は**晴れ**です。"),

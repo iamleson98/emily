@@ -33,7 +33,6 @@ use javis_tts::{SystemTts, TextToSpeech, TtsError};
 use tokio::sync::Mutex;
 
 use crate::errors::{self, Msg};
-use crate::lang::{Lang, Localized};
 use crate::phrases::CachedTts;
 
 /// How long the conversational (`fast`) provider may take to produce its first event before the
@@ -57,13 +56,12 @@ pub struct Problem {
     pub component: &'static str,
     /// What is wrong and how to fix it, for logs, `doctor` and the tray.
     pub detail: String,
-    /// What Javis says when the hotkey is pressed, in each language. `None` for warnings that
-    /// leave the app usable.
-    pub spoken: Option<Localized>,
+    /// What Javis says when the hotkey is pressed. `None` for warnings that leave the app usable.
+    pub spoken: Option<String>,
 }
 
 impl Problem {
-    fn blocking(component: &'static str, detail: String, spoken: Localized) -> Self {
+    fn blocking(component: &'static str, detail: String, spoken: String) -> Self {
         Self {
             component,
             detail,
@@ -718,7 +716,7 @@ impl Runtime {
 
     /// The message to speak when a hotkey press cannot start a conversation, if any component
     /// that the voice loop needs is missing.
-    pub fn setup_hint(&self) -> Option<Localized> {
+    pub fn setup_hint(&self) -> Option<String> {
         self.problems.iter().find_map(|p| p.spoken.clone())
     }
 
@@ -750,14 +748,12 @@ impl Runtime {
     /// (they are said under stress), then the hints of the tools that exist, then whatever a
     /// missing component makes the hotkey say.
     pub fn fixed_phrases(&self) -> Vec<String> {
-        let langs = Lang::from_configured(&self.cfg.stt.languages);
-        // Including "You're welcome." and "Still working on it.": both must be instant. Each
-        // phrase is cached under its own text, so every language has its own entry.
-        let mut phrases = errors::fixed_notices(&self.fast_provider_id, &langs);
+        // Including "You're welcome." and "Still working on it.": both must be instant.
+        let mut phrases = errors::fixed_notices(&self.fast_provider_id);
         phrases.extend(self.tool_hints.iter().cloned());
         for problem in &self.problems {
             if let Some(spoken) = &problem.spoken {
-                phrases.extend(langs.iter().map(|lang| spoken.get(*lang).to_owned()));
+                phrases.push(spoken.clone());
             }
         }
         let mut seen = HashSet::new();
@@ -861,7 +857,7 @@ pub async fn load_stt(cfg: &Config, models_dir: &Path) -> Result<Arc<dyn SpeechT
             Problem::blocking(
                 "speech model",
                 format!("loading the speech model failed: {e}"),
-                errors::localized(Msg::Generic),
+                errors::say(Msg::Generic),
             )
         })?;
     match loaded {
@@ -869,12 +865,12 @@ pub async fn load_stt(cfg: &Config, models_dir: &Path) -> Result<Arc<dyn SpeechT
         Err(e @ javis_stt::SttError::ModelMissing(_)) => Err(Problem::blocking(
             "speech model",
             e.to_string(),
-            errors::localized(Msg::SttMissing),
+            errors::say(Msg::SttMissing),
         )),
         Err(e) => Err(Problem::blocking(
             "speech model",
             format!("{e}; run `javis doctor`"),
-            errors::localized(Msg::SttLoadFailed),
+            errors::say(Msg::SttLoadFailed),
         )),
     }
 }
@@ -894,7 +890,7 @@ pub async fn load_tts(
             Problem::blocking(
                 "voice",
                 format!("loading the voice failed: {e}"),
-                errors::localized(Msg::Generic),
+                errors::say(Msg::Generic),
             )
         })?;
     match built {
@@ -916,7 +912,7 @@ pub async fn load_tts(
         Err(e) => Err(Problem::blocking(
             "voice",
             e.to_string(),
-            errors::localized(Msg::Generic),
+            errors::say(Msg::Generic),
         )),
     }
 }
@@ -957,11 +953,7 @@ async fn build_agent(
 ) -> Result<AgentParts, Problem> {
     let keep = |pick: fn(&Plan) -> bool| plan.as_ref().is_some_and(pick);
     let fast_profile = cfg.llm.profile(&cfg.llm.fast_profile).map_err(|e| {
-        Problem::blocking(
-            "language model",
-            e.to_string(),
-            errors::localized(Msg::Generic),
-        )
+        Problem::blocking("language model", e.to_string(), errors::say(Msg::Generic))
     })?;
     let mut providers = ProviderCache::new(
         &cfg.llm,
@@ -970,8 +962,7 @@ async fn build_agent(
     let fast = providers
         .get(&fast_profile.provider, Some(FAST_FIRST_EVENT_TIMEOUT))
         .map_err(|e| {
-            let spoken =
-                Localized::build(|lang| errors::spoken_llm_error(&e, &fast_profile.provider, lang));
+            let spoken = errors::spoken_llm_error(&e, &fast_profile.provider);
             let name = errors::provider_name(&fast_profile.provider);
             Problem::blocking("language model", format!("{name}: {e}"), spoken)
         })?;
@@ -1203,8 +1194,7 @@ mod tests {
             err.detail
         );
         let spoken = err.spoken.expect("a spoken fix");
-        assert_eq!(spoken.get(Lang::En), errors::say(Lang::En, Msg::SttMissing));
-        assert_eq!(spoken.get(Lang::Vi), errors::say(Lang::Vi, Msg::SttMissing));
+        assert_eq!(spoken, errors::say(Msg::SttMissing));
     }
 
     #[tokio::test]
@@ -1382,7 +1372,7 @@ mod tests {
     fn settings_read_at_use_time_do_not_reload_models() {
         let old = Config::default();
         let mut new = old.clone();
-        new.stt.languages = vec!["vi".into()];
+        new.stt.languages = vec!["ja".into()];
         new.stt.beam_size = 5;
         new.stt.vocabulary = vec!["Javis".into()];
         new.audio.earcons = !old.audio.earcons;
@@ -1519,7 +1509,7 @@ mod tests {
         let mut rt = Runtime::build(Arc::new(offline_config()), Needs::default())
             .await
             .expect("build");
-        let didnt_catch = errors::say(Lang::En, Msg::DidntCatch);
+        let didnt_catch = errors::say(Msg::DidntCatch);
         rt.tool_hints = vec!["Checking the weather.".into(), didnt_catch.clone()];
         rt.problems.push(Problem::blocking(
             "language model",
@@ -1529,10 +1519,10 @@ mod tests {
         let phrases = rt.fixed_phrases();
         assert_eq!(phrases[0], didnt_catch);
         for expected in [
-            &errors::say(Lang::En, Msg::MicPermission),
-            &errors::say(Lang::En, Msg::Generic),
-            &errors::say(Lang::En, Msg::Welcome),
-            &errors::say(Lang::En, Msg::StillWorking),
+            &errors::say(Msg::MicPermission),
+            &errors::say(Msg::Generic),
+            &errors::say(Msg::Welcome),
+            &errors::say(Msg::StillWorking),
             "Checking the weather.",
             "I need an API key. Run javis setup.",
         ] {
@@ -1541,40 +1531,8 @@ mod tests {
                 "{expected}: {phrases:?}"
             );
         }
-        // Only English is configured: no Vietnamese audio is made for nothing.
-        assert!(!phrases.contains(&errors::say(Lang::Vi, Msg::Welcome)));
         let unique: HashSet<_> = phrases.iter().collect();
         assert_eq!(unique.len(), phrases.len(), "no duplicates");
-    }
-
-    #[tokio::test]
-    async fn each_configured_language_gets_its_own_cached_phrases() {
-        let mut cfg = offline_config();
-        cfg.stt.languages = vec!["en".into(), "vi".into()];
-        let mut rt = Runtime::build(Arc::new(cfg), Needs::default())
-            .await
-            .expect("build");
-        rt.problems.push(Problem::blocking(
-            "speech model",
-            "missing".into(),
-            errors::localized(Msg::SttMissing),
-        ));
-        let phrases = rt.fixed_phrases();
-        for lang in [Lang::En, Lang::Vi] {
-            for msg in [
-                Msg::DidntCatch,
-                Msg::Welcome,
-                Msg::StillWorking,
-                Msg::SttMissing,
-            ] {
-                let text = errors::say(lang, msg);
-                assert!(phrases.contains(&text), "{text}");
-            }
-        }
-        let unique: HashSet<_> = phrases.iter().collect();
-        assert_eq!(unique.len(), phrases.len(), "no duplicates");
-        // English comes first: it is the fallback and the most common.
-        assert_eq!(phrases[0], errors::say(Lang::En, Msg::DidntCatch));
     }
 
     // ---- the recogniser's glossary (#21) ---------------------------------------------------
@@ -1582,13 +1540,13 @@ mod tests {
     #[test]
     fn proper_nouns_are_capitalised_or_non_ascii_words_of_three_letters_or_more() {
         assert_eq!(
-            proper_nouns("Lives in Da Nang with Linh and Bao, works at NVIDIA on CUDA 12."),
-            vec!["Nang", "Linh", "Bao", "NVIDIA", "CUDA"]
+            proper_nouns("Lives in Da Nang with Maya and Ben, works at NVIDIA on CUDA 12."),
+            vec!["Nang", "Maya", "Ben", "NVIDIA", "CUDA"]
         );
         // Non-ASCII words qualify even in lowercase; short words and numbers never do.
         assert_eq!(
-            proper_nouns("café của Đức 2024 an"),
-            vec!["café", "của", "Đức"]
+            proper_nouns("café über Zoë 2024 an"),
+            vec!["café", "über", "Zoë"]
         );
         // Deduplicated ignoring case, punctuation trimmed, apostrophes and hyphens kept inside.
         assert_eq!(
@@ -1622,7 +1580,7 @@ mod tests {
         let memories = vec![
             memory(
                 "Lives in Da Nang",
-                "Moved from Hue. Partner is called Linh.",
+                "Moved from Hue. Partner is called Maya.",
                 MemoryKind::Profile,
                 false,
             ),
@@ -1641,7 +1599,7 @@ mod tests {
             memory("Wine", "Prefers Riesling.", MemoryKind::Preference, false),
         ];
         let terms = glossary_from_memories(&memories);
-        for expected in ["Nang", "Hue", "Linh", "Helix"] {
+        for expected in ["Nang", "Hue", "Maya", "Helix"] {
             assert!(
                 terms.contains(&expected.to_owned()),
                 "{expected}: {terms:?}"
@@ -1665,7 +1623,7 @@ mod tests {
             .collect();
         let mut memories = vec![memory(
             "Big profile",
-            &format!("café {} Đức", many.join(" ")),
+            &format!("café {} über", many.join(" ")),
             MemoryKind::Profile,
             false,
         )];
@@ -1683,9 +1641,8 @@ mod tests {
         assert!(!terms.iter().any(|t| t == "café"), "{terms:?}");
 
         // With room to spare, plain non-ASCII words follow the capitalised ones.
-        let few =
-            glossary_from_memories(&[memory("Tiếng", "café Đức", MemoryKind::Profile, false)]);
-        assert_eq!(few, vec!["Tiếng", "Đức", "café"]);
+        let few = glossary_from_memories(&[memory("Zoë", "café über", MemoryKind::Profile, false)]);
+        assert_eq!(few, vec!["Zoë", "café", "über"]);
     }
 
     #[test]

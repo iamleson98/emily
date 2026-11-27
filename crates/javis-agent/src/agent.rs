@@ -567,28 +567,6 @@ pub struct Agent {
 
 /// Spoken when the model ends a turn without any final text after tools ran or failed.
 pub const FALLBACK_EN: &str = "Sorry, I couldn't finish that.";
-/// Vietnamese counterpart of [`FALLBACK_EN`].
-pub const FALLBACK_VI: &str = "Xin lỗi, tôi chưa làm xong việc đó.";
-
-/// Whether `c` is a letter that only Vietnamese uses (đ, ă, â, ê, ô, ơ, ư and every tone-marked
-/// vowel). Plain accents shared with other languages (é, à, ...) are deliberately not counted
-/// unless they carry a Vietnamese-only form.
-fn is_vietnamese_letter(c: char) -> bool {
-    matches!(c, 'ă' | 'â' | 'đ' | 'ê' | 'ô' | 'ơ' | 'ư' | 'Ă' | 'Â' | 'Đ' | 'Ê' | 'Ô' | 'Ơ' | 'Ư')
-        // Latin Extended Additional holds the tone-marked vowels (ạ ả ấ ầ ... ỹ).
-        || ('\u{1EA0}'..='\u{1EF9}').contains(&c)
-}
-
-/// The fallback reply in the language of `user_text`: Vietnamese if it contains Vietnamese
-/// letters, English otherwise.
-pub(crate) fn fallback_text(user_text: &str) -> &'static str {
-    if user_text.chars().any(is_vietnamese_letter) {
-        FALLBACK_VI
-    } else {
-        FALLBACK_EN
-    }
-}
-
 fn new_session_id() -> String {
     chrono::Utc::now().format("%Y%m%dT%H%M%S%3f").to_string()
 }
@@ -791,7 +769,7 @@ impl Agent {
                 if final_text_empty && tools_ran {
                     // Never end a turn silently: say so, in the user's language, and keep it in
                     // history so the next turn knows what the user heard.
-                    let fallback = fallback_text(&turn.text);
+                    let fallback = FALLBACK_EN;
                     tracing::warn!("model gave no final text after tools ran; using a fallback");
                     let _ = events.send(AgentEvent::TextDelta(if text.is_empty() {
                         fallback.to_owned()
@@ -2106,19 +2084,8 @@ mod tests {
     // ---- F5: never end a turn silently --------------------------------------------------------
 
     #[test]
-    fn fallback_language_follows_vietnamese_letters() {
-        assert_eq!(fallback_text("write a parser"), FALLBACK_EN);
-        assert_eq!(fallback_text(""), FALLBACK_EN);
-        assert_eq!(fallback_text("café au lait, señor"), FALLBACK_EN);
-        assert_eq!(fallback_text("hãy viết một chương trình"), FALLBACK_VI);
-        assert_eq!(fallback_text("Đồng ý"), FALLBACK_VI);
-        assert_eq!(fallback_text("làm đi"), FALLBACK_VI);
-        assert_eq!(fallback_text("tôi muốn xem thời tiết"), FALLBACK_VI);
-        assert_eq!(fallback_text("ừ"), FALLBACK_VI);
-        // Unmarked Vietnamese cannot be told apart from English: English fallback.
-        assert_eq!(fallback_text("lam di"), FALLBACK_EN);
+    fn fallback_is_english() {
         assert_eq!(FALLBACK_EN, "Sorry, I couldn't finish that.");
-        assert_eq!(FALLBACK_VI, "Xin lỗi, tôi chưa làm xong việc đó.");
     }
 
     #[tokio::test]
@@ -2145,28 +2112,6 @@ mod tests {
         assert_valid(agent.history());
         assert_eq!(agent.history().len(), 4);
         assert_eq!(agent.history().last().unwrap().text(), FALLBACK_EN);
-    }
-
-    #[tokio::test]
-    async fn empty_final_text_after_tools_gets_a_fallback_in_vietnamese() {
-        let provider = ScriptedProvider::sequence(vec![
-            Reply::ok(vec![
-                call("c1", "echo", json!({"fail": true})),
-                done(StopReason::ToolUse),
-            ]),
-            Reply::ok(vec![done(StopReason::EndTurn)]),
-        ]);
-        let mut agent = agent_with(Config::default(), provider, echo_registry());
-        let (res, events) = run(&mut agent, "hãy chạy công cụ đó").await;
-        assert_eq!(
-            res.unwrap(),
-            TurnOutcome::Completed {
-                text: FALLBACK_VI.into()
-            }
-        );
-        assert!(events.contains(&AgentEvent::TextDelta(FALLBACK_VI.into())));
-        assert_valid(agent.history());
-        assert_eq!(agent.history().last().unwrap().text(), FALLBACK_VI);
     }
 
     #[tokio::test]

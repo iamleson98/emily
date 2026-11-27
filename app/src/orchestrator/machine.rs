@@ -20,7 +20,6 @@ use javis_core::config::{AssistantMode, Config, HotkeyMode};
 
 use super::intent::{EndIntent, EndPhrases};
 use crate::errors::{self, Msg};
-use crate::lang::{Lang, Localized};
 
 /// A press shorter than this in hold mode is a tap and starts a hands-free recording.
 pub const TAP_THRESHOLD: Duration = Duration::from_millis(250);
@@ -125,8 +124,6 @@ pub enum Event {
         confidence: f32,
         /// What was heard (checked against the end phrases).
         text: String,
-        /// The language the recogniser detected, which the fixed phrases follow from now on.
-        language: Option<String>,
     },
     /// Speech recognition failed.
     TranscribeFailed {
@@ -254,12 +251,12 @@ pub struct Policy {
     /// Follow-up turns allowed in a row without a new wake word or click.
     pub max_follow_ups: u32,
     /// When set, a press speaks this hint instead of listening (a component is missing).
-    pub setup_hint: Option<Localized>,
+    pub setup_hint: Option<String>,
 }
 
 impl Policy {
     /// Derive the policy from the configuration.
-    pub fn from_config(cfg: &Config, setup_hint: Option<Localized>) -> Self {
+    pub fn from_config(cfg: &Config, setup_hint: Option<String>) -> Self {
         Self {
             mode: cfg.hotkey.mode,
             assistant: cfg.assistant.mode,
@@ -339,8 +336,6 @@ pub struct Machine {
     /// The conversation was started by the wake word: the microphone opens without a beep
     /// (it would play over the first words).
     quiet_start: bool,
-    /// The language of fixed phrases: that of the user's last words (see `detect_language`).
-    pub lang: Lang,
     /// Finished background tasks, as the sentences to say, waiting for the conversation to
     /// pause. They are spoken one at a time, right after the current reply.
     announcements: VecDeque<String>,
@@ -355,14 +350,14 @@ enum After {
     FollowUp,
 }
 
-/// The sentence that announces a finished task (English only): "Your chess program is ready." and the
+/// The sentence that announces a finished task: "Your chess program is ready." and the
 /// sub-agent's summary. A failure says so without reading out the error; a task the user
 /// cancelled is not announced at all.
 pub fn announcement(title: &str, outcome: JobOutcome, summary: &str) -> Option<String> {
     let (head, with_summary) = match outcome {
-        JobOutcome::Done => (errors::say(Lang::En, Msg::TaskReady(title)), true),
-        JobOutcome::Unfinished => (errors::say(Lang::En, Msg::TaskUnfinished(title)), true),
-        JobOutcome::Failed => (errors::say(Lang::En, Msg::TaskFailed(title)), false),
+        JobOutcome::Done => (errors::say(Msg::TaskReady(title)), true),
+        JobOutcome::Unfinished => (errors::say(Msg::TaskUnfinished(title)), true),
+        JobOutcome::Failed => (errors::say(Msg::TaskFailed(title)), false),
         JobOutcome::Cancelled => return None,
     };
     let summary: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -471,7 +466,6 @@ impl Machine {
             misses: 0,
             follow_ups: 0,
             quiet_start: false,
-            lang: Lang::En,
             announcements: VecDeque::new(),
         }
     }
@@ -480,11 +474,6 @@ impl Machine {
     #[cfg(test)]
     pub fn queued_announcements(&self) -> usize {
         self.announcements.len()
-    }
-
-    /// A fixed phrase in the current language.
-    fn phrase(&self, msg: Msg<'_>) -> String {
-        errors::say(self.lang, msg)
     }
 
     fn alloc_job(&mut self) -> JobId {
@@ -591,7 +580,7 @@ impl Machine {
         if first_false_start && keep_going {
             self.enter_follow_up(out);
         } else if speak {
-            let text = self.phrase(Msg::DidntCatch);
+            let text = errors::say(Msg::DidntCatch);
             self.notice(text, None, out);
             if keep_going {
                 self.after_reply = After::FollowUp;
@@ -613,7 +602,7 @@ impl Machine {
         out: &mut Vec<Action>,
     ) {
         if let Some(hint) = self.policy.setup_hint.clone() {
-            self.notice(hint.get(self.lang).to_owned(), Some(Cue::Error), out);
+            self.notice(hint, Some(Cue::Error), out);
             return;
         }
         let hold = self.policy.mode == HotkeyMode::Hold && source == Source::Hotkey;
@@ -856,7 +845,7 @@ impl Machine {
         match self.policy.end_phrases.classify(text) {
             Some(EndIntent::Thanks) => {
                 out.push(Action::EndSession);
-                let text = self.phrase(Msg::Welcome);
+                let text = errors::say(Msg::Welcome);
                 self.notice(text, None, out);
             }
             Some(EndIntent::Quiet) => {
@@ -1007,7 +996,7 @@ impl Machine {
                         // A denied microphone permission looks like silence: say so, whatever
                         // `speech_ms` is, instead of treating it as an accidental tap.
                         out.push(Action::Notify(errors::MIC_PERMISSION_STATUS.to_owned()));
-                        let text = self.phrase(Msg::MicPermission);
+                        let text = errors::say(Msg::MicPermission);
                         self.notice(text, Some(Cue::Error), out);
                     } else if speech_ms < self.policy.min_speech_ms {
                         // An accidental tap or a cough: stay quiet apart from the soft cue.
@@ -1029,26 +1018,8 @@ impl Machine {
                 empty,
                 confidence,
                 text,
-                language,
             } => {
                 if self.phase == (Phase::Transcribing { job }) {
-                    // The language of the words themselves decides, not the recogniser's label
-                    // (which was wrong for English speech forced into Vietnamese). Nothing
-                    // heard keeps the earlier language.
-                    if !text.trim().is_empty() {
-                        let from_text = Lang::from_code(javis_tts::detect_language(&text));
-                        if language
-                            .as_deref()
-                            .is_some_and(|l| Lang::from_code(Some(l)) != from_text)
-                        {
-                            tracing::debug!(
-                                label = language.as_deref().unwrap_or("?"),
-                                replying_in = from_text.code(),
-                                "recogniser label disagrees with the text; following the text"
-                            );
-                        }
-                        self.lang = from_text;
-                    }
                     // What is said in a follow-up window must be understood well: it did not
                     // start with the wake word, so background speech must not get through.
                     let min = if self.from_follow_up {
@@ -1146,11 +1117,11 @@ mod tests {
     }
 
     fn didnt_catch() -> String {
-        errors::say(Lang::En, Msg::DidntCatch)
+        errors::say(Msg::DidntCatch)
     }
 
     fn mic_permission() -> String {
-        errors::say(Lang::En, Msg::MicPermission)
+        errors::say(Msg::MicPermission)
     }
 
     /// Drives the reducer with a fake clock.
@@ -1403,7 +1374,6 @@ mod tests {
                 empty: false,
                 confidence: 0.9,
                 text: "what time is it".into(),
-                language: None,
             },
         );
         assert_eq!(
@@ -1443,7 +1413,6 @@ mod tests {
                     empty,
                     confidence,
                     text: "what time is it".into(),
-                    language: None,
                 },
             );
             assert!(!a.iter().any(|x| matches!(x, Action::StartTurn { .. })));
@@ -1474,7 +1443,6 @@ mod tests {
                 empty: false,
                 confidence: 0.9,
                 text: "what time is it".into(),
-                language: None,
             },
         );
         (s, job)
@@ -1668,7 +1636,6 @@ mod tests {
                 empty: false,
                 confidence: 0.9,
                 text: "what time is it".into(),
-                language: None,
             },
         );
         s.at(
@@ -1720,7 +1687,6 @@ mod tests {
                 empty: false,
                 confidence: 0.8,
                 text: "what time is it".into(),
-                language: None,
             },
         );
         let a = s.input(2000, Input::HotkeyDown);
@@ -1761,7 +1727,6 @@ mod tests {
                     empty: false,
                     confidence: 0.9,
                     text: "what time is it".into(),
-                    language: None,
                 }
             )
             .is_empty()
@@ -1790,7 +1755,6 @@ mod tests {
                 empty: false,
                 confidence: 0.9,
                 text: "what time is it".into(),
-                language: None,
             },
         );
         let a = s.input(2000, Input::Cancel);
@@ -1906,7 +1870,6 @@ mod tests {
                 empty: false,
                 confidence: 0.9,
                 text: "what time is it".into(),
-                language: None,
             },
         );
         let a = s.input(2000, Input::Shutdown);
@@ -1940,7 +1903,6 @@ mod tests {
                     empty: false,
                     confidence: 0.9,
                     text: "what time is it".into(),
-                    language: None,
                 },
             );
             s.at(base + 3000, Event::JobFinished { job });
@@ -1992,7 +1954,6 @@ mod tests {
                     empty: text.is_empty(),
                     confidence,
                     text: text.into(),
-                    language: None,
                 },
             )
         }
@@ -2337,7 +2298,6 @@ mod tests {
                 empty: false,
                 confidence: 0.9,
                 text: "and tomorrow".into(),
-                language: None,
             },
         );
         assert_eq!(
@@ -2480,7 +2440,7 @@ mod tests {
                 Action::Publish(AssistantState::Speaking),
                 Action::Speak {
                     job,
-                    text: errors::say(Lang::En, Msg::Welcome)
+                    text: errors::say(Msg::Welcome)
                 }
             ]
         );
@@ -2538,7 +2498,6 @@ mod tests {
                     empty: false,
                     confidence: 0.9,
                     text: text.into(),
-                    language: None,
                 },
             );
             assert!(a.contains(&Action::EndSession), "{text}");
@@ -2847,7 +2806,6 @@ mod tests {
                 empty: false,
                 confidence: 0.9,
                 text: "hi".into(),
-                language: None,
             },
         );
         assert_eq!(wake_desire(&s.m), WakeDesire::Active, "thinking");
@@ -2902,7 +2860,7 @@ mod tests {
         );
     }
 
-    // ---- follow-up limits, confidence, language, training --------------------------------------
+    // ---- follow-up limits, confidence, training --------------------------------------
 
     impl Sim {
         /// The follow-up window is open (`through_a_reply` then the reply ends) at `ms`.
@@ -2932,7 +2890,6 @@ mod tests {
                     empty: text.is_empty(),
                     confidence,
                     text: text.into(),
-                    language: None,
                 },
             )
         }
@@ -3008,7 +2965,6 @@ mod tests {
                 empty: false,
                 confidence: 0.9,
                 text: "pressed".into(),
-                language: None,
             },
         );
         let a = s.at(8000, Event::JobFinished { job });
@@ -3099,148 +3055,6 @@ mod tests {
             assert!(s.wake_with(5100, kind, false).is_empty());
         }
         assert_eq!(s.m, before);
-    }
-
-    #[test]
-    fn fixed_phrases_follow_the_language_of_the_turn() {
-        let mut s = Sim::siri(AssistantMode::Wake);
-        s.m.policy.end_phrases = EndPhrases::new(&["cảm ơn".to_owned()], "hey javis");
-        s.wake(0);
-        s.at(5, Event::CaptureStarted);
-        s.at(100, Event::SpeechStarted);
-        s.at(200, Event::SpeechEnded);
-        let job = s.job();
-        s.at(
-            210,
-            Event::Captured {
-                job,
-                speech_ms: 900,
-                silent_input: false,
-            },
-        );
-        // A Vietnamese thank-you: the answer is Vietnamese too.
-        let a = s.at(
-            300,
-            Event::Transcribed {
-                job,
-                empty: false,
-                confidence: 0.9,
-                text: "cảm ơn".into(),
-                language: Some("vi".into()),
-            },
-        );
-        assert_eq!(s.m.lang, Lang::Vi);
-        assert!(
-            a.iter()
-                .any(|x| matches!(x, Action::Speak { text, .. } if text == "Không có gì.")),
-            "{a:?}"
-        );
-    }
-
-    #[test]
-    fn not_catching_it_is_said_in_the_last_detected_language() {
-        let mut s = Sim::siri(AssistantMode::Wake);
-        s.m.lang = Lang::Vi;
-        s.wake(0);
-        s.at(5, Event::CaptureStarted);
-        // The next transcript is empty and detects nothing: the earlier language stays.
-        let a = s.heard(100, "", 0.0);
-        assert!(
-            a.iter().any(|x| matches!(
-                x,
-                Action::Speak { text, .. } if text == "Xin lỗi, tôi nghe không rõ. Bạn nói lại được không?"
-            )),
-            "{a:?}"
-        );
-        assert_eq!(s.m.lang, Lang::Vi);
-        // An unsupported language falls back to English phrases.
-        let mut s = Sim::siri(AssistantMode::Wake);
-        s.m.lang = Lang::Vi;
-        s.wake(0);
-        s.at(5, Event::CaptureStarted);
-        s.at(100, Event::SpeechStarted);
-        s.at(200, Event::SpeechEnded);
-        let job = s.job();
-        s.at(
-            210,
-            Event::Captured {
-                job,
-                speech_ms: 900,
-                silent_input: false,
-            },
-        );
-        s.at(
-            300,
-            Event::Transcribed {
-                job,
-                empty: false,
-                confidence: 0.9,
-                text: "wie spät ist es".into(),
-                language: Some("de".into()),
-            },
-        );
-        assert_eq!(s.m.lang, Lang::En);
-    }
-
-    /// Runs one transcript with the given label through a fresh machine in `before`.
-    fn lang_after(before: Lang, text: &str, label: Option<&str>) -> Lang {
-        let mut s = Sim::siri(AssistantMode::Wake);
-        s.m.lang = before;
-        s.wake(0);
-        s.at(5, Event::CaptureStarted);
-        s.at(100, Event::SpeechStarted);
-        s.at(200, Event::SpeechEnded);
-        let job = s.job();
-        s.at(
-            210,
-            Event::Captured {
-                job,
-                speech_ms: 900,
-                silent_input: false,
-            },
-        );
-        s.at(
-            300,
-            Event::Transcribed {
-                job,
-                empty: text.is_empty(),
-                confidence: 0.9,
-                text: text.into(),
-                language: label.map(str::to_owned),
-            },
-        );
-        s.m.lang
-    }
-
-    #[test]
-    fn the_phrase_language_comes_from_the_text_not_the_label() {
-        // English words mislabeled `vi` (forced decode): English phrases.
-        assert_eq!(
-            lang_after(Lang::Vi, "what is the weather", Some("vi")),
-            Lang::En
-        );
-        // Vietnamese letters mislabeled `en` or unlabeled: Vietnamese phrases.
-        assert_eq!(lang_after(Lang::En, "cảm ơn bạn", Some("en")), Lang::Vi);
-        assert_eq!(lang_after(Lang::En, "Hà Nội hôm nay", None), Lang::Vi);
-        // Plain text without Vietnamese letters defaults to English.
-        assert_eq!(lang_after(Lang::Vi, "hello", None), Lang::En);
-        // Nothing heard: the earlier language stays.
-        assert_eq!(lang_after(Lang::Vi, "", Some("en")), Lang::Vi);
-    }
-
-    #[test]
-    fn the_setup_hint_and_the_microphone_notice_are_localized() {
-        let mut s = Sim::siri(AssistantMode::Wake);
-        s.m.lang = Lang::Vi;
-        s.m.policy.setup_hint = Some(errors::localized(Msg::SttMissing));
-        let a = s.wake(0);
-        assert!(
-            a.iter().any(|x| matches!(
-                x,
-                Action::Speak { text, .. } if *text == errors::say(Lang::Vi, Msg::SttMissing)
-            )),
-            "{a:?}"
-        );
     }
 
     #[test]

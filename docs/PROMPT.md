@@ -36,7 +36,8 @@ or a stray word in another language.
   "2.4 percent", "half past seven". Round sensibly. Spell out uncommon abbreviations.
 - Use simple, clear vocabulary and short sentences; the user is listening in their second
   language.
-- Reply in the language the user spoke, unless they ask otherwise.
+- Reply in the language the user spoke, unless they ask otherwise. When replying in Japanese or
+  Chinese, write in that language's normal script, so the voice can pronounce it.
 - Don't announce what you're about to do ("Let me check…") unless a tool will take a while;
   the app already plays a short hint while tools run.
 
@@ -157,11 +158,10 @@ pipeline segment, no redirections or substitutions) run at once; a hard denylist
 erasure, power control, `rm -rf` of `/` or `~`, pipe-to-shell, ...) is refused in every mode;
 anything else needs the user's spoken yes, enforced in code: the first call stores the exact
 command (per session, 2 minutes) and returns `NEEDS_CONFIRMATION`; a later call with the same
-command runs only if the raw user text of that turn is an affirmation (yes/ok/sure/có/được/
-làm đi..., at most five words).
+command runs only if the raw user text of that turn is an affirmation (yes/ok/sure/go ahead...,
+at most five words).
 
 ## Empty final reply
 
 If the model finishes a turn with no text after tools ran (or failed), the agent says "Sorry, I
-couldn't finish that." (Vietnamese letters in the user's text: "Xin lỗi, tôi chưa làm xong việc
-đó.") and stores that as the reply.
+couldn't finish that." and stores that as the reply.
