@@ -13,9 +13,9 @@ use anyhow::{Context, Result};
 /// Supersampling per axis, for smooth edges.
 const SAMPLES: u32 = 3;
 
-type Rgb = [f32; 3];
+pub(crate) type Rgb = [f32; 3];
 
-fn hex(c: u32) -> Rgb {
+pub(crate) fn hex(c: u32) -> Rgb {
     [
         ((c >> 16) & 0xff) as f32 / 255.0,
         ((c >> 8) & 0xff) as f32 / 255.0,
@@ -23,7 +23,7 @@ fn hex(c: u32) -> Rgb {
     ]
 }
 
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+pub(crate) fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let t = t.clamp(0.0, 1.0);
     [
         a[0] + (b[0] - a[0]) * t,
@@ -32,7 +32,7 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     ]
 }
 
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+pub(crate) fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }

@@ -1,10 +1,23 @@
 //! Menu-bar icons drawn in code: anti-aliased RGBA buffers, no asset files.
 //!
-//! Each state has its own colour *and* shape so the state is readable without colour vision:
-//! a small dot (idle), a large dot (listening), a dot in a ring (busy), a bigger dot in a ring
-//! (speaking) and a grey disc with an exclamation mark (error).
+//! The icon is a small version of the overlay's orb: a glossy violet, cyan and pink sphere with
+//! a fixed highlight at the top left. Each state moves in its own way, and also has its own
+//! *shape*, so it reads without colour vision:
+//!
+//! * idle: a still orb;
+//! * listening: a bigger orb with a halo that grows with your voice;
+//! * busy (transcribing or thinking): a smaller orb with a bright comet circling it while its
+//!   colours swirl;
+//! * speaking: an orb sending out sound-wave rings;
+//! * error: a grey disc with an exclamation mark;
+//! * off: an empty ring, drawn as a template image so macOS tints it like other icons.
+//!
+//! Animated states are redrawn about 15 times a second by the tray (see [`IconKind::fps`]); the
+//! idle, error and off icons are drawn once, so a waiting Emily costs no CPU for her icon.
 
 use emily_core::AssistantState;
+
+use crate::app_icon::{Rgb, hex, mix, smoothstep};
 
 /// Edge length of the generated icons in pixels. macOS scales menu-bar icons to about 18 points,
 /// so 44 px is crisp on Retina displays.
@@ -12,16 +25,18 @@ pub const ICON_SIZE: u32 = 44;
 /// Samples per axis used for anti-aliasing.
 const SUPERSAMPLE: u32 = 4;
 
+const TAU: f32 = std::f32::consts::TAU;
+
 /// Which picture to draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
-    /// Waiting: a small black dot, drawn as a macOS template image.
+    /// Waiting: a still orb.
     Idle,
-    /// Recording: a red dot.
+    /// Recording: a bigger orb whose halo follows the microphone level.
     Listening,
-    /// Transcribing or thinking: an amber dot in a ring.
+    /// Transcribing or thinking: a smaller orb with a comet circling it.
     Busy,
-    /// Speaking: a green dot in a ring.
+    /// Speaking: an orb sending out rings.
     Speaking,
     /// Something is wrong: a grey disc with an exclamation mark.
     Error,
@@ -30,19 +45,19 @@ pub enum IconKind {
 }
 
 impl IconKind {
-    /// The idle and off icons are template images (the system tints them for light/dark menu
-    /// bars).
+    /// Only the off icon is a template image (the system tints it for light and dark menu
+    /// bars); the others keep their colours.
     pub fn is_template(self) -> bool {
-        matches!(self, Self::Idle | Self::Off)
+        matches!(self, Self::Off)
     }
 
-    fn color(self) -> [u8; 3] {
+    /// Frames per second while this icon is shown; `None` for still icons.
+    pub fn fps(self) -> Option<u32> {
         match self {
-            Self::Idle | Self::Off => [0, 0, 0],
-            Self::Listening => [235, 64, 52],
-            Self::Busy => [245, 166, 35],
-            Self::Speaking => [52, 199, 89],
-            Self::Error => [142, 142, 147],
+            // The halo follows the voice: a little faster so it feels live.
+            Self::Listening => Some(20),
+            Self::Busy | Self::Speaking => Some(15),
+            Self::Idle | Self::Error | Self::Off => None,
         }
     }
 }
@@ -58,47 +73,254 @@ pub fn kind_for(state: &AssistantState) -> IconKind {
     }
 }
 
-fn dist(x: f32, y: f32, cx: f32, cy: f32) -> f32 {
-    (x - cx).hypot(y - cy)
+/// One moment of an icon: `t` seconds since the state began, and the microphone `level`
+/// (0–1, already smoothed by the caller; only used while listening).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub kind: IconKind,
+    pub t: f32,
+    pub level: f32,
 }
 
-/// Is the point `(x, y)` (in 0..1 icon coordinates) painted?
-fn painted(kind: IconKind, x: f32, y: f32) -> bool {
-    let d = dist(x, y, 0.5, 0.5);
-    match kind {
-        IconKind::Idle => d <= 0.24,
-        IconKind::Off => (0.27..=0.38).contains(&d),
-        IconKind::Listening => d <= 0.38,
-        IconKind::Busy => d <= 0.20 || (0.30..=0.40).contains(&d),
-        IconKind::Speaking => d <= 0.25 || (0.34..=0.44).contains(&d),
-        IconKind::Error => {
-            let bar = (0.46..=0.54).contains(&x) && (0.24..=0.58).contains(&y);
-            let dot = dist(x, y, 0.5, 0.71) <= 0.06;
-            d <= 0.40 && !bar && !dot
+impl Frame {
+    /// The first (or only) frame of `kind`.
+    pub fn still(kind: IconKind) -> Self {
+        Self {
+            kind,
+            t: 0.0,
+            level: 0.0,
         }
     }
 }
 
-/// Render `kind` as a straight-alpha RGBA buffer of `size` x `size` pixels.
-pub fn render(kind: IconKind, size: u32) -> Vec<u8> {
-    let [r, g, b] = kind.color();
+// The overlay's palette (see overlay.html: --a, --b, --c).
+fn violet() -> Rgb {
+    hex(0x6a5cff)
+}
+fn cyan() -> Rgb {
+    hex(0x29c7ff)
+}
+fn pink() -> Rgb {
+    hex(0xff5fa8)
+}
+const WHITE: Rgb = [1.0, 1.0, 1.0];
+
+/// Premultiplied colour + alpha.
+#[derive(Clone, Copy)]
+struct Px {
+    c: Rgb,
+    a: f32,
+}
+
+impl Px {
+    const CLEAR: Self = Self {
+        c: [0.0; 3],
+        a: 0.0,
+    };
+
+    /// Paint `colour` with opacity `alpha` over `self`.
+    fn over(self, colour: Rgb, alpha: f32) -> Self {
+        let alpha = alpha.clamp(0.0, 1.0);
+        let keep = 1.0 - alpha;
+        Self {
+            c: [
+                colour[0] * alpha + self.c[0] * keep,
+                colour[1] * alpha + self.c[1] * keep,
+                colour[2] * alpha + self.c[2] * keep,
+            ],
+            a: alpha + self.a * keep,
+        }
+    }
+}
+
+/// The radius of the orb for a frame, in icon units (the icon is 1 x 1).
+fn orb_radius(f: &Frame) -> f32 {
+    match f.kind {
+        IconKind::Idle => 0.33,
+        IconKind::Listening => {
+            0.33 + 0.07 * f.level.clamp(0.0, 1.0) + 0.008 * (f.t * TAU / 1.6).sin()
+        }
+        IconKind::Busy => 0.27,
+        IconKind::Speaking => 0.29 + 0.015 * (f.t * TAU / 0.9).sin(),
+        IconKind::Error => 0.38,
+        IconKind::Off => 0.0,
+    }
+}
+
+/// How far the orb's colours have turned (radians): they swirl while Emily works.
+fn swirl(f: &Frame) -> f32 {
+    match f.kind {
+        IconKind::Busy => f.t * TAU / 2.4,
+        IconKind::Speaking => f.t * TAU / 6.0,
+        IconKind::Listening => f.t * TAU / 9.0,
+        _ => 0.0,
+    }
+}
+
+/// The colour of the orb's surface at `(u, v)`, the offset from its centre divided by its
+/// radius (so `u² + v² <= 1`). Same recipe as the app icon and the overlay's CSS.
+fn orb_surface(u: f32, v: f32, turn: f32) -> Rgb {
+    let d = u.hypot(v);
+    // The colour lobes turn; the light (highlight and rim) stays put, like a real sphere.
+    let (s, c) = turn.sin_cos();
+    let (ru, rv) = (u * c - v * s, u * s + v * c);
+    let mut col = mix(violet(), cyan(), (ru + rv) * 0.35 + 0.5);
+    let lobe = |col: Rgb, lx: f32, ly: f32, radius: f32, colour: Rgb, strength: f32| {
+        let dist = (ru - lx).hypot(rv - ly);
+        let w = (1.0 - dist / radius).clamp(0.0, 1.0).powf(1.5);
+        mix(col, colour, w * strength)
+    };
+    col = lobe(col, 0.45, 0.55, 0.75, pink(), 0.7);
+    col = lobe(col, -0.45, 0.4, 0.9, cyan(), 0.85);
+    // A soft shadow low on the sphere, then the highlight and a thin bright rim.
+    col = mix(
+        col,
+        hex(0x2b2470),
+        smoothstep(0.55, 1.0, d) * v.max(0.0) * 0.45,
+    );
+    let spot = (1.0 - (u + 0.36).hypot(v + 0.40) / 0.62).clamp(0.0, 1.0);
+    col = mix(col, WHITE, spot.powf(1.6) * 0.85);
+    mix(col, WHITE, smoothstep(0.86, 1.0, d) * 0.30)
+}
+
+/// One sample of a frame at `(x, y)` in `0..1`.
+fn shade(f: &Frame, x: f32, y: f32) -> Px {
+    let (dx, dy) = (x - 0.5, y - 0.5);
+    let r = dx.hypot(dy);
+    let mut px = Px::CLEAR;
+    match f.kind {
+        IconKind::Off => {
+            if (0.27..=0.37).contains(&r) {
+                px = px.over([0.0; 3], 1.0);
+            }
+            return px;
+        }
+        IconKind::Error => {
+            let bar = (0.46..=0.54).contains(&x) && (0.24..=0.58).contains(&y);
+            let dot = (x - 0.5).hypot(y - 0.71) <= 0.06;
+            if r <= 0.38 && !bar && !dot {
+                let col = mix(hex(0xa1a1a8), hex(0x5c5c63), (dy / 0.38 + 1.0) / 2.0);
+                px = px.over(col, 1.0);
+            }
+            return px;
+        }
+        _ => {}
+    }
+
+    let radius = orb_radius(f);
+    // Behind the orb: a halo (listening, speaking), rings (speaking) or a comet (busy).
+    match f.kind {
+        IconKind::Listening => {
+            let strength = 0.22 + 0.6 * f.level.clamp(0.0, 1.0);
+            let glow = (-((r - radius) / 0.075).powi(2)).exp() * strength;
+            if r > radius {
+                px = px.over(mix(violet(), cyan(), 0.55), glow);
+            }
+        }
+        IconKind::Speaking => {
+            for k in 0..2 {
+                let phase = (f.t / 1.5 + k as f32 * 0.5).fract();
+                let ring_r = radius + phase * (0.49 - radius);
+                let fade = (1.0 - phase).powf(1.4) * 0.9;
+                let ring = 1.0 - smoothstep(0.012, 0.03, (r - ring_r).abs());
+                px = px.over(mix(cyan(), pink(), phase), ring * fade);
+            }
+        }
+        IconKind::Busy => {
+            const ORBIT: f32 = 0.42;
+            let band = 1.0 - smoothstep(0.024, 0.045, (r - ORBIT).abs());
+            if band > 0.0 {
+                // Screen angle of this point, and how far it trails behind the comet's head.
+                let head = f.t * TAU / 1.1;
+                let angle = dy.atan2(dx);
+                let behind = (head - angle).rem_euclid(TAU);
+                // The head is bright cyan, the tail fades through violet; colours that show on
+                // light and dark menu bars alike.
+                let tail = (-behind / 1.0).exp() * (1.0 - smoothstep(2.2, 2.8, behind));
+                let colour = mix(cyan(), violet(), (behind / 1.4).min(1.0));
+                px = px.over(colour, band * tail);
+            }
+        }
+        _ => {}
+    }
+    if r <= radius {
+        px = px.over(orb_surface(dx / radius, dy / radius, swirl(f)), 1.0);
+    }
+    px
+}
+
+/// Render `frame` as a straight-alpha RGBA buffer of `size` x `size` pixels.
+pub fn render_frame(frame: &Frame, size: u32) -> Vec<u8> {
     let n = SUPERSAMPLE;
+    let samples = (n * n) as f32;
     let mut out = Vec::with_capacity((size * size * 4) as usize);
     for py in 0..size {
         for px in 0..size {
-            let mut inside = 0u32;
+            let (mut c, mut a) = ([0.0f32; 3], 0.0f32);
             for sy in 0..n {
                 for sx in 0..n {
                     let x = (px as f32 + (sx as f32 + 0.5) / n as f32) / size as f32;
                     let y = (py as f32 + (sy as f32 + 0.5) / n as f32) / size as f32;
-                    inside += u32::from(painted(kind, x, y));
+                    let s = shade(frame, x, y);
+                    for i in 0..3 {
+                        c[i] += s.c[i];
+                    }
+                    a += s.a;
                 }
             }
-            let alpha = (inside * 255 + n * n / 2) / (n * n);
-            out.extend_from_slice(&[r, g, b, alpha as u8]);
+            let alpha = a / samples;
+            let straight = |v: f32| {
+                if alpha <= 0.0 {
+                    0
+                } else {
+                    ((v / samples / alpha).clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+            };
+            out.extend_from_slice(&[
+                straight(c[0]),
+                straight(c[1]),
+                straight(c[2]),
+                (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ]);
         }
     }
     out
+}
+
+/// Render the first frame of `kind`.
+#[cfg(test)]
+pub fn render(kind: IconKind, size: u32) -> Vec<u8> {
+    render_frame(&Frame::still(kind), size)
+}
+
+/// Smooths the microphone level for the listening halo: rises at once, falls gently, so the
+/// halo breathes with the voice instead of flickering.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LevelFollower {
+    shown: f32,
+}
+
+impl LevelFollower {
+    /// Feed a new level (0–1); returns the level to draw.
+    pub fn push(&mut self, level: f32) -> f32 {
+        let level = level.clamp(0.0, 1.0);
+        self.shown = if level > self.shown {
+            level
+        } else {
+            self.shown * 0.82 + level * 0.18
+        };
+        self.shown
+    }
+
+    /// Let the level fall towards zero between microphone updates.
+    pub fn decay(&mut self) -> f32 {
+        self.shown *= 0.9;
+        self.shown
+    }
+
+    pub fn reset(&mut self) {
+        self.shown = 0.0;
+    }
 }
 
 #[cfg(test)]
@@ -134,9 +356,16 @@ mod tests {
     fn corners_are_transparent_and_centres_are_painted() {
         let s = ICON_SIZE;
         for kind in ALL {
-            let buf = render(kind, s);
-            assert_eq!(pixel(&buf, s, 0, 0)[3], 0, "{kind:?}");
-            assert_eq!(pixel(&buf, s, s - 1, s - 1)[3], 0, "{kind:?}");
+            for t in [0.0, 0.37, 1.2] {
+                let f = Frame {
+                    kind,
+                    t,
+                    level: 1.0,
+                };
+                let buf = render_frame(&f, s);
+                assert_eq!(pixel(&buf, s, 0, 0)[3], 0, "{kind:?} t={t}");
+                assert_eq!(pixel(&buf, s, s - 1, s - 1)[3], 0, "{kind:?} t={t}");
+            }
         }
         for kind in [
             IconKind::Idle,
@@ -149,23 +378,23 @@ mod tests {
     }
 
     #[test]
-    fn colours_match_the_state() {
+    fn the_orb_is_colourful_with_a_highlight() {
         let s = ICON_SIZE;
-        let centre = |k| pixel(&render(k, s), s, s / 2, s / 2);
-        assert_eq!(&centre(IconKind::Idle)[..3], &[0, 0, 0]);
-        let red = centre(IconKind::Listening);
-        assert!(red[0] > 200 && red[1] < 100 && red[2] < 100);
-        let green = centre(IconKind::Speaking);
-        assert!(green[1] > green[0] && green[1] > green[2]);
-        let amber = centre(IconKind::Busy);
-        assert!(amber[0] > 200 && amber[1] > 120 && amber[2] < 80);
+        let buf = render(IconKind::Idle, s);
+        let centre = pixel(&buf, s, s / 2, s / 2);
+        // Violet-blue in the middle, not grey or black.
+        assert!(centre[2] > centre[1] && centre[2] > 150, "{centre:?}");
+        // The top-left highlight is brighter than the bottom-right.
+        let lum = |p: [u8; 4]| p[0] as u32 + p[1] as u32 + p[2] as u32;
+        let hi = pixel(&buf, s, (s as f32 * 0.4) as u32, (s as f32 * 0.38) as u32);
+        let lo = pixel(&buf, s, (s as f32 * 0.6) as u32, (s as f32 * 0.66) as u32);
+        assert!(lum(hi) > lum(lo), "{hi:?} vs {lo:?}");
     }
 
     #[test]
     fn error_icon_has_an_exclamation_mark_cutout() {
         let s = ICON_SIZE;
         let buf = render(IconKind::Error, s);
-        // The bar of the "!" is transparent, the disc beside it is not.
         assert_eq!(pixel(&buf, s, s / 2, (s as f32 * 0.4) as u32)[3], 0);
         assert_eq!(pixel(&buf, s, (s as f32 * 0.3) as u32, s / 2)[3], 255);
     }
@@ -173,17 +402,14 @@ mod tests {
     #[test]
     fn edges_are_anti_aliased() {
         let s = ICON_SIZE;
-        let buf = render(IconKind::Listening, s);
+        let buf = render(IconKind::Idle, s);
         let partial = buf
             .as_chunks::<4>()
             .0
             .iter()
             .filter(|p| p[3] > 0 && p[3] < 255)
             .count();
-        assert!(
-            partial > 20,
-            "expected smooth edges, got {partial} partial pixels"
-        );
+        assert!(partial > 20, "expected smooth edges, got {partial}");
     }
 
     #[test]
@@ -195,6 +421,53 @@ mod tests {
                 assert_ne!(pics[i], pics[j], "{:?} vs {:?}", ALL[i], ALL[j]);
             }
         }
+    }
+
+    #[test]
+    fn animated_states_move_and_still_ones_do_not() {
+        let s = 22;
+        for kind in ALL {
+            let a = render_frame(&Frame::still(kind), s);
+            let b = render_frame(
+                &Frame {
+                    kind,
+                    t: 0.4,
+                    level: 0.0,
+                },
+                s,
+            );
+            assert_eq!(kind.fps().is_some(), a != b, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_listening_halo_grows_with_the_voice() {
+        let s = ICON_SIZE;
+        let painted = |level| {
+            let f = Frame {
+                kind: IconKind::Listening,
+                t: 0.0,
+                level,
+            };
+            render_frame(&f, s)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3] as u32)
+                .sum::<u32>()
+        };
+        assert!(painted(1.0) > painted(0.0) + 20_000);
+    }
+
+    #[test]
+    fn the_level_rises_fast_and_falls_slowly() {
+        let mut f = LevelFollower::default();
+        assert_eq!(f.push(0.8), 0.8);
+        let after = f.push(0.0);
+        assert!(after > 0.5 && after < 0.8, "{after}");
+        assert!(f.decay() < after);
+        f.reset();
+        assert_eq!(f.push(0.0), 0.0);
     }
 
     #[test]
@@ -213,8 +486,8 @@ mod tests {
             kind_for(&AssistantState::Error("e".into())),
             IconKind::Error
         );
-        assert!(IconKind::Idle.is_template());
         assert!(IconKind::Off.is_template());
+        assert!(!IconKind::Idle.is_template());
         assert!(!IconKind::Listening.is_template());
     }
 }

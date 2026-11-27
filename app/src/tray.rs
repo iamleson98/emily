@@ -28,7 +28,7 @@ use tray_icon::menu::{
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::cli::{Ctx, RunArgs, config_cmd, login_item};
-use crate::icon::{ICON_SIZE, IconKind, kind_for, render};
+use crate::icon::{Frame, ICON_SIZE, IconKind, LevelFollower, kind_for, render_frame};
 use crate::orchestrator::{Input, InputSender, Orchestrator, input_channel, spawn_signal_handler};
 use crate::overlay::Overlay;
 use crate::runtime::{Needs, Runtime, memory_dir};
@@ -411,9 +411,14 @@ impl MenuIds {
     }
 }
 
-fn icon_for(kind: IconKind) -> Result<Icon> {
-    Icon::from_rgba(render(kind, ICON_SIZE), ICON_SIZE, ICON_SIZE)
+fn icon_for(frame: &Frame) -> Result<Icon> {
+    Icon::from_rgba(render_frame(frame, ICON_SIZE), ICON_SIZE, ICON_SIZE)
         .context("could not build the tray icon")
+}
+
+/// Time between two animation frames at `fps` frames per second.
+fn frame_interval(fps: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(1) / fps.max(1)
 }
 
 /// The menu-bar item and its menu. Main thread only.
@@ -429,6 +434,13 @@ struct TrayView {
     /// What the widgets show now, so a refresh only touches what changed.
     drawn: Option<Rendered>,
     kind: IconKind,
+    /// When the current icon state began (the animation clock).
+    since: Instant,
+    /// The microphone level drawn by the listening halo.
+    level: LevelFollower,
+    shown_level: f32,
+    /// When the next animation frame is due; `None` for still icons.
+    next_frame: Option<Instant>,
 }
 
 impl TrayView {
@@ -484,11 +496,17 @@ impl TrayView {
             quit: quit.id().clone(),
         };
         let kind = IconKind::Idle;
-        let tray = TrayIconBuilder::new()
+        let first = icon_for(&Frame::still(kind))?;
+        let builder = TrayIconBuilder::new();
+        let builder = if kind.is_template() {
+            builder.with_icon_templated(first)
+        } else {
+            builder.with_icon(first)
+        };
+        let tray = builder
             .with_menu(Box::new(menu))
             // A click on the icon talks; the menu is a right-click away.
             .with_menu_on_left_click(false)
-            .with_icon_templated(icon_for(kind)?)
             .with_tooltip(model.name.clone())
             .build()
             .context("could not create the menu-bar icon")?;
@@ -503,6 +521,10 @@ impl TrayView {
             model,
             drawn: None,
             kind,
+            since: Instant::now(),
+            level: LevelFollower::default(),
+            shown_level: 0.0,
+            next_frame: None,
         };
         view.refresh();
         Ok(view)
@@ -535,21 +557,62 @@ impl TrayView {
         let kind = now.icon;
         if kind != self.kind {
             self.kind = kind;
-            match icon_for(kind) {
-                Ok(icon) => {
-                    let result = if kind.is_template() {
-                        self.tray.set_icon_templated(Some(icon))
-                    } else {
-                        self.tray.set_icon(Some(icon))
-                    };
-                    if let Err(e) = result {
-                        tracing::warn!("could not update the tray icon: {e}");
-                    }
-                }
-                Err(e) => tracing::warn!("{e:#}"),
-            }
+            let start = Instant::now();
+            self.since = start;
+            self.level.reset();
+            self.shown_level = 0.0;
+            self.draw_icon(&Frame::still(kind));
+            self.next_frame = kind.fps().map(|fps| start + frame_interval(fps));
         }
         self.drawn = Some(now);
+    }
+
+    fn draw_icon(&self, frame: &Frame) {
+        match icon_for(frame) {
+            Ok(icon) => {
+                let result = if frame.kind.is_template() {
+                    self.tray.set_icon_templated(Some(icon))
+                } else {
+                    self.tray.set_icon(Some(icon))
+                };
+                if let Err(e) = result {
+                    tracing::warn!("could not update the tray icon: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("{e:#}"),
+        }
+    }
+
+    /// A new microphone level (about 15 a second); drawn by the next listening frame.
+    fn on_level(&mut self, level: f32) {
+        if self.kind == IconKind::Listening {
+            self.shown_level = self.level.push(level);
+        }
+    }
+
+    /// Draw the next animation frame if one is due.
+    fn tick(&mut self, now: Instant) {
+        let (Some(due), Some(fps)) = (self.next_frame, self.kind.fps()) else {
+            return;
+        };
+        if now < due {
+            return;
+        }
+        let frame = Frame {
+            kind: self.kind,
+            t: now.duration_since(self.since).as_secs_f32(),
+            level: self.shown_level,
+        };
+        self.draw_icon(&frame);
+        // Between microphone updates the halo settles instead of freezing.
+        self.shown_level = self.level.decay();
+        // Skip frames we were too late for rather than drawing them all at once.
+        let step = frame_interval(fps);
+        let mut next = due + step;
+        while next <= now {
+            next += step;
+        }
+        self.next_frame = Some(next);
     }
 
     fn apply(&mut self, event: &UiEvent) {
@@ -751,6 +814,9 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
                 }
                 overlay.handle(target, &event, now);
                 if let Some(v) = view.as_mut() {
+                    if let UiEvent::Level(level) = event {
+                        v.on_level(level);
+                    }
                     v.apply(&event);
                 }
             }
@@ -846,10 +912,16 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
             _ => {}
         }
         overlay.poll(target, now);
+        if let Some(v) = view.as_mut() {
+            v.tick(now);
+        }
         if *control_flow != ControlFlow::Exit {
-            *control_flow = overlay
-                .next_wake(now)
-                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+            let icon_wake = view.as_ref().and_then(|v| v.next_frame);
+            let wake = match (overlay.next_wake(now), icon_wake) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            *control_flow = wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         }
     })
 }
