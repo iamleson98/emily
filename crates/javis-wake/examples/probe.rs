@@ -1,7 +1,7 @@
 //! Run WAV files through the detector and print the keyword lines, detections, and the
 //! real-time factor.
 //!
-//! `cargo run --release -p javis-wake --example probe -- [--phrase "hey javis"] [--sens 0.5]
+//! `cargo run --release -p javis-wake --example probe -- [--phrase "hey emily"] [--sens 0.5]
 //!  [--model DIR] a.wav b.wav ...`
 
 use std::path::PathBuf;
@@ -10,7 +10,7 @@ use std::time::Instant;
 use javis_wake::{Detector, TokenTable, Tuning, keyword_lines, models};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut phrase = "hey javis".to_owned();
+    let mut phrase = "hey emily".to_owned();
     let mut sens = 0.5f32;
     let mut model: Option<PathBuf> = None;
     let mut lines_file: Option<PathBuf> = None;

@@ -1,16 +1,16 @@
-# Javis
+# Emily
 
-A voice assistant for macOS that lives in your menu bar. Say **"Hey Javis"** (or click the
+A voice assistant for macOS that lives in your menu bar. Say **"Hey Emily"** (or click the
 icon), talk naturally, and hear the answer. Speech recognition, the wake word and the voice all
 run **locally on your Mac**; only the text of your request goes to the AI provider you choose.
 
 - **Fast:** about 2–3 s from the end of your sentence to the start of the answer. It speaks
   the first sentence while the model is still writing the rest.
-- **Light:** a single 30 MB Rust binary; ~3% of one CPU core while waiting for "Hey Javis".
+- **Light:** a single 30 MB Rust binary; ~3% of one CPU core while waiting for "Hey Emily".
 - **Smart:** a fast model chats with you and hands hard questions to a stronger one
-  (`ask_expert`) and code or documents to it (`deep_work`, which writes files to `~/Documents/Javis`).
+  (`ask_expert`) and code or documents to it (`deep_work`, which writes files to `~/Documents/Emily`; an existing `~/Documents/Javis` keeps being used until you create the new folder).
 - **Remembers you:** long-term memory in plain markdown files you can read and edit, with fast local search (a rebuildable SQLite index next to them), short summaries of past conversations, and a weekly tidy that merges duplicates and retires stale notes.
-- **English:** speech recognition, the voice and Javis's own phrases are English. Other
+- **English:** speech recognition, the voice and Emily's own phrases are English. Other
   languages for recognition are configurable.
 - **Your providers:** DeepSeek (default), OpenRouter (including free models), Anthropic, OpenAI,
   Gemini, Groq, Meta (Muse Spark), xAI, Mistral, Ollama, or any OpenAI-compatible server.
@@ -18,31 +18,31 @@ run **locally on your Mac**; only the text of your request goes to the AI provid
 ## Quick start
 
 ```bash
-./scripts/bundle.sh          # builds dist/Javis.app
+./scripts/bundle.sh          # builds dist/Emily.app
 javis install                # copies it to Applications and starts it at login
 javis keys set deepseek      # paste your API key (stored in the macOS Keychain)
 javis models download        # speech, voice and wake-word models (~950 MB, once)
 ```
 
-Then open **Javis** from Applications (or log out and in). A dot appears in the menu bar.
+Then open **Emily** from Applications (or log out and in). A dot appears in the menu bar.
 
-> The first time, macOS asks for microphone access and, when Javis first reads your API key,
-> for your password: choose **Always Allow**. Javis is signed with a stable identity, so this
+> The first time, macOS asks for microphone access and, when Emily first reads your API key,
+> for your password: choose **Always Allow**. Emily is signed with a stable identity, so this
 > doesn't come back after updates.
 
-## Talking to Javis
+## Talking to Emily
 
 | To… | Do this |
 |---|---|
-| Start | Say **"Hey Javis"**, click the menu-bar icon, or hold **⌥ Space** |
+| Start | Say **"Hey Emily"**, click the menu-bar icon, or hold **⌥ Space** |
 | Follow up | Just keep talking within ~6 s after it answers. No wake word needed |
-| Interrupt | Say **"Javis, stop"** or "Hey Javis" while it speaks, click the orb, or press ⌥ Space |
+| Interrupt | Say **"Emily, stop"** or "Hey Emily" while it speaks, click the orb, or press ⌥ Space |
 | Finish | Say **"stop"**, **"thanks"**, **"that's all"**, click the orb, or stay quiet |
-| Wake word misses you? | Menu bar → **Train Wake Word for My Voice…** (or `javis wake calibrate`): say "Hey Javis" 3 times |
+| Wake word misses you? | Menu bar → **Train Wake Word for My Voice…** (or `javis wake calibrate`): say "Hey Emily" 3 times |
 | Pause listening | Menu bar → Mode → **Click / hotkey only** or **Off** (the mic fully closes) |
 
-The floating orb in the top-right corner shows what Javis **heard**. If it misheard you, you'll
-see it immediately. Low-confidence transcripts get a small "?" and Javis double-checks before
+The floating orb in the top-right corner shows what Emily **heard**. If it misheard you, you'll
+see it immediately. Low-confidence transcripts get a small "?" and Emily double-checks before
 doing anything costly.
 
 Examples: *"What's the weather today?"* · *"How is Nvidia's stock doing?"* · *"Remember that
@@ -83,11 +83,13 @@ ja = "system:Kyoko"
 [assistant]
 mode = "wake"                  # wake | click | off
 wake_sensitivity = 0.5         # higher = wakes more easily
-follow_up_secs = 8             # how long Javis keeps listening after a reply
+follow_up_secs = 8             # how long Emily keeps listening after a reply
 # max_follow_ups = 0           # 0 = a conversation lasts as long as you keep talking
 idle_unload_secs = 300         # unload the speech models after this long without a conversation (0 = never); idle memory ~150 MB instead of ~1.9 GB
 
 [agent]
+# name = "Emily"               # what the assistant calls itself (system prompt, menu, notifications);
+                               # keep wake_phrase in step: "hey <name>"
 home_location = "Hanoi"
 ```
 
@@ -100,7 +102,7 @@ tavily` or `brave` (web search), then set `[tools] web_search = "tavily"`.
 ## Commands
 
 ```
-javis run            menu-bar app (what Javis.app runs)
+javis run            menu-bar app (what Emily.app runs)
 javis listen         voice mode in the terminal (press Enter to talk), handy for debugging
 javis chat | ask     text mode through the same agent
 javis doctor         check keys, models, microphone, provider latency
@@ -109,7 +111,7 @@ javis keys …         set / list / remove API keys (Keychain)
 javis models …       list / download models
 javis memory …       list / show / search / forget / tidy (`--dry-run`) memories, or open the folder
 javis wake calibrate teach the wake word your pronunciation (3 takes, ~10 s)
-javis install        copy Javis.app to Applications and start it at login
+javis install        copy Emily.app to Applications and start it at login
 javis say | transcribe   test the voice or speech recognition
 javis eval …         record your own voice and measure recognition on it
 ```
@@ -165,3 +167,20 @@ See `docs/ARCHITECTURE.md` (design), `docs/CONTRACTS.md` (module APIs), `docs/AP
 cargo test --release --workspace
 ./scripts/install-dev.sh      # build, sign with a stable identity, install to ~/.local/bin
 ```
+
+## Renamed from Javis
+
+The assistant is now called **Emily** (the voice is female). What changed and what did not:
+
+- **Wake word**: "Hey Emily" (stop: "Emily stop"). A config that sets `wake_phrase = "hey javis"`
+  explicitly keeps working; only the default changed.
+- **Learned wake keywords** (`assistant.wake_extra_keywords`) are tied to the phrase they were
+  trained for. Lines trained for "Hey Javis" are ignored under "Hey Emily" (a warning in the log
+  says so): run `javis wake calibrate` (or *Train Wake Word for My Voice…*) again. New lines are
+  saved with an `@hey_emily` tag; untagged lines from older versions are kept only if their
+  letters are close to the current phrase.
+- **Unchanged on purpose**: the `javis` command, the Keychain service `javis`, `~/.config/javis`,
+  `~/Library/Application Support/javis`, the logs folder, the `JAVIS_*` variables and the bundle
+  identifier `dev.javis.agent` (so the microphone permission and Keychain "Always Allow" carry over).
+- **Upgrading**: `scripts/bundle.sh` then `javis install` installs `Emily.app`, removes
+  `/Applications/Javis.app` and points the login item (same LaunchAgent label) at the new app.

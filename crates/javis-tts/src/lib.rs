@@ -1,4 +1,4 @@
-//! Text-to-speech for Javis: local Kokoro-82M (sherpa-onnx), macOS `say`, and OpenAI.
+//! Text-to-speech for Emily: local Kokoro-82M (sherpa-onnx), macOS `say`, and OpenAI.
 //!
 //! All synthesis is blocking; call from `spawn_blocking`. Backends are `Send + Sync` and may be
 //! shared freely; the Kokoro engine serialises calls internally.

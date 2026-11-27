@@ -37,7 +37,7 @@ fn edit(ctx: &Ctx) -> Result<()> {
     open_in_editor(&ctx.config_path)?;
     match Config::load_from(&ctx.config_path) {
         Ok(_) => println!(
-            "Config is valid. Choose \"Reload Config\" in the menu (or restart Javis) to apply it."
+            "Config is valid. Choose \"Reload Config\" in the menu (or restart Emily) to apply it."
         ),
         Err(e) => println!("Warning: the config does not load yet: {e}"),
     }

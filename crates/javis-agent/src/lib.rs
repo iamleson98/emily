@@ -1,4 +1,4 @@
-//! The Javis agent: conversation state, the model↔tool loop, tools, and speech shaping.
+//! The Emily agent: conversation state, the model↔tool loop, tools, and speech shaping.
 //!
 //! Entry point: [`Agent::run_turn`]. The caller (the voice orchestrator or the text CLI) feeds a
 //! user utterance and receives [`AgentEvent`]s as the model streams; speakable sentences are

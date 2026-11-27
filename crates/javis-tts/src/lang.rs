@@ -1,7 +1,7 @@
 //! Script-based language detection for routing speech to the right voice.
 //!
 //! This is deliberately a cheap heuristic over Unicode scripts, not a language identifier: it
-//! only needs to tell apart the languages Javis can have dedicated voices for (Japanese,
+//! only needs to tell apart the languages Emily can have dedicated voices for (Japanese,
 //! Chinese) from "everything else" (the default voice).
 
 fn is_kana(c: char) -> bool {

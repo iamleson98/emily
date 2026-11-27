@@ -96,7 +96,7 @@ pub fn pretty_hotkey(spec: &str) -> String {
         .collect()
 }
 
-/// "hey javis" becomes "Hey Javis".
+/// "hey emily" becomes "Hey Emily".
 pub fn title_case(phrase: &str) -> String {
     phrase
         .split_whitespace()
@@ -157,7 +157,9 @@ pub struct TrayModel {
     pub hotkey_label: String,
     /// The wake phrase, for display.
     pub wake_phrase: String,
-    /// What the user is asked to do while Javis learns their voice.
+    /// The assistant's name (`agent.name`), for display.
+    pub name: String,
+    /// What the user is asked to do while Emily learns their voice.
     pub prompt: Option<String>,
     /// The background task's status line ("Working on: chess program, 2 min").
     pub task: Option<String>,
@@ -194,6 +196,7 @@ impl TrayModel {
             last: None,
             hotkey_label: pretty_hotkey(&cfg.hotkey.key),
             wake_phrase: title_case(&cfg.assistant.wake_phrase),
+            name: cfg.agent.display_name().to_owned(),
             prompt: None,
             task: None,
         }
@@ -271,7 +274,7 @@ impl TrayModel {
 
     fn standing_by_text(&self) -> String {
         match (self.mode, &self.wake) {
-            (AssistantMode::Off, _) => "Javis is off".to_owned(),
+            (AssistantMode::Off, _) => format!("{} is off", self.name),
             (AssistantMode::Wake, WakeStatus::Listening) => {
                 format!("Listening for \u{201C}{}\u{201D}", self.wake_phrase)
             }
@@ -343,7 +346,8 @@ impl TrayModel {
     /// Hover text of the icon.
     pub fn tooltip(&self) -> String {
         format!(
-            "Javis: {}. Click to talk, right-click for the menu.",
+            "{} \u{2014} {}. Click to talk, right-click for the menu.",
+            self.name,
             self.status_text()
         )
     }
@@ -452,7 +456,7 @@ impl TrayView {
         let edit = MenuItem::new("Edit Config", true, None);
         let reload = MenuItem::new("Reload Config", true, None);
         let login = CheckMenuItem::new("Start at Login", true, login_item::is_enabled(), None);
-        let quit = MenuItem::new("Quit Javis", true, None);
+        let quit = MenuItem::new(format!("Quit {}", model.name), true, None);
         let menu = Menu::new();
         let (sep1, sep2, sep3) = (
             PredefinedMenuItem::separator(),
@@ -485,7 +489,7 @@ impl TrayView {
             // A click on the icon talks; the menu is a right-click away.
             .with_menu_on_left_click(false)
             .with_icon_templated(icon_for(kind)?)
-            .with_tooltip("Javis")
+            .with_tooltip(model.name.clone())
             .build()
             .context("could not create the menu-bar icon")?;
         let mut view = Self {
@@ -605,7 +609,7 @@ fn edit_config(path: &std::path::Path) {
     }
 }
 
-/// Run the menu-bar app. Does not return until Javis quits.
+/// Run the menu-bar app. Does not return until Emily quits.
 ///
 /// `rt` is kept alive for the life of the process (the event loop never returns).
 pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
@@ -780,18 +784,20 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
                             // Show the choice at once; the orchestrator confirms it.
                             v.apply(&UiEvent::Mode(mode));
                         } else {
-                            v.set_notice(Some(
-                                "Javis is still starting; try again in a moment.".into(),
-                            ));
+                            v.set_notice(Some(format!(
+                                "{} is still starting; try again in a moment.",
+                                v.model.name
+                            )));
                         }
                     }
                     Some(MenuAction::TrainWake) => {
                         if ready {
                             inputs.send(Input::TrainWake);
                         } else {
-                            v.set_notice(Some(
-                                "Javis is still starting; try again in a moment.".into(),
-                            ));
+                            v.set_notice(Some(format!(
+                                "{} is still starting; try again in a moment.",
+                                v.model.name
+                            )));
                         }
                     }
                     Some(MenuAction::OpenWorkspace) => open_workspace(&cfg),
@@ -894,7 +900,7 @@ mod tests {
 
     #[test]
     fn wake_phrases_are_title_cased() {
-        assert_eq!(title_case("hey javis"), "Hey Javis");
+        assert_eq!(title_case("hey emily"), "Hey Emily");
         assert_eq!(title_case("  ok   computer "), "Ok Computer");
         assert_eq!(title_case(""), "");
     }
@@ -943,7 +949,7 @@ mod tests {
     fn standing_by_says_what_will_wake_javis() {
         let mut m = model(AssistantMode::Wake);
         m.apply(&UiEvent::Wake(WakeStatus::Listening));
-        assert_eq!(m.status_text(), "Listening for \u{201C}Hey Javis\u{201D}");
+        assert_eq!(m.status_text(), "Listening for \u{201C}Hey Emily\u{201D}");
         m.apply(&UiEvent::Wake(WakeStatus::SettingUp));
         assert_eq!(m.status_text(), "Setting up wake word…");
         m.apply(&UiEvent::Wake(WakeStatus::Unavailable(
@@ -960,7 +966,25 @@ mod tests {
         let m = model(AssistantMode::Click);
         assert_eq!(m.status_text(), "Ready: click or press ⌥Space");
         let m = model(AssistantMode::Off);
-        assert_eq!(m.status_text(), "Javis is off");
+        assert_eq!(m.status_text(), "Emily is off");
+    }
+
+    #[test]
+    fn the_menu_shows_the_configured_name() {
+        let m = TrayModel::new(&Config::default(), None);
+        assert_eq!(m.name, "Emily");
+        assert!(
+            m.tooltip().starts_with("Emily \u{2014} "),
+            "{}",
+            m.tooltip()
+        );
+        let mut cfg = Config::default();
+        cfg.agent.name = "Nova".into();
+        cfg.assistant.mode = AssistantMode::Off;
+        let mut m = TrayModel::new(&cfg, None);
+        m.apply(&UiEvent::Ready);
+        assert_eq!(m.status_text(), "Nova is off");
+        assert!(m.tooltip().starts_with("Nova \u{2014} Nova is off"));
     }
 
     #[test]
@@ -992,7 +1016,7 @@ mod tests {
         m.apply(&UiEvent::FollowUp);
         assert_eq!(m.status_text(), "Listening for a follow-up…");
         m.apply(&UiEvent::State(AssistantState::Idle));
-        assert_eq!(m.status_text(), "Listening for \u{201C}Hey Javis\u{201D}");
+        assert_eq!(m.status_text(), "Listening for \u{201C}Hey Emily\u{201D}");
     }
 
     #[test]
@@ -1005,7 +1029,7 @@ mod tests {
             "Wake word unavailable: no microphone found. Click to talk instead.".into(),
         ));
         m.apply(&UiEvent::Wake(WakeStatus::Listening));
-        assert_eq!(m.status_text(), "Listening for \u{201C}Hey Javis\u{201D}");
+        assert_eq!(m.status_text(), "Listening for \u{201C}Hey Emily\u{201D}");
         // Other notices stay.
         m.apply(&UiEvent::Notice("Setup needed: key".into()));
         m.apply(&UiEvent::Wake(WakeStatus::Listening));
@@ -1053,8 +1077,8 @@ mod tests {
     #[test]
     fn mode_labels() {
         assert_eq!(
-            mode_label(AssistantMode::Wake, "Hey Javis"),
-            "Wake word (\u{201C}Hey Javis\u{201D})"
+            mode_label(AssistantMode::Wake, "Hey Emily"),
+            "Wake word (\u{201C}Hey Emily\u{201D})"
         );
         assert_eq!(
             mode_label(AssistantMode::Click, "x"),
@@ -1191,7 +1215,7 @@ mod tests {
     fn training_shows_its_prompt_and_can_be_stopped_by_a_click() {
         let mut m = model(AssistantMode::Wake);
         m.apply(&UiEvent::Wake(WakeStatus::Listening));
-        let prompt = "Say \u{201C}Hey Javis\u{201D} now\u{2026} (2/3)";
+        let prompt = "Say \u{201C}Hey Emily\u{201D} now\u{2026} (2/3)";
         m.apply(&UiEvent::Prompt(prompt.into()));
         assert_eq!(m.status_text(), prompt);
         assert!(m.is_active(), "the icon now stops it");
@@ -1199,6 +1223,6 @@ mod tests {
         // Back to standby when it ends.
         m.apply(&UiEvent::State(AssistantState::Idle));
         assert!(!m.is_active());
-        assert_eq!(m.status_text(), "Listening for \u{201C}Hey Javis\u{201D}");
+        assert_eq!(m.status_text(), "Listening for \u{201C}Hey Emily\u{201D}");
     }
 }

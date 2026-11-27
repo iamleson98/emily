@@ -199,8 +199,27 @@ impl Config {
     }
 
     /// The agent workspace with `~` expanded.
+    ///
+    /// The default workspace is `~/Documents/Emily`; when that folder does not exist yet but the
+    /// folder the assistant used under its old name (`~/Documents/Javis`) does, the old one keeps
+    /// being used so existing files are not orphaned. A workspace set explicitly is never
+    /// redirected.
     pub fn workspace_dir(&self) -> PathBuf {
-        paths::expand_tilde(&self.agent.workspace)
+        pick_workspace(
+            self.agent.workspace == DEFAULT_WORKSPACE,
+            paths::expand_tilde(&self.agent.workspace),
+            paths::expand_tilde(LEGACY_WORKSPACE),
+        )
+    }
+}
+
+/// The workspace to use: `dir`, except that the default one yields to `legacy` while only the
+/// legacy folder exists.
+fn pick_workspace(is_default: bool, dir: PathBuf, legacy: PathBuf) -> PathBuf {
+    if is_default && !dir.exists() && legacy.is_dir() {
+        legacy
+    } else {
+        dir
     }
 }
 
@@ -211,7 +230,7 @@ pub enum HotkeyMode {
     /// Hold the hotkey while speaking; release to send.
     #[default]
     Hold,
-    /// Press once to start; Javis stops when you go quiet (or press again).
+    /// Press once to start; Emily stops when you go quiet (or press again).
     Toggle,
 }
 
@@ -582,11 +601,19 @@ pub fn builtin_provider(id: &str) -> Option<ProviderConfig> {
     })
 }
 
+/// The assistant's default name.
+const DEFAULT_NAME: &str = "Emily";
+/// Default agent workspace.
+const DEFAULT_WORKSPACE: &str = "~/Documents/Emily";
+/// Workspace of the assistant's previous name, still used when it exists and the new one does not.
+const LEGACY_WORKSPACE: &str = "~/Documents/Javis";
+
 /// Agent behaviour.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
-    /// Name the assistant uses for itself.
+    /// Name the assistant uses for itself; the prompt, the wake-word self-trigger guard and the
+    /// menu all derive from it. Keep it in step with `assistant.wake_phrase` ("hey <name>").
     pub name: String,
     /// Folder the agent may read and write (supports `~`).
     pub workspace: String,
@@ -606,11 +633,22 @@ pub struct AgentConfig {
     pub coding_agent_timeout_secs: u64,
 }
 
+impl AgentConfig {
+    /// The name the assistant goes by: `name`, trimmed, or "Emily" when it is blank. The system
+    /// prompt, the self-trigger guard and every user-facing text derive from this.
+    pub fn display_name(&self) -> &str {
+        match self.name.trim() {
+            "" => DEFAULT_NAME,
+            name => name,
+        }
+    }
+}
+
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            name: "Javis".into(),
-            workspace: "~/Documents/Javis".into(),
+            name: DEFAULT_NAME.into(),
+            workspace: DEFAULT_WORKSPACE.into(),
             home_location: String::new(),
             extra_instructions: String::new(),
             max_history_messages: 40,
@@ -776,7 +814,7 @@ pub struct AssistantConfig {
     pub wake_phrase: String,
     /// 0–1; higher triggers more easily (more false wakes).
     pub wake_sensitivity: f32,
-    /// After Javis finishes speaking, keep listening this long for a follow-up (0 = off).
+    /// After Emily finishes speaking, keep listening this long for a follow-up (0 = off).
     pub follow_up_secs: u32,
     /// Show the floating orb/transcript overlay.
     pub overlay: bool,
@@ -786,7 +824,7 @@ pub struct AssistantConfig {
     pub wake_extra_keywords: Vec<String>,
     /// Follow-up turns allowed in a row without a new wake word or click (0 = no limit, the
     /// default). What keeps background speech, like a TV, from holding a conversation open is
-    /// the follow-up window itself: speech must start within `follow_up_secs` of Javis finishing,
+    /// the follow-up window itself: speech must start within `follow_up_secs` of Emily finishing,
     /// and empty, low-confidence or very short captures end the conversation.
     pub max_follow_ups: u32,
     /// Unload the speech models (recogniser and Kokoro voice, about 1.7 GB together) after this
@@ -800,7 +838,7 @@ impl Default for AssistantConfig {
     fn default() -> Self {
         Self {
             mode: AssistantMode::Wake,
-            wake_phrase: "hey javis".into(),
+            wake_phrase: "hey emily".into(),
             wake_sensitivity: 0.5,
             follow_up_secs: 8,
             overlay: true,
@@ -813,8 +851,8 @@ impl Default for AssistantConfig {
                 "that is all",
                 "thank you",
                 "thanks",
-                "thanks javis",
-                "thank you javis",
+                "thanks emily",
+                "thank you emily",
                 "goodbye",
                 "bye",
                 "stop listening",
@@ -835,6 +873,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_assistant_is_called_emily_by_default_and_the_name_is_configurable() {
+        let cfg = Config::default();
+        assert_eq!(cfg.agent.name, "Emily");
+        assert_eq!(cfg.agent.display_name(), "Emily");
+        assert_eq!(cfg.assistant.wake_phrase, "hey emily");
+        assert!(
+            cfg.assistant
+                .end_phrases
+                .contains(&"thanks emily".to_owned())
+        );
+
+        let named = Config::from_toml("[agent]\nname = \"  Nova \"").expect("config");
+        assert_eq!(named.agent.display_name(), "Nova");
+        let blank = Config::from_toml("[agent]\nname = \"\"").expect("config");
+        assert_eq!(blank.agent.display_name(), "Emily");
+    }
+
+    #[test]
+    fn a_config_that_still_says_hey_javis_is_honoured() {
+        let cfg = Config::from_toml(
+            "[agent]\nname = \"Javis\"\n[assistant]\nwake_phrase = \"hey javis\"\nwake_extra_keywords = [\"▁HE Y ▁JA VI S\"]",
+        )
+        .expect("config");
+        assert_eq!(cfg.assistant.wake_phrase, "hey javis");
+        assert_eq!(cfg.agent.display_name(), "Javis");
+        assert_eq!(cfg.assistant.wake_extra_keywords, ["▁HE Y ▁JA VI S"]);
+    }
+
+    #[test]
+    fn the_old_workspace_is_kept_until_the_new_one_exists() {
+        let root =
+            std::env::temp_dir().join(format!("javis-workspace-test-{}", std::process::id()));
+        let (new, old) = (root.join("Emily"), root.join("Javis"));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        // Neither exists: the new default.
+        assert_eq!(pick_workspace(true, new.clone(), old.clone()), new);
+        // Only the old one: it keeps being used.
+        std::fs::create_dir(&old).expect("mkdir");
+        assert_eq!(pick_workspace(true, new.clone(), old.clone()), old);
+        // A workspace set explicitly is never redirected.
+        assert_eq!(pick_workspace(false, new.clone(), old.clone()), new);
+        // Both: the new one.
+        std::fs::create_dir(&new).expect("mkdir");
+        assert_eq!(pick_workspace(true, new.clone(), old), new);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn idle_unload_defaults_to_five_minutes_and_is_validated() {
         let mut cfg = Config::default();
         assert_eq!(cfg.assistant.idle_unload_secs, 300);
@@ -853,7 +939,7 @@ mod tests {
         assert_eq!(parsed.assistant.idle_unload_secs, 60);
     }
 
-    /// A config written when Javis still supported Vietnamese must keep loading.
+    /// A config written when Emily still supported Vietnamese must keep loading.
     #[test]
     fn old_vietnamese_config_still_loads() {
         let cfg = Config::from_toml(

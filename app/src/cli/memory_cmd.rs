@@ -74,7 +74,7 @@ fn open_dir(dir: &std::path::Path) -> Result<()> {
 
 fn list(memories: &[Memory]) {
     if memories.is_empty() {
-        println!("No memories yet. Javis learns them from your conversations.");
+        println!("No memories yet. Emily learns them from your conversations.");
         return;
     }
     let now = chrono::Utc::now();

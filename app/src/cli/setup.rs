@@ -266,7 +266,7 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
     };
     let mut prompter = Prompter;
 
-    println!("Javis setup. Press Enter to accept the suggestion in [brackets].");
+    println!("Emily setup. Press Enter to accept the suggestion in [brackets].");
     if ctx.config_path.exists()
         && !prompter.confirm(
             &format!(
@@ -280,7 +280,7 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
         return Ok(());
     }
 
-    // 1. The model Javis talks to.
+    // 1. The model Emily talks to.
     let current_fast = cfg
         .llm
         .profile(&cfg.llm.fast_profile)
@@ -288,7 +288,7 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
         .unwrap_or_else(|_| "deepseek".into());
     let fast_provider = ask_provider(
         &mut prompter,
-        "1. Conversation model (fast and cheap; Javis talks with this one)",
+        "1. Conversation model (fast and cheap; Emily talks with this one)",
         &current_fast,
     )?;
     let (fast_suggest, smart_suggest) = suggested_models(&fast_provider);
@@ -431,7 +431,7 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
     let healthy = doctor::run(ctx).await?;
     if healthy {
         println!(
-            "\nAll set. Start Javis with `javis` (menu bar) or try `javis listen` in the terminal."
+            "\nAll set. Start Emily with `javis` (menu bar) or try `javis listen` in the terminal."
         );
     } else {
         println!(

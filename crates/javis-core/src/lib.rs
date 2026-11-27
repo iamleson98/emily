@@ -1,4 +1,4 @@
-//! Shared foundation for Javis: configuration, well-known paths, secrets and assistant state.
+//! Shared foundation for Emily: configuration, well-known paths, secrets and assistant state.
 #![warn(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 

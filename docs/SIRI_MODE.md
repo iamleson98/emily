@@ -1,16 +1,16 @@
 # Siri-style operation — design
 
-Goal: Javis runs as a background menu-bar app (no terminal). The user wakes it by voice
-("Hey Javis"), by clicking the menu-bar icon / overlay orb, or by the hotkey; has a natural
+Goal: Emily runs as a background menu-bar app (no terminal). The user wakes it by voice
+("Hey Emily"), by clicking the menu-bar icon / overlay orb, or by the hotkey; has a natural
 back-and-forth; and ends it by voice ("stop", "thanks", "that's all") or by clicking.
 
 ## Modes (persisted in config `[assistant] mode`, switchable from the tray)
 
 | mode | mic | what triggers a conversation |
 |---|---|---|
-| `off` | closed (no orange dot) | nothing (tray shows "Javis is off") |
+| `off` | closed (no orange dot) | nothing (tray shows "Emily is off") |
 | `click` | closed until triggered | tray click, orb click, hotkey |
-| `wake` (default) | open, wake-word detector only | "Hey Javis", or any `click` trigger |
+| `wake` (default) | open, wake-word detector only | "Hey Emily", or any `click` trigger |
 
 The wake-word detector runs in its own lightweight capture pipeline (16 kHz, small frames). It
 never sends audio anywhere and never feeds the LLM. While a conversation is active the
@@ -36,12 +36,12 @@ Any state ──click orb / tray "Stop" / hotkey tap while not listening──�
   stay silent for "stop"/"cancel"/"never mind"/"that's all"/"goodbye"/"bye").
   Matching is on the whole utterance (≤ 4 words) so "stop the timer" still goes to the LLM.
   Also accepted while Speaking via the stop path below.
-- **Saying "stop" while Javis is speaking**: without echo cancellation the mic hears Javis's
+- **Saying "stop" while Emily is speaking**: without echo cancellation the mic hears Emily's
   own voice, so we do NOT run full STT during playback. Instead the wake-word engine (which is
-  open-vocabulary or trained on the user's voice) also listens for "Javis, stop" /
-  "Hey Javis" during playback; on detection → barge-in (stop audio, go to Listening).
+  open-vocabulary or trained on the user's voice) also listens for "Emily, stop" /
+  "Hey Emily" during playback; on detection → barge-in (stop audio, go to Listening).
   Self-trigger guard: ignore detections while the currently playing sentence contains the
-  word "Javis" (the assistant saying its own name). If echo-cancelled input becomes available
+  word "Emily" (the assistant saying its own name). If echo-cancelled input becomes available
   (VoiceProcessingIO), a later version can allow plain "stop" during playback.
 - Follow-up window uses the same capture with VAD; a false start (cough) that yields an
   empty / very short transcript returns to FollowUp once, then Standby.
@@ -63,23 +63,23 @@ Small borderless, transparent, always-on-top, non-activating window at the top-r
 ## Tray menu (updated)
 
 ```
-● Javis — Listening for "Hey Javis"      (status, disabled)
+● Emily — Listening for "Hey Emily"      (status, disabled)
   Talk now                               (starts a conversation)
-  Mode ▸  ✓ Wake word ("Hey Javis")  |  Click / hotkey only  |  Off
+  Mode ▸  ✓ Wake word ("Hey Emily")  |  Click / hotkey only  |  Off
   ─────────
   Last: "what is the weather today"      (disabled)
   Open Workspace · Open Memory · Edit Config · Reload Config
   ✓ Start at Login
   ─────────
-  Quit Javis
+  Quit Emily
 ```
 
 ## Packaging
 
-`scripts/bundle.sh` → `dist/Javis.app` (LSUIElement, mic usage string, ad-hoc signed, app icon
+`scripts/bundle.sh` → `dist/Emily.app` (LSUIElement, mic usage string, ad-hoc signed, app icon
 generated at build time), `javis install` copies it to `/Applications` and registers the login
 item (LaunchAgent running the bundle's binary with `run`). The bundle's binary with no
-arguments behaves like `javis run`, so double-clicking Javis.app just works. First launch with
+arguments behaves like `javis run`, so double-clicking Emily.app just works. First launch with
 no API key opens a small "setup needed" notice in the overlay with the exact command.
 
 ## Config additions (`[assistant]`)
@@ -87,7 +87,7 @@ no API key opens a small "setup needed" notice in the overlay with the exact com
 ```toml
 [assistant]
 mode = "wake"            # wake | click | off
-wake_phrase = "hey javis"
+wake_phrase = "hey emily"
 wake_sensitivity = 0.5   # 0..1 (higher = triggers more easily)
 follow_up_secs = 8
 max_follow_ups = 0       # follow-up turns in a row (0 = unlimited)
@@ -102,9 +102,9 @@ end_phrases = ["stop", "cancel", "never mind", "that's all", "thank you", "thank
   zipformer KWS model). Use the raw `sherpa-rs-sys` C API for a continuous stream (the safe
   wrapper calls InputFinished per chunk). Keep the FFI in one small module with a local
   `#[allow(unsafe_code)]` and safe wrapper, like javis-stt's logging hook.
-  Keywords must be pre-tokenized against the model's tokens.txt: tokenize "hey javis" in Rust
+  Keywords must be pre-tokenized against the model's tokens.txt: tokenize "hey emily" in Rust
   with greedy longest-match over the vocabulary and also emit a few alternative segmentations
-  (e.g. "jarvis"-like and "ja vis" splits) as extra keyword lines for the same label; tune
+  (e.g. "emilie" and "e mi ly" splits, and measured mishearings such as "pay emily") as extra keyword lines for the same label; tune
   boost score / threshold from `wake_sensitivity`. rustpotter is out (does not build).
 - **Overlay: `wry` (system WKWebView) on a tao window** with `with_transparent(true)`,
   no decorations, always-on-top, visible on all workspaces, not focusable, cursor events

@@ -82,7 +82,7 @@ async fn record_cmd(ctx: &Ctx, args: EvalRecordArgs) -> Result<()> {
         dir.display()
     );
     println!(
-        "Speak each sentence naturally, the way you would to Javis, pauses included. Press Enter when you are done."
+        "Speak each sentence naturally, the way you would to Emily, pauses included. Press Enter when you are done."
     );
 
     let device = Some(cfg.audio.input_device.clone()).filter(|d| !d.trim().is_empty());

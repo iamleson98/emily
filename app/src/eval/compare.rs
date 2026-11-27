@@ -182,7 +182,7 @@ mod tests {
         items[2].hypothesis = "something else".into();
         let mut s = settings();
         s.beam_size = 1;
-        s.vocabulary.push("Javis".into());
+        s.vocabulary.push("Emily".into());
         let b = Report::new("default", "2026-11-28T09:00:00Z".into(), s, items);
         let text = format_comparison(&a, &b);
         assert!(text.contains("beam size: 5 -> 1"), "{text}");

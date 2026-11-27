@@ -46,7 +46,7 @@ const CATALOG: &[ModelInfo] = &[ModelInfo {
     file: "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2",
     url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2",
     size_bytes: 17_626_723,
-    description: "Streaming zipformer keyword spotter for the \"Hey Javis\" wake word (English, int8, ~17 MB).",
+    description: "Streaming zipformer keyword spotter for the \"Hey Emily\" wake word (English, int8, ~17 MB).",
     required: REQUIRED,
 }];
 

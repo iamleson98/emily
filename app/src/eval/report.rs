@@ -170,7 +170,7 @@ impl Report {
         let report: Self = serde_json::from_str(text)?;
         if report.version > REPORT_VERSION {
             anyhow::bail!(
-                "report version {} is newer than this Javis understands",
+                "report version {} is newer than this Emily understands",
                 report.version
             );
         }

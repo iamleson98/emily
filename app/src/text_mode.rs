@@ -166,7 +166,7 @@ pub async fn chat(ctx: &Ctx, args: SpeakArgs) -> Result<()> {
     let interactive = std::io::stdin().is_terminal();
     if interactive {
         println!(
-            "Javis chat{}. {CHAT_HELP}",
+            "Emily chat{}. {CHAT_HELP}",
             if args.speak { " (speaking)" } else { "" }
         );
     }
@@ -199,7 +199,7 @@ pub async fn chat(ctx: &Ctx, args: SpeakArgs) -> Result<()> {
             _ => {}
         }
         if interactive {
-            print!("Javis: ");
+            print!("Emily: ");
             let _ = std::io::stdout().flush();
         }
         let cancel = CancellationToken::new();

@@ -1,9 +1,9 @@
-//! Always-on, fully local "Hey Javis" wake-word detection.
+//! Always-on, fully local "Hey Emily" wake-word detection.
 //!
 //! * [`WakeListener`] subscribes to the shared [`javis_audio::MicHub`] (it never opens the
 //!   microphone itself) and runs a streaming sherpa-onnx keyword spotter (a 3.3 M-parameter
 //!   zipformer, ~17 MB int8 model) on a thread. Detections arrive as [`WakeEvent`]s on a tokio
-//!   channel, labelled [`WakeLabel::Wake`] ("hey javis") or [`WakeLabel::Stop`] ("javis stop"),
+//!   channel, labelled [`WakeLabel::Wake`] ("hey emily") or [`WakeLabel::Stop`] ("emily stop"),
 //!   and carry the time the phrase ended so a capture can start from the hub's ring buffer
 //!   without losing the speech that follows. Audio never leaves the process.
 //! * [`calibrate`] decodes a few recordings of the user saying the wake phrase and returns extra

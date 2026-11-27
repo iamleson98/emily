@@ -1,4 +1,4 @@
-//! The app icon (`Javis.icns`), drawn in code at build time.
+//! The app icon (`Emily.icns`), drawn in code at build time.
 //!
 //! `scripts/bundle.sh` runs the hidden `javis icon-set <DIR>` command, then `iconutil` turns the
 //! folder into an `.icns`. Doing it here keeps the bundle script free of image tools and extra

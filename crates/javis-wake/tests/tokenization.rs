@@ -59,16 +59,21 @@ fn real_vocabulary_is_uppercase_and_segments_the_wake_phrase() {
     assert!(t.is_uppercase());
     assert!(t.len() >= 500);
     assert_eq!(t.segment_word("HEY").expect("hey"), ["▁HE", "Y"]);
+    assert_eq!(
+        t.segment_word("EMILY").expect("emily"),
+        ["▁E", "M", "IL", "Y"]
+    );
+    // The old name still spells, so a config that keeps "hey javis" works.
     assert_eq!(t.segment_word("JAVIS").expect("javis"), ["▁JA", "VI", "S"]);
     // Lower-case input must be adapted to the vocabulary's case by keyword_lines.
-    let lines = keyword_lines("Hey Javis", &t, 0.5);
-    assert!(lines[0].starts_with("▁HE Y ▁JA VI S :"), "{}", lines[0]);
+    let lines = keyword_lines("Hey Emily", &t, 0.5);
+    assert!(lines[0].starts_with("▁HE Y ▁E M IL Y :"), "{}", lines[0]);
 }
 
 #[test]
 fn every_generated_piece_exists_in_the_vocabulary() {
     let Some((t, _)) = table() else { return };
-    for phrase in ["hey javis", "Hey, Javis!", "ok computer", "hello world"] {
+    for phrase in ["hey emily", "Hey, Emily!", "ok computer", "hello world"] {
         let lines = keyword_lines(phrase, &t, 0.5);
         assert!(!lines.is_empty(), "{phrase}");
         for l in &lines {

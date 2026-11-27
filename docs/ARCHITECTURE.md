@@ -1,10 +1,10 @@
-# Javis — Architecture
+# Emily — Architecture
 
-Javis is a local, voice-first AI agent for macOS. You hold a hotkey, speak, release; Javis
+Emily is a local, voice-first AI agent for macOS. You hold a hotkey, speak, release; Emily
 transcribes locally, asks an LLM provider of your choice (with tools), and speaks the answer
 back while the model is still generating.
 
-Javis is English-only; Vietnamese (including the VieNeu TTS sidecar) was removed on 2026-11-27 for weight.
+Emily is English-only; Vietnamese (including the VieNeu TTS sidecar) was removed on 2026-11-27 for weight.
 
 ```
  hotkey ─▶ Capture (cpal, 16 kHz mono, VAD) ─▶ STT (whisper.cpp, Metal)
@@ -120,7 +120,7 @@ use the models; the spoken completion announcement simply loads the voice on dem
 | models | `~/Library/Application Support/javis/models/` |
 | logs | `~/Library/Logs/javis/javis.log`, conversation log `conversations.jsonl` |
 | memories | `~/Library/Application Support/javis/memory/<id>.md` (source of truth) and `.javis-index.sqlite` (rebuildable cache) |
-| workspace (files the agent writes) | `~/Documents/Javis` (configurable) |
+| workspace (files the agent writes) | `~/Documents/Emily` (configurable) |
 | API keys | macOS Keychain, service `javis`, account = provider id; env vars override |
 
 ## Long-term memory

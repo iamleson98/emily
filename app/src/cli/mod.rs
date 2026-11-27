@@ -17,7 +17,7 @@ pub mod setup;
 pub mod voice_cmd;
 pub mod wake_cmd;
 
-/// Javis: a voice-first local AI agent for macOS.
+/// Emily: a voice-first local AI agent for macOS.
 #[derive(Debug, Parser)]
 #[command(name = "javis", version, about, long_about = None)]
 pub struct Cli {
@@ -98,9 +98,9 @@ pub enum Command {
         #[command(subcommand)]
         cmd: WakeCmd,
     },
-    /// Copy Javis.app to Applications and start it at every login.
+    /// Copy Emily.app to Applications and start it at every login.
     Install(InstallArgs),
-    /// Start Javis automatically at login (LaunchAgent).
+    /// Start Emily automatically at login (LaunchAgent).
     InstallLoginItem,
     /// Remove the login LaunchAgent.
     UninstallLoginItem,
@@ -116,7 +116,7 @@ pub enum Command {
 #[derive(Debug, Clone, Default, Args)]
 pub struct InstallArgs {
     /// The app bundle to install (default: the bundle this binary runs from, else
-    /// `dist/Javis.app`).
+    /// `dist/Emily.app`).
     #[arg(long, value_name = "PATH")]
     pub bundle: Option<PathBuf>,
 }
@@ -210,7 +210,7 @@ pub enum ConfigCmd {
 /// `javis wake ...`
 #[derive(Debug, Clone, Subcommand)]
 pub enum WakeCmd {
-    /// Teach Javis how you say the wake phrase (records it three times).
+    /// Teach Emily how you say the wake phrase (records it three times).
     Calibrate,
 }
 
@@ -390,9 +390,9 @@ mod tests {
     #[test]
     fn say_requires_text() {
         assert!(Cli::try_parse_from(["javis", "say"]).is_err());
-        let cli = parse(&["say", "Hello", "from", "Javis"]);
+        let cli = parse(&["say", "Hello", "from", "Emily"]);
         match cli.resolved_command() {
-            Command::Say(a) => assert_eq!(join_words(&a.text), "Hello from Javis"),
+            Command::Say(a) => assert_eq!(join_words(&a.text), "Hello from Emily"),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -436,11 +436,11 @@ mod tests {
             parse(&["install"]).resolved_command(),
             Command::Install(InstallArgs { bundle: None })
         ));
-        match parse(&["install", "--bundle", "/tmp/Javis.app"]).resolved_command() {
+        match parse(&["install", "--bundle", "/tmp/Emily.app"]).resolved_command() {
             Command::Install(a) => {
                 assert_eq!(
                     a.bundle.as_deref(),
-                    Some(std::path::Path::new("/tmp/Javis.app"))
+                    Some(std::path::Path::new("/tmp/Emily.app"))
                 );
             }
             other => panic!("unexpected {other:?}"),

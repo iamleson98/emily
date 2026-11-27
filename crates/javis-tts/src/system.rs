@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn say_synthesizes_real_audio() {
         let speech = SystemTts::new(None, 1.0)
-            .synthesize("Hello from Javis.")
+            .synthesize("Hello from Emily.")
             .expect("say");
         assert_eq!(speech.sample_rate, 22_050);
         assert!(

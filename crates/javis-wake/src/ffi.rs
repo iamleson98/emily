@@ -9,7 +9,7 @@
 //! sherpa-onnx's keyword decoder silently re-initializes a stream's encoder state whenever the
 //! stream has seen more than 1.5 s of trailing blanks (the threshold is hard-coded), and again
 //! every ~1.6 s for as long as the silence lasts. A phrase whose first ~0.2 s falls just before
-//! such a reset loses its onset and is missed: measured with a clean synthetic "Hey Javis" at
+//! such a reset loses its onset and is missed: measured with a clean synthetic "Hey Emily" at
 //! 100 ms offsets, 2 of every 16 start times (12 %) failed on a single stream. The reset cannot be
 //! disabled, so the spotter runs the *same* audio through two streams whose resets are offset
 //! by half a period ([`STAGGER_SAMPLES`]); an onset can only fall in one lane's blind spot at a

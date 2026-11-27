@@ -5,16 +5,16 @@
 //! normalisation (lower case, punctuation removed) it must have at most [`MAX_WORDS`] words and
 //! equal one of the configured phrases, so "stop the timer" still goes to the model.
 //!
-//! Being addressed does not change the meaning, so a leading "hey javis" / "okay" and a
-//! trailing "javis" or "please" are ignored on both sides of the comparison: "Okay, thanks
-//! Javis." is a "thanks".
+//! Being addressed does not change the meaning, so a leading "hey emily" / "okay" and a
+//! trailing "emily" or "please" are ignored on both sides of the comparison: "Okay, thanks
+//! Emily." is a "thanks".
 
 /// The longest utterance (after normalisation) that can be an end phrase.
 pub const MAX_WORDS: usize = 4;
 
 /// The assistant's name as the recogniser might spell it.
-const NAMES: [&str; 2] = ["javis", "jarvis"];
-/// Words that may open an utterance addressed to the assistant ("hey javis, ...").
+const NAMES: [&str; 4] = ["emily", "emilie", "javis", "jarvis"];
+/// Words that may open an utterance addressed to the assistant ("hey emily, ...").
 const GREETINGS: [&str; 4] = ["hey", "hi", "ok", "okay"];
 /// Filler in front of a closing phrase ("okay thanks", "great thanks").
 const FILLERS: [&str; 7] = ["ok", "okay", "alright", "great", "cool", "perfect", "right"];
@@ -46,7 +46,7 @@ pub fn normalize(text: &str) -> Vec<String> {
 fn core_words(words: Vec<String>, names: &[String]) -> Vec<String> {
     let is_name = |w: &str| NAMES.contains(&w) || names.iter().any(|n| n == w);
     let mut words = words;
-    // Leading: "hey javis", "javis", "okay"...
+    // Leading: "hey emily", "emily", "okay"...
     loop {
         let drop = match words.as_slice() {
             [first, second, ..] if GREETINGS.contains(&first.as_str()) && is_name(second) => 2,
@@ -59,7 +59,7 @@ fn core_words(words: Vec<String>, names: &[String]) -> Vec<String> {
         }
         words.drain(..drop);
     }
-    // Trailing: "thanks javis", "stop please".
+    // Trailing: "thanks emily", "stop please".
     loop {
         match words.as_slice() {
             [_, .., last] if is_name(last) || last == "please" => {
@@ -81,7 +81,7 @@ pub struct EndPhrases {
 
 impl EndPhrases {
     /// Normalise `phrases`. `wake_phrase` contributes its last word as a name, so a custom
-    /// wake word ("hey computer") is ignored in the same places "javis" is.
+    /// wake word ("hey computer") is ignored in the same places "emily" is.
     pub fn new(phrases: &[String], wake_phrase: &str) -> Self {
         let names: Vec<String> = normalize(wake_phrase)
             .into_iter()
@@ -129,13 +129,13 @@ mod tests {
     fn phrases() -> EndPhrases {
         EndPhrases::new(
             &javis_core::config::AssistantConfig::default().end_phrases,
-            "hey javis",
+            "hey emily",
         )
     }
 
     #[test]
     fn normalisation_lowercases_and_strips_punctuation() {
-        assert_eq!(normalize("Thanks, Javis!"), ["thanks", "javis"]);
+        assert_eq!(normalize("Thanks, Emily!"), ["thanks", "emily"]);
         assert_eq!(normalize("That's all."), ["thats", "all"]);
         assert_eq!(normalize("That\u{2019}s all"), ["thats", "all"]);
         assert_eq!(normalize("never-mind"), ["never", "mind"]);
@@ -161,7 +161,7 @@ mod tests {
         ] {
             assert_eq!(p.classify(quiet), Some(EndIntent::Quiet), "{quiet}");
         }
-        for thanks in ["Thank you.", "Thanks!", "thank you javis", "Thanks, Javis."] {
+        for thanks in ["Thank you.", "Thanks!", "thank you emily", "Thanks, Emily."] {
             assert_eq!(p.classify(thanks), Some(EndIntent::Thanks), "{thanks}");
         }
     }
@@ -185,20 +185,20 @@ mod tests {
     #[test]
     fn being_addressed_or_polite_does_not_change_the_meaning() {
         let p = phrases();
-        assert_eq!(p.classify("Hey Javis, stop"), Some(EndIntent::Quiet));
-        assert_eq!(p.classify("Javis, that's all"), Some(EndIntent::Quiet));
-        assert_eq!(p.classify("Okay, thanks Javis."), Some(EndIntent::Thanks));
+        assert_eq!(p.classify("Hey Emily, stop"), Some(EndIntent::Quiet));
+        assert_eq!(p.classify("Emily, that's all"), Some(EndIntent::Quiet));
+        assert_eq!(p.classify("Okay, thanks Emily."), Some(EndIntent::Thanks));
         assert_eq!(p.classify("great thanks"), Some(EndIntent::Thanks));
         assert_eq!(p.classify("stop please"), Some(EndIntent::Quiet));
-        assert_eq!(p.classify("Jarvis stop"), Some(EndIntent::Quiet));
+        assert_eq!(p.classify("Emily stop"), Some(EndIntent::Quiet));
     }
 
     #[test]
     fn a_bare_filler_or_name_is_not_an_end_phrase() {
         let p = phrases();
         assert_eq!(p.classify("okay"), None);
-        assert_eq!(p.classify("Javis"), None);
-        assert_eq!(p.classify("hey javis"), None);
+        assert_eq!(p.classify("Emily"), None);
+        assert_eq!(p.classify("hey emily"), None);
         assert_eq!(p.classify("please"), None);
     }
 
@@ -224,13 +224,13 @@ mod tests {
                 "!!!".to_owned(),
                 "this phrase is far too long to ever match".to_owned(),
             ],
-            "hey javis",
+            "hey emily",
         );
         assert_eq!(
             p,
             EndPhrases {
                 phrases: Vec::new(),
-                names: vec!["javis".into()]
+                names: vec!["emily".into()]
             }
         );
         assert_eq!(p.classify("stop"), None);

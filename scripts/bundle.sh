@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Build Javis.app: a menu-bar app bundle around the release binary.
+# Build Emily.app: a menu-bar app bundle around the release binary.
 #
 # Usage: scripts/bundle.sh [--skip-build] [--out DIR]
 #
 #   --skip-build   use the existing release binary instead of running cargo
-#   --out DIR      put Javis.app in DIR (default: <repo>/dist)
+#   --out DIR      put Emily.app in DIR (default: <repo>/dist)
 #
 # Honors CARGO_TARGET_DIR. The binary links whisper.cpp and sherpa-onnx statically, so there
 # are no dylibs to copy. Started with no arguments the bundle's binary behaves like `javis run`,
-# so double-clicking Javis.app just works.
+# so double-clicking Emily.app just works.
 #
 # The app icon is drawn by the binary itself (`javis icon-set`) and packed with iconutil.
 #
@@ -20,9 +20,9 @@
 set -euo pipefail
 
 BUNDLE_ID="dev.javis.agent"
-APP_NAME="Javis"
+APP_NAME="Emily"
 MIN_MACOS="13.0"
-MIC_REASON="Javis listens for “Hey Javis” and to your requests. Audio stays on this Mac."
+MIC_REASON="Emily listens for “Hey Emily” and to your requests. Audio stays on this Mac."
 
 skip_build=0
 out_dir=""

@@ -1,10 +1,10 @@
-//! One Javis at a time.
+//! One Emily at a time.
 //!
 //! Two copies would each put an icon in the menu bar and each open the microphone for the wake
 //! word, which happens easily: `javis install` starts the app while an old copy is running, or
 //! the bundle is double-clicked twice. The first copy holds an exclusive lock on a file in the
 //! data directory for as long as it lives; the operating system releases it when the process
-//! ends, however it ends, so a crash never leaves Javis locked out.
+//! ends, however it ends, so a crash never leaves Emily locked out.
 //!
 //! The holder also writes its process id into the file, so that `javis install` can ask the
 //! running copy to quit before it replaces the app (see [`stop_holder`]).
@@ -30,9 +30,9 @@ pub struct Instance {
 /// The outcome of trying to become the running instance.
 #[derive(Debug)]
 pub enum Claim {
-    /// This process is the only Javis.
+    /// This process is the only Emily.
     Acquired(Instance),
-    /// Another Javis holds the lock.
+    /// Another Emily holds the lock.
     AlreadyRunning,
 }
 
@@ -78,28 +78,28 @@ pub fn lock_path() -> Result<std::path::PathBuf> {
 pub fn read_pid(path: &Path) -> Option<u32> {
     let text = std::fs::read_to_string(path).ok()?;
     let pid: u32 = text.trim().parse().ok()?;
-    // 0 and 1 are never Javis (and `kill 0` would signal a whole process group).
+    // 0 and 1 are never Emily (and `kill 0` would signal a whole process group).
     (pid > 1).then_some(pid)
 }
 
 /// What [`stop_holder`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stopped {
-    /// No Javis was running.
+    /// No Emily was running.
     NotRunning,
-    /// The running Javis was asked to quit and has let go of the lock.
+    /// The running Emily was asked to quit and has let go of the lock.
     Quit {
         /// Its process id.
         pid: u32,
     },
 }
 
-/// Ask the running Javis (the holder of the lock at `path`) to quit and wait up to `timeout`
+/// Ask the running Emily (the holder of the lock at `path`) to quit and wait up to `timeout`
 /// until the lock is free.
 ///
 /// `terminate` delivers the request for the pid (a SIGTERM; see [`sigterm`]). It is a
 /// parameter so the waiting logic can be tested without killing anything. Fails when the lock
-/// is held but no pid is recorded (an old copy of Javis), when the request cannot be
+/// is held but no pid is recorded (an old copy of Emily), when the request cannot be
 /// delivered, or when the holder is still there after `timeout`.
 pub fn stop_holder(
     path: &Path,
@@ -111,13 +111,13 @@ pub fn stop_holder(
     }
     let Some(pid) = read_pid(path) else {
         bail!(
-            "Javis is running but did not record its process id (an old version). Quit it from the menu bar, then run `javis install` again."
+            "Emily is running but did not record its process id (an old version). Quit it from the menu bar, then run `javis install` again."
         );
     };
     if pid == std::process::id() {
         bail!("refusing to stop myself (pid {pid})");
     }
-    terminate(pid).with_context(|| format!("could not ask Javis (pid {pid}) to quit"))?;
+    terminate(pid).with_context(|| format!("could not ask Emily (pid {pid}) to quit"))?;
     let deadline = Instant::now() + timeout;
     loop {
         if !is_held(path)? {
@@ -125,7 +125,7 @@ pub fn stop_holder(
         }
         if Instant::now() >= deadline {
             bail!(
-                "Javis (pid {pid}) did not quit within {} seconds. Quit it from the menu bar, then run `javis install` again.",
+                "Emily (pid {pid}) did not quit within {} seconds. Quit it from the menu bar, then run `javis install` again.",
                 timeout.as_secs()
             );
         }
@@ -137,7 +137,7 @@ pub fn stop_holder(
 /// pid.)
 fn is_held(path: &Path) -> Result<bool> {
     let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
-        // No lock file: nobody has ever run Javis here.
+        // No lock file: nobody has ever run Emily here.
         return Ok(false);
     };
     match file.try_lock() {
@@ -149,7 +149,7 @@ fn is_held(path: &Path) -> Result<bool> {
     }
 }
 
-/// Send SIGTERM to `pid` with `/bin/kill` (Javis shuts down gracefully on it, saving memories,
+/// Send SIGTERM to `pid` with `/bin/kill` (Emily shuts down gracefully on it, saving memories,
 /// and exits with status 0).
 pub fn sigterm(pid: u32) -> Result<()> {
     let output = std::process::Command::new("/bin/kill")
@@ -250,13 +250,13 @@ mod tests {
         );
     }
 
-    /// A "running Javis": a thread that holds the lock until it is told to let go (or 5 s pass).
-    struct FakeJavis {
+    /// A "running Emily": a thread that holds the lock until it is told to let go (or 5 s pass).
+    struct FakeEmily {
         release: std::sync::mpsc::Sender<()>,
         thread: std::thread::JoinHandle<()>,
     }
 
-    impl FakeJavis {
+    impl FakeEmily {
         /// Running, with `pid` recorded in the lock file instead of this test's own (which
         /// `stop_holder` would refuse to signal).
         fn start(path: &Path, pid: &str) -> Self {
@@ -295,7 +295,7 @@ mod tests {
     fn a_running_javis_is_asked_to_quit_and_waited_for() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("javis.lock");
-        let fake = FakeJavis::start(&path, "424242\n");
+        let fake = FakeEmily::start(&path, "424242\n");
         let started = Instant::now();
         let asked = std::cell::Cell::new(0u32);
         let outcome = stop_holder(&path, Duration::from_secs(5), |pid| {
@@ -320,7 +320,7 @@ mod tests {
     fn a_holder_that_ignores_the_request_is_an_error_after_the_timeout_not_a_hang() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("javis.lock");
-        let fake = FakeJavis::start(&path, "424242\n");
+        let fake = FakeEmily::start(&path, "424242\n");
         let started = Instant::now();
         let err =
             stop_holder(&path, Duration::from_millis(400), |_| Ok(())).expect_err("times out");
@@ -334,7 +334,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("javis.lock");
         let never = |_: u32| -> Result<()> { panic!("must not signal anybody") };
-        let fake = FakeJavis::start(&path, &std::process::id().to_string());
+        let fake = FakeEmily::start(&path, &std::process::id().to_string());
         let err = stop_holder(&path, Duration::from_millis(100), never).expect_err("self");
         assert!(err.to_string().contains("refusing"), "{err:#}");
 
@@ -348,7 +348,7 @@ mod tests {
     fn a_signal_that_cannot_be_delivered_is_reported() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("javis.lock");
-        let fake = FakeJavis::start(&path, "424242\n");
+        let fake = FakeEmily::start(&path, "424242\n");
         let err = stop_holder(&path, Duration::from_millis(100), |_| {
             bail!("no such process")
         })

@@ -56,14 +56,11 @@ pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(15);
 const WIND_DOWN: Duration = Duration::from_secs(3);
 /// How often the overlay is told the microphone level (about 15 per second).
 const LEVEL_EVERY: Duration = Duration::from_millis(66);
-/// A wake word heard this soon after Javis said its own name is taken to be its own voice.
+/// A wake word heard this soon after Emily said its own name is taken to be its own voice.
 const OWN_NAME_GRACE: Duration = Duration::from_millis(1500);
 /// How long the wake word must have been running before the microphone is judged to deliver
 /// real audio (the first half second of a denied stream is not yet known to be all zeros).
 const WAKE_SETTLE: Duration = Duration::from_secs(5);
-/// What the assistant calls itself, besides the last word of the wake phrase and every
-/// spelling the wake-word detector knows for it.
-const OWN_NAME: &str = "javis";
 
 struct Stamped {
     input: Input,
@@ -298,7 +295,7 @@ struct JobHandle {
 }
 
 /// The speech of the job that ended last, kept so that a wake word heard just after it is
-/// recognised as Javis's own voice.
+/// recognised as Emily's own voice.
 struct LastPlayback {
     gate: Arc<PlayGate>,
     /// When the job ended or was cancelled.
@@ -329,7 +326,7 @@ fn judge_microphone(open: bool, silent_input: bool, running_for: Duration) -> Mi
     }
 }
 
-/// Is a "Hey Javis" at `now` probably Javis hearing itself? `gate` is the speech playing now
+/// Is a "Hey Emily" at `now` probably Emily hearing itself? `gate` is the speech playing now
 /// (`ended` is `None`) or the job's that ended at `ended`: either way a sentence containing one
 /// of `names` must be playing, or have finished less than `grace` ago.
 fn is_own_voice(
@@ -512,7 +509,7 @@ impl Orchestrator {
         self
     }
 
-    /// The policy for the current config, adjusted for how Javis is being driven.
+    /// The policy for the current config, adjusted for how Emily is being driven.
     fn policy(&self) -> Policy {
         let mut policy = Policy::from_config(&self.rt.cfg, self.rt.setup_hint());
         if self.terminal {
@@ -718,7 +715,10 @@ impl Orchestrator {
                     "background task finished"
                 );
                 if job.outcome != JobOutcome::Cancelled {
-                    (self.notifier)("Javis", &format!("{}: {}", job.title, job.summary));
+                    (self.notifier)(
+                        self.rt.cfg.agent.display_name(),
+                        &format!("{}: {}", job.title, job.summary),
+                    );
                 }
                 let event = Event::TaskFinished {
                     title: job.title,
@@ -835,7 +835,7 @@ impl Orchestrator {
         None
     }
 
-    /// Abandon the training (the user clicked Stop, switched Javis off or quit).
+    /// Abandon the training (the user clicked Stop, switched Emily off or quit).
     fn cancel_training(&mut self) {
         if let Some((_, cancel)) = self.training.take() {
             cancel.cancel();
@@ -881,22 +881,24 @@ impl Orchestrator {
         }
     }
 
-    /// The words that mean Javis is hearing its own voice: its name, the last word of the wake
+    /// The words that mean Emily is hearing its own voice: its name, the last word of the wake
     /// phrase and every spelling the detector accepts for the name.
     fn own_names(&self) -> Vec<String> {
-        let mut names = vec![OWN_NAME.to_owned()];
+        let mut names = intent::normalize(self.rt.cfg.agent.display_name());
         names.extend(
             intent::normalize(&self.rt.cfg.assistant.wake_phrase)
                 .into_iter()
                 .last(),
         );
-        names.extend(javis_wake::name_variants().iter().map(|v| (*v).to_owned()));
+        names.extend(javis_wake::name_variants(
+            &self.rt.cfg.assistant.wake_phrase,
+        ));
         let mut seen = std::collections::HashSet::new();
         names.retain(|n| !n.is_empty() && seen.insert(n.clone()));
         names
     }
 
-    /// Is a wake word heard at `now` probably Javis's own voice? True while a sentence with its
+    /// Is a wake word heard at `now` probably Emily's own voice? True while a sentence with its
     /// name plays and for [`OWN_NAME_GRACE`] after one did, also when the reply has just ended
     /// (the job is gone by then, but its speech is remembered).
     fn is_own_voice(&self, now: Instant) -> bool {
@@ -942,7 +944,7 @@ impl Orchestrator {
 
     /// The user (or a reload) changed something: forget earlier failures, check for the
     /// wake-word model and, in wake mode, fetch it in the background if it is missing. Until it
-    /// is ready Javis works as in click mode.
+    /// is ready Emily works as in click mode.
     fn prepare_wake(&mut self) {
         self.wake_blocked = None;
         self.wake_retry_at = None;
@@ -1742,7 +1744,7 @@ impl Orchestrator {
             self.apply_parked_reload();
         } else {
             self.ui.emit(UiEvent::Notice(
-                "Config reloaded; it will apply when Javis is idle.".into(),
+                "Config reloaded; it will apply when Emily is idle.".into(),
             ));
         }
     }
@@ -1974,7 +1976,7 @@ struct ReassureCfg {
     phrase: String,
 }
 
-/// While a tool runs for a long time, say now and then that Javis is still on it, but never over
+/// While a tool runs for a long time, say now and then that Emily is still on it, but never over
 /// other speech: the tool's latest progress report when there is a new one, else `phrase`
 /// ("Still working on it."). Backs off per [`progress::Pacing`]. Checks
 /// every `tick`.
@@ -2661,7 +2663,7 @@ mod tests {
         assert!(
             ui.notices()
                 .iter()
-                .any(|n| n.contains("when Javis is idle"))
+                .any(|n| n.contains("when Emily is idle"))
         );
         assert_eq!(o.last_user_text.as_deref(), Some("hello"));
 
@@ -2948,7 +2950,7 @@ mod tests {
             job: 5,
             speaking: true,
         };
-        let gate = gate_saying(&["Run Javis setup."]);
+        let gate = gate_saying(&["Run Emily setup."]);
         o.job = Some(job_handle(5, &gate));
         o.on_wake_event(detected(WakeLabel::Wake)).await;
         assert_eq!(
@@ -2964,7 +2966,7 @@ mod tests {
 
     fn detected(label: WakeLabel) -> WakeEvent {
         WakeEvent::Detected {
-            phrase: "hey javis".into(),
+            phrase: "hey emily".into(),
             label,
             at: Instant::now(),
         }
@@ -2990,24 +2992,39 @@ mod tests {
         o.rt.cfg = Arc::new(cfg);
         let names = o.own_names();
         assert!(names.contains(&"computer".to_owned()), "{names:?}");
-        assert!(names.contains(&"javis".to_owned()), "{names:?}");
+        // The assistant's own name is guarded whatever the wake phrase is.
+        assert!(names.contains(&"emily".to_owned()), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn the_guard_follows_the_configured_name_and_an_old_wake_phrase() {
+        let (mut o, _ui) = orchestrator().await;
+        let mut cfg = Config::default();
+        cfg.agent.name = "Nova".into();
+        cfg.assistant.wake_phrase = "hey javis".into();
+        o.rt.cfg = Arc::new(cfg);
+        let names = o.own_names();
+        for expected in ["nova", "javis", "jarvis", "javas"] {
+            assert!(
+                names.contains(&expected.to_owned()),
+                "{expected}: {names:?}"
+            );
+        }
+        assert!(!names.contains(&"emily".to_owned()), "{names:?}");
     }
 
     #[tokio::test]
     async fn every_spelling_the_detector_knows_is_guarded() {
         let (o, _ui) = orchestrator().await;
         let names = o.own_names();
-        for variant in javis_wake::name_variants() {
-            assert!(
-                names.contains(&(*variant).to_owned()),
-                "{variant}: {names:?}"
-            );
+        for variant in javis_wake::name_variants(&o.rt.cfg.assistant.wake_phrase) {
+            assert!(names.contains(&variant), "{variant}: {names:?}");
         }
         let unique: std::collections::HashSet<_> = names.iter().collect();
         assert_eq!(unique.len(), names.len(), "no repeats: {names:?}");
         assert!(names.iter().all(|n| !n.is_empty()));
-        // A reply that says "Jarvis" or "havis" (what the TTS spells for it) is caught.
-        for said in ["Ask Jarvis later.", "Run havis setup.", "Javas, ready."] {
+        // A reply that says "Emilie" (what the TTS may spell for it) is caught.
+        for said in ["Ask Emilie later.", "Run emilie setup.", "Emily, ready."] {
             assert!(
                 crate::speak::mentions_name(said, &names),
                 "{said} should count as its own name"
@@ -3019,7 +3036,7 @@ mod tests {
     #[tokio::test]
     async fn the_name_is_still_guarded_for_the_grace_period_after_the_reply_finished() {
         let (mut o, _ui) = orchestrator().await;
-        let gate = gate_saying(&["Say hey Javis to wake me."]);
+        let gate = gate_saying(&["Say hey Emily to wake me."]);
         // The job is gone (it finished), but its speech is remembered.
         assert!(!o.is_own_voice(Instant::now()), "nothing was said yet");
         o.remember_playback(Arc::clone(&gate));
@@ -3047,8 +3064,8 @@ mod tests {
 
     #[test]
     fn a_finished_jobs_speech_only_blames_the_grace_period_after_it_ended() {
-        let gate = gate_saying(&["Run Javis setup."]);
-        let names = vec!["javis".to_owned()];
+        let gate = gate_saying(&["Run Emily setup."]);
+        let names = vec!["emily".to_owned()];
         let ended = Instant::now();
         // Within the grace after the job ended (its sentence is playing/just played): own voice.
         assert!(is_own_voice(
@@ -3081,12 +3098,12 @@ mod tests {
     async fn a_wake_word_right_after_the_reply_that_said_its_name_is_ignored() {
         let (mut o, _ui) = orchestrator().await;
         // The conversation ended in standby (a notice, say); the job is gone.
-        let gate = gate_saying(&["Run Javis setup."]);
+        let gate = gate_saying(&["Run Emily setup."]);
         o.remember_playback(gate);
         assert!(o.job.is_none());
         assert_eq!(o.machine.phase, Phase::Idle);
         o.on_wake_event(detected(WakeLabel::Wake)).await;
-        assert_eq!(o.machine.phase, Phase::Idle, "Javis did not wake itself");
+        assert_eq!(o.machine.phase, Phase::Idle, "Emily did not wake itself");
         // Later, with nothing recent, the same detection starts a conversation.
         o.last_playback = None;
         o.on_wake_event(detected(WakeLabel::Wake)).await;
@@ -3096,7 +3113,7 @@ mod tests {
     #[tokio::test]
     async fn finishing_or_cancelling_a_job_keeps_its_speech_for_the_guard() {
         let (mut o, _ui) = orchestrator().await;
-        let gate = gate_saying(&["Run Javis setup."]);
+        let gate = gate_saying(&["Run Emily setup."]);
         o.job = Some(job_handle(5, &gate));
         o.machine.phase = Phase::Responding {
             job: 5,
@@ -3114,7 +3131,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn javis_stop_cancels_the_reply_and_ends_the_conversation() {
+    async fn emily_stop_cancels_the_reply_and_ends_the_conversation() {
         let (mut o, _ui) = orchestrator().await;
         let gate = gate_saying(&["It will be sunny all week."]);
         o.job = Some(job_handle(5, &gate));
@@ -3848,7 +3865,7 @@ mod tests {
         assert_eq!(
             lock(&posted).clone(),
             [(
-                "Javis".to_owned(),
+                "Emily".to_owned(),
                 "chess program: I wrote chess dot py.".to_owned()
             )]
         );

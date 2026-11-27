@@ -18,21 +18,21 @@ use crate::instance::{self, Claim};
 pub fn intro_text(phrase: &str) -> String {
     let shown = crate::tray::title_case(phrase);
     format!(
-        "Javis will listen for you to say \u{201C}{shown}\u{201D} {} times, about {:.1} seconds each. Speak as you normally do, from where you normally sit.",
+        "Emily will listen for you to say \u{201C}{shown}\u{201D} {} times, about {:.1} seconds each. Speak as you normally do, from where you normally sit.",
         calibrate::CLIPS,
         calibrate::CLIP_SECS
     )
 }
 
-/// What to tell the user when the menu-bar app is running: it would answer each "Hey Javis".
-pub const RUNNING_WARNING: &str = "Javis is running in the menu bar and will answer each time you say the phrase. Choose Mode, Off from its menu while you train (or use its \"Train Wake Word for My Voice\u{2026}\" item instead).";
+/// What to tell the user when the menu-bar app is running: it would answer each "Hey Emily".
+pub const RUNNING_WARNING: &str = "Emily is running in the menu bar and will answer each time you say the phrase. Choose Mode, Off from its menu while you train (or use its \"Train Wake Word for My Voice\u{2026}\" item instead).";
 
 /// What to do once the lines are saved.
 pub fn after_text(config_path: &Path, app_running: bool) -> String {
     let restart = if app_running {
-        "Choose Reload Config in the Javis menu to start using it."
+        "Choose Reload Config in the Emily menu to start using it."
     } else {
-        "It is used the next time Javis starts."
+        "It is used the next time Emily starts."
     };
     format!("Saved to {}. {restart}", config_path.display())
 }
@@ -127,8 +127,8 @@ mod tests {
 
     #[test]
     fn the_intro_names_the_phrase_and_the_effort() {
-        let text = intro_text("hey javis");
-        assert!(text.contains("\u{201C}Hey Javis\u{201D}"), "{text}");
+        let text = intro_text("hey emily");
+        assert!(text.contains("\u{201C}Hey Emily\u{201D}"), "{text}");
         assert!(
             text.contains("3 times") && text.contains("2.5 seconds"),
             "{text}"
@@ -141,7 +141,7 @@ mod tests {
         let running = after_text(path, true);
         assert!(running.starts_with("Saved to /home/me/.config/javis/config.toml."));
         assert!(running.contains("Reload Config"));
-        assert!(after_text(path, false).contains("next time Javis starts"));
+        assert!(after_text(path, false).contains("next time Emily starts"));
     }
 
     #[test]

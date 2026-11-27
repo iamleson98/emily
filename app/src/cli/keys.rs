@@ -35,7 +35,7 @@ pub fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Every secret id Javis knows about, with its environment override: built-in providers, the
+/// Every secret id Emily knows about, with its environment override: built-in providers, the
 /// search keys, and any custom provider in `cfg` that names a `key_id`.
 pub fn known_keys(cfg: Option<&Config>) -> Vec<KeyRow> {
     let mut rows: Vec<KeyRow> = Vec::new();

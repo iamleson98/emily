@@ -1,7 +1,7 @@
 //! Personal wake-word calibration on synthesized speech.
 //!
-//! `Kathy` is a US English voice whose "Hey Javis" the model hears as something like "CHANGE OF
-//! IS", so the built-in lines miss it, which is exactly the case calibration exists for.
+//! `Kathy` is a US English voice whose "Hey Emily" the model hears as something like "CHA M IL Y"
+//! or "SHE E M IL Y", so the built-in lines miss it, which is exactly the case calibration exists for.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -9,14 +9,14 @@ mod common;
 
 use javis_wake::{Detector, TokenTable, WakeLabel, calibrate, keyword_lines, models, transcribe};
 
-const PHRASE: &str = "hey javis";
+const PHRASE: &str = "hey emily";
 const SENSITIVITY: f32 = 0.5;
 
-/// Three takes of "Hey Javis" at different speaking rates, as a user's three recordings.
+/// Three takes of "Hey Emily" at different speaking rates, as a user's three recordings.
 fn takes(voice: &str) -> Option<Vec<Vec<f32>>> {
     let mut out = Vec::new();
     for rate in [130, 175, 220] {
-        out.push(common::synth_rate(voice, "Hey Javis", rate)?);
+        out.push(common::synth_rate(voice, "Hey Emily", rate)?);
     }
     Some(out)
 }

@@ -128,7 +128,7 @@ const YES_PHRASES: &[&str] = &[
 
 /// Words that may surround a yes without changing its meaning.
 const FILLER: &[&str] = &[
-    "please", "pls", "javis", "jarvis", "now", "thanks", "thank", "you", "ah", "then",
+    "please", "pls", "emily", "javis", "jarvis", "now", "thanks", "thank", "you", "ah", "then",
 ];
 
 /// Words that turn an utterance into a refusal or a question.
@@ -140,7 +140,7 @@ const NEGATIVE: &[&str] = &[
 /// Whether `text` (the user's raw words this turn) is a short, plain "yes".
 ///
 /// At most five words after normalization; nothing negative may appear, and once filler like
-/// "please" or "Javis" is set aside, the rest must be made of yes phrases only.
+/// "please" or "Emily" is set aside, the rest must be made of yes phrases only.
 pub fn is_affirmation(text: &str) -> bool {
     let norm = normalize(text);
     let words: Vec<&str> = norm.split(' ').filter(|w| !w.is_empty()).collect();
@@ -420,7 +420,7 @@ impl Tool for RunCommand {
                 "properties": {
                     "command": {"type": "string", "description": "The exact shell command line."},
                     "reason": {"type": "string", "description": "One short sentence: why this command, in the user's terms."},
-                    "cwd": {"type": "string", "description": "Optional working folder (inside the user's home folder). Defaults to the Javis workspace."}
+                    "cwd": {"type": "string", "description": "Optional working folder (inside the user's home folder). Defaults to the Emily workspace."}
                 },
                 "required": ["command", "reason"],
                 "additionalProperties": false
@@ -557,7 +557,7 @@ mod tests {
             "yes please",
             "yes, go ahead please",
             "ok go ahead",
-            "Yes Javis",
+            "Yes Emily",
             "yeah sure",
         ] {
             assert!(is_affirmation(yes), "should be an affirmation: {yes:?}");

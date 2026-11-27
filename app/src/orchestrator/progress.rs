@@ -1,7 +1,7 @@
 //! Reassurance while a long tool runs.
 //!
 //! A slow tool call (a long command, a big download) can leave the user hearing nothing. After a
-//! tool has been running for [`QUIET_FOR`], Javis says something ("Still working on it.", or the
+//! tool has been running for [`QUIET_FOR`], Emily says something ("Still working on it.", or the
 //! latest progress report from the tool, in the user's language), then once more after
 //! [`SECOND_AFTER`], and after that every [`REPEAT_EVERY`] so a long call is not chatty.
 //!
@@ -38,7 +38,7 @@ impl Default for Pacing {
     }
 }
 
-/// Should Javis say that it is still working now? `tool_since` is when the running tool started
+/// Should Emily say that it is still working now? `tool_since` is when the running tool started
 /// (none when no tool is running); `last_said` is when the previous reassurance was spoken this
 /// turn and `said` how many have been spoken so far.
 pub fn reassurance_due(

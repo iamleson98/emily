@@ -630,7 +630,7 @@ impl Agent {
         log: Option<Arc<ConversationLog>>,
     ) -> Self {
         let http = reqwest::Client::builder()
-            .user_agent(concat!("Javis/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("Emily/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_default();

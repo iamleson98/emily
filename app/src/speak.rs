@@ -201,7 +201,7 @@ impl PlayGate {
     }
 
     /// Is a sentence that mentions one of `names` playing at `now`, or did one finish within
-    /// `grace` before it? That is when a "Hey Javis" is most likely Javis hearing itself.
+    /// `grace` before it? That is when a "Hey Emily" is most likely Emily hearing itself.
     ///
     /// A gate that was closed (barge-in, cancel) only counts what had actually started playing
     /// before it closed: audio that was queued but never heard cannot be echoing back.
@@ -820,9 +820,9 @@ mod tests {
     #[tokio::test]
     async fn speak_once_speaks_the_message() {
         let (out, gate, tts) = setup(None);
-        let report = speak_once(tts, gate, CancellationToken::new(), "Hello Javis", || {}).await;
+        let report = speak_once(tts, gate, CancellationToken::new(), "Hello Emily", || {}).await;
         assert_eq!(report.spoken, 1);
-        assert_eq!(*lock(&out.queued), vec!["Hello Javis".len()]);
+        assert_eq!(*lock(&out.queued), vec!["Hello Emily".len()]);
     }
 
     /// A voice whose first call hangs until released; later calls work.
@@ -1099,13 +1099,13 @@ mod tests {
     // ---- the wake-word guard and the overlay's view of the speech ---------------------------
 
     fn names() -> Vec<String> {
-        vec!["javis".to_owned()]
+        vec!["emily".to_owned()]
     }
 
     #[test]
     fn names_are_found_whatever_the_case() {
-        assert!(mentions_name("Ask JAVIS later", &names()));
-        assert!(mentions_name("run javis setup.", &names()));
+        assert!(mentions_name("Ask EMILY later", &names()));
+        assert!(mentions_name("run emily setup.", &names()));
         assert!(!mentions_name("It is sunny.", &names()));
         assert!(
             !mentions_name("anything", &[String::new()]),
@@ -1119,7 +1119,7 @@ mod tests {
         let (_out, gate, _tts) = setup(None);
         let grace = Duration::from_millis(1500);
         assert!(gate.enqueue_text(clip(1), "Sunny today.".into(), true));
-        assert!(gate.enqueue_text(clip(2), "Run javis setup.".into(), false));
+        assert!(gate.enqueue_text(clip(2), "Run emily setup.".into(), false));
         assert!(gate.enqueue_text(clip(1), "Anything else?".into(), true));
         let t0 = Instant::now();
         // Sentence two plays from about 1 s to 3 s.
@@ -1141,10 +1141,10 @@ mod tests {
         let (_out, gate, _tts) = setup(None);
         let grace = Duration::from_millis(1500);
         assert!(gate.enqueue_text(clip(1), "Sunny today.".into(), true));
-        assert!(gate.enqueue_text(clip(2), "Run javis setup.".into(), false));
+        assert!(gate.enqueue_text(clip(2), "Run emily setup.".into(), false));
         let t0 = Instant::now();
         // Barge-in half a second into the first sentence: the one with the name (due at 1 s)
-        // was never heard, so a "Hey Javis" a moment later is the user's.
+        // was never heard, so a "Hey Emily" a moment later is the user's.
         gate.close_and_stop();
         assert!(!gate.mentions_name_at(t0 + Duration::from_millis(1500), grace, &names()));
         assert!(!gate.mentions_name_at(t0 + Duration::from_millis(2500), grace, &names()));

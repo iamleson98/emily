@@ -2,7 +2,7 @@
 //! `wake_sensitivity` onto the spotter's tuning knobs.
 //!
 //! A keyword line looks like
-//! `▁HE Y ▁JA VI S :1.80 #0.20 @hey_javis`:
+//! `▁HE Y ▁EM I LY :1.80 #0.20 @hey_emily`:
 //! the phrase's pieces from `tokens.txt`, then `:boost` (log-score bonus per matched piece),
 //! `#threshold` (minimum average piece probability to fire) and `@label`. sherpa splits lines on
 //! whitespace, so the label cannot contain spaces; every variant of one phrase shares the same
@@ -22,29 +22,54 @@ const ALT_SEGMENTATIONS: usize = 2;
 const GREETINGS: &[&str] = &["hey", "hay", "hi"];
 
 /// Phonetic neighbours: other words a speaker may say, or the model may hear, for a word of the
-/// wake phrase (lowercase). Seeded for "hey javis": TTS and human voices produce "hay",
-/// "jarvis", "javas", "havies" and similar, and the 3.3 M model transcribes them as such
-/// (measured with the model as a plain recognizer: "HAY JAVAS", "HEY JAVIS", "THEY HAVIES").
-/// Extend this table when tuning another phrase. "a" (as in "a javis") was tried as a greeting
-/// and removed: it lowered recall (it competes with the right line) and is the likeliest to
-/// match ordinary speech.
+/// wake phrase (lowercase). Seeded for "hey emily" (the default); the "javis" rows keep a
+/// wake phrase left at the assistant's old name working. Extend this table when tuning another
+/// phrase. "a" (as in "a emily") was tried as a greeting and removed: it lowered recall (it
+/// competes with the right line) and is the likeliest to match ordinary speech.
+///
+/// For "emily" the model hears the name as "▁E M IL Y" for nearly every voice, so the only
+/// respelling is the French spelling ("emilie", "▁E M IL I E"), which TTS voices and some accents
+/// produce. Respellings are kept few on purpose: every extra line competes with the right one
+/// and widens the set of words that can fire (see [`PHRASE_EXTRAS`] for the ones rejected).
 const NEIGHBOURS: &[(&str, &[&str])] = &[
     ("hey", &["hay", "hi"]),
     ("hay", &["hey", "hi"]),
     ("hi", &["hey", "hay"]),
+    ("emily", &["emilie"]),
     ("javis", &["javas", "havis", "jarvis", "havies"]),
     ("jarvis", &["javas", "havis", "javis", "havies"]),
 ];
 
-/// Every spelling of the assistant's name that the keyword lines cover: what the spotter can
-/// fire on, and so what a transcript of the assistant's own speech may contain when it says its
-/// name ("javis", "jarvis", "javas", "havis", "havies"). Lowercase. Callers use it to guard
-/// against the assistant waking itself up when it says its own name.
-pub fn name_variants() -> &'static [&'static str] {
-    &["javis", "jarvis", "javas", "havis", "havies"]
+/// Whole-phrase respellings, for phrases whose first word the model often hears as something
+/// else. Measured on the 29 English `say` voices (`examples/voice_survey.rs`): the model hears
+/// the unvoiced "hey" of "Hey Emily" as "pay" ("▁PA Y ▁E M IL Y") for about a third of them, and
+/// adding that one line raised the voices detected from 15 to 21 of 29 (the old "Hey Javis" lines
+/// detect 20 of the same 29). "he emily" ("▁HE ▁E M IL Y") raised it to 24 but was dropped: it
+/// fired on "I am feeling emotionally drained" ("I A M A FEEL"). "emely" (▁E ME LY) was dropped
+/// too: it added no voice and fired on "Hey Amelia" (▁A ME LI A) for five voices. "amily" is
+/// never a line: it is one sound from "family". "pay emily" itself is ordinary speech only
+/// for someone called Emily.
+const PHRASE_EXTRAS: &[(&str, &[&str])] = &[("hey emily", &["pay emily"])];
+
+/// Every spelling of the assistant's name that the keyword lines for `phrase` cover: the name
+/// (the last word of the phrase) and its [`NEIGHBOURS`] respellings, lowercase. This is what the
+/// spotter can fire on, and so what a transcript of the assistant's own speech may contain when
+/// it says its name. Callers use it to guard against the assistant waking itself up when it says
+/// its own name.
+pub fn name_variants(phrase: &str) -> Vec<String> {
+    let name = name_of(phrase);
+    let mut out = Vec::new();
+    if name.is_empty() {
+        return out;
+    }
+    if let Some((_, alts)) = NEIGHBOURS.iter().find(|(k, _)| *k == name) {
+        out.extend(alts.iter().map(|a| (*a).to_owned()));
+    }
+    out.insert(0, name);
+    out
 }
 
-/// The name part of a wake phrase: its last word (lowercase), e.g. `javis` for `hey javis`.
+/// The name part of a wake phrase: its last word (lowercase), e.g. `emily` for `hey emily`.
 fn name_of(phrase: &str) -> String {
     phrase
         .split(|c: char| !(c.is_alphanumeric() || c == '\''))
@@ -54,7 +79,7 @@ fn name_of(phrase: &str) -> String {
 }
 
 /// The phrases that mean "stop talking" for the wake phrase `phrase`: `"<name> stop"`,
-/// `"stop <name>"` and `"<phrase> stop"` (`javis stop`, `stop javis`, `hey javis stop`).
+/// `"stop <name>"` and `"<phrase> stop"` (`emily stop`, `stop emily`, `hey emily stop`).
 pub fn stop_phrases(phrase: &str) -> Vec<String> {
     let name = name_of(phrase);
     if name.is_empty() {
@@ -68,7 +93,7 @@ pub fn stop_phrases(phrase: &str) -> Vec<String> {
     out
 }
 
-/// The sherpa `@label` of the stop keywords for `phrase`: `<name>_stop` (`javis_stop`).
+/// The sherpa `@label` of the stop keywords for `phrase`: `<name>_stop` (`emily_stop`).
 pub fn stop_label_for(phrase: &str) -> String {
     format!("{}_stop", name_of(phrase))
 }
@@ -103,11 +128,13 @@ impl Tuning {
     /// | 0.5 (default) | 2.25 | 0.089 |
     /// | 1.0 | 3.25 | 0.020 |
     ///
-    /// Measured on synthesized speech (28 `say` voices, see `tests/detection.rs`), the default
-    /// detects "Hey Javis" for about three quarters of the voices and fired zero times on 76
-    /// short and 406 s of continuous negative speech, even at the most sensitive end. Real rooms
-    /// (TV, music, noise) are harsher than TTS, so the default stays in the middle: lower
-    /// `wake_sensitivity` if it wakes by itself.
+    /// Measured on synthesized speech (the 29 English `say` voices that are not novelty
+    /// voices, see `examples/voice_survey.rs`), the default detects "Hey Emily" for 21 of the 29
+    /// voices (the previous name, "Hey Javis", 20 of the same 29) and fired on none of the
+    /// ordinary negative sentences. It does fire on the near-homophones "Hey Emil" and "Hey
+    /// Amelia" and on "<word> Emily" (see [`PHRASE_EXTRAS`]): a 3.3 M model cannot tell them
+    /// apart. Real rooms (TV, music, noise) are harsher than TTS, so the default stays in the
+    /// middle: lower `wake_sensitivity` if it wakes by itself.
     pub fn from_sensitivity(sensitivity: f32) -> Self {
         let s = if sensitivity.is_nan() {
             0.5
@@ -150,16 +177,27 @@ pub fn label_for(phrase: &str) -> String {
 fn spelling_variants(words: &[String]) -> Vec<Vec<String>> {
     let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
     let mut variants = Vec::new();
-    for i in (0..lower.len()).rev() {
+    // Number of variants that respell the last word (the name); they come first.
+    let mut name_variants = 0;
+    for (n, i) in (0..lower.len()).rev().enumerate() {
         // Greeting swaps only make sense in front of a name, not for a one-word phrase.
         let swappable = lower.len() > 1 || !GREETINGS.contains(&lower[i].as_str());
-        let Some((_, alts)) = NEIGHBOURS.iter().find(|(k, _)| *k == lower[i] && swappable) else {
-            continue;
-        };
-        for alt in *alts {
-            let mut v = lower.clone();
-            v[i] = (*alt).to_owned();
-            variants.push(v);
+        if let Some((_, alts)) = NEIGHBOURS.iter().find(|(k, _)| *k == lower[i] && swappable) {
+            for alt in *alts {
+                let mut v = lower.clone();
+                v[i] = (*alt).to_owned();
+                variants.push(v);
+            }
+        }
+        if n == 0 {
+            name_variants = variants.len();
+        }
+    }
+    // Whole-phrase respellings go after the name's and before the greeting swaps.
+    if let Some((_, extras)) = PHRASE_EXTRAS.iter().find(|(k, _)| *k == lower.join(" ")) {
+        for (i, extra) in extras.iter().enumerate() {
+            let words = extra.split(' ').map(str::to_owned).collect();
+            variants.insert(name_variants + i, words);
         }
     }
     variants
@@ -171,8 +209,8 @@ fn spelling_variants(words: &[String]) -> Vec<Vec<String>> {
 /// typed). Further lines, all with the same `@label`, cover other readings so the phrase still
 /// fires when it is said differently or the model hears it differently:
 ///
-/// 1. alternative *spellings* from [`NEIGHBOURS`] ("hey"/"hay"/"hi"/"a", "javis"/"javas"/
-///    "havis"/"jarvis"/...), one word substituted at a time, each segmented greedily;
+/// 1. alternative *spellings* from [`NEIGHBOURS`] ("hey"/"hay"/"hi", "emily"/"emilie") and
+///    [`PHRASE_EXTRAS`] ("pay emily"), one word substituted at a time, each segmented greedily;
 /// 2. alternative *segmentations* of the primary spelling (one word at a time), because the
 ///    greedy split is only an approximation of the sentencepiece one the model was trained
 ///    with. Last, because they rarely help and compete with the lines above (see
@@ -293,10 +331,16 @@ pub fn stop_keyword_lines(phrase: &str, tokens: &TokenTable, sensitivity: f32) -
 
 /// Turn user-supplied extra keywords into wake lines (label [`label_for`]`(phrase)`, tuning from
 /// `sensitivity`). Each entry is either a pre-tokenized line as returned by
-/// [`crate::calibrate`] (`▁HEY ▁JA V AS`, optional `:boost #threshold @label` fields are
-/// ignored and replaced) or plain words, which are tokenized like the phrase itself. Entries
-/// that cannot be expressed with the vocabulary are skipped (with a warning); duplicates of
-/// each other or of `existing` lines are dropped.
+/// [`crate::calibrate`] (`▁HEY ▁EM I LY`, optional `:boost #threshold` fields are ignored and
+/// replaced) or plain words, which are tokenized like the phrase itself. Entries that cannot be
+/// expressed with the vocabulary are skipped (with a warning); duplicates of each other or of
+/// `existing` lines are dropped.
+///
+/// Lines learned by `javis wake calibrate` carry the label of the phrase they were learned for
+/// (`@hey_emily`). One tagged for another phrase is ignored, and so is an untagged one (saved by
+/// an older version) whose letters are not close to `phrase`: after the assistant is renamed,
+/// keywords learned for the old name would otherwise fire on the wrong words. A warning says to
+/// train again.
 pub fn extra_keyword_lines(
     extra: &[String],
     phrase: &str,
@@ -309,12 +353,25 @@ pub fn extra_keyword_lines(
     let body_of = |l: &str| l.split(" :").next().unwrap_or(l).trim().to_owned();
     let mut seen: Vec<String> = existing.iter().map(|l| body_of(l)).collect();
     let mut out = Vec::new();
+    let mut other_phrase = 0usize;
     for entry in extra {
         let pieces: Vec<&str> = entry
             .split_whitespace()
             .filter(|f| !f.starts_with([':', '#', '@']))
             .collect();
         if pieces.is_empty() {
+            continue;
+        }
+        let tag = entry
+            .split_whitespace()
+            .find_map(|f| f.strip_prefix('@'))
+            .filter(|t| !t.is_empty());
+        let belongs = match tag {
+            Some(t) => t == label,
+            None => crate::calibrate::resembles_phrase(&pieces, phrase),
+        };
+        if !belongs {
+            other_phrase += 1;
             continue;
         }
         let body = if pieces.iter().all(|p| tokens.contains(p)) && pieces[0].starts_with(WORD_START)
@@ -339,6 +396,13 @@ pub fn extra_keyword_lines(
             "{body} :{:.2} #{:.2} @{label}",
             tuning.boost, tuning.threshold
         ));
+    }
+    if other_phrase > 0 {
+        tracing::warn!(
+            ignored = other_phrase,
+            phrase,
+            "ignoring wake keywords learned for a different wake phrase; run `javis wake calibrate` (or Train Wake Word in the menu) to train again"
+        );
     }
     out
 }
@@ -382,12 +446,12 @@ mod tests {
 
     #[test]
     fn line_format() {
-        let lines = keyword_lines("Hey Javis", &mini(), 0.5);
+        let lines = keyword_lines("Hey Emily", &mini(), 0.5);
         assert!(!lines.is_empty() && lines.len() <= MAX_LINES);
-        assert_eq!(lines[0], "▁HE Y ▁JA VI S :2.25 #0.09 @hey_javis");
+        assert_eq!(lines[0], "▁HE Y ▁E M IL Y :2.25 #0.09 @hey_emily");
         for l in &lines {
             let mut it = l.split_whitespace().rev();
-            assert_eq!(it.next(), Some("@hey_javis"));
+            assert_eq!(it.next(), Some("@hey_emily"));
             assert!(it.next().is_some_and(|t| t.starts_with('#')));
             assert!(it.next().is_some_and(|t| t.starts_with(':')));
             // Every remaining field is a vocabulary piece.
@@ -395,31 +459,80 @@ mod tests {
         }
     }
 
-    #[test]
-    fn variants_cover_greetings_and_respellings() {
-        let t = mini();
-        let lines = keyword_lines("hey javis", &t, 0.5);
-        let bodies: Vec<String> = lines
+    fn bodies(phrase: &str) -> Vec<String> {
+        keyword_lines(phrase, &mini(), 0.5)
             .iter()
             .map(|l| l.split(" :").next().unwrap_or_default().to_owned())
-            .collect();
-        // One word substituted at a time: the name first (javas, havis, jarvis, ...), then the
-        // greeting (hay, hi). Never a cross-product, never the dropped "a".
-        assert!(bodies.contains(&"▁HE Y ▁JAR VI S".to_owned()), "{bodies:?}");
-        assert!(bodies.contains(&"▁HI ▁JA VI S".to_owned()), "{bodies:?}");
+            .collect()
+    }
+
+    #[test]
+    fn variants_cover_greetings_and_respellings() {
+        let bodies = bodies("hey emily");
+        // One word substituted at a time: the name first (emilie), then the measured
+        // whole-phrase respelling (pay), then the greeting (hay, hi). Never a cross-product,
+        // never the dropped "a", "he" or "emely".
+        for expected in [
+            "▁HE Y ▁E M IL I E",
+            "▁PA Y ▁E M IL Y",
+            "▁HAY ▁E M IL Y",
+            "▁HI ▁E M IL Y",
+        ] {
+            assert!(
+                bodies.contains(&expected.to_owned()),
+                "{expected}: {bodies:?}"
+            );
+        }
         assert!(bodies.iter().all(|b| !b.starts_with("▁A ")), "{bodies:?}");
         assert!(bodies.len() <= MAX_LINES);
+        assert_eq!(bodies[0], "▁HE Y ▁E M IL Y");
+        let at = |b: &str| bodies.iter().position(|x| x == b).expect(b);
+        assert!(
+            at("▁HE Y ▁E M IL I E") < at("▁PA Y ▁E M IL Y"),
+            "name respellings first"
+        );
+        for dropped in ["▁HE ▁E M IL Y", "▁HE Y ▁E ME LY"] {
+            assert!(
+                !bodies.contains(&dropped.to_owned()),
+                "{dropped}: {bodies:?}"
+            );
+        }
+        assert!(
+            at("▁PA Y ▁E M IL Y") < at("▁HAY ▁E M IL Y"),
+            "then phrase respellings"
+        );
+        let mut uniq = bodies.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), bodies.len(), "no duplicate lines");
+    }
+
+    #[test]
+    fn nothing_that_sounds_like_a_common_word_is_a_variant() {
+        // "amily" (as in "hey amily") was measured and rejected: it is one sound away from
+        // "family", and so is "emotionally" from "emily". Neither may become a line.
+        let joined = bodies("hey emily").join("|");
+        for risky in ["▁A M IL Y", "▁FA", "▁E M O"] {
+            assert!(!joined.contains(risky), "{risky} in {joined}");
+        }
+    }
+
+    #[test]
+    fn the_old_name_keeps_its_own_variants_and_gets_no_new_greetings() {
+        let bodies = bodies("hey javis");
         assert_eq!(bodies[0], "▁HE Y ▁JA VI S");
+        assert!(bodies.contains(&"▁HE Y ▁JAR VI S".to_owned()), "{bodies:?}");
+        assert!(bodies.contains(&"▁HI ▁JA VI S".to_owned()), "{bodies:?}");
+        assert!(
+            bodies.iter().all(|b| !b.starts_with("▁PA ")),
+            "the extra greetings are Emily's: {bodies:?}"
+        );
         let hey_javas = bodies.iter().position(|b| b.starts_with("▁HE Y ▁JA V A"));
         let hi_javis = bodies.iter().position(|b| b == "▁HI ▁JA VI S");
         assert!(
             hey_javas < hi_javis,
             "name variants come before greeting variants"
         );
-        let mut uniq = bodies.clone();
-        uniq.sort();
-        uniq.dedup();
-        assert_eq!(uniq.len(), bodies.len(), "no duplicate lines");
     }
 
     #[test]
@@ -439,7 +552,7 @@ mod tests {
 
     #[test]
     fn labels_have_no_spaces() {
-        assert_eq!(label_for("  Hey,  Javis! "), "hey_javis");
+        assert_eq!(label_for("  Hey,  Emily! "), "hey_emily");
         assert_eq!(label_for("OK"), "ok");
     }
 
@@ -447,51 +560,60 @@ mod tests {
     fn punctuation_and_case_are_normalized() {
         let t = mini();
         assert_eq!(
-            keyword_lines("Hey, JAVIS!", &t, 0.5),
-            keyword_lines("hey javis", &t, 0.5)
+            keyword_lines("Hey, EMILY!", &t, 0.5),
+            keyword_lines("hey emily", &t, 0.5)
         );
     }
 
     #[test]
     fn name_variants_are_the_spellings_the_lines_cover() {
-        let names = name_variants();
-        assert_eq!(names[0], "javis");
-        for n in names {
-            assert!(
-                NEIGHBOURS
-                    .iter()
-                    .any(|(k, alts)| k == n || alts.contains(n)),
-                "{n} is not covered by the keyword table"
-            );
-        }
-        for (k, alts) in NEIGHBOURS.iter().filter(|(k, _)| k.starts_with("ja")) {
-            assert!(names.contains(k));
-            assert!(alts.iter().all(|a| names.contains(a)), "{alts:?}");
+        let names = name_variants("hey emily");
+        assert_eq!(names, ["emily", "emilie"]);
+        // Every one of them has a keyword line.
+        let joined = bodies("hey emily");
+        assert!(joined.iter().filter(|b| b.starts_with("▁HE Y ▁E")).count() >= 2);
+        // The old name keeps its spellings; an unknown name is just itself.
+        assert_eq!(
+            name_variants("hey javis"),
+            ["javis", "javas", "havis", "jarvis", "havies"]
+        );
+        assert_eq!(name_variants("ok computer"), ["computer"]);
+        assert!(name_variants(" ,, ").is_empty());
+        for phrase in ["hey emily", "hey javis"] {
+            for n in name_variants(phrase) {
+                assert!(
+                    NEIGHBOURS
+                        .iter()
+                        .any(|(k, alts)| *k == n || alts.contains(&n.as_str())),
+                    "{n} is not covered by the keyword table"
+                );
+            }
         }
     }
 
     #[test]
     fn stop_phrases_are_built_from_the_name() {
         assert_eq!(
-            stop_phrases("Hey Javis"),
-            ["javis stop", "stop javis", "Hey Javis stop"]
+            stop_phrases("Hey Emily"),
+            ["emily stop", "stop emily", "Hey Emily stop"]
         );
         assert_eq!(
-            stop_phrases("javis"),
-            ["javis stop", "stop javis", "javis stop"][..2]
+            stop_phrases("emily"),
+            ["emily stop", "stop emily", "emily stop"][..2]
         );
         assert!(stop_phrases(" ,, ").is_empty());
+        assert_eq!(stop_label_for("hey emily"), "emily_stop");
         assert_eq!(stop_label_for("hey javis"), "javis_stop");
     }
 
     #[test]
     fn stop_lines_have_their_own_label_and_are_bounded() {
         let t = mini();
-        let lines = stop_keyword_lines("hey javis", &t, 0.5);
+        let lines = stop_keyword_lines("hey emily", &t, 0.5);
         assert!(!lines.is_empty());
         assert!(lines.len() <= 3 * STOP_LINES_PER_PHRASE, "{}", lines.len());
         assert!(
-            lines.iter().all(|l| l.ends_with(" @javis_stop")),
+            lines.iter().all(|l| l.ends_with(" @emily_stop")),
             "{lines:?}"
         );
         let bodies: Vec<&str> = lines
@@ -499,9 +621,9 @@ mod tests {
             .map(|l| l.split(" :").next().unwrap_or_default())
             .collect();
         for expected in [
-            "▁JA VI S ▁ST OP",
-            "▁ST OP ▁JA VI S",
-            "▁HE Y ▁JA VI S ▁ST OP",
+            "▁E M IL Y ▁ST OP",
+            "▁ST OP ▁E M IL Y",
+            "▁HE Y ▁E M IL Y ▁ST OP",
         ] {
             assert!(bodies.contains(&expected), "{expected} not in {bodies:?}");
         }
@@ -511,35 +633,64 @@ mod tests {
         assert_eq!(uniq.len(), bodies.len(), "no duplicates");
         // Wake and stop lines never share a label.
         assert!(
-            keyword_lines("hey javis", &t, 0.5)
+            keyword_lines("hey emily", &t, 0.5)
                 .iter()
-                .all(|l| l.ends_with("@hey_javis"))
+                .all(|l| l.ends_with("@hey_emily"))
         );
     }
 
     #[test]
     fn extra_keywords_accept_tokenized_lines_and_plain_words() {
         let t = mini();
-        let builtin = keyword_lines("hey javis", &t, 0.5);
+        let builtin = keyword_lines("hey emily", &t, 0.5);
         let extra = vec![
-            "▁HAY ▁JA V AS".to_owned(),
-            "▁HAY ▁JA V AS :9.00 #0.50 @whatever".to_owned(), // same body: duplicate
-            "hay javas".to_owned(),                           // plain words
-            "▁HE Y ▁JA VI S".to_owned(),                      // identical to a built-in
-            "zzz".to_owned(),                                 // unspellable
+            "▁HAY ▁E M I LY".to_owned(),
+            "▁HAY ▁E M I LY :9.00 #0.50".to_owned(), // same body: duplicate
+            "hay emilie".to_owned(),                 // plain words
+            "▁HE Y ▁E M IL Y".to_owned(),            // identical to a built-in
+            "zzz".to_owned(),                        // unspellable
             "   ".to_owned(),
         ];
-        let lines = extra_keyword_lines(&extra, "hey javis", &t, 0.5, &builtin);
+        let lines = extra_keyword_lines(&extra, "hey emily", &t, 0.5, &builtin);
         assert!(
-            lines.iter().all(|l| l.ends_with(" :2.25 #0.09 @hey_javis")),
+            lines.iter().all(|l| l.ends_with(" :2.25 #0.09 @hey_emily")),
             "{lines:?}"
         );
         let bodies: Vec<&str> = lines
             .iter()
             .map(|l| l.split(" :").next().unwrap_or_default())
             .collect();
-        assert_eq!(bodies[0], "▁HAY ▁JA V AS");
-        assert!(!bodies.contains(&"▁HE Y ▁JA VI S"));
-        assert_eq!(bodies.iter().filter(|b| **b == "▁HAY ▁JA V AS").count(), 1);
+        assert_eq!(bodies[0], "▁HAY ▁E M I LY");
+        assert!(!bodies.contains(&"▁HE Y ▁E M IL Y"));
+        assert_eq!(bodies.iter().filter(|b| **b == "▁HAY ▁E M I LY").count(), 1);
+    }
+
+    #[test]
+    fn keywords_learned_for_another_phrase_are_ignored() {
+        let t = mini();
+        let extra = vec![
+            // Calibrated for "hey javis": tagged, so dropped for "hey emily" ...
+            "▁HAY ▁JA V AS @hey_javis".to_owned(),
+            // ... and so is an old untagged one, whose letters are far from the new phrase.
+            "▁HAY ▁JA V AS".to_owned(),
+            "▁CHANGE ▁O M IS".to_owned(),
+            // Tagged for this phrase: kept. Untagged but close to it: kept.
+            "▁PA Y ▁E M IL I E @hey_emily".to_owned(),
+            "▁HE ▁E M I LY".to_owned(),
+        ];
+        let lines = extra_keyword_lines(&extra, "hey emily", &t, 0.5, &[]);
+        let bodies: Vec<&str> = lines
+            .iter()
+            .map(|l| l.split(" :").next().unwrap_or_default())
+            .collect();
+        assert_eq!(bodies, ["▁PA Y ▁E M IL I E", "▁HE ▁E M I LY"], "{lines:?}");
+        // The same lines still serve the old phrase, which is honoured when a config sets it:
+        // the tagged one, and the untagged ones that resemble "hey javis".
+        let old = extra_keyword_lines(&extra, "hey javis", &t, 0.5, &[]);
+        let old_bodies: Vec<&str> = old
+            .iter()
+            .map(|l| l.split(" :").next().unwrap_or_default())
+            .collect();
+        assert_eq!(old_bodies, ["▁HAY ▁JA V AS"], "{old:?}");
     }
 }

@@ -29,9 +29,9 @@ const FLUSH_SECS: f32 = 0.6;
 /// Which keyword group matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WakeLabel {
-    /// The wake phrase (`hey javis`), or one of the user's extra keywords.
+    /// The wake phrase (`hey emily`), or one of the user's extra keywords.
     Wake,
-    /// A stop phrase (`javis stop`, `stop javis`, `hey javis stop`): "be quiet", not "listen".
+    /// A stop phrase (`emily stop`, `stop emily`, `hey emily stop`): "be quiet", not "listen".
     Stop,
 }
 

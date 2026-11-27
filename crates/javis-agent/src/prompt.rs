@@ -78,11 +78,7 @@ pub fn build_system_prompt(
     memory_block: Option<&str>,
 ) -> String {
     let agent = &cfg.agent;
-    let name = if agent.name.trim().is_empty() {
-        "Javis"
-    } else {
-        agent.name.trim()
-    };
+    let name = agent.display_name();
     let have_tools = !tools.is_empty();
     let mut p = String::with_capacity(4096);
 
@@ -446,7 +442,7 @@ mod tests {
     #[test]
     fn full_prompt_has_all_sections() {
         let mut cfg = Config::default();
-        cfg.agent.name = "Jarvis".into();
+        cfg.agent.name = "Nova".into();
         cfg.agent.home_location = "Hanoi".into();
         cfg.agent.extra_instructions = "Call me Boss.".into();
         let p = build(
@@ -454,7 +450,7 @@ mod tests {
             &all_tools(),
             Some("- [lives-in-hanoi] Lives in Hanoi: yes"),
         );
-        assert!(p.starts_with("You are Jarvis, a voice assistant running on the user's Mac."));
+        assert!(p.starts_with("You are Nova, a voice assistant running on the user's Mac."));
         assert!(p.contains("# How the user talks to you"));
         assert!(p.contains("# How to speak"));
         assert!(
@@ -586,7 +582,7 @@ mod tests {
             build(&cfg, &all_tools(), None)
         );
         let p = system_prompt(&cfg, &all_tools(), now());
-        assert!(p.contains("You are Javis,"));
+        assert!(p.contains("You are Emily,"));
         assert!(!p.contains("<memory>"));
     }
 

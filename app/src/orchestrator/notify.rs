@@ -67,7 +67,7 @@ pub fn script_args(title: &str, body: &str) -> Vec<String> {
         "-e".into(),
         "end run".into(),
         clean_or(body, MAX_BODY_CHARS, "Done"),
-        clean_or(title, MAX_TITLE_CHARS, "Javis"),
+        clean_or(title, MAX_TITLE_CHARS, "Emily"),
     ]
 }
 
@@ -87,7 +87,7 @@ mod tests {
     #[test]
     fn the_script_is_fixed_and_the_text_travels_as_arguments() {
         let hostile = "x\" & (do shell script \"rm -rf ~\") & \"";
-        let args = script_args("Javis", hostile);
+        let args = script_args("Emily", hostile);
         assert_eq!(args[1], "on run argv");
         assert_eq!(
             args[3],
@@ -96,7 +96,7 @@ mod tests {
         assert_eq!(args[5], "end run");
         // The hostile text is only ever a separate argument.
         assert_eq!(args[6], hostile);
-        assert_eq!(args[7], "Javis");
+        assert_eq!(args[7], "Emily");
         assert_eq!(args.len(), 8);
         assert!(!args[1..6].iter().any(|a| a.contains("rm -rf")));
     }
@@ -108,6 +108,6 @@ mod tests {
         assert_eq!(clean("  ---  ", 50), "");
         assert_eq!(clean(&"é".repeat(300), 10), format!("{}…", "é".repeat(10)));
         let args = script_args("", "   ");
-        assert_eq!((args[6].as_str(), args[7].as_str()), ("Done", "Javis"));
+        assert_eq!((args[6].as_str(), args[7].as_str()), ("Done", "Emily"));
     }
 }

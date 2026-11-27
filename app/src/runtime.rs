@@ -56,7 +56,7 @@ pub struct Problem {
     pub component: &'static str,
     /// What is wrong and how to fix it, for logs, `doctor` and the tray.
     pub detail: String,
-    /// What Javis says when the hotkey is pressed. `None` for warnings that leave the app usable.
+    /// What Emily says when the hotkey is pressed. `None` for warnings that leave the app usable.
     pub spoken: Option<String>,
 }
 
@@ -537,7 +537,7 @@ pub struct Runtime {
 
 /// Lifecycle of the memory search model (sentence embeddings). It is loaded with the speech
 /// models when a conversation starts and dropped after the same idle period, so it costs
-/// nothing while Javis waits for the wake word. Without the model file, memory search simply
+/// nothing while Emily waits for the wake word. Without the model file, memory search simply
 /// stays keyword-only.
 #[derive(Default)]
 struct EmbedSlot {
@@ -1466,11 +1466,11 @@ mod tests {
         let mut new = old.clone();
         new.stt.languages = vec!["ja".into()];
         new.stt.beam_size = 5;
-        new.stt.vocabulary = vec!["Javis".into()];
+        new.stt.vocabulary = vec!["Emily".into()];
         new.audio.earcons = !old.audio.earcons;
         new.audio.input_device = "USB mic".into();
         new.hotkey.key = "Cmd+K".into();
-        new.agent.name = "Jarvis".into();
+        new.agent.name = "Ada".into();
         let plan = plan_reuse(&old, &new, ALL);
         assert!(plan.stt && plan.tts && plan.player && plan.memory && plan.mcp);
     }
@@ -1642,8 +1642,8 @@ mod tests {
         );
         // Deduplicated ignoring case, punctuation trimmed, apostrophes and hyphens kept inside.
         assert_eq!(
-            proper_nouns("Javis, javis! O'Brien's Jean-Luc (Javis)"),
-            vec!["Javis", "O'Brien's", "Jean-Luc"]
+            proper_nouns("Emily, emily! O'Brien's Jean-Luc (Emily)"),
+            vec!["Emily", "O'Brien's", "Jean-Luc"]
         );
         // Sentence-initial function words are not names.
         assert_eq!(
@@ -1751,7 +1751,7 @@ mod tests {
         store
             .upsert(draft(
                 "Lives in Da Nang",
-                "Works on Project Javis.",
+                "Works on Project Emily.",
                 MemoryKind::Profile,
                 false,
             ))
@@ -1774,9 +1774,9 @@ mod tests {
             .expect("c");
 
         let mut cfg = Config::default();
-        cfg.stt.vocabulary = vec!["NVIDIA".into(), "javis".into()];
+        cfg.stt.vocabulary = vec!["NVIDIA".into(), "emily".into()];
         let terms = stt_vocabulary(&cfg, Some(&store));
-        assert_eq!(&terms[..2], ["NVIDIA", "javis"], "config terms come first");
+        assert_eq!(&terms[..2], ["NVIDIA", "emily"], "config terms come first");
         for expected in ["Nang", "Ghibli"] {
             assert!(
                 terms.contains(&expected.to_owned()),
@@ -1784,11 +1784,11 @@ mod tests {
             );
         }
         assert!(!terms.contains(&"Quokka".to_owned()));
-        // "Javis" duplicates the configured "javis" (case-insensitively).
+        // "Emily" duplicates the configured "emily" (case-insensitively).
         assert_eq!(
             terms
                 .iter()
-                .filter(|t| t.eq_ignore_ascii_case("javis"))
+                .filter(|t| t.eq_ignore_ascii_case("emily"))
                 .count(),
             1
         );

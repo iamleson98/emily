@@ -21,7 +21,7 @@ fn real_time_factor_on_sixty_seconds_of_silence_and_speech() {
         return;
     };
     let sentences = [
-        "Hey Javis, what time is it?",
+        "Hey Emily, what time is it?",
         "The weather is nice today, let's go out",
         "Can you check the schedule for Tuesday?",
         "Turn the lights off in the kitchen please",
@@ -39,7 +39,7 @@ fn real_time_factor_on_sixty_seconds_of_silence_and_speech() {
     }
     clip.truncate(60 * SAMPLE_RATE as usize);
 
-    let mut det = Detector::new(&dir, "hey javis", 0.5).expect("detector");
+    let mut det = Detector::new(&dir, "hey emily", 0.5).expect("detector");
     let start = Instant::now();
     let hits = det.scan(&clip);
     let elapsed = start.elapsed().as_secs_f64();

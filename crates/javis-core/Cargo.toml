@@ -1,6 +1,6 @@
 [package]
 name = "javis-core"
-description = "Config, paths, secrets and shared state for Javis"
+description = "Config, paths, secrets and shared state for Emily"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

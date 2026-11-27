@@ -97,6 +97,15 @@ pub const NEGATIVES: &[&str] = &[
     "Hi everyone, welcome to the meeting, let's get started",
     "Turn the lights off in the kitchen please",
     "Hey Alexa, what is the weather like in Boston",
+    // Words and names that sound a little like "Emily" (the near-homophones "Emil" and "Amelia"
+    // cannot be told apart by the model and are not listed).
+    "My family is coming over for dinner tonight",
+    "I am feeling emotionally drained after that call",
+    "That song has such a lovely melody",
+    "Hey family, dinner is ready",
+    "Hey Amy, what time is it",
+    "He is a family man and he loves it",
+    "Emily is coming to the party tonight",
     // "stop" without the name must never fire the stop keywords.
     "Please stop the music right now",
     "Stop, that is enough for today",

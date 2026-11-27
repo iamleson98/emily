@@ -306,7 +306,7 @@ mod tests {
     fn real_model_synthesizes() {
         let dir = std::env::var("JAVIS_KOKORO_DIR").expect("JAVIS_KOKORO_DIR");
         let tts = KokoroTts::load(Path::new(&dir), "af_heart", 1.0, 0).expect("load");
-        let speech = tts.synthesize("Hello from Javis.").expect("speech");
+        let speech = tts.synthesize("Hello from Emily.").expect("speech");
         assert!(speech.samples.len() > 8_000);
         assert!(speech.sample_rate >= 16_000);
     }

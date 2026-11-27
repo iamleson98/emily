@@ -191,7 +191,7 @@ fn describe_files(files: &[String]) -> String {
 /// Spoken summary built from the files written, used when the model gave none.
 fn synthesize_summary(files: &[String], suffix: &str) -> String {
     format!(
-        "I created {} in your Javis folder{suffix}",
+        "I created {} in your workspace folder{suffix}",
         describe_files(files)
     )
 }
@@ -353,7 +353,7 @@ impl Tool for DeepWork {
                           workspace folder and writes files: code, scripts, documents, reports, \
                           plans, research write-ups, multi-step analysis. It runs in the \
                           BACKGROUND: this call returns at once, the user can keep talking, and \
-                          Javis announces the result when it is done (minutes later). Only one \
+                          Emily announces the result when it is done (minutes later). Only one \
                           such task runs at a time. It cannot hear the conversation, so the task \
                           must be complete and explicit: goal, requirements, language, file \
                           names, and any facts it needs. It stops at a time budget (10 minutes \
@@ -643,7 +643,7 @@ mod tests {
         );
         assert_eq!(
             synthesize_summary(&files(&["a.py", "README.md"]), "."),
-            "I created a.py and README.md in your Javis folder."
+            "I created a.py and README.md in your workspace folder."
         );
     }
 
@@ -680,7 +680,7 @@ mod tests {
         .await;
         assert_eq!(
             job.summary,
-            "I created a.py and README.md in your Javis folder."
+            "I created a.py and README.md in your workspace folder."
         );
         assert!(!tmp.path().join("escape.txt").exists());
     }
@@ -836,7 +836,7 @@ mod tests {
         assert_eq!(job.outcome, JobOutcome::Unfinished);
         assert!(
             job.summary
-                .starts_with("I created draft.md in your Javis folder"),
+                .starts_with("I created draft.md in your workspace folder"),
             "{}",
             job.summary
         );

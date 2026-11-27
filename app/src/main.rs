@@ -1,4 +1,4 @@
-//! Javis: a voice-first local AI agent for macOS.
+//! Emily: a voice-first local AI agent for macOS.
 //!
 //! This is the application crate: the command-line interface, the menu-bar shell and the voice
 //! orchestrator that ties the `javis-*` library crates together.
@@ -107,7 +107,7 @@ fn execute(command: Command, ctx: Ctx) -> Result<ExitCode> {
             let _only_one = match instance::claim(&instance::lock_path()?)? {
                 instance::Claim::Acquired(guard) => guard,
                 instance::Claim::AlreadyRunning => {
-                    eprintln!("Javis is already running (look for its icon in the menu bar).");
+                    eprintln!("Emily is already running (look for its icon in the menu bar).");
                     return Ok(ExitCode::SUCCESS);
                 }
             };

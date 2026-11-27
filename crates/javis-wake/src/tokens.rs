@@ -225,6 +225,12 @@ pub(crate) mod tests {
             "OP",
             "▁HAY",
             "AS",
+            "▁E",
+            "M",
+            "IL",
+            "LY",
+            "ME",
+            "▁PA",
         ];
         let text: String = toks
             .iter()
@@ -241,7 +247,7 @@ pub(crate) mod tests {
         assert!(t.contains("▁HE"));
         assert_eq!(t.id("▁HE"), Some(5));
         assert!(!t.contains("<blk>x"));
-        assert_eq!(t.adapt_case("Javis"), "JAVIS");
+        assert_eq!(t.adapt_case("Emily"), "EMILY");
         let lower = TokenTable::parse("<blk> 0\n▁he 1\ny 2\n").expect("lower");
         assert!(!lower.is_uppercase());
         assert_eq!(lower.adapt_case("HeY"), "hey");
@@ -265,6 +271,11 @@ pub(crate) mod tests {
             ["▁JAR", "VI", "S"]
         );
         assert_eq!(t.segment_word("JAVIS").expect("javis"), ["▁JA", "VI", "S"]);
+        // The pieces the shipped model's vocabulary splits "emily" into.
+        assert_eq!(
+            t.segment_word("EMILY").expect("emily"),
+            ["▁E", "M", "IL", "Y"]
+        );
         assert_eq!(t.segment_word("A").expect("a"), ["▁A"]);
     }
 
@@ -279,10 +290,10 @@ pub(crate) mod tests {
     #[test]
     fn alternatives_are_ranked_and_distinct() {
         let t = mini();
-        let alts = t.segmentations("JAVIS", 10);
+        let alts = t.segmentations("EMILY", 10);
         assert!(alts.len() >= 3, "{alts:?}");
         // Fewest pieces first.
-        assert_eq!(alts[0], ["▁JA", "VI", "S"]);
+        assert_eq!(alts[0].len(), 4, "{alts:?}");
         for w in alts.windows(2) {
             assert!(w[0].len() <= w[1].len());
         }
@@ -290,7 +301,7 @@ pub(crate) mod tests {
         uniq.sort();
         uniq.dedup();
         assert_eq!(uniq.len(), alts.len());
-        assert!(alts.iter().all(|a| a.concat() == "▁JAVIS"));
-        assert_eq!(t.segmentations("JAVIS", 2).len(), 2);
+        assert!(alts.iter().all(|a| a.concat() == "▁EMILY"));
+        assert_eq!(t.segmentations("EMILY", 2).len(), 2);
     }
 }

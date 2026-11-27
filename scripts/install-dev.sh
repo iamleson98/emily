@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Javis in release mode, sign it with a stable identity, and install it to ~/.local/bin.
+# Build Emily in release mode, sign it with a stable identity, and install it to ~/.local/bin.
 #
 # A stable signature matters on macOS: Keychain "Always Allow" and the microphone permission
 # are tied to the code signature, so re-signing every build with the same identity means you
@@ -32,5 +32,5 @@ else
   codesign --force --sign - --identifier dev.javis.agent "$tmp"
   echo "warning: no signing identity found; signed ad-hoc (expect permission prompts after rebuilds)" >&2
 fi
-mv -f "$tmp" "$dest/javis"   # atomic replace: a running Javis keeps its old copy
+mv -f "$tmp" "$dest/javis"   # atomic replace: a running Emily keeps its old copy
 echo "installed $dest/javis"

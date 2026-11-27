@@ -159,7 +159,7 @@ fn write_atomically(target: &Path, text: &str) -> Result<()> {
 /// Edit the config at `path` with `apply`, which returns whether it changed anything.
 ///
 /// The file is parsed first (a file that is not valid TOML is reported, never overwritten),
-/// and the result must still be a valid Javis config before it is written. Returns whether the
+/// and the result must still be a valid Emily config before it is written. Returns whether the
 /// file changed.
 fn edit_config(path: &Path, apply: impl FnOnce(&mut DocumentMut) -> Result<bool>) -> Result<bool> {
     let target = resolve_target(path)?;
@@ -320,7 +320,7 @@ earcons = false
             std::fs::read_to_string(&path).expect("read"),
             "this is [not valid"
         );
-        // Valid TOML that is not a valid Javis config is not saved over either.
+        // Valid TOML that is not a valid Emily config is not saved over either.
         let semantic = "[audio]\nbogus = 1\n";
         std::fs::write(&path, semantic).expect("write");
         assert!(persist_mode(&path, AssistantMode::Off).is_err());
@@ -403,8 +403,8 @@ earcons = false
         let original = "# mine\n[assistant]\nmode = \"wake\" # keep\nwake_sensitivity = 0.6\n";
         std::fs::write(&path, original).expect("write");
         let lines = vec![
-            "▁HE Y ▁J A V I S @hey javis".to_owned(),
-            "▁HI ▁J AR V IS @hey javis".to_owned(),
+            "▁HE Y ▁EM I LY @hey_emily".to_owned(),
+            "▁HI ▁EM IL Y @hey_emily".to_owned(),
         ];
         assert!(persist_wake_keywords(&path, &lines).expect("persist"));
         let text = std::fs::read_to_string(&path).expect("read");

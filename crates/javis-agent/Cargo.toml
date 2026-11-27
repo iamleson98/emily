@@ -1,6 +1,6 @@
 [package]
 name = "javis-agent"
-description = "Agent loop, tools, MCP client and speech shaping for Javis"
+description = "Agent loop, tools, MCP client and speech shaping for Emily"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

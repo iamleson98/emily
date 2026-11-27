@@ -3,9 +3,9 @@
 ## CLI (clap derive)
 
 ```
-javis                      # = javis run (this is what Javis.app does when opened)
+javis                      # = javis run (this is what Emily.app does when opened)
 javis run [--no-tray]      # menu-bar app: wake word, click, global hotkey (default). --no-tray: no menu-bar icon, logs to stderr
-javis install [--bundle P] # copy Javis.app to /Applications (else ~/Applications) and start it at every login
+javis install [--bundle P] # copy Emily.app to /Applications (else ~/Applications) and start it at every login
 javis listen               # terminal voice mode: press Enter to start/stop talking (no hotkey, no tray). For debugging and first-run testing.
 javis chat [--speak]       # text REPL through the same agent (memory, tools). --speak also plays the answer.
 javis ask <TEXT>... [--speak]   # one-shot text question; streams answer to stdout
@@ -42,7 +42,7 @@ Global flags: `-v/--verbose` (repeatable), `--config <PATH>`.
 
 ## Siri-style operation
 
-Javis is meant to live in the menu bar with no terminal. Spec and rationale: `docs/SIRI_MODE.md`.
+Emily is meant to live in the menu bar with no terminal. Spec and rationale: `docs/SIRI_MODE.md`.
 This section is what the app crate does.
 
 **Modes** (`[assistant] mode`, changed from the tray's Mode menu, which writes the choice back to the
@@ -50,12 +50,12 @@ config file; the TOML writer drops comments, which is logged):
 
 | mode | mic | starts a conversation |
 |---|---|---|
-| `wake` (default) | wake-word detector only | "Hey Javis", tray-icon click, orb click, hotkey |
+| `wake` (default) | wake-word detector only | "Hey Emily", tray-icon click, orb click, hotkey |
 | `click` | closed until triggered | tray-icon click, orb click, hotkey |
-| `off` | closed | nothing (the menu still works); a press shows "Javis is off" |
+| `off` | closed | nothing (the menu still works); a press shows "Emily is off" |
 
 In wake mode the keyword model (`kws-en`, 17 MB) is downloaded in the background at start-up if it is
-missing; the status line says "Setting up wake word…" and Javis works as in click mode until it is
+missing; the status line says "Setting up wake word…" and Emily works as in click mode until it is
 ready (the same fallback applies if the detector cannot start; it is retried every 30 s, so granting
 microphone access recovers without a restart). A second `javis run` exits at once (file lock on
 `<data dir>/javis.lock`).
@@ -66,7 +66,7 @@ microphone access recovers without a restart). A second `javis run` exits at onc
 Idle(standby) ──wake / click / hotkey──▶ Listening ──▶ Finishing ──▶ Transcribing ──▶ Responding(thinking, speaking)
 Responding ──job finished──▶ FollowUp  (mic open up to follow_up_secs, waiting for speech to START)
 FollowUp ──speech starts──▶ Listening (same capture, same session)      ──timeout──▶ Idle (soft "done" cue)
-Responding ──wake word (not Javis's own name)──▶ barge-in: CancelJob, Listening
+Responding ──wake word (not Emily's own name)──▶ barge-in: CancelJob, Listening
 any ──click orb / tray icon / Cancel──▶ Idle        any ──SetMode(off)──▶ Idle (silent)
 ```
 
@@ -77,15 +77,15 @@ any ──click orb / tray icon / Cancel──▶ Idle        any ──SetMode(
   thinking, speaking or in the follow-up window; paused while the user is being recorded or
   transcribed; off outside wake mode or when setup is incomplete).
 * **Self-name guard**: the shell computes `own_name` from the `PlayGate` (the sentence playing, or one
-  that ended less than 1.5 s ago, contains "javis" or the last word of the wake phrase) and passes it
+  that ended less than 1.5 s ago, contains the assistant's name (`agent.name`), the last word of the wake phrase or a spelling the detector accepts for it) and passes it
   in; the reducer ignores such a detection while Responding.
 * **End phrases** (`orchestrator/intent.rs`): the transcript is normalised (lower case, punctuation
-  and apostrophes removed, a leading "hey javis"/"okay" and a trailing "javis"/"please" ignored) and
+  and apostrophes removed, a leading "hey emily"/"okay" and a trailing "emily"/"please" ignored) and
   must equal a configured phrase of at most 4 words. "stop the timer" still reaches the model. Thank-you
   variants get "You're welcome." (from the phrase cache); the others only the soft done cue. Either way
   the agent session ends (`EndSession`, memories consolidated) and no LLM call is made.
 * **False starts**: a cough in the follow-up window (too little speech, or an empty transcript) is
-  ignored once silently; after that, or after a first request that was not understood, Javis
+  ignored once silently; after that, or after a first request that was not understood, Emily
   apologises and listens again; two misses in a row end the conversation.
 * Errors, notices and the setup hint never open a follow-up window.
 
@@ -140,7 +140,7 @@ Latency logging (info): per turn log `speech_ms`, `stt_ms`, `stt_confidence`, `l
 
 - Icon: 22×22 template-style RGBA generated in code: a small filled circle; color/state: Idle = template (monochrome), Listening = red, Transcribing/Thinking = amber, Speaking = green, Error = grey with ! (use `icon_as_template(true)` only for idle).
 - Left-click on the icon talks (or ends the conversation in progress); right-click opens the menu. `TrayModel` (pure, tested) decides the status line, icon and checkmarks.
-- Menu: status line (disabled: `Listening for “Hey Javis”`, `Setting up wake word…`, `Javis is off`, the state while active, notices), "Talk now (⌥Space)" (becomes "Stop" while active), **Mode ▸** (radio-style checkmarks: Wake word (“Hey Javis”) / Click or hotkey only / Off), separator, `Last: “…”` (disabled, 60 chars), separator, "Open Workspace", "Open Memory", "Edit Config", "Reload Config", "Start at Login" (checked when the LaunchAgent file exists; toggling only writes or removes the file, it never loads or unloads it), separator, "Quit Javis".
+- Menu: status line (disabled: `Listening for “Hey Emily”`, `Setting up wake word…`, `Emily is off`, the state while active, notices), "Talk now (⌥Space)" (becomes "Stop" while active), **Mode ▸** (radio-style checkmarks: Wake word (“Hey Emily”) / Click or hotkey only / Off), separator, `Last: “…”` (disabled, 60 chars), separator, "Open Workspace", "Open Memory", "Edit Config", "Reload Config", "Start at Login" (checked when the LaunchAgent file exists; toggling only writes or removes the file, it never loads or unloads it), separator, "Quit Emily".
 - Icons: dot (idle), ring (off), red dot (listening and follow-up), amber ring (busy), green ring (speaking), grey ! (error).
 - Hotkey: parse `config.hotkey.key` with global-hotkey's `HotKey::from_str`; on failure fall back to Alt+Space with a warn and a notification in the status line.
 
@@ -159,6 +159,6 @@ Checks, each printed `✓`/`✗` with a fix hint: config parses; fast/smart/extr
 
 ## Packaging (scripts/)
 
-- `scripts/bundle.sh [--skip-build] [--out DIR]`: `cargo build --release`, create `dist/Javis.app/Contents/{MacOS,Resources}`, Info.plist (CFBundleIdentifier `dev.javis.agent`, LSUIElement true, NSMicrophoneUsageDescription "Javis listens for “Hey Javis” and to your requests. Audio stays on this Mac.", LSMinimumSystemVersion 13.0), copy the binary (everything is statically linked), draw the icon (`javis icon-set` + `iconutil` → `Javis.icns`), sign. Identity: `$JAVIS_SIGN_ID` (`-` = ad-hoc), else the first "Apple Development" identity, else ad-hoc (same logic as `install-dev.sh`; a stable identity keeps the microphone permission across rebuilds). The bundle's binary with no arguments behaves like `javis run`.
+- `scripts/bundle.sh [--skip-build] [--out DIR]`: `cargo build --release`, create `dist/Emily.app/Contents/{MacOS,Resources}`, Info.plist (CFBundleIdentifier `dev.javis.agent`, LSUIElement true, NSMicrophoneUsageDescription "Emily listens for “Hey Emily” and to your requests. Audio stays on this Mac.", LSMinimumSystemVersion 13.0), copy the binary (everything is statically linked), draw the icon (`javis icon-set` + `iconutil` → `Emily.icns`), sign. Identity: `$JAVIS_SIGN_ID` (`-` = ad-hoc), else the first "Apple Development" identity, else ad-hoc (same logic as `install-dev.sh`; a stable identity keeps the microphone permission across rebuilds). The bundle's binary with no arguments behaves like `javis run`.
 - `javis install` copies the bundle with `ditto` to `/Applications` (or `~/Applications` if that is not writable), then writes the LaunchAgent for the *bundle's* binary and loads it (which starts it). The tray's "Start at Login" only writes/removes the plist.
 - `install-login-item` writes a LaunchAgent that runs the bundle you are running from, else an installed bundle, else the current exe; `KeepAlive` false, `RunAtLoad` true; then `launchctl bootstrap gui/$UID <plist>`.

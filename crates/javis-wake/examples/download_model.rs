@@ -1,4 +1,4 @@
-//! Download the wake-word model into the Javis models directory.
+//! Download the wake-word model into the Emily models directory.
 //!
 //! `cargo run --release -p javis-wake --example download_model`
 

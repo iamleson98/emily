@@ -123,7 +123,7 @@ fn main() {
         let t = Instant::now();
         tts.prewarm();
         let speech = tts
-            .synthesize("Hello Javis, what is the weather like in Hanoi today?")
+            .synthesize("Hello Emily, what is the weather like in Hanoi today?")
             .expect("synthesize");
         println!(
             "tts: first sentence {} ms after prewarm",

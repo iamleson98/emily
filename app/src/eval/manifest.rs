@@ -79,7 +79,7 @@ impl Manifest {
             .with_context(|| format!("{} is not a valid manifest", path.display()))?;
         if manifest.version > MANIFEST_VERSION {
             bail!(
-                "{} was written by a newer Javis (manifest version {})",
+                "{} was written by a newer Emily (manifest version {})",
                 path.display(),
                 manifest.version
             );

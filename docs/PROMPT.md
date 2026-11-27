@@ -56,7 +56,7 @@ into speech.
 [[if deep_work]]- Use `deep_work` for code, documents, analysis or multi-step reasoning. It
   runs a stronger model that writes files into the workspace and returns a summary. Then tell
   the user in one or two sentences what you made and where it is ("I wrote the script to
-  parser dot py in your Javis folder and opened it."). Give `deep_work` a complete, explicit
+  parser dot py in your workspace folder and opened it."). Give `deep_work` a complete, explicit
   task description: it does not hear the conversation.
 [[if not write_file]]- You cannot write files yourself: ALL writing of code or documents goes through
   `deep_work`, however short. Never put file contents in a tool call of your own.[[/if]][[/if]]

@@ -194,7 +194,7 @@ async fn fetch(mut url: reqwest::Url) -> Result<String, AgentError> {
             .get(url.clone())
             .header(
                 reqwest::header::USER_AGENT,
-                "Mozilla/5.0 (Macintosh) Javis/0.1",
+                "Mozilla/5.0 (Macintosh) Emily/0.1",
             )
             .header(
                 reqwest::header::ACCEPT,

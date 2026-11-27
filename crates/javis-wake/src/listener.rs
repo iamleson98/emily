@@ -31,8 +31,8 @@ const POLL: Duration = Duration::from_millis(50);
 pub struct WakeOptions {
     /// Directory holding the extracted KWS model (see [`crate::models::resolve_dir`]).
     pub model_dir: PathBuf,
-    /// Wake phrase, e.g. `"hey javis"` (`assistant.wake_phrase`). The stop phrases
-    /// (`javis stop`, `stop javis`, `hey javis stop`) are derived from its last word.
+    /// Wake phrase, e.g. `"hey emily"` (`assistant.wake_phrase`). The stop phrases
+    /// (`emily stop`, `stop emily`, `hey emily stop`) are derived from its last word.
     pub phrase: String,
     /// `0..=1`; higher triggers more easily (`assistant.wake_sensitivity`). See
     /// [`crate::Tuning::from_sensitivity`].
@@ -117,7 +117,7 @@ impl WakeListener {
         ))
     }
 
-    /// Temporarily ignore detections (the subscription stays); used while Javis is listening to
+    /// Temporarily ignore detections (the subscription stays); used while Emily is listening to
     /// the user. While suppressed the detector does no work, and detection restarts from a clean
     /// stream when suppression ends.
     pub fn set_suppressed(&self, suppressed: bool) {
@@ -287,7 +287,7 @@ mod tests {
     fn opts(model: &std::path::Path, hub: &MicHub) -> WakeOptions {
         WakeOptions {
             model_dir: model.to_path_buf(),
-            phrase: "hey javis".into(),
+            phrase: "hey emily".into(),
             sensitivity: 0.5,
             hub: hub.clone(),
             extra_keywords: Vec::new(),
@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn wake_phrase_is_detected_through_the_hub_with_the_phrase_end_time() {
         let Some(model) = model_dir() else { return };
-        let Some(speech) = synth("Karen", "Hey Javis.") else {
+        let Some(speech) = synth("Karen", "Hey Emily.") else {
             return;
         };
         let (hub, feeder) = MicHub::with_feeder(16_000);
@@ -360,7 +360,7 @@ mod tests {
         let WakeEvent::Detected { phrase, label, at } = ev else {
             panic!("{ev:?}");
         };
-        assert_eq!(phrase, "hey javis");
+        assert_eq!(phrase, "hey emily");
         assert_eq!(label, WakeLabel::Wake);
         // `at` is when the phrase ended, not when the detection was reported: within a few
         // hundred ms of the true end of the voice, and always before the end of the audio fed.
@@ -388,7 +388,7 @@ mod tests {
         let t0 = Instant::now();
         let mut stops = 0;
         let mut tried = 0;
-        for text in ["Javis stop.", "Stop Javis."] {
+        for text in ["Emily stop.", "Stop Emily."] {
             let Some(speech) = synth("Samantha", text) else {
                 continue;
             };
@@ -415,7 +415,7 @@ mod tests {
     #[test]
     fn suppression_is_honoured_and_detection_resumes_cleanly() {
         let Some(model) = model_dir() else { return };
-        let Some(speech) = synth("Karen", "Hey Javis, what time is it?") else {
+        let Some(speech) = synth("Karen", "Hey Emily, what time is it?") else {
             return;
         };
         let (hub, feeder) = MicHub::with_feeder(16_000);
@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn extra_keywords_are_used_by_the_listener() {
         let Some(model) = model_dir() else { return };
-        let Some(speech) = synth("Albert", "Hey Javis.") else {
+        let Some(speech) = synth("Kathy", "Hey Emily.") else {
             return;
         };
         let (hub, feeder) = MicHub::with_feeder(16_000);
@@ -463,7 +463,7 @@ mod tests {
         let mut clip = quiet(1.0);
         clip.extend(&speech);
         clip.extend(quiet(1.5));
-        let lines = crate::calibrate(std::slice::from_ref(&speech), &model, "hey javis")
+        let lines = crate::calibrate(std::slice::from_ref(&speech), &model, "hey emily")
             .expect("calibrate");
         if lines.is_empty() {
             eprintln!("SKIP: nothing to calibrate for this voice");

@@ -1,4 +1,4 @@
-//! The floating orb and text card shown while Javis is awake.
+//! The floating orb and text card shown while Emily is awake.
 //!
 //! A small borderless, transparent, always-on-top window under the menu bar at the top right of
 //! the screen, drawn by the system web view (`wry`) from a single embedded HTML page. Rust pushes
@@ -16,7 +16,7 @@
 //! (about 20 times a second, and only while the overlay is on screen).
 //!
 //! The web view is created when a conversation first needs it and destroyed after a minute of
-//! being hidden, so an idle Javis holds no web content process.
+//! being hidden, so an idle Emily holds no web content process.
 
 pub mod geometry;
 pub mod model;
@@ -269,7 +269,7 @@ impl Overlay {
             });
         let (x, y) = geometry::top_right(&origin, WINDOW);
         let window = WindowBuilder::new()
-            .with_title("Javis")
+            .with_title("Emily")
             .with_decorations(false)
             .with_transparent(true)
             .with_has_shadow(false)

@@ -1,4 +1,4 @@
-//! Local speech-to-text for Javis, built on whisper.cpp (Metal) via `whisper-rs`.
+//! Local speech-to-text for Emily, built on whisper.cpp (Metal) via `whisper-rs`.
 //!
 //! Load a [`WhisperStt`] once and reuse it: the model and decoder state stay resident, so each
 //! utterance only pays for inference. All calls are blocking; run them on `spawn_blocking`.

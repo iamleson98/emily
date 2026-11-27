@@ -72,11 +72,11 @@ pub enum Event {
     Wake {
         /// Which keyword fired.
         kind: WakeKind,
-        /// Javis itself was saying its name at the time (or just before), so the detection is
+        /// Emily itself was saying its name at the time (or just before), so the detection is
         /// probably its own voice.
         own_name: bool,
         /// When the detector made the detection; the recording starts from here so that the
-        /// words right after "Hey Javis" are kept.
+        /// words right after "Hey Emily" are kept.
         at: Instant,
     },
     /// Learning the wake word finished (or could not start).
@@ -385,7 +385,7 @@ pub enum WakeDesire {
 }
 
 /// Should the wake-word detector run, and may it hear anything? It listens while standing by
-/// and while Javis thinks or speaks (that is how "Hey Javis" or "Javis, stop" interrupts a
+/// and while Emily thinks or speaks (that is how "Hey Emily" or "Emily, stop" interrupts a
 /// reply). It is paused while the user's own utterance is being recorded and transcribed, and
 /// in the follow-up window, where any speech already continues the conversation.
 pub fn wake_desire(machine: &Machine) -> WakeDesire {
@@ -395,7 +395,7 @@ pub fn wake_desire(machine: &Machine) -> WakeDesire {
     match machine.phase {
         Phase::Idle | Phase::Responding { .. } => WakeDesire::Active,
         // Detections are ignored in these phases, so the detector should not even decode: the
-        // user is talking to Javis (or Javis is learning their voice).
+        // user is talking to Emily (or Emily is learning their voice).
         Phase::FollowUp { .. }
         | Phase::Listening { .. }
         | Phase::Finishing { .. }
@@ -408,9 +408,9 @@ pub fn wake_desire(machine: &Machine) -> WakeDesire {
 /// Which keyword the detector heard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeKind {
-    /// "Hey Javis".
+    /// "Hey Emily".
     Wake,
-    /// "Javis, stop".
+    /// "Emily, stop".
     Stop,
 }
 
@@ -512,7 +512,7 @@ impl Machine {
     }
 
     /// A finished background task: say so now when standing by, otherwise wait for the
-    /// conversation to pause (never over the user or over Javis mid-sentence).
+    /// conversation to pause (never over the user or over Emily mid-sentence).
     fn task_finished(
         &mut self,
         title: &str,
@@ -524,7 +524,7 @@ impl Machine {
             return;
         };
         if self.policy.assistant == AssistantMode::Off {
-            // Javis is switched off: stay quiet (the notification and the menu still tell).
+            // Emily is switched off: stay quiet (the notification and the menu still tell).
             return;
         }
         if self.announcements.len() >= MAX_QUEUED_ANNOUNCEMENTS {
@@ -536,14 +536,14 @@ impl Machine {
         }
     }
 
-    /// May an announcement be spoken now (Javis is on, so the user has not switched it off)?
+    /// May an announcement be spoken now (Emily is on, so the user has not switched it off)?
     fn can_announce(&self) -> bool {
         self.policy.assistant != AssistantMode::Off
     }
 
     /// If standing by (or a reply has just ended) and something waits, speak it and keep the
     /// microphone open for the user's answer afterwards. It is not called when the user cancels
-    /// ("Javis, stop" must be followed by quiet); the next idle tick picks the queue up.
+    /// ("Emily, stop" must be followed by quiet); the next idle tick picks the queue up.
     fn speak_next_announcement(&mut self, out: &mut Vec<Action>) {
         if !self.can_announce() || !matches!(self.phase, Phase::Idle | Phase::Responding { .. }) {
             return;
@@ -555,7 +555,7 @@ impl Machine {
         self.after_reply = After::FollowUp;
     }
 
-    /// May the microphone be reopened after a reply? Not when follow-ups are off, Javis is off
+    /// May the microphone be reopened after a reply? Not when follow-ups are off, Emily is off
     /// or incomplete, or the user has already followed up as often as allowed in a row.
     fn wants_follow_up(&self) -> bool {
         !self.policy.follow_up.is_zero()
@@ -575,7 +575,7 @@ impl Machine {
     }
 
     /// Nothing usable was heard. The first such miss of a follow-up is ignored silently (a
-    /// cough, a chair); after that Javis asks again, and after [`MAX_MISSES`] in a row it
+    /// cough, a chair); after that Emily asks again, and after [`MAX_MISSES`] in a row it
     /// gives up.
     fn missed(&mut self, speak: bool, out: &mut Vec<Action>) {
         let first_false_start = self.from_follow_up && self.misses == 0;
@@ -678,7 +678,7 @@ impl Machine {
     fn press(&mut self, source: Source, now: Instant, out: &mut Vec<Action>) {
         if self.policy.assistant == AssistantMode::Off && self.phase == Phase::Idle {
             out.push(Action::Notify(
-                "Javis is off. Choose a mode from the menu to turn it on.".into(),
+                "Emily is off. Choose a mode from the menu to turn it on.".into(),
             ));
             return;
         }
@@ -706,7 +706,7 @@ impl Machine {
         }
     }
 
-    /// "Hey Javis": start a conversation, or interrupt the reply. "Javis, stop": silence it.
+    /// "Hey Emily": start a conversation, or interrupt the reply. "Emily, stop": silence it.
     fn wake(
         &mut self,
         kind: WakeKind,
@@ -718,8 +718,8 @@ impl Machine {
             return;
         }
         if own_name && matches!(self.phase, Phase::Idle | Phase::Responding { .. }) {
-            // Javis was saying its name (or had just finished): this is its own voice.
-            tracing::debug!("ignoring the wake word: Javis was saying its own name");
+            // Emily was saying its name (or had just finished): this is its own voice.
+            tracing::debug!("ignoring the wake word: Emily was saying its own name");
             return;
         }
         match (kind, self.phase.clone()) {
@@ -730,7 +730,7 @@ impl Machine {
                 out.push(Action::CancelJob);
                 self.start_session(Source::Wake, false, detected_at, Some(detected_at), out);
             }
-            // "Javis, stop" while thinking or speaking: stop the audio and end the conversation.
+            // "Emily, stop" while thinking or speaking: stop the audio and end the conversation.
             (WakeKind::Stop, Phase::Responding { .. }) => self.cancel(out),
             // Nothing to stop. Detections are ignored while the user is being heard: in the
             // follow-up window the microphone is already open for their words, and the
@@ -806,12 +806,12 @@ impl Machine {
             out.push(Action::StartTraining);
         } else {
             out.push(Action::Notify(
-                "Busy right now; train the wake word when Javis is idle.".into(),
+                "Busy right now; train the wake word when Emily is idle.".into(),
             ));
         }
     }
 
-    /// A new mode from the menu. Turning Javis off ends whatever is happening, silently.
+    /// A new mode from the menu. Turning Emily off ends whatever is happening, silently.
     fn set_mode(&mut self, mode: AssistantMode, out: &mut Vec<Action>) {
         if self.policy.assistant == mode {
             return;
@@ -902,7 +902,7 @@ impl Machine {
                     out.push(Action::Reload);
                 } else {
                     out.push(Action::Notify(
-                        "Busy right now; reload the config when Javis is idle.".into(),
+                        "Busy right now; reload the config when Emily is idle.".into(),
                     ));
                 }
             }
@@ -2079,7 +2079,7 @@ mod tests {
     #[test]
     fn a_wake_started_capture_asks_for_the_audio_since_the_detection() {
         let mut s = Sim::siri(AssistantMode::Wake);
-        // The detector heard "Hey Javis" 300 ms ago; the loop is only now getting to it.
+        // The detector heard "Hey Emily" 300 ms ago; the loop is only now getting to it.
         let at = s.t(1000);
         let a = s.at(
             1300,
@@ -2233,7 +2233,7 @@ mod tests {
     }
 
     #[test]
-    fn javis_stop_silences_a_reply_and_ends_the_conversation() {
+    fn emily_stop_silences_a_reply_and_ends_the_conversation() {
         for speaking in [true, false] {
             let mut s = Sim::siri(AssistantMode::Wake);
             let job = s.through_a_reply();
@@ -2260,7 +2260,7 @@ mod tests {
     }
 
     #[test]
-    fn javis_stop_while_thinking_cancels_as_well() {
+    fn emily_stop_while_thinking_cancels_as_well() {
         let mut s = Sim::siri(AssistantMode::Wake);
         s.wake(0);
         s.at(5, Event::CaptureStarted);
@@ -2280,7 +2280,7 @@ mod tests {
     }
 
     #[test]
-    fn javis_stop_does_nothing_when_there_is_nothing_to_stop() {
+    fn emily_stop_does_nothing_when_there_is_nothing_to_stop() {
         // Idle: it must not start a conversation.
         let mut s = Sim::siri(AssistantMode::Wake);
         assert!(s.wake_with(0, WakeKind::Stop, false).is_empty());
@@ -2536,7 +2536,7 @@ mod tests {
 
     #[test]
     fn end_phrases_work_in_a_follow_up_and_with_the_assistants_name() {
-        for text in ["Hey Javis, stop", "okay thanks Javis", "That's all."] {
+        for text in ["Hey Emily, stop", "okay thanks Emily", "That's all."] {
             let mut s = Sim::siri(AssistantMode::Wake);
             let job = s.through_a_reply();
             s.at(5000, Event::JobFinished { job });
@@ -3245,12 +3245,12 @@ mod tests {
             0,
             event(
                 JobOutcome::Unfinished,
-                "I created a.md in your Javis folder.",
+                "I created a.md in your workspace folder.",
             ),
         );
         assert_eq!(
             speak_text(&a),
-            Some("Your report isn't finished. I created a.md in your Javis folder.")
+            Some("Your report isn't finished. I created a.md in your workspace folder.")
         );
         // A failure does not read out the error.
         let mut s = Sim::siri(AssistantMode::Wake);
@@ -3384,7 +3384,7 @@ mod tests {
 
     #[test]
     fn the_wake_word_does_not_cancel_the_task_and_does_not_lose_its_announcement() {
-        // Standing by: "Hey Javis" starts a conversation; nothing else happens.
+        // Standing by: "Hey Emily" starts a conversation; nothing else happens.
         let mut s = Sim::siri(AssistantMode::Wake);
         let a = s.wake(0);
         assert!(!a.contains(&Action::CancelJob));
@@ -3412,7 +3412,7 @@ mod tests {
     }
 
     #[test]
-    fn javis_stop_is_followed_by_quiet_until_the_next_idle_tick() {
+    fn emily_stop_is_followed_by_quiet_until_the_next_idle_tick() {
         let mut s = Sim::siri(AssistantMode::Wake);
         s.through_a_reply();
         s.at(1500, task_done("chess program", "I wrote chess dot py."));
@@ -3431,7 +3431,7 @@ mod tests {
         assert!(s.at(0, task_done("chess program", "Done.")).is_empty());
         assert_eq!(s.m.queued_announcements(), 0);
         assert_eq!(s.m.phase, Phase::Idle);
-        // Switching Javis off with one waiting stops it being spoken.
+        // Switching Emily off with one waiting stops it being spoken.
         let mut s = Sim::siri(AssistantMode::Wake);
         let job = s.through_a_reply();
         s.at(1500, task_done("chess program", "Done."));

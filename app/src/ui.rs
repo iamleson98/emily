@@ -8,9 +8,9 @@ use javis_core::config::AssistantMode;
 pub enum WakeStatus {
     /// The mode does not use it (click-only, off), or nothing has been decided yet.
     NotUsed,
-    /// The model is being downloaded; Javis works in click mode until it is ready.
+    /// The model is being downloaded; Emily works in click mode until it is ready.
     SettingUp,
-    /// The detector is running (it may be paused while Javis listens to the user).
+    /// The detector is running (it may be paused while Emily listens to the user).
     Listening,
     /// It could not be started; the message says why ("microphone access denied", "download
     /// failed, retrying"). Click mode still works, and it is tried again later.
@@ -34,7 +34,7 @@ pub enum UiEvent {
     WakeAck,
     /// Microphone level while recording, 0 to 1 (about 15 per second).
     Level(f32),
-    /// An instruction for the user while Javis learns their voice ("Say "Hey Javis" now…").
+    /// An instruction for the user while Emily learns their voice ("Say "Hey Emily" now…").
     Prompt(String),
     /// The sentence being spoken now (or a hint, or a notice).
     Reply(String),
@@ -47,7 +47,7 @@ pub enum UiEvent {
         /// Detected language code.
         language: Option<String>,
     },
-    /// A long-running tool reported progress ("Wrote parser.py"); shown while Javis is working.
+    /// A long-running tool reported progress ("Wrote parser.py"); shown while Emily is working.
     Progress(String),
     /// The background task's status line ("Working on: chess program, 2 min"), or `None` when
     /// no task runs. Not spoken; the menu bar shows it.

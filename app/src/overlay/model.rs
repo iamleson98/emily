@@ -13,7 +13,7 @@ use super::protocol::{Frame, Orb, TextKind};
 use crate::orchestrator::progress::friendly_tool;
 use crate::ui::UiEvent;
 
-/// How long the overlay stays after Javis goes back to standing by.
+/// How long the overlay stays after Emily goes back to standing by.
 pub const FADE_DELAY: Duration = Duration::from_millis(1500);
 /// How long the page's fade-out takes before the window is taken off screen.
 pub const FADE_ANIMATION: Duration = Duration::from_millis(450);
@@ -61,7 +61,7 @@ fn is_overlay_notice(text: &str) -> bool {
 pub struct OverlayModel {
     frame: Frame,
     text_is_reply: bool,
-    /// Javis went back to standing by at this moment: the fade-out starts [`FADE_DELAY`] later.
+    /// Emily went back to standing by at this moment: the fade-out starts [`FADE_DELAY`] later.
     standby_at: Option<Instant>,
     /// The window is taken off screen at this moment.
     hide_at: Option<Instant>,
@@ -169,7 +169,7 @@ impl OverlayModel {
                 vec![cmd]
             }
             UiEvent::WakeAck => {
-                // Silent acknowledgement of "Hey Javis": the card appears and the orb pulses.
+                // Silent acknowledgement of "Hey Emily": the card appears and the orb pulses.
                 let cmd = self.activate();
                 self.frame.heard = None;
                 self.frame.low_confidence = false;
@@ -752,7 +752,7 @@ mod tests {
     fn prompts_for_training_are_shown_as_status_text() {
         let t0 = Instant::now();
         let mut m = OverlayModel::new();
-        let text = "Say \u{201C}Hey Javis\u{201D} now\u{2026} (1/3)";
+        let text = "Say \u{201C}Hey Emily\u{201D} now\u{2026} (1/3)";
         assert_eq!(
             m.apply(&UiEvent::Prompt(format!(" {text} ")), t0),
             vec![Cmd::Show]

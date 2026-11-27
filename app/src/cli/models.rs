@@ -16,7 +16,7 @@ pub enum ModelKind {
     Stt,
     /// Kokoro speech synthesis.
     Tts,
-    /// The "Hey Javis" keyword spotter.
+    /// The "Hey Emily" keyword spotter.
     Wake,
     /// Sentence embeddings for semantic memory search.
     Embed,
@@ -126,7 +126,7 @@ pub async fn run(cmd: ModelsCmd, ctx: &Ctx) -> Result<()> {
 }
 
 /// The models the current config needs: the speech model, for the Kokoro backend the voice, and
-/// unless Javis is switched off the wake-word model (17 MB; it is also fetched on demand when
+/// unless Emily is switched off the wake-word model (17 MB; it is also fetched on demand when
 /// the wake word is switched on).
 pub fn default_ids(cfg: &Config) -> Vec<String> {
     let mut ids = Vec::new();

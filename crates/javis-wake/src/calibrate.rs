@@ -217,6 +217,25 @@ fn wake_segment(tokens: &[String], target: &Target, table: &TokenTable) -> Optio
     well_formed.then_some(pieces)
 }
 
+/// Largest letter distance at which a learned line that carries no phrase tag (saved by an older
+/// version) is still taken to belong to `phrase`. Stricter than [`MAX_DISTANCE`], which also has
+/// to admit noisy hearings of the right phrase: here a line for another name must not slip
+/// through ("HEY JAVIS" against "hey emily" is 0.62).
+const MAX_UNTAGGED_DISTANCE: f32 = 0.5;
+
+/// Does the pre-tokenized (or plain-word) learned line `pieces` plausibly stand for `phrase`?
+/// Used to drop lines learned for a different wake phrase.
+pub(crate) fn resembles_phrase(pieces: &[&str], phrase: &str) -> bool {
+    let letters: String = pieces
+        .iter()
+        .filter(|p| !p.starts_with('<'))
+        .flat_map(|p| p.chars())
+        .filter(|c| c.is_alphabetic())
+        .flat_map(char::to_uppercase)
+        .collect();
+    distance(&letters, &Target::new(phrase).letters) <= MAX_UNTAGGED_DISTANCE
+}
+
 /// Levenshtein distance between `a` and `b`, normalized by the longer length (0..=1).
 fn distance(a: &str, b: &str) -> f32 {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
@@ -256,6 +275,27 @@ mod tests {
         assert_eq!(distance("", ""), 0.0);
         assert_eq!(distance("ABC", ""), 1.0);
         assert!(distance("ILOVEIS", "HEYJAVIS") > MAX_DISTANCE);
+    }
+
+    #[test]
+    fn untagged_lines_for_another_name_do_not_resemble_the_new_phrase() {
+        fn line(l: &str) -> Vec<&str> {
+            l.split_whitespace().collect()
+        }
+        // What "Hey Javis" calibration saved, against the phrase before and after the rename.
+        for old in [
+            "▁HE Y ▁JA VI S",
+            "▁HAY ▁JA V AS",
+            "▁CHANGE ▁O M IS",
+            "▁JA VI S",
+        ] {
+            assert!(resembles_phrase(&line(old), "hey javis") || old.contains("CHANGE"));
+            assert!(!resembles_phrase(&line(old), "hey emily"), "{old}");
+        }
+        // Spellings of the new phrase pass.
+        for new in ["▁HE Y ▁E M IL Y", "▁PA Y ▁E M IL Y", "▁HE ▁E M IL I E"] {
+            assert!(resembles_phrase(&line(new), "hey emily"), "{new}");
+        }
     }
 
     #[test]

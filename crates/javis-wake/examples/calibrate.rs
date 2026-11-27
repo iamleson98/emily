@@ -1,7 +1,7 @@
 //! Try wake-word calibration on WAV files: print what the model hears in each, the calibrated
 //! lines, and whether the detector fires on every clip before and after adding them.
 //!
-//! `cargo run --release -p javis-wake --example calibrate -- [--phrase "hey javis"] [--sens 0.5]
+//! `cargo run --release -p javis-wake --example calibrate -- [--phrase "hey emily"] [--sens 0.5]
 //!  [--model DIR] a.wav b.wav ...`
 
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use javis_wake::{Detector, calibrate, models, transcribe};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut phrase = "hey javis".to_owned();
+    let mut phrase = "hey emily".to_owned();
     let mut sens = 0.5f32;
     let mut model: Option<PathBuf> = None;
     let mut wavs = Vec::new();

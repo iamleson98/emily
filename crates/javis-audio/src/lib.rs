@@ -1,4 +1,4 @@
-//! Audio I/O for Javis: microphone capture with VAD endpointing, an ordered playback queue,
+//! Audio I/O for Emily: microphone capture with VAD endpointing, an ordered playback queue,
 //! synthesized earcons, device selection and WAV helpers.
 //!
 //! The microphone is shared through a [`MicHub`]: one input stream, a ~2 s ring buffer for

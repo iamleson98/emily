@@ -12,18 +12,18 @@ mod common;
 use javis_wake::{Detector, REFRACTORY, WakeLabel};
 
 const SENSITIVITY: f32 = 0.5;
-const PHRASE: &str = "hey javis";
+const PHRASE: &str = "hey emily";
 
-/// Must detect "Hey Javis, what time is it?" at the default sensitivity.
+/// Must detect "Hey Emily, what time is it?" at the default sensitivity.
 ///
 /// Samantha (US), Daniel (UK), Karen (AU), Moira (IE) and Tessa (ZA) cover the main English
 /// accents.
 const REQUIRED_VOICES: &[&str] = &["Samantha", "Daniel", "Karen", "Moira", "Tessa"];
-/// Reported, not asserted. "Rishi" (IN) is borderline: some synthesis runs are transcribed as
-/// "JAVAS", others as "JOBIUS". "Fred" is a robotic voice heard as "HEY JOHN IS".
+/// Reported, not asserted: "Rishi" (IN) and "Fred" (a robotic voice, heard as "PA M IL Y") are
+/// borderline, and what the model hears varies between synthesis runs.
 const REPORTED_VOICES: &[&str] = &["Rishi", "Fred"];
 
-const POSITIVE: &str = "Hey Javis, what time is it?";
+const POSITIVE: &str = "Hey Emily, what time is it?";
 
 fn detector(dir: &std::path::Path, sensitivity: f32) -> Detector {
     Detector::new(dir, PHRASE, sensitivity).expect("detector")
@@ -97,7 +97,7 @@ fn refractory_period_collapses_repeats_but_allows_a_later_wake() {
         return;
     };
     // Just the phrase (about a second), so two repeats fit inside one refractory window.
-    let Some(clip) = common::synth("Karen", "Hey Javis.") else {
+    let Some(clip) = common::synth("Karen", "Hey Emily.") else {
         return;
     };
     let mut det = detector(&dir, SENSITIVITY);
@@ -157,7 +157,7 @@ fn detection_does_not_depend_on_when_the_phrase_starts() {
     let Some(dir) = common::model_dir() else {
         return;
     };
-    let Some(clip) = common::synth("Karen", "Hey Javis.") else {
+    let Some(clip) = common::synth("Karen", "Hey Emily.") else {
         return;
     };
     let mut det = detector(&dir, SENSITIVITY);
@@ -178,9 +178,9 @@ fn detection_does_not_depend_on_when_the_phrase_starts() {
     );
 }
 
-/// "javis stop" and "stop javis" must come out with the Stop label for every required voice.
+/// "emily stop" and "stop emily" must come out with the Stop label for every required voice.
 ///
-/// "hey javis stop" is also a stop phrase, but the wake line `hey javis` completes first and
+/// "hey emily stop" is also a stop phrase, but the wake line `hey emily` completes first and
 /// the spotter reports only one hit per utterance, so it arrives as a Wake whose
 /// [`javis_wake::Detection::end_secs`] precedes the word "stop" (the capture's pre-roll then
 /// contains it). That is asserted here too, so a change in behaviour is noticed: it must be
@@ -192,7 +192,7 @@ fn stop_phrases_are_detected_with_the_stop_label() {
     };
     let mut det = detector(&dir, SENSITIVITY);
     for voice in REQUIRED_VOICES {
-        for text in ["Javis stop.", "Stop Javis."] {
+        for text in ["Emily stop.", "Stop Emily."] {
             let Some(clip) = common::synth(voice, text) else {
                 continue;
             };
@@ -202,20 +202,20 @@ fn stop_phrases_are_detected_with_the_stop_label() {
             println!("{voice:<10} {text:<18} {labels:?}");
             assert_eq!(labels, [WakeLabel::Stop], "{voice} saying {text:?}");
         }
-        let Some(clip) = common::synth(voice, "Hey Javis stop.") else {
+        let Some(clip) = common::synth(voice, "Hey Emily stop.") else {
             continue;
         };
         det.reset();
         let hits = det.scan(&clip);
         println!(
             "{voice:<10} {:<18} {:?}",
-            "Hey Javis stop.",
+            "Hey Emily stop.",
             hits.iter().map(|h| h.label).collect::<Vec<_>>()
         );
         assert_eq!(
             hits.len(),
             1,
-            "{voice}: \"hey javis stop\" must be heard once"
+            "{voice}: \"hey emily stop\" must be heard once"
         );
     }
 }
@@ -238,7 +238,7 @@ fn plain_wake_phrase_is_not_a_stop() {
     }
 }
 
-/// The reported end of the phrase is never after the detection and, for "Hey Javis." followed
+/// The reported end of the phrase is never after the detection and, for "Hey Emily." followed
 /// by silence, lands near where the voice stops, wherever in the stream it falls: sherpa's own
 /// result times are only valid back to its last silence-triggered state reset (every ~1.6 s of
 /// silence), which the detector corrects for.
@@ -247,7 +247,7 @@ fn phrase_end_estimate_precedes_detection_and_tracks_the_voice() {
     let Some(dir) = common::model_dir() else {
         return;
     };
-    let Some(speech) = common::synth("Karen", "Hey Javis.") else {
+    let Some(speech) = common::synth("Karen", "Hey Emily.") else {
         return;
     };
     let mut det = detector(&dir, SENSITIVITY);

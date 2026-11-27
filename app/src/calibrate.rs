@@ -1,7 +1,7 @@
 //! Learning how the user says the wake word.
 //!
 //! The keyword spotter is trained on a wide range of voices, but an accent or a habit can still
-//! make "Hey Javis" miss. Calibration records the phrase a few times, lets the spotter's model
+//! make "Hey Emily" miss. Calibration records the phrase a few times, lets the spotter's model
 //! transcribe each recording as plain speech (`javis_wake::calibrate`) and keeps the distinct
 //! spellings it came up with as extra keywords (`assistant.wake_extra_keywords`).
 //!
@@ -37,7 +37,7 @@ const MIN_SPEECH_MS: u32 = 300;
 pub enum TrainError {
     /// The microphone delivered only silence: access is denied.
     #[error(
-        "the microphone delivered only silence; allow Javis in System Settings, Privacy and Security, Microphone"
+        "the microphone delivered only silence; allow Emily in System Settings, Privacy and Security, Microphone"
     )]
     MicDenied,
     /// Too few clips had speech in them.
@@ -60,7 +60,7 @@ pub enum TrainError {
     Cancelled,
 }
 
-/// "Say “Hey Javis” now… (1/3)".
+/// "Say “Hey Emily” now… (1/3)".
 pub fn prompt_text(phrase: &str, index: usize, total: usize) -> String {
     format!(
         "Say \u{201C}{}\u{201D} now\u{2026} ({index}/{total})",
@@ -112,6 +112,14 @@ pub fn tidy_lines(raw: Vec<String>) -> Vec<String> {
         .filter(|l| !l.is_empty() && seen.insert(l.clone()))
         .take(MAX_KEYWORD_LINES)
         .collect()
+}
+
+/// Mark `lines` as calibrated for `phrase` (` @hey_emily`), so that a later change of the wake
+/// phrase (or of the assistant's name) does not leave them firing on the old one: the detector
+/// ignores learned lines tagged for another phrase.
+pub fn tag_lines(lines: Vec<String>, phrase: &str) -> Vec<String> {
+    let label = javis_wake::label_for(phrase);
+    lines.into_iter().map(|l| format!("{l} @{label}")).collect()
 }
 
 /// A short report of what was learned, for the terminal.
@@ -208,7 +216,7 @@ where
         .await
         .map_err(|e| TrainError::Model(format!("the analysis task failed: {e}")))?
         .map_err(|e| TrainError::Model(e.to_string()))?;
-    let lines = tidy_lines(raw);
+    let lines = tag_lines(tidy_lines(raw), phrase);
     if lines.is_empty() {
         return Err(TrainError::NothingLearned);
     }
@@ -282,16 +290,16 @@ mod tests {
     #[test]
     fn prompts_name_the_phrase_and_the_count() {
         assert_eq!(
-            prompt_text("hey javis", 1, 3),
-            "Say \u{201C}Hey Javis\u{201D} now\u{2026} (1/3)"
+            prompt_text("hey emily", 1, 3),
+            "Say \u{201C}Hey Emily\u{201D} now\u{2026} (1/3)"
         );
         assert_eq!(
             prompt_text("ok computer", 3, 3),
             "Say \u{201C}Ok Computer\u{201D} now\u{2026} (3/3)"
         );
-        assert!(retry_text("hey javis", 2, 3, &Unusable::NoSpeech).contains("didn't hear"));
-        assert!(retry_text("hey javis", 2, 3, &Unusable::NoSpeech).ends_with("(2/3)"));
-        assert!(retry_text("hey javis", 2, 3, &Unusable::Silent).contains("microphone"));
+        assert!(retry_text("hey emily", 2, 3, &Unusable::NoSpeech).contains("didn't hear"));
+        assert!(retry_text("hey emily", 2, 3, &Unusable::NoSpeech).ends_with("(2/3)"));
+        assert!(retry_text("hey emily", 2, 3, &Unusable::Silent).contains("microphone"));
     }
 
     #[test]
@@ -336,6 +344,14 @@ mod tests {
     }
 
     #[test]
+    fn learned_lines_are_tagged_with_the_phrase_they_belong_to() {
+        assert_eq!(
+            tag_lines(vec!["▁HE Y ▁EM I LY".to_owned()], "Hey, Emily!"),
+            ["▁HE Y ▁EM I LY @hey_emily"]
+        );
+    }
+
+    #[test]
     fn the_summary_lists_every_line() {
         let text = learned_summary(&["a b".to_owned(), "c d".to_owned()]);
         assert_eq!(
@@ -352,7 +368,7 @@ mod tests {
         let script = RefCell::new(script.into_iter());
         let steps = RefCell::new(Vec::new());
         let outcome = collect_clips(
-            "hey javis",
+            "hey emily",
             3,
             |s| steps.borrow_mut().push(s),
             || {
@@ -380,9 +396,9 @@ mod tests {
         assert_eq!(
             steps,
             vec![
-                Step::Say(prompt_text("hey javis", 1, 3)),
-                Step::Say(prompt_text("hey javis", 2, 3)),
-                Step::Say(prompt_text("hey javis", 3, 3)),
+                Step::Say(prompt_text("hey emily", 1, 3)),
+                Step::Say(prompt_text("hey emily", 2, 3)),
+                Step::Say(prompt_text("hey emily", 3, 3)),
             ]
         );
     }
@@ -403,7 +419,7 @@ mod tests {
             "{steps:?}"
         );
         // Once a retry succeeds the next prompt is an ordinary one again.
-        assert_eq!(steps[3], Step::Say(prompt_text("hey javis", 3, 3)));
+        assert_eq!(steps[3], Step::Say(prompt_text("hey emily", 3, 3)));
     }
 
     #[tokio::test]
@@ -434,7 +450,7 @@ mod tests {
     async fn the_recorder_is_asked_exactly_as_often_as_needed() {
         let calls = Cell::new(0);
         let outcome = collect_clips(
-            "hey javis",
+            "hey emily",
             2,
             |_| {},
             || {

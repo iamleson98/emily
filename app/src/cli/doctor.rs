@@ -116,7 +116,7 @@ fn emit(check: Check, all: &mut Vec<Check>) {
 /// Run every check, printing as it goes. Returns `true` when nothing failed.
 pub async fn run(ctx: &Ctx) -> Result<bool> {
     let mut all = Vec::new();
-    println!("Javis doctor ({})\n", ctx.config_path.display());
+    println!("Emily doctor ({})\n", ctx.config_path.display());
 
     let cfg = match ctx.load_config() {
         Ok(cfg) => {
@@ -412,7 +412,7 @@ pub fn check_tts(cfg: &Config, models_dir: &Path) -> Check {
     }
 }
 
-/// Is the wake word ready (or not needed)? A missing model is not a failure: Javis fetches it
+/// Is the wake word ready (or not needed)? A missing model is not a failure: Emily fetches it
 /// by itself when it starts in wake mode, and works in click mode until then.
 pub fn check_wake_word(cfg: &Config, models_dir: &Path) -> Check {
     let name = "wake word";
@@ -467,7 +467,7 @@ async fn check_microphone(cfg: &Config) -> Check {
         Ok(Ok(_)) => Check::fail(
             name,
             "the microphone delivers only silence",
-            "allow microphone access for your terminal or Javis in System Settings > Privacy & Security > Microphone, then run again",
+            "allow microphone access for your terminal or Emily in System Settings > Privacy & Security > Microphone, then run again",
         ),
         Ok(Err(e)) => Check::fail(
             name,
@@ -561,7 +561,7 @@ fn check_say() -> Check {
         Check::fail(
             "`say` command",
             "/usr/bin/say not found",
-            "Javis's spoken setup hints need macOS `say`",
+            "Emily's spoken setup hints need macOS `say`",
         )
     }
 }
@@ -660,7 +660,7 @@ mod tests {
         }
         let ready = check_wake_word(&cfg, dir.path());
         assert_eq!(ready.status, Status::Pass);
-        assert!(ready.detail.contains("hey javis"));
+        assert!(ready.detail.contains("hey emily"));
     }
 
     #[test]

@@ -118,7 +118,7 @@ impl UiSink for TerminalUi {
                     .unwrap_or_else(PoisonError::into_inner);
                 let mut out = std::io::stdout().lock();
                 if !*open {
-                    let _ = out.write_all(b"Javis: ");
+                    let _ = out.write_all(b"Emily: ");
                     *open = true;
                 }
                 let _ = out.write_all(delta.as_bytes());

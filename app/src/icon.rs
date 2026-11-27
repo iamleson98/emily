@@ -25,7 +25,7 @@ pub enum IconKind {
     Speaking,
     /// Something is wrong: a grey disc with an exclamation mark.
     Error,
-    /// Javis is switched off: an empty ring, drawn as a template image.
+    /// Emily is switched off: an empty ring, drawn as a template image.
     Off,
 }
 

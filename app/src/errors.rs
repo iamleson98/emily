@@ -1,4 +1,4 @@
-//! Turning errors into short, friendly sentences that Javis can say aloud.
+//! Turning errors into short, friendly sentences that Emily can say aloud.
 //!
 //! These are pure functions so the wording is unit-tested. Details (status codes, URLs, paths)
 //! go to the log, never into speech.
@@ -8,7 +8,7 @@ use javis_audio::AudioError;
 use javis_core::CoreError;
 use javis_llm::LlmError;
 
-/// A fixed sentence Javis can say. Provider names are display names (see [`provider_name`]).
+/// A fixed sentence Emily can say. Provider names are display names (see [`provider_name`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg<'a> {
     /// After a thank-you.
@@ -73,7 +73,7 @@ pub fn say(msg: Msg<'_>) -> String {
         Msg::Welcome => "You're welcome.".into(),
         Msg::DidntCatch => "Sorry, I didn't catch that. Could you say it again?".into(),
         Msg::StillWorking => "Still working on it.".into(),
-        Msg::MicPermission => "I can't hear the microphone. Please allow Javis in System Settings, Privacy and Security, Microphone.".into(),
+        Msg::MicPermission => "I can't hear the microphone. Please allow Emily in System Settings, Privacy and Security, Microphone.".into(),
         Msg::NoMicrophone => "I can't find a microphone.".into(),
         Msg::MicTrouble => "Sorry, I couldn't use the microphone.".into(),
         Msg::SttFailure => "Sorry, speech recognition failed.".into(),
@@ -123,7 +123,7 @@ pub fn provider_name(id: &str) -> String {
 
 /// The tray status line for a denied microphone (the tray is English only).
 pub const MIC_PERMISSION_STATUS: &str =
-    "Microphone access denied: allow Javis in System Settings, Privacy and Security, Microphone.";
+    "Microphone access denied: allow Emily in System Settings, Privacy and Security, Microphone.";
 
 /// Spoken (or printed) message for a failed model call. `fallback_provider` names the provider
 /// when the error itself does not (network and protocol errors).
@@ -207,7 +207,7 @@ pub fn wake_unavailable(err: &javis_wake::WakeError) -> String {
     }
 }
 
-/// Every fixed sentence Javis may have to say in a hurry, so the voice can synthesise them at
+/// Every fixed sentence Emily may have to say in a hurry, so the voice can synthesise them at
 /// start-up and the first (and most stressful) words of an error are instant. The most common
 /// ones come first.
 /// The messages that name the model provider are listed for `fast_provider`, the one used for

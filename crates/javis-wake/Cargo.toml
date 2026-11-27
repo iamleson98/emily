@@ -1,6 +1,6 @@
 [package]
 name = "javis-wake"
-description = "Always-on local \"Hey Javis\" wake-word detector (sherpa-onnx keyword spotter)"
+description = "Always-on local \"Hey Emily\" wake-word detector (sherpa-onnx keyword spotter)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
