@@ -12,7 +12,7 @@ use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use emily_core::config::AssistantMode;
@@ -741,6 +741,7 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
     // menu-bar icon is already visible.
     let config_path = ctx.config_path.clone();
     let startup_cfg = Arc::new(cfg.clone());
+    let finished = Arc::new(Finished::default());
     let orchestrator = {
         let ui = Arc::clone(&ui);
         let inputs_for_signals = inputs.clone();
@@ -768,8 +769,10 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
     {
         // However the orchestrator ends, the menu-bar app must not linger.
         let ui = Arc::clone(&ui);
+        let finished = Arc::clone(&finished);
         rt.spawn(async move {
             let _ = orchestrator.await;
+            finished.set();
             ui.emit(UiEvent::Quit);
         });
     }
@@ -796,6 +799,20 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
         let _keep_alive = &rt;
         let now = Instant::now();
         match event {
+            Event::LoopDestroyed => {
+                // macOS is quitting the app (System Settings' "Quit & Reopen" after a privacy
+                // switch, log out, `quit app`): AppKit calls `exit` right after this returns.
+                // Shut down properly first, or the speech model's GPU library aborts in `exit`.
+                if !finished.is_set() {
+                    tracing::info!("macOS asked Emily to quit; shutting down first");
+                    let asked = inputs.send(Input::Shutdown);
+                    if !(asked && finished.wait(QUIT_BUDGET)) {
+                        tracing::warn!("shutdown did not finish in time; leaving at once");
+                        leave_now();
+                    }
+                }
+                return;
+            }
             Event::NewEvents(StartCause::Init) if with_tray => {
                 let model = TrayModel::new(&cfg, hotkey_notice.take());
                 match TrayView::new(model) {
@@ -926,6 +943,49 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
     })
 }
 
+/// How long a quit from macOS waits for the orchestrator's shutdown (it saves memories and
+/// unloads the models) before the process leaves anyway.
+const QUIT_BUDGET: Duration = Duration::from_secs(8);
+
+/// Set once the orchestrator has ended; the main thread can wait for it.
+#[derive(Default)]
+struct Finished {
+    done: Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+impl Finished {
+    fn set(&self) {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.changed.notify_all();
+    }
+
+    fn is_set(&self) -> bool {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait up to `budget` for [`Finished::set`]; true when it was set.
+    fn wait(&self, budget: Duration) -> bool {
+        let guard = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, budget, |done| !*done)
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard
+    }
+}
+
+/// End the process without running C++ static destructors (`exit` would, and the speech
+/// model's GPU library aborts in one while a model is still loaded).
+#[allow(unsafe_code)] // One libc call; the only unsafe in this crate.
+fn leave_now() -> ! {
+    unsafe extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    // SAFETY: `_exit` takes no pointers and never returns.
+    unsafe { _exit(0) }
+}
+
 /// Ask the orchestrator to shut down (it saves memories first and then reports `Quit`), or
 /// exit at once if it never started.
 fn quit(inputs: &InputSender, ready: bool, view: &mut TrayView, control_flow: &mut ControlFlow) {
@@ -939,6 +999,25 @@ fn quit(inputs: &InputSender, ready: bool, view: &mut TrayView, control_flow: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quit_from_macos_waits_for_the_shutdown_and_no_longer() {
+        let f = Arc::new(Finished::default());
+        assert!(!f.is_set());
+        let t0 = Instant::now();
+        assert!(!f.wait(Duration::from_millis(50)), "nothing set it");
+        assert!(t0.elapsed() >= Duration::from_millis(50));
+        let setter = Arc::clone(&f);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            setter.set();
+        });
+        assert!(f.wait(Duration::from_secs(5)));
+        assert!(f.is_set());
+        h.join().expect("join");
+        // Already set: no wait at all.
+        assert!(f.wait(Duration::ZERO));
+    }
 
     fn model(mode: AssistantMode) -> TrayModel {
         let mut cfg = Config::default();
