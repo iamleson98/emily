@@ -3430,6 +3430,44 @@ mod tests {
     }
 
     #[test]
+    fn another_voice_in_a_follow_up_is_a_quiet_miss_that_counts() {
+        // The voice gate threw the speech out: the capture reports no speech at all.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.open_follow_up(5000);
+        let mut all = Vec::new();
+        for (ms, expect_misses) in [(5500, 1), (7000, 2)] {
+            s.at(ms, Event::SpeechStarted);
+            s.at(ms + 400, Event::SpeechEnded);
+            let job = s.job();
+            all.extend(s.at(
+                ms + 410,
+                Event::Captured {
+                    job,
+                    speech_ms: 0,
+                    silent_input: false,
+                },
+            ));
+            if expect_misses == 1 {
+                assert_eq!(s.m.misses, 1);
+                assert!(
+                    matches!(s.m.phase, Phase::FollowUp { .. }),
+                    "{:?}",
+                    s.m.phase
+                );
+                s.at(ms + 600, Event::CaptureStarted);
+            } else {
+                // The second one ends the conversation quietly (soft cue, no apology).
+                assert_eq!(s.m.phase, Phase::Idle);
+            }
+        }
+        assert!(
+            !all.iter().any(|x| matches!(x, Action::Speak { .. })),
+            "Emily says nothing: {all:?}"
+        );
+    }
+
+    #[test]
     fn a_follow_up_miss_counts_towards_giving_up() {
         let mut s = Sim::siri(AssistantMode::Wake);
         s.through_a_reply();

@@ -31,8 +31,9 @@ use crate::source::{
 };
 use crate::vad::{
     EarshotClassifier, EndpointConfig, EndpointEvent, Endpointer, FRAME_MS, FRAME_SAMPLES,
-    SpeechClassifier, trim_to_speech,
+    SpeechClassifier, speech_window, trim_to_speech,
 };
+use crate::voice::{MIN_SCORED_MS, Verdict, VoiceGate};
 
 /// Padding kept around speech when trimming.
 const PAD_MS: usize = 200;
@@ -40,6 +41,14 @@ const PAD_MS: usize = 200;
 const LEVEL_GAIN: f32 = 5.0;
 /// How long a hub-fed capture waits for audio before re-checking for a stop request.
 const POLL: Duration = Duration::from_millis(50);
+/// With a voice gate: the speech judged is the last this-many milliseconds.
+const VOICE_WINDOW_MS: usize = 1500;
+/// With a voice gate: at most one judgement per this much new speech.
+const VOICE_JUDGE_EVERY_MS: u32 = 500;
+/// Frames after a speech frame still counted as speech when judging (word gaps).
+const VOICE_HANG_FRAMES: usize = 4;
+/// The final verdict looks at no more than this much of the kept speech (the latest part).
+const VOICE_FINAL_MAX_FRAMES: usize = 500;
 
 /// Options for [`Capture::start`] and [`Capture::start_from_hub`].
 #[derive(Debug, Clone)]
@@ -57,6 +66,10 @@ pub struct CaptureOptions {
     /// far, so a caller can start recognising it before the speaker is known to be done).
     /// `None` turns pause events off.
     pub pause_after: Option<Duration>,
+    /// Tells the user's voice from other voices (a video, the TV). Speech judged to be someone
+    /// else's does not count: it is left out of the recording, it cannot start an utterance and
+    /// it does not stop one from ending. `None` keeps every voice.
+    pub voice: Option<VoiceGate>,
 }
 
 /// Events emitted while recording.
@@ -103,6 +116,10 @@ pub struct Utterance {
     /// The end silence had been extended ([`Capture::extend_end_silence`]) for that pause in
     /// time to take effect, so the speaker already got the longer wait.
     pub extended: bool,
+    /// The voice gate's verdict on the kept audio; `None` when there is no gate.
+    pub voice: Option<Verdict>,
+    /// Milliseconds of speech left out because it was judged to be another voice.
+    pub ignored_ms: u32,
 }
 
 /// A live microphone recording.
@@ -471,10 +488,34 @@ struct Pipeline<C> {
     silence_run: u32,
     pauses: u32,
     /// The pause in force: its id and the sample range its snapshot covers.
-    paused: Option<(u32, Range<usize>)>,
+    /// (id, sample range, frames of another voice inside it).
+    paused: Option<(u32, Range<usize>, usize)>,
     /// The end silence was extended for the pause in force.
     extended: bool,
     extension: Arc<AtomicU64>,
+    cfg: EndpointConfig,
+    voice: Option<VoiceGate>,
+    gate: GateState,
+}
+
+/// What the pipeline remembers for the voice gate (unused without one).
+#[derive(Default)]
+struct GateState {
+    /// The classifier's raw decision per frame, whether or not it was passed on.
+    raw: Vec<bool>,
+    /// Frames of speech left out as another voice.
+    ignored: Vec<bool>,
+    /// The latest verdict was "someone else": the endpointer is fed non-speech.
+    blocked: bool,
+    last: Option<Verdict>,
+    /// Raw speech frames since the last judgement.
+    since_judge: u32,
+    /// A verdict that was not "someone else" has been seen.
+    cleared: bool,
+    /// `SpeechStarted` has been sent.
+    started: bool,
+    /// The endpointer started but the first verdict is not in, so `SpeechStarted` is held.
+    pending_start: bool,
 }
 
 impl<C: SpeechClassifier> Pipeline<C> {
@@ -509,6 +550,9 @@ impl<C: SpeechClassifier> Pipeline<C> {
             paused: None,
             extended: false,
             extension,
+            cfg,
+            voice: opts.voice.clone(),
+            gate: GateState::default(),
         })
     }
 
@@ -528,7 +572,7 @@ impl<C: SpeechClassifier> Pipeline<C> {
             return;
         }
         let (id, ms) = ((raw >> 32) as u32, raw as u32);
-        if self.paused.as_ref().is_some_and(|(p, _)| *p == id) {
+        if self.paused.as_ref().is_some_and(|(p, _, _)| *p == id) {
             self.endpointer.set_end_silence_ms(ms.max(self.base_end_ms));
             self.extended = true;
         }
@@ -557,8 +601,10 @@ impl<C: SpeechClassifier> Pipeline<C> {
             && let Some(range) = self.kept_range()
         {
             self.pauses += 1;
-            let audio = self.samples[range.clone()].to_vec();
-            self.paused = Some((self.pauses, range));
+            let audio = self.kept_audio(&range);
+            let others = self.ignored_in(&range);
+            self.paused = Some((self.pauses, range, others));
+            self.flush_start(emit);
             emit(CaptureEvent::Paused {
                 id: self.pauses,
                 audio,
@@ -588,14 +634,23 @@ impl<C: SpeechClassifier> Pipeline<C> {
             let start = self.flags.len() * FRAME_SAMPLES;
             let frame = &self.samples[start..start + FRAME_SAMPLES];
             let raw = self.classifier.is_speech(frame);
+            let fed = if self.voice.is_some() {
+                self.gate.raw.push(raw);
+                raw && !self.gate.blocked
+            } else {
+                raw
+            };
             self.apply_extension();
-            let (smoothed, event) = self.endpointer.push(raw);
+            let (smoothed, event) = self.endpointer.push(fed);
             self.flags.push(smoothed);
+            if self.voice.is_some() {
+                self.gate.ignored.push(self.gate.blocked);
+                self.gate.since_judge += u32::from(raw);
+            }
             self.track_pause(smoothed, emit);
-            match event {
-                Some(EndpointEvent::SpeechStarted) => emit(CaptureEvent::SpeechStarted),
-                Some(EndpointEvent::SpeechEnded) => emit(CaptureEvent::SpeechEnded),
-                None => {}
+            self.handle_event(event, emit);
+            if self.voice.is_some() {
+                self.maybe_judge(raw, emit);
             }
         }
 
@@ -605,23 +660,203 @@ impl<C: SpeechClassifier> Pipeline<C> {
         }
     }
 
+    /// Pass an endpointer event on. With a voice gate, `SpeechStarted` waits for the first
+    /// verdict that is not "someone else" (video-only speech must never start an utterance).
+    fn handle_event(&mut self, event: Option<EndpointEvent>, emit: &mut dyn FnMut(CaptureEvent)) {
+        match event {
+            Some(EndpointEvent::SpeechStarted) => {
+                if self.voice.is_none() || self.gate.cleared {
+                    self.gate.started = true;
+                    emit(CaptureEvent::SpeechStarted);
+                } else {
+                    self.gate.pending_start = true;
+                }
+            }
+            Some(EndpointEvent::SpeechEnded) => {
+                self.flush_start(emit);
+                emit(CaptureEvent::SpeechEnded);
+            }
+            None => {}
+        }
+    }
+
+    /// Send a held `SpeechStarted`.
+    fn flush_start(&mut self, emit: &mut dyn FnMut(CaptureEvent)) {
+        if self.gate.pending_start {
+            self.gate.pending_start = false;
+            self.gate.started = true;
+            emit(CaptureEvent::SpeechStarted);
+        }
+    }
+
+    /// Judge the last ~1.5 s of speech, at most once per 500 ms of new speech.
+    fn maybe_judge(&mut self, raw: bool, emit: &mut dyn FnMut(CaptureEvent)) {
+        let Some(gate) = &self.voice else { return };
+        if !raw || self.gate.since_judge * FRAME_MS < VOICE_JUDGE_EVERY_MS {
+            return;
+        }
+        let (audio, ms) = speech_window(
+            &self.samples,
+            &self.gate.raw,
+            window_frames(),
+            VOICE_HANG_FRAMES,
+        );
+        if ms < MIN_SCORED_MS {
+            return;
+        }
+        self.gate.since_judge = 0;
+        let verdict = gate.judge(&audio, ms);
+        self.gate.last = Some(verdict);
+        if verdict.is_not_mine() {
+            self.reject_window(emit);
+        } else {
+            self.accept_window(emit);
+        }
+    }
+
+    /// The last window was another voice: it stops counting, and the endpointer hears
+    /// non-speech until a later window says otherwise.
+    fn reject_window(&mut self, emit: &mut dyn FnMut(CaptureEvent)) {
+        self.gate.blocked = true;
+        // The speech just rejected must not linger as hangover.
+        self.endpointer.clear_hangover();
+        let n = self.flags.len();
+        for i in n.saturating_sub(window_frames())..n {
+            self.flags[i] = false;
+            self.gate.ignored[i] = true;
+        }
+        if self.flags.iter().any(|&f| f) {
+            self.flush_start(emit);
+        } else if !self.gate.started {
+            // Nothing of the user's so far: forget the utterance that was starting.
+            self.endpointer = Endpointer::new(self.cfg);
+            self.gate.pending_start = false;
+            self.gate.cleared = false;
+            self.silence_run = 0;
+            self.extended = false;
+            if self.paused.take().is_some() {
+                emit(CaptureEvent::Resumed);
+            }
+        }
+    }
+
+    /// The last window was not another voice: the speech that was held back counts after all.
+    fn accept_window(&mut self, emit: &mut dyn FnMut(CaptureEvent)) {
+        self.gate.cleared = true;
+        if self.gate.blocked {
+            self.gate.blocked = false;
+            let n = self.flags.len();
+            let start = n.saturating_sub(window_frames());
+            if self.endpointer.has_speech() {
+                for i in start..n {
+                    self.gate.ignored[i] = false;
+                    if self.gate.raw[i] {
+                        self.flags[i] = true;
+                    }
+                }
+            } else {
+                // The endpointer heard nothing while blocked: let it hear the window now.
+                self.endpointer = Endpointer::new(self.cfg);
+                for i in start..n {
+                    let (smoothed, event) = self.endpointer.push(self.gate.raw[i]);
+                    self.flags[i] = smoothed;
+                    self.gate.ignored[i] = false;
+                    self.handle_event(event, emit);
+                }
+            }
+        }
+        self.flush_start(emit);
+    }
+
+    /// `samples[range]` without the frames of another voice.
+    fn kept_audio(&self, range: &Range<usize>) -> Vec<f32> {
+        if self.ignored_in(range) == 0 {
+            return self.samples[range.clone()].to_vec();
+        }
+        let mut out = Vec::with_capacity(range.len());
+        let mut pos = range.start;
+        while pos < range.end {
+            let frame = pos / FRAME_SAMPLES;
+            let end = ((frame + 1) * FRAME_SAMPLES).min(range.end);
+            if !self.gate.ignored.get(frame).copied().unwrap_or(false) {
+                out.extend_from_slice(&self.samples[pos..end]);
+            }
+            pos = end;
+        }
+        out
+    }
+
+    /// How many frames overlapping `range` are another voice.
+    fn ignored_in(&self, range: &Range<usize>) -> usize {
+        if self.voice.is_none() || range.is_empty() {
+            return 0;
+        }
+        let first = range.start / FRAME_SAMPLES;
+        let last = (range.end - 1) / FRAME_SAMPLES;
+        (first..=last)
+            .filter(|&i| self.gate.ignored.get(i).copied().unwrap_or(false))
+            .count()
+    }
+
+    /// The gate's verdict on the speech that was kept (the latest part of it).
+    fn final_verdict(&self) -> Option<Verdict> {
+        let gate = self.voice.as_ref()?;
+        let mut kept: Vec<usize> = (0..self.flags.len())
+            .rev()
+            .filter(|&i| self.flags[i])
+            .take(VOICE_FINAL_MAX_FRAMES)
+            .collect();
+        if kept.is_empty() {
+            return Some(match self.gate.last {
+                Some(v) if v.is_not_mine() && self.gate.ignored.iter().any(|&g| g) => v,
+                _ => Verdict::Unsure(None),
+            });
+        }
+        kept.reverse();
+        let mut samples = Vec::with_capacity(kept.len() * FRAME_SAMPLES);
+        for &i in &kept {
+            samples.extend_from_slice(&self.samples[i * FRAME_SAMPLES..(i + 1) * FRAME_SAMPLES]);
+        }
+        Some(gate.judge(&samples, kept.len() as u32 * FRAME_MS))
+    }
+
     fn finish(mut self, emit: &mut dyn FnMut(CaptureEvent)) -> Utterance {
         match self.resampler.finish() {
             Ok(tail) => self.ingest(&tail, emit),
             Err(e) => tracing::error!(error = %e, "failed to flush resampler"),
         }
+        let voice = self.final_verdict();
+        let ignored_ms = self
+            .gate
+            .ignored
+            .iter()
+            .zip(&self.gate.raw)
+            .filter(|&(&ig, &raw)| ig && raw)
+            .count() as u32
+            * FRAME_MS;
         if let Some(range) = self.kept_range() {
+            self.flush_start(emit);
             let matched = self
                 .paused
                 .as_ref()
-                .filter(|(_, snapshot)| *snapshot == range)
-                .map(|(id, _)| *id);
+                .filter(|(_, snapshot, others)| {
+                    *snapshot == range && *others == self.ignored_in(&range)
+                })
+                .map(|(id, _, _)| *id);
+            let speech_ms = if self.voice.is_some() {
+                let kept = self.flags.iter().filter(|&&f| f).count() as u32 * FRAME_MS;
+                self.endpointer.speech_ms().min(kept)
+            } else {
+                self.endpointer.speech_ms()
+            };
             return Utterance {
-                samples: self.samples[range].to_vec(),
-                speech_ms: self.endpointer.speech_ms(),
+                samples: self.kept_audio(&range),
+                speech_ms,
                 silent_input: self.silent_input,
                 pause_id: matched,
                 extended: matched.is_some() && self.extended,
+                voice,
+                ignored_ms,
             };
         }
         Utterance {
@@ -630,8 +865,15 @@ impl<C: SpeechClassifier> Pipeline<C> {
             silent_input: self.silent_input,
             pause_id: None,
             extended: false,
+            voice,
+            ignored_ms,
         }
     }
+}
+
+/// The judged window, in frames.
+fn window_frames() -> usize {
+    VOICE_WINDOW_MS / FRAME_MS as usize
 }
 
 #[cfg(test)]
@@ -640,6 +882,7 @@ mod tests {
 
     use super::*;
     use crate::hub::MicFeeder;
+    use crate::voice::VoiceGate;
 
     /// Energy-threshold classifier for synthetic audio.
     struct Energy;
@@ -656,6 +899,7 @@ mod tests {
             end_silence: Duration::from_millis(400),
             min_speech: Duration::from_millis(100),
             pause_after: None,
+            voice: None,
         }
     }
 
@@ -1143,5 +1387,189 @@ mod tests {
         feeder.fail_next_open(AudioError::PermissionDenied);
         let err = Capture::start_from_hub(&hub, opts(30), None).err().unwrap();
         assert!(matches!(err, AudioError::PermissionDenied));
+    }
+
+    // ---- voice gate -------------------------------------------------------------------
+
+    use crate::voice::SpeakerScorer;
+
+    /// "Another voice" is loud audio (the 0.9-amplitude tone); the "user" is the quiet tone.
+    struct ByLoudness;
+    impl SpeakerScorer for ByLoudness {
+        fn score(&self, samples: &[f32]) -> Option<f32> {
+            let loud = samples.iter().filter(|s| s.abs() > 0.35).count();
+            Some(if loud * 2 > samples.len() { 0.1 } else { 0.8 })
+        }
+    }
+
+    fn other(ms: usize) -> Vec<f32> {
+        (0..ms * 16).map(|i| (i as f32 * 0.3).sin() * 0.9).collect()
+    }
+
+    fn user(ms: usize) -> Vec<f32> {
+        (0..ms * 16).map(|i| (i as f32 * 0.3).sin() * 0.2).collect()
+    }
+
+    fn loud_samples(x: &[f32]) -> usize {
+        x.iter().filter(|s| s.abs() > 0.35).count()
+    }
+
+    fn gated_opts(end_ms: u64, pause_ms: Option<u64>) -> CaptureOptions {
+        CaptureOptions {
+            voice: Some(VoiceGate::new(Arc::new(ByLoudness))),
+            ..pause_opts(pause_ms, end_ms)
+        }
+    }
+
+    fn run_gated(audio: &[f32], opts: &CaptureOptions) -> (Utterance, Vec<CaptureEvent>) {
+        let mut p = Pipeline::new(16_000, opts, Energy, Arc::default()).unwrap();
+        let mut events = Vec::new();
+        feed(&mut p, audio, &mut events);
+        let u = p.finish(&mut |e| events.push(e));
+        (u, events)
+    }
+
+    fn cat(parts: &[Vec<f32>]) -> Vec<f32> {
+        parts.concat()
+    }
+
+    #[test]
+    fn without_a_gate_the_voice_fields_are_empty() {
+        let (u, _) = run(&cat(&[silence(500), tone(16_000), silence(1000)]), 30);
+        assert_eq!(u.voice, None);
+        assert_eq!(u.ignored_ms, 0);
+    }
+
+    #[test]
+    fn video_only_speech_never_starts_an_utterance() {
+        let audio = cat(&[silence(1000), other(4000), silence(2000)]);
+        let (u, events) = run_gated(&audio, &gated_opts(400, None));
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(u.speech_ms, 0);
+        assert!(
+            matches!(u.voice, Some(Verdict::NotMine(_))),
+            "{:?}",
+            u.voice
+        );
+        assert!(u.ignored_ms >= 2000, "{}", u.ignored_ms);
+    }
+
+    #[test]
+    fn the_user_then_a_video_that_keeps_going_ends_after_the_end_silence() {
+        let audio = cat(&[silence(500), user(1500), other(6000)]);
+        let (u, events) = run_gated(&audio, &gated_opts(400, None));
+        assert_eq!(
+            events,
+            vec![CaptureEvent::SpeechStarted, CaptureEvent::SpeechEnded],
+            "the utterance ends although the video never stops"
+        );
+        assert_eq!(loud_samples(&u.samples), 0, "none of the video is kept");
+        assert!(u.speech_ms >= 800 && u.speech_ms <= 2000, "{}", u.speech_ms);
+        assert!(matches!(u.voice, Some(Verdict::Mine(_))), "{:?}", u.voice);
+        assert!(u.ignored_ms >= 1000, "{}", u.ignored_ms);
+    }
+
+    #[test]
+    fn another_voice_in_the_middle_is_cut_out() {
+        let audio = cat(&[
+            silence(500),
+            user(1500),
+            silence(1000),
+            other(2500),
+            silence(1000),
+            user(3000),
+            silence(5000),
+        ]);
+        let (u, events) = run_gated(&audio, &gated_opts(4000, None));
+        assert_eq!(
+            events,
+            vec![CaptureEvent::SpeechStarted, CaptureEvent::SpeechEnded]
+        );
+        assert_eq!(loud_samples(&u.samples), 0);
+        assert!(u.speech_ms >= 3500, "{}", u.speech_ms);
+        assert!(u.ignored_ms >= 1500, "{}", u.ignored_ms);
+        // The kept audio is shorter than the span it was cut from.
+        assert!(u.samples.len() < 16 * (1500 + 1000 + 2500 + 1000 + 3000 + 400));
+        assert!(matches!(u.voice, Some(Verdict::Mine(_))), "{:?}", u.voice);
+    }
+
+    #[test]
+    fn snapshots_leave_the_other_voice_out_and_still_match_the_result() {
+        let audio = cat(&[silence(500), user(1500), other(6000)]);
+        let (u, events) = run_gated(&audio, &gated_opts(2000, Some(300)));
+        let pauses: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                CaptureEvent::Paused { id, audio } => Some((*id, audio.clone())),
+                _ => None,
+            })
+            .collect();
+        assert!(!pauses.is_empty(), "{events:?}");
+        for (_, a) in &pauses {
+            assert_eq!(loud_samples(a), 0, "a snapshot holds the other voice");
+        }
+        let (last_id, last) = pauses.last().unwrap();
+        assert_eq!(u.pause_id, Some(*last_id));
+        assert_eq!(&u.samples, last);
+    }
+
+    #[test]
+    fn a_short_word_is_unsure_and_counts() {
+        let audio = cat(&[silence(500), user(400), silence(1000)]);
+        let (u, events) = run_gated(&audio, &gated_opts(400, None));
+        assert_eq!(
+            events,
+            vec![CaptureEvent::SpeechStarted, CaptureEvent::SpeechEnded]
+        );
+        assert!(matches!(u.voice, Some(Verdict::Unsure(_))), "{:?}", u.voice);
+        assert!(u.speech_ms > 0);
+        assert_eq!(u.ignored_ms, 0);
+    }
+
+    #[test]
+    fn the_user_talking_over_a_video_is_picked_up_when_the_window_is_theirs() {
+        let audio = cat(&[
+            silence(500),
+            other(2000),
+            silence(1000),
+            user(3000),
+            silence(1500),
+        ]);
+        let (u, events) = run_gated(&audio, &gated_opts(1200, None));
+        assert_eq!(
+            events,
+            vec![CaptureEvent::SpeechStarted, CaptureEvent::SpeechEnded]
+        );
+        assert_eq!(loud_samples(&u.samples), 0);
+        assert!(u.speech_ms >= 2500, "{}", u.speech_ms);
+    }
+
+    #[test]
+    fn a_snapshot_that_held_a_later_rejected_voice_is_not_the_final_audio() {
+        // A short burst of "video" is too short to judge, so a pause snapshots it; the
+        // burst that follows is judged and takes the first one with it.
+        let audio = cat(&[
+            silence(500),
+            other(600),
+            silence(500),
+            other(2500),
+            silence(3000),
+        ]);
+        let (u, events) = run_gated(&audio, &gated_opts(2500, Some(300)));
+        assert!(
+            events.iter().any(
+                |e| matches!(e, CaptureEvent::Paused { audio, .. } if loud_samples(audio) > 0)
+            ),
+            "{events:?}"
+        );
+        assert_eq!(u.pause_id, None, "the early transcript must not be reused");
+        // All of it was another voice in the end.
+        assert!(u.ignored_ms >= 1500, "{}", u.ignored_ms);
+        assert_eq!(u.speech_ms, 0);
+        assert!(
+            matches!(u.voice, Some(Verdict::NotMine(_))),
+            "{:?}",
+            u.voice
+        );
     }
 }

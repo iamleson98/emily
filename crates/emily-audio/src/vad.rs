@@ -129,6 +129,11 @@ impl Endpointer {
         (smoothed, event)
     }
 
+    /// Forget the hangover of the speech just seen: the next non-speech frame counts as such.
+    pub(crate) fn clear_hangover(&mut self) {
+        self.hang_left = 0;
+    }
+
     /// True while an utterance is in progress: speech has started and not yet ended.
     pub fn is_speaking(&self) -> bool {
         self.state == State::Speaking
@@ -163,6 +168,36 @@ pub fn trim_to_speech(
     let start = (first * frame_len).saturating_sub(pad);
     let end = ((last + 1) * frame_len + pad).min(len);
     Some(start..end)
+}
+
+/// The speech in the last `window_frames` frames, for judging whose voice it is: the frames
+/// flagged in `raw` (plus `hang` frames after each, so word gaps do not chop it) joined up.
+/// `samples` and `raw` start at the same frame (frame `i` is `samples[i * FRAME_SAMPLES..]`).
+/// Returns the audio and its length in milliseconds.
+pub(crate) fn speech_window(
+    samples: &[f32],
+    raw: &[bool],
+    window_frames: usize,
+    hang: usize,
+) -> (Vec<f32>, u32) {
+    let n = raw.len().min(samples.len() / FRAME_SAMPLES);
+    let start = n.saturating_sub(window_frames);
+    let mut out = Vec::new();
+    let mut left = 0usize;
+    // Hang-over needs to see speech just before the window too.
+    for i in start.saturating_sub(hang)..n {
+        if raw[i] {
+            left = hang + 1;
+        }
+        if left > 0 {
+            left -= 1;
+            if i >= start {
+                out.extend_from_slice(&samples[i * FRAME_SAMPLES..(i + 1) * FRAME_SAMPLES]);
+            }
+        }
+    }
+    let ms = (out.len() / FRAME_SAMPLES) as u32 * FRAME_MS;
+    (out, ms)
 }
 
 /// Classifies one 256-sample, 16 kHz frame as speech or not.

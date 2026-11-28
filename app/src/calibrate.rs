@@ -248,6 +248,7 @@ impl Recorder {
             end_silence: length + Duration::from_secs(1),
             min_speech: Duration::from_millis(100),
             pause_after: None,
+            voice: None,
         };
         let hub = self.hub.clone();
         let (capture, mut events) = tokio::task::spawn_blocking(move || match hub {
@@ -287,6 +288,8 @@ mod tests {
             silent_input: silent,
             pause_id: None,
             extended: false,
+            voice: None,
+            ignored_ms: 0,
         }
     }
 
@@ -321,6 +324,8 @@ mod tests {
             silent_input: false,
             pause_id: None,
             extended: false,
+            voice: None,
+            ignored_ms: 0,
         };
         assert_eq!(judge_clip(&empty), Err(Unusable::NoSpeech));
     }
