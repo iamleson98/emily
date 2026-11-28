@@ -105,7 +105,7 @@ ja = "system:Kyoko"
 [assistant]
 mode = "wake"                  # wake | click | off
 wake_sensitivity = 0.5         # higher = wakes more easily
-follow_up_secs = 8             # how long Emily keeps listening after a reply
+follow_up_secs = 12            # how long Emily keeps listening after a reply
 # max_follow_ups = 0           # 0 = a conversation lasts as long as you keep talking
 idle_unload_secs = 300         # unload the speech models after this long without a conversation (0 = never); idle memory ~150 MB instead of ~1.9 GB
 

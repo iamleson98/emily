@@ -306,7 +306,8 @@ pub struct AudioConfig {
     pub output_device: String,
     /// Hard cap on a single utterance.
     pub max_utterance_secs: u32,
-    /// Trailing silence that ends an utterance in toggle mode.
+    /// Trailing silence that ends an utterance in toggle mode. Long enough for a pause to think
+    /// mid-sentence.
     pub end_silence_ms: u32,
     /// Utterances with less detected speech than this are discarded.
     pub min_speech_ms: u32,
@@ -320,7 +321,7 @@ impl Default for AudioConfig {
             input_device: String::new(),
             output_device: String::new(),
             max_utterance_secs: 120,
-            end_silence_ms: 900,
+            end_silence_ms: 1400,
             min_speech_ms: 250,
             earcons: true,
         }
@@ -906,7 +907,7 @@ impl Default for AssistantConfig {
             mode: AssistantMode::Wake,
             wake_phrase: "hey emily".into(),
             wake_sensitivity: 0.5,
-            follow_up_secs: 8,
+            follow_up_secs: 12,
             overlay: true,
             end_phrases: [
                 "stop",
@@ -992,7 +993,7 @@ mod tests {
         assert_eq!(cfg.assistant.idle_unload_secs, 300);
         assert_eq!(
             (cfg.assistant.follow_up_secs, cfg.assistant.max_follow_ups),
-            (8, 0)
+            (12, 0)
         );
         cfg.assistant.idle_unload_secs = 0;
         assert!(cfg.validate().is_ok(), "0 means never unload");

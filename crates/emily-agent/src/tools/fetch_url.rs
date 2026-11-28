@@ -7,13 +7,19 @@ use async_trait::async_trait;
 use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 
-use super::{Tool, ToolContext, http_error, or_cancelled, str_field, truncate_result};
+use super::page_text::{apply_focus, html_to_clean_text};
+use super::{
+    Tool, ToolContext, http_error, opt_str_field, or_cancelled, str_field, truncate_with_note,
+};
 use crate::error::AgentError;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_REDIRECTS: usize = 5;
-const RENDER_WIDTH: usize = 100;
+/// Longest page text returned without a `focus`.
+const PAGE_MAX_CHARS: usize = 6000;
+/// Longest text returned when a `focus` is given.
+const FOCUS_MAX_CHARS: usize = 3000;
 
 /// Page fetcher.
 pub struct FetchUrl;
@@ -135,10 +141,7 @@ async fn resolve_public(
 pub(crate) fn body_to_text(content_type: &str, body: &[u8]) -> Result<String, AgentError> {
     let ct = content_type.to_ascii_lowercase();
     if ct.contains("html") || ct.is_empty() && looks_like_html(body) {
-        html2text::config::plain_no_decorate()
-            .string_from_read(body, RENDER_WIDTH)
-            .map(|t| collapse_blank_lines(&t))
-            .map_err(|e| AgentError::tool(format!("could not parse the page: {e}")))
+        html_to_clean_text(body)
     } else if ct.starts_with("text/") || ct.contains("json") || ct.contains("xml") || ct.is_empty()
     {
         Ok(String::from_utf8_lossy(body).into_owned())
@@ -152,24 +155,6 @@ pub(crate) fn body_to_text(content_type: &str, body: &[u8]) -> Result<String, Ag
 fn looks_like_html(body: &[u8]) -> bool {
     let head = String::from_utf8_lossy(&body[..body.len().min(512)]).to_ascii_lowercase();
     head.contains("<html") || head.contains("<!doctype html")
-}
-
-fn collapse_blank_lines(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut blank = 0;
-    for line in text.lines().map(str::trim_end) {
-        if line.is_empty() {
-            blank += 1;
-            if blank > 1 {
-                continue;
-            }
-        } else {
-            blank = 0;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.trim().to_owned()
 }
 
 /// One client per hop: no automatic redirects, and the host name pinned to the addresses that
@@ -186,7 +171,7 @@ fn hop_client(pinned: Option<(String, Vec<SocketAddr>)>) -> Result<reqwest::Clie
         .map_err(|e| AgentError::tool(format!("could not set up the request: {e}")))
 }
 
-async fn fetch(mut url: reqwest::Url) -> Result<String, AgentError> {
+async fn fetch(mut url: reqwest::Url, focus: Option<&str>) -> Result<String, AgentError> {
     let mut hops = 0;
     let mut resp = loop {
         let client = hop_client(resolve_public(&url).await?)?;
@@ -254,7 +239,18 @@ async fn fetch(mut url: reqwest::Url) -> Result<String, AgentError> {
     if capped {
         text.push_str("\n[page cut at 512 KB]");
     }
-    Ok(truncate_result(text))
+    let before = text.chars().count();
+    let out = match focus {
+        Some(f) => apply_focus(&text, f, FOCUS_MAX_CHARS),
+        None => truncate_with_note(text, PAGE_MAX_CHARS),
+    };
+    tracing::debug!(
+        before,
+        after = out.chars().count(),
+        focused = focus.is_some(),
+        "fetch_url: result size"
+    );
+    Ok(out)
 }
 
 #[async_trait]
@@ -266,14 +262,15 @@ impl Tool for FetchUrl {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "fetch_url".into(),
-            description: "Download a web page (http or https) and return its readable text. Use \
-                          to read an article or page the user names or one found by web_search. \
-                          Not for files or APIs that need a login."
+            description: "Read a web page (http or https) as text. Use for a page the user \
+                          names or one from web_search. For a specific question pass `focus` \
+                          to get only the matching parts. No logins or files."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "Full URL starting with http:// or https://."}
+                    "url": {"type": "string", "description": "Full URL starting with http:// or https://."},
+                    "focus": {"type": "string", "description": "What to find on the page, in a few words (e.g. 'opening hours'). Returns only matching parts."}
                 },
                 "required": ["url"],
                 "additionalProperties": false
@@ -287,7 +284,8 @@ impl Tool for FetchUrl {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let url = validate_url(str_field(&input, "url")?)?;
-        or_cancelled(&ctx.cancel, fetch(url)).await?
+        let focus = opt_str_field(&input, "focus");
+        or_cancelled(&ctx.cancel, fetch(url, focus)).await?
     }
 }
 
@@ -352,8 +350,25 @@ mod tests {
     }
 
     #[test]
+    fn plain_text_is_unchanged_and_caps_apply() {
+        let json = "{\"a\": [1, 2, 3]}\n\n\n{\"b\": 2}";
+        assert_eq!(
+            body_to_text("application/json", json.as_bytes()).unwrap(),
+            json
+        );
+        let long = "x".repeat(PAGE_MAX_CHARS + 50);
+        let out = truncate_with_note(long, PAGE_MAX_CHARS);
+        assert!(out.ends_with("[truncated]"));
+        assert_eq!(out.chars().filter(|c| *c == 'x').count(), PAGE_MAX_CHARS);
+        assert!(FetchUrl.spec().input_schema["required"] == json!(["url"]));
+    }
+
+    #[test]
     fn blank_lines_collapse() {
-        assert_eq!(collapse_blank_lines("a\n\n\n\nb  \n"), "a\n\nb");
+        assert_eq!(
+            super::super::page_text::collapse_blank_lines("a\n\n\n\nb  \n"),
+            "a\n\nb"
+        );
     }
 
     #[test]

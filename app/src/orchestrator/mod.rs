@@ -34,10 +34,12 @@ use tokio_util::sync::CancellationToken;
 
 pub use machine::Input;
 use machine::{
-    Action, Event, JobId, Machine, NO_SPEECH_TIMEOUT, Phase, Policy, WakeDesire, WakeKind,
+    Action, CONTINUE_WAIT, Event, JobId, Machine, NO_SPEECH_TIMEOUT, PAUSE_AFTER, Phase, Policy,
+    UNFINISHED_PAUSE, WakeDesire, WakeKind,
 };
 
 use self::backoff::{Backoff, Failure};
+use self::intent::looks_unfinished;
 use crate::calibrate::{self, Recorder, Step, TrainError};
 use crate::errors::{self, Msg};
 use crate::mode_store;
@@ -101,6 +103,80 @@ struct Heard {
     stt_ms: u64,
 }
 
+impl Heard {
+    /// `self` followed by `next`: the words joined by one space, the least confident score,
+    /// the recognition times added, the language of the first part.
+    fn then(self, next: Heard) -> Heard {
+        let text = match (self.text.trim(), next.text.trim()) {
+            ("", rest) | (rest, "") => rest.to_owned(),
+            (first, rest) => format!("{first} {rest}"),
+        };
+        Heard {
+            text,
+            confidence: self.confidence.min(next.confidence),
+            language: self.language.or(next.language),
+            stt_ms: self.stt_ms + next.stt_ms,
+        }
+    }
+}
+
+/// The kept first part (if any) followed by what was just heard (if anything).
+fn merge_heard(held: Option<Heard>, heard: Option<Heard>) -> Option<Heard> {
+    match (held, heard) {
+        (Some(first), Some(next)) => Some(first.then(next)),
+        (first, next) => first.or(next),
+    }
+}
+
+/// A speculative transcription of the audio up to a pause, started while the microphone is
+/// still open so its result is ready (or nearly) when the end of speech is declared.
+struct Early {
+    /// The capture it belongs to (`Orchestrator::next_capture_generation` when it started).
+    serial: u64,
+    /// The pause within that capture (`CaptureEvent::Paused::id`).
+    id: u32,
+    cancel: Arc<AtomicBool>,
+    /// The result and when it arrived (`None`: failed or cancelled).
+    done: Option<(Option<Heard>, Instant)>,
+    /// The job that has taken this over and waits for the result, and whether it is `patient`.
+    awaiting: Option<(JobId, bool)>,
+    /// The end silence was extended because the transcript looked unfinished.
+    extended: bool,
+}
+
+/// Can the early transcript (of capture `early_serial`, pause `early_id`) stand in for the
+/// final recording of capture `capture_serial` whose audio is exactly the snapshot of pause
+/// `final_pause_id` (`None`: speech came after the last snapshot)?
+fn can_reuse_early(
+    early_serial: u64,
+    early_id: u32,
+    capture_serial: u64,
+    final_pause_id: Option<u32>,
+) -> bool {
+    early_serial == capture_serial && final_pause_id == Some(early_id)
+}
+
+/// Everything a transcription needs from the runtime, owned so it can move into a task.
+struct SttInputs {
+    cfg: Arc<Config>,
+    memory: Option<Arc<emily_memory::MemoryStore>>,
+    previous_text: Option<String>,
+}
+
+impl SttInputs {
+    fn options(self, cancel: Arc<AtomicBool>) -> TranscribeOptions {
+        TranscribeOptions {
+            // Always the configured order: a language detected last time is not a hint (one
+            // turn in another language would make every later one come back labelled with it).
+            languages: self.cfg.stt.languages.clone(),
+            vocabulary: stt_vocabulary(&self.cfg, self.memory.as_deref()),
+            previous_text: self.previous_text,
+            beam_size: self.cfg.stt.beam_size,
+            cancel: Some(cancel),
+        }
+    }
+}
+
 /// A microphone that has been opened, with its event stream.
 type OpenedCapture = (Capture, UnboundedReceiver<CaptureEvent>);
 
@@ -121,6 +197,14 @@ enum TaskMsg {
     Transcribed {
         job: JobId,
         heard: Heard,
+        /// The user already got extra time for this sentence (see [`Event::Transcribed`]).
+        patient: bool,
+    },
+    /// The speculative transcription of a pause finished (`None`: it failed or was cancelled).
+    EarlyTranscribed {
+        serial: u64,
+        id: u32,
+        heard: Option<Heard>,
     },
     TranscribeFailed {
         job: JobId,
@@ -387,10 +471,14 @@ pub struct Orchestrator {
     next_capture_generation: u64,
     utterance: Option<Utterance>,
     heard: Option<(JobId, Heard)>,
+    /// The first part of a sentence that looked unfinished; the rest is still to come.
+    held: Option<Heard>,
     timing: Option<JobTiming>,
     job: Option<JobHandle>,
     /// Set to abort the transcription in flight (barge-in, cancel, shutdown).
     stt_cancel: Option<Arc<AtomicBool>>,
+    /// The speculative transcription of the current capture's last pause, if any.
+    early: Option<Early>,
     tasks: JoinSet<()>,
     consolidations: JoinSet<()>,
     last_published: Option<AssistantState>,
@@ -487,9 +575,11 @@ impl Orchestrator {
             next_capture_generation: 0,
             utterance: None,
             heard: None,
+            held: None,
             timing: None,
             job: None,
             stt_cancel: None,
+            early: None,
             tasks: JoinSet::new(),
             consolidations: JoinSet::new(),
             last_published: None,
@@ -571,6 +661,16 @@ impl Orchestrator {
                         CaptureEvent::SpeechStarted => Event::SpeechStarted,
                         CaptureEvent::SpeechEnded => Event::SpeechEnded,
                         CaptureEvent::MaxDurationReached => Event::MaxDuration,
+                        CaptureEvent::Paused { id, audio } => {
+                            self.on_pause(id, audio);
+                            continue;
+                        }
+                        CaptureEvent::Resumed => {
+                            if self.cancel_early() {
+                                tracing::info!("early transcript discarded: speech resumed");
+                            }
+                            continue;
+                        }
                     };
                     self.step(event, Instant::now()).await;
                 }
@@ -652,8 +752,16 @@ impl Orchestrator {
                 self.on_capture_finished(job, end_of_speech, result, now)
                     .await
             }
-            TaskMsg::Transcribed { job, heard } => {
+            TaskMsg::EarlyTranscribed { serial, id, heard } => {
+                self.on_early_transcribed(serial, id, heard);
+            }
+            TaskMsg::Transcribed {
+                job,
+                heard,
+                patient,
+            } => {
                 let event = Event::Transcribed {
+                    patient,
                     job,
                     empty: heard.text.trim().is_empty(),
                     confidence: heard.confidence,
@@ -778,6 +886,7 @@ impl Orchestrator {
     /// what was said is folded into memory in the background.
     fn end_session(&mut self) {
         self.heard = None;
+        self.held = None;
         self.last_user_text = None;
         let Some(agent) = &self.rt.agent else { return };
         let history = agent.try_lock().ok().and_then(|mut a| a.end_session());
@@ -1279,6 +1388,7 @@ impl Orchestrator {
             max_duration: Duration::from_secs(u64::from(a.max_utterance_secs)),
             end_silence: Duration::from_millis(u64::from(a.end_silence_ms)),
             min_speech: Duration::from_millis(u64::from(a.min_speech_ms)),
+            pause_after: Some(PAUSE_AFTER),
         }
     }
 
@@ -1301,6 +1411,14 @@ impl Orchestrator {
                 self.no_speech_deadline = Some(tokio::time::Instant::now() + NO_SPEECH_TIMEOUT);
             }
             Action::DisarmNoSpeechTimeout => self.no_speech_deadline = None,
+            Action::ArmContinueTimeout => {
+                self.no_speech_deadline = Some(tokio::time::Instant::now() + CONTINUE_WAIT);
+            }
+            Action::HoldTranscript { job } => {
+                let this = self.heard.take().filter(|(j, _)| *j == job).map(|(_, h)| h);
+                self.held = merge_heard(self.held.take(), this);
+            }
+            Action::DropHeld => self.held = None,
             Action::ShowFollowUp => {
                 // The display is about to leave the last published state, so a later
                 // "Listening" must not be swallowed as a repeat.
@@ -1371,6 +1489,7 @@ impl Orchestrator {
             tracing::warn!("a previous recording was still open; discarding it");
             self.discard_capture();
         }
+        self.cancel_early();
         self.next_capture_generation += 1;
         let generation = self.next_capture_generation;
         self.capture = CaptureSlot::Opening {
@@ -1394,6 +1513,7 @@ impl Orchestrator {
     /// Throw the current recording away. One that is still opening is cancelled when its
     /// result arrives (it no longer matches a pending request).
     fn discard_capture(&mut self) {
+        self.cancel_early();
         if let CaptureSlot::Live(live) = std::mem::replace(&mut self.capture, CaptureSlot::Idle) {
             discard(live.capture);
         }
@@ -1532,6 +1652,188 @@ impl Orchestrator {
         }
     }
 
+    /// The inputs for a transcription started now.
+    fn stt_inputs(&self) -> SttInputs {
+        SttInputs {
+            cfg: Arc::clone(&self.rt.cfg),
+            memory: self.rt.memory.clone(),
+            previous_text: self.last_user_text.clone(),
+        }
+    }
+
+    /// Stop the speculative transcription, if any. Returns whether there was one.
+    fn cancel_early(&mut self) -> bool {
+        let Some(early) = self.early.take() else {
+            return false;
+        };
+        early.cancel.store(true, Ordering::SeqCst);
+        if self
+            .stt_cancel
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &early.cancel))
+        {
+            self.stt_cancel = None;
+        }
+        true
+    }
+
+    /// The speaker paused with the microphone still open: transcribe what was said so far in
+    /// the background, so the result is ready when (if) the end of speech comes.
+    fn on_pause(&mut self, id: u32, audio: Vec<f32>) {
+        if !matches!(self.machine.phase, Phase::Listening { hold: false, .. }) {
+            return;
+        }
+        let Some(stt) = self.rt.stt.clone() else {
+            return;
+        };
+        self.cancel_early();
+        let serial = self.next_capture_generation;
+        let inputs = self.stt_inputs();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.early = Some(Early {
+            serial,
+            id,
+            cancel: Arc::clone(&cancel),
+            done: None,
+            awaiting: None,
+            extended: false,
+        });
+        let tx = self.msgs_tx.clone();
+        self.tasks.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let opts = inputs.options(cancel);
+                stt.transcribe(&audio, &opts)
+            })
+            .await;
+            let heard = match result {
+                Ok(Ok(t)) => Some(Heard {
+                    text: t.text,
+                    confidence: t.confidence,
+                    language: t.language,
+                    stt_ms: t.elapsed.as_millis() as u64,
+                }),
+                Ok(Err(SttError::Cancelled)) => None,
+                Ok(Err(e)) => {
+                    tracing::debug!("early transcription failed: {e}");
+                    None
+                }
+                Err(e) => {
+                    tracing::debug!("early transcription task failed: {e}");
+                    None
+                }
+            };
+            let _ = tx.send(TaskMsg::EarlyTranscribed { serial, id, heard });
+        });
+    }
+
+    /// A speculative transcription finished. If the recording already ended and a job waits
+    /// for it, hand it over; otherwise keep it, and when it looks unfinished let the pause last
+    /// longer.
+    fn on_early_transcribed(&mut self, serial: u64, id: u32, heard: Option<Heard>) {
+        let now = Instant::now();
+        let Some(early) = self
+            .early
+            .as_mut()
+            .filter(|e| e.serial == serial && e.id == id)
+        else {
+            return;
+        };
+        if let Some((job, patient)) = early.awaiting {
+            self.early = None;
+            self.stt_cancel = None;
+            let msg = match heard {
+                Some(heard) => {
+                    self.log_early_used(heard.stt_ms, now);
+                    TaskMsg::Transcribed {
+                        job,
+                        heard,
+                        patient,
+                    }
+                }
+                None => TaskMsg::TranscribeFailed {
+                    job,
+                    spoken: errors::say(Msg::SttFailure),
+                },
+            };
+            let _ = self.msgs_tx.send(msg);
+            return;
+        }
+        let unfinished = heard.as_ref().is_some_and(|h| {
+            looks_unfinished(&h.text) && self.machine.policy.end_phrases.classify(&h.text).is_none()
+        });
+        early.done = Some((heard, now));
+        if unfinished
+            && !early.extended
+            && matches!(self.machine.phase, Phase::Listening { hold: false, .. })
+            && let CaptureSlot::Live(live) = &self.capture
+        {
+            early.extended = true;
+            live.capture.extend_end_silence(id, UNFINISHED_PAUSE);
+            tracing::info!("early transcript looks unfinished; waiting longer for the rest");
+        }
+    }
+
+    /// Say how much time the early transcript saved: the recogniser's run time minus what was
+    /// still left of it after the end of speech.
+    fn log_early_used(&self, stt_ms: u64, ready_at: Instant) {
+        let waited = self
+            .timing
+            .as_ref()
+            .map(|t| {
+                ready_at
+                    .saturating_duration_since(t.end_of_speech)
+                    .as_millis() as u64
+            })
+            .unwrap_or(0);
+        tracing::info!(
+            saved_ms = stt_ms.saturating_sub(waited),
+            stt_ms,
+            waited_ms = waited,
+            "early transcript used"
+        );
+    }
+
+    /// Use the early transcript for `job` if it covers exactly this recording. Returns whether
+    /// it did (the result will arrive as a [`TaskMsg`]).
+    fn use_early(&mut self, job: JobId, utterance: &Utterance) -> bool {
+        let Some(early) = self.early.take() else {
+            return false;
+        };
+        if !can_reuse_early(
+            early.serial,
+            early.id,
+            self.next_capture_generation,
+            utterance.pause_id,
+        ) {
+            early.cancel.store(true, Ordering::SeqCst);
+            tracing::info!("early transcript discarded: speech resumed");
+            return false;
+        }
+        let patient = utterance.extended;
+        match early.done {
+            Some((Some(heard), ready_at)) => {
+                self.log_early_used(heard.stt_ms, ready_at);
+                let _ = self.msgs_tx.send(TaskMsg::Transcribed {
+                    job,
+                    heard,
+                    patient,
+                });
+                true
+            }
+            // It failed: transcribe normally.
+            Some((None, _)) => false,
+            None => {
+                // Still running: wait for it instead of starting another.
+                self.stt_cancel = Some(Arc::clone(&early.cancel));
+                self.early = Some(Early {
+                    awaiting: Some((job, patient)),
+                    ..early
+                });
+                true
+            }
+        }
+    }
+
     /// Start speech recognition in the background; the result arrives as a [`TaskMsg`].
     fn transcribe(&mut self, job: JobId) -> Option<Event> {
         let (Some(stt), Some(utterance)) = (self.rt.stt.clone(), self.utterance.take()) else {
@@ -1540,23 +1842,15 @@ impl Orchestrator {
                 spoken: errors::say(Msg::SttMissing),
             });
         };
-        let cfg = Arc::clone(&self.rt.cfg);
-        let memory = self.rt.memory.clone();
-        let previous_text = self.last_user_text.clone();
-        // Always the configured order: a language detected last time is not a hint (one turn in
-        // another language would make every later one come back labelled with it).
-        let languages = cfg.stt.languages.clone();
+        if self.use_early(job, &utterance) {
+            return None;
+        }
+        let inputs = self.stt_inputs();
         let tx = self.msgs_tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.stt_cancel = Some(Arc::clone(&cancel));
         self.tasks.spawn(async move {
-            let opts = TranscribeOptions {
-                languages,
-                vocabulary: stt_vocabulary(&cfg, memory.as_deref()),
-                previous_text,
-                beam_size: cfg.stt.beam_size,
-                cancel: Some(cancel),
-            };
+            let opts = inputs.options(cancel);
             // `transcribe` normalises its own copy of the audio (emily_stt::prepare_audio).
             let result =
                 tokio::task::spawn_blocking(move || stt.transcribe(&utterance.samples, &opts))
@@ -1570,6 +1864,7 @@ impl Orchestrator {
                         language: t.language,
                         stt_ms: t.elapsed.as_millis() as u64,
                     },
+                    patient: false,
                 },
                 Ok(Err(SttError::Cancelled)) => {
                     // Barge-in, cancel or shutdown: the job is stale, nobody is waiting for it.
@@ -1603,7 +1898,8 @@ impl Orchestrator {
     }
 
     fn start_turn(&mut self, job: JobId) {
-        let Some((heard_job, heard)) = self.heard.take().filter(|(j, _)| *j == job) else {
+        let this = self.heard.take().filter(|(j, _)| *j == job).map(|(_, h)| h);
+        let Some(heard) = merge_heard(self.held.take(), this) else {
             tracing::error!(job, "turn requested without a transcript");
             let _ = self.msgs_tx.send(TaskMsg::Finished { job });
             return;
@@ -1617,7 +1913,6 @@ impl Orchestrator {
             let _ = self.msgs_tx.send(TaskMsg::Finished { job });
             return;
         };
-        debug_assert_eq!(heard_job, job);
         // What was said stays out of the log file (it is private); how well it went does not.
         tracing::info!(
             confidence = heard.confidence,
@@ -1740,7 +2035,9 @@ impl Orchestrator {
     /// next listen starts immediately and the old task's events are ignored (stale job id).
     fn cancel_job(&mut self) {
         self.heard = None;
+        self.held = None;
         self.utterance = None;
+        self.cancel_early();
         if let Some(flag) = self.stt_cancel.take() {
             // Abort a transcription in flight instead of letting it hold the model.
             flag.store(true, Ordering::SeqCst);
@@ -2349,11 +2646,24 @@ mod tests {
         (orchestrator, ui)
     }
 
+    #[test]
+    fn the_early_transcript_is_reused_only_for_the_audio_it_covers() {
+        // Same capture, final audio is exactly that pause's snapshot.
+        assert!(can_reuse_early(3, 2, 3, Some(2)));
+        // Speech came after the snapshot, or after a later pause.
+        assert!(!can_reuse_early(3, 2, 3, None));
+        assert!(!can_reuse_early(3, 2, 3, Some(3)));
+        // A different capture never matches, whatever its pause ids.
+        assert!(!can_reuse_early(2, 2, 3, Some(2)));
+    }
+
     fn silence(speech_ms: u32, silent_input: bool) -> Utterance {
         Utterance {
             samples: vec![0.0; 16_000],
             speech_ms,
             silent_input,
+            pause_id: None,
+            extended: false,
         }
     }
 
@@ -3262,6 +3572,7 @@ mod tests {
         o.machine.phase = Phase::Transcribing { job: 3 };
         o.heard = None;
         o.on_task_msg(TaskMsg::Transcribed {
+            patient: false,
             job: 3,
             heard: Heard {
                 text: "Thanks!".into(),
@@ -3290,6 +3601,7 @@ mod tests {
         let (mut o, ui) = orchestrator().await;
         o.machine.phase = Phase::Transcribing { job: 4 };
         o.on_task_msg(TaskMsg::Transcribed {
+            patient: false,
             job: 4,
             heard: Heard {
                 text: "stop".into(),
@@ -3313,6 +3625,7 @@ mod tests {
         let (mut o, ui) = orchestrator().await;
         o.machine.phase = Phase::Transcribing { job: 4 };
         o.on_task_msg(TaskMsg::Transcribed {
+            patient: false,
             job: 4,
             heard: Heard {
                 text: "  ".into(),
@@ -4106,5 +4419,37 @@ mod tests {
             Some("Working on: chess program, 2 min, 3 files")
         );
         assert_eq!(task_line(&JobStatus::Idle { last: None }), None);
+    }
+
+    #[test]
+    fn a_kept_first_part_and_its_rest_are_joined() {
+        let part = |text: &str, confidence: f32, language: Option<&str>, stt_ms: u64| Heard {
+            text: text.into(),
+            confidence,
+            language: language.map(str::to_owned),
+            stt_ms,
+        };
+        let both = merge_heard(
+            Some(part("Check the weather in", 0.9, Some("en"), 100)),
+            Some(part(" Paris. ", 0.6, None, 50)),
+        )
+        .unwrap();
+        assert_eq!(both.text, "Check the weather in Paris.");
+        assert_eq!(both.confidence, 0.6);
+        assert_eq!(both.stt_ms, 150);
+        assert_eq!(both.language.as_deref(), Some("en"));
+        assert_eq!(
+            merge_heard(Some(part("Hello", 0.8, None, 1)), None)
+                .unwrap()
+                .text,
+            "Hello"
+        );
+        assert_eq!(
+            merge_heard(None, Some(part("Hi", 0.8, None, 1)))
+                .unwrap()
+                .text,
+            "Hi"
+        );
+        assert!(merge_heard(None, None).is_none());
     }
 }

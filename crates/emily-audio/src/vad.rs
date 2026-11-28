@@ -129,6 +129,16 @@ impl Endpointer {
         (smoothed, event)
     }
 
+    /// True while an utterance is in progress: speech has started and not yet ended.
+    pub fn is_speaking(&self) -> bool {
+        self.state == State::Speaking
+    }
+
+    /// Change how much non-speech ends the utterance. Takes effect from the next frame.
+    pub fn set_end_silence_ms(&mut self, ms: u32) {
+        self.end_frames = to_frames(ms).max(1);
+    }
+
     /// True once speech has started (even if it has since ended).
     pub fn has_speech(&self) -> bool {
         self.state != State::Idle

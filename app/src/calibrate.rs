@@ -247,6 +247,7 @@ impl Recorder {
             // Longer than the clip: only the time limit ends it, so the whole window is kept.
             end_silence: length + Duration::from_secs(1),
             min_speech: Duration::from_millis(100),
+            pause_after: None,
         };
         let hub = self.hub.clone();
         let (capture, mut events) = tokio::task::spawn_blocking(move || match hub {
@@ -284,6 +285,8 @@ mod tests {
             samples: vec![0.1; 16_000],
             speech_ms,
             silent_input: silent,
+            pause_id: None,
+            extended: false,
         }
     }
 
@@ -316,6 +319,8 @@ mod tests {
             samples: Vec::new(),
             speech_ms: 900,
             silent_input: false,
+            pause_id: None,
+            extended: false,
         };
         assert_eq!(judge_clip(&empty), Err(Unusable::NoSpeech));
     }

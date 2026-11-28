@@ -27,6 +27,7 @@ pub mod files;
 pub mod get_time;
 pub mod mac;
 pub mod memory;
+mod page_text;
 pub mod recall;
 pub mod run_command;
 pub mod stock;

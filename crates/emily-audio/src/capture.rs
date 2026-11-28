@@ -11,6 +11,7 @@
 //!   fixed 20 ms chunks over via a bounded channel; it never allocates or blocks.
 //! * the **processing thread** runs the pipeline, emits events and accumulates the utterance.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
@@ -29,8 +30,8 @@ use crate::source::{
     join_timeout,
 };
 use crate::vad::{
-    EarshotClassifier, EndpointConfig, EndpointEvent, Endpointer, FRAME_SAMPLES, SpeechClassifier,
-    trim_to_speech,
+    EarshotClassifier, EndpointConfig, EndpointEvent, Endpointer, FRAME_MS, FRAME_SAMPLES,
+    SpeechClassifier, trim_to_speech,
 };
 
 /// Padding kept around speech when trimming.
@@ -52,10 +53,14 @@ pub struct CaptureOptions {
     pub end_silence: Duration,
     /// Minimum speech needed before [`CaptureEvent::SpeechStarted`] fires.
     pub min_speech: Duration,
+    /// Non-speech after speech that raises [`CaptureEvent::Paused`] (a snapshot of the audio so
+    /// far, so a caller can start recognising it before the speaker is known to be done).
+    /// `None` turns pause events off.
+    pub pause_after: Option<Duration>,
 }
 
 /// Events emitted while recording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CaptureEvent {
     /// Speech was detected (once per capture).
     SpeechStarted,
@@ -63,6 +68,19 @@ pub enum CaptureEvent {
     SpeechEnded,
     /// The recording reached `max_duration`; further audio is discarded.
     MaxDurationReached,
+    /// `pause_after` of non-speech followed speech (once per pause). `audio` is exactly what
+    /// [`Capture::finish`] would return if the speaker stayed silent from here on (trimmed,
+    /// 16 kHz mono); in that case [`Utterance::pause_id`] equals `id`.
+    Paused {
+        /// Identifies this pause within the capture (1, 2, ...), for
+        /// [`Capture::extend_end_silence`] and [`Utterance::pause_id`].
+        id: u32,
+        /// The snapshot.
+        audio: Vec<f32>,
+    },
+    /// Speech started again after a [`CaptureEvent::Paused`]: that snapshot is out of date and
+    /// any extension of the end silence is over.
+    Resumed,
 }
 
 /// A finished recording.
@@ -79,6 +97,12 @@ pub struct Utterance {
     /// the recording as merely "no speech". Always `false` for recordings shorter than the
     /// probe window.
     pub silent_input: bool,
+    /// The id of the [`CaptureEvent::Paused`] whose snapshot is exactly `samples` (no speech
+    /// came after it), if any.
+    pub pause_id: Option<u32>,
+    /// The end silence had been extended ([`Capture::extend_end_silence`]) for that pause in
+    /// time to take effect, so the speaker already got the longer wait.
+    pub extended: bool,
 }
 
 /// A live microphone recording.
@@ -89,6 +113,9 @@ pub struct Utterance {
 pub struct Capture {
     level: Arc<AtomicU32>,
     stopped: Arc<AtomicBool>,
+    /// Requested end-silence extension: pause id in the high 32 bits, milliseconds in the low
+    /// 32 (0 = none). Read by the pipeline.
+    extension: Arc<AtomicU64>,
     /// Own-stream mode: dropping it stops the device.
     stream: Option<Box<dyn Send + Sync>>,
     proc_thread: Option<JoinHandle<Utterance>>,
@@ -136,7 +163,8 @@ impl Capture {
             ..
         } = stream;
         // On error `guard` drops here and stops the device.
-        let pipeline = Pipeline::new(rate, opts, classifier)?;
+        let extension = Arc::new(AtomicU64::new(0));
+        let pipeline = Pipeline::new(rate, opts, classifier, Arc::clone(&extension))?;
         let level = Arc::new(AtomicU32::new(0f32.to_bits()));
         let stopped = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -156,6 +184,7 @@ impl Capture {
             Capture {
                 level,
                 stopped,
+                extension,
                 stream: Some(guard),
                 proc_thread: Some(proc_thread),
             },
@@ -187,7 +216,8 @@ impl Capture {
         preroll_from: Option<Instant>,
         classifier: C,
     ) -> Result<(Capture, UnboundedReceiver<CaptureEvent>), AudioError> {
-        let pipeline = Pipeline::new(STT_SAMPLE_RATE, opts, classifier)?;
+        let extension = Arc::new(AtomicU64::new(0));
+        let pipeline = Pipeline::new(STT_SAMPLE_RATE, opts, classifier, Arc::clone(&extension))?;
         let (sub, preroll) = match preroll_from {
             Some(since) => hub.subscribe_with_preroll(since)?,
             None => (hub.subscribe()?, Vec::new()),
@@ -210,6 +240,7 @@ impl Capture {
             Capture {
                 level,
                 stopped,
+                extension,
                 stream: None,
                 proc_thread: Some(proc_thread),
             },
@@ -231,6 +262,15 @@ impl Capture {
     /// Current input level, 0.0–1.0 (smoothed RMS with a fixed display gain).
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// Let the pause that raised [`CaptureEvent::Paused`] with this `id` last up to `total`
+    /// non-speech before the recording ends (instead of the normal `end_silence`). It lasts
+    /// until speech resumes; a stale `id`, or a recording that has already ended, ignores it.
+    pub fn extend_end_silence(&self, id: u32, total: Duration) {
+        let ms = u32::try_from(total.as_millis()).unwrap_or(u32::MAX);
+        self.extension
+            .store((u64::from(id) << 32) | u64::from(ms), Ordering::Release);
     }
 
     /// Stop the stream (own-stream mode), let the processing thread drain and flush, and
@@ -423,10 +463,27 @@ struct Pipeline<C> {
     max_reported: bool,
     zero_probe: ZeroProbe,
     silent_input: bool,
+    /// Normal end silence, ms.
+    base_end_ms: u32,
+    /// Smoothed non-speech frames after speech that raise a pause; `None` = never.
+    pause_frames: Option<u32>,
+    /// Consecutive smoothed non-speech frames while speaking.
+    silence_run: u32,
+    pauses: u32,
+    /// The pause in force: its id and the sample range its snapshot covers.
+    paused: Option<(u32, Range<usize>)>,
+    /// The end silence was extended for the pause in force.
+    extended: bool,
+    extension: Arc<AtomicU64>,
 }
 
 impl<C: SpeechClassifier> Pipeline<C> {
-    fn new(rate: u32, opts: &CaptureOptions, classifier: C) -> Result<Self, AudioError> {
+    fn new(
+        rate: u32,
+        opts: &CaptureOptions,
+        classifier: C,
+        extension: Arc<AtomicU64>,
+    ) -> Result<Self, AudioError> {
         let cfg = EndpointConfig {
             end_silence_ms: u32::try_from(opts.end_silence.as_millis()).unwrap_or(u32::MAX),
             min_speech_ms: u32::try_from(opts.min_speech.as_millis()).unwrap_or(u32::MAX),
@@ -443,7 +500,70 @@ impl<C: SpeechClassifier> Pipeline<C> {
             max_reported: false,
             zero_probe: ZeroProbe::new(rate),
             silent_input: false,
+            base_end_ms: cfg.end_silence_ms,
+            pause_frames: opts.pause_after.map(|d| {
+                u32::try_from(d.as_millis().div_ceil(u128::from(FRAME_MS))).unwrap_or(u32::MAX)
+            }),
+            silence_run: 0,
+            pauses: 0,
+            paused: None,
+            extended: false,
+            extension,
         })
+    }
+
+    /// The sample range [`Pipeline::finish`] would keep right now, if speech was detected.
+    fn kept_range(&self) -> Option<Range<usize>> {
+        let pad = PAD_MS * STT_SAMPLE_RATE as usize / 1000;
+        if !self.endpointer.has_speech() {
+            return None;
+        }
+        trim_to_speech(self.samples.len(), &self.flags, FRAME_SAMPLES, pad)
+    }
+
+    /// Apply a requested end-silence extension if it is for the pause in force.
+    fn apply_extension(&mut self) {
+        let raw = self.extension.load(Ordering::Acquire);
+        if raw == 0 || !self.endpointer.is_speaking() {
+            return;
+        }
+        let (id, ms) = ((raw >> 32) as u32, raw as u32);
+        if self.paused.as_ref().is_some_and(|(p, _)| *p == id) {
+            self.endpointer.set_end_silence_ms(ms.max(self.base_end_ms));
+            self.extended = true;
+        }
+    }
+
+    /// Track pauses after one frame: raise `Paused` / `Resumed`.
+    fn track_pause(&mut self, smoothed: bool, emit: &mut dyn FnMut(CaptureEvent)) {
+        let Some(pause_frames) = self.pause_frames else {
+            return;
+        };
+        if !self.endpointer.is_speaking() {
+            return;
+        }
+        if smoothed {
+            self.silence_run = 0;
+            if self.paused.take().is_some() {
+                self.extended = false;
+                self.endpointer.set_end_silence_ms(self.base_end_ms);
+                emit(CaptureEvent::Resumed);
+            }
+            return;
+        }
+        self.silence_run += 1;
+        if self.silence_run == pause_frames
+            && self.paused.is_none()
+            && let Some(range) = self.kept_range()
+        {
+            self.pauses += 1;
+            let audio = self.samples[range.clone()].to_vec();
+            self.paused = Some((self.pauses, range));
+            emit(CaptureEvent::Paused {
+                id: self.pauses,
+                audio,
+            });
+        }
     }
 
     fn push(&mut self, mono: &[f32], emit: &mut dyn FnMut(CaptureEvent)) -> Result<(), AudioError> {
@@ -468,8 +588,10 @@ impl<C: SpeechClassifier> Pipeline<C> {
             let start = self.flags.len() * FRAME_SAMPLES;
             let frame = &self.samples[start..start + FRAME_SAMPLES];
             let raw = self.classifier.is_speech(frame);
+            self.apply_extension();
             let (smoothed, event) = self.endpointer.push(raw);
             self.flags.push(smoothed);
+            self.track_pause(smoothed, emit);
             match event {
                 Some(EndpointEvent::SpeechStarted) => emit(CaptureEvent::SpeechStarted),
                 Some(EndpointEvent::SpeechEnded) => emit(CaptureEvent::SpeechEnded),
@@ -488,20 +610,26 @@ impl<C: SpeechClassifier> Pipeline<C> {
             Ok(tail) => self.ingest(&tail, emit),
             Err(e) => tracing::error!(error = %e, "failed to flush resampler"),
         }
-        let pad = PAD_MS * STT_SAMPLE_RATE as usize / 1000;
-        if self.endpointer.has_speech()
-            && let Some(range) = trim_to_speech(self.samples.len(), &self.flags, FRAME_SAMPLES, pad)
-        {
+        if let Some(range) = self.kept_range() {
+            let matched = self
+                .paused
+                .as_ref()
+                .filter(|(_, snapshot)| *snapshot == range)
+                .map(|(id, _)| *id);
             return Utterance {
                 samples: self.samples[range].to_vec(),
                 speech_ms: self.endpointer.speech_ms(),
                 silent_input: self.silent_input,
+                pause_id: matched,
+                extended: matched.is_some() && self.extended,
             };
         }
         Utterance {
             samples: self.samples,
             speech_ms: 0,
             silent_input: self.silent_input,
+            pause_id: None,
+            extended: false,
         }
     }
 }
@@ -527,6 +655,7 @@ mod tests {
             max_duration: Duration::from_secs(max_secs),
             end_silence: Duration::from_millis(400),
             min_speech: Duration::from_millis(100),
+            pause_after: None,
         }
     }
 
@@ -535,7 +664,7 @@ mod tests {
     }
 
     fn run(audio: &[f32], max_secs: u64) -> (Utterance, Vec<CaptureEvent>) {
-        let mut p = Pipeline::new(16_000, &opts(max_secs), Energy).unwrap();
+        let mut p = Pipeline::new(16_000, &opts(max_secs), Energy, Arc::default()).unwrap();
         let mut events = Vec::new();
         for block in audio.chunks(700) {
             p.push(block, &mut |e| events.push(e)).unwrap();
@@ -557,6 +686,168 @@ mod tests {
         assert!(u.speech_ms >= 900 && u.speech_ms <= 1300, "{}", u.speech_ms);
         // 1 s speech + hangover (~150 ms) + 2 x 200 ms padding
         assert!(u.samples.len() > 16_000 && u.samples.len() < 16_000 + 16_000 * 7 / 10);
+    }
+
+    fn pause_opts(pause_ms: Option<u64>, end_ms: u64) -> CaptureOptions {
+        CaptureOptions {
+            end_silence: Duration::from_millis(end_ms),
+            pause_after: pause_ms.map(Duration::from_millis),
+            ..opts(30)
+        }
+    }
+
+    /// Feed `audio` in blocks; returns the events and the pipeline (not finished).
+    fn feed(p: &mut Pipeline<Energy>, audio: &[f32], events: &mut Vec<CaptureEvent>) {
+        for block in audio.chunks(700) {
+            p.push(block, &mut |e| events.push(e)).unwrap();
+        }
+    }
+
+    fn silence(ms: usize) -> Vec<f32> {
+        vec![0.0001; ms * 16]
+    }
+
+    #[test]
+    fn pause_fires_once_with_the_snapshot_the_final_result_would_be() {
+        let mut p =
+            Pipeline::new(16_000, &pause_opts(Some(300), 800), Energy, Arc::default()).unwrap();
+        let mut events = Vec::new();
+        feed(&mut p, &tone(16_000), &mut events);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Paused { .. }))
+        );
+        feed(&mut p, &silence(600), &mut events); // past the pause, before the end
+        let pauses: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, CaptureEvent::Paused { .. }))
+            .collect();
+        assert_eq!(pauses.len(), 1, "{events:?}");
+        assert!(!events.contains(&CaptureEvent::SpeechEnded));
+        feed(&mut p, &silence(1000), &mut events);
+        assert!(events.contains(&CaptureEvent::SpeechEnded));
+        let CaptureEvent::Paused { id, audio } = events
+            .iter()
+            .find(|e| matches!(e, CaptureEvent::Paused { .. }))
+            .unwrap()
+            .clone()
+        else {
+            unreachable!()
+        };
+        let u = p.finish(&mut |_| {});
+        assert_eq!(u.pause_id, Some(id));
+        assert_eq!(u.samples, audio, "same audio the transcriber would get");
+        assert!(!u.extended);
+    }
+
+    #[test]
+    fn resumed_speech_allows_a_new_pause_and_invalidates_the_old_snapshot() {
+        let mut p =
+            Pipeline::new(16_000, &pause_opts(Some(300), 800), Energy, Arc::default()).unwrap();
+        let mut events = Vec::new();
+        feed(&mut p, &tone(8_000), &mut events);
+        feed(&mut p, &silence(600), &mut events);
+        feed(&mut p, &tone(8_000), &mut events);
+        feed(&mut p, &silence(600), &mut events);
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|e| match e {
+                CaptureEvent::SpeechStarted => "start",
+                CaptureEvent::Paused { id: 1, .. } => "pause1",
+                CaptureEvent::Paused { id: 2, .. } => "pause2",
+                CaptureEvent::Resumed => "resumed",
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(kinds, ["start", "pause1", "resumed", "pause2"]);
+        // Speech after the last pause makes it stale.
+        feed(&mut p, &tone(4_000), &mut events);
+        let u = p.finish(&mut |_| {});
+        assert_eq!(u.pause_id, None);
+    }
+
+    #[test]
+    fn no_pause_events_without_pause_after() {
+        let mut audio = tone(16_000);
+        audio.extend(silence(2000));
+        audio.extend(tone(8_000));
+        let (u, events) = run(&audio, 30);
+        assert_eq!(
+            events,
+            vec![CaptureEvent::SpeechStarted, CaptureEvent::SpeechEnded]
+        );
+        assert_eq!(u.pause_id, None);
+    }
+
+    #[test]
+    fn extending_the_end_silence_delays_the_end_until_speech_resumes() {
+        let ext = Arc::new(AtomicU64::new(0));
+        let mut p = Pipeline::new(
+            16_000,
+            &pause_opts(Some(300), 800),
+            Energy,
+            Arc::clone(&ext),
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        feed(&mut p, &tone(8_000), &mut events);
+        feed(&mut p, &silence(600), &mut events);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Paused { id: 1, .. }))
+        );
+        // A stale id does nothing.
+        ext.store((7u64 << 32) | 3000, Ordering::Release);
+        feed(&mut p, &silence(600), &mut events);
+        assert!(
+            events.contains(&CaptureEvent::SpeechEnded),
+            "stale id ignored"
+        );
+
+        // Now the real thing, on a fresh pipeline: extend to 2 s.
+        let ext = Arc::new(AtomicU64::new(0));
+        let mut p = Pipeline::new(
+            16_000,
+            &pause_opts(Some(300), 800),
+            Energy,
+            Arc::clone(&ext),
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        feed(&mut p, &tone(8_000), &mut events);
+        feed(&mut p, &silence(600), &mut events);
+        ext.store((1u64 << 32) | 2000, Ordering::Release);
+        feed(&mut p, &silence(1000), &mut events); // 1.6 s of silence: past 800 ms
+        assert!(!events.contains(&CaptureEvent::SpeechEnded), "{events:?}");
+        feed(&mut p, &silence(1000), &mut events);
+        assert!(events.contains(&CaptureEvent::SpeechEnded));
+        let u = p.finish(&mut |_| {});
+        assert_eq!(u.pause_id, Some(1));
+        assert!(u.extended);
+
+        // Speech resuming restores the normal end silence.
+        let ext = Arc::new(AtomicU64::new(0));
+        let mut p = Pipeline::new(
+            16_000,
+            &pause_opts(Some(300), 800),
+            Energy,
+            Arc::clone(&ext),
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        feed(&mut p, &tone(8_000), &mut events);
+        feed(&mut p, &silence(600), &mut events);
+        ext.store((1u64 << 32) | 2000, Ordering::Release);
+        feed(&mut p, &silence(200), &mut events);
+        feed(&mut p, &tone(8_000), &mut events);
+        assert!(events.contains(&CaptureEvent::Resumed));
+        feed(&mut p, &silence(1200), &mut events);
+        assert!(
+            events.contains(&CaptureEvent::SpeechEnded),
+            "back to 800 ms"
+        );
     }
 
     #[test]
@@ -607,7 +898,7 @@ mod tests {
             rx,
             free_tx,
             sink: Sink::new(
-                Pipeline::new(16_000, &opts(30), Energy).unwrap(),
+                Pipeline::new(16_000, &opts(30), Energy, Arc::default()).unwrap(),
                 Arc::new(AtomicU32::new(0)),
                 event_tx,
             ),
@@ -650,7 +941,7 @@ mod tests {
 
     #[test]
     fn pipeline_resamples_from_device_rate() {
-        let mut p = Pipeline::new(48_000, &opts(30), Energy).unwrap();
+        let mut p = Pipeline::new(48_000, &opts(30), Energy, Arc::default()).unwrap();
         let mut events = Vec::new();
         let audio: Vec<f32> = (0..48_000 * 2)
             .map(|i| {

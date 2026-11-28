@@ -18,7 +18,7 @@ use emily_audio::Cue;
 use emily_core::AssistantState;
 use emily_core::config::{AssistantMode, Config, HotkeyMode};
 
-use super::intent::{EndIntent, EndPhrases};
+use super::intent::{EndIntent, EndPhrases, looks_unfinished};
 use crate::errors::{self, Msg};
 
 /// A press shorter than this in hold mode is a tap and starts a hands-free recording.
@@ -28,11 +28,25 @@ pub const MIN_CONFIDENCE: f32 = 0.25;
 /// A hands-free recording is abandoned if no speech starts within this long.
 pub const NO_SPEECH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Non-speech after speech that starts a speculative transcription while the microphone is
+/// still open (see `Orchestrator::on_pause`).
+pub const PAUSE_AFTER: Duration = Duration::from_millis(450);
+/// When the early transcript looks cut off, the pause may last this long in total before the
+/// recording ends (instead of `audio.end_silence_ms`).
+pub const UNFINISHED_PAUSE: Duration = Duration::from_secs(3);
+
+/// After a transcript that looks cut off, how long to wait for the user to start talking again.
+pub const CONTINUE_WAIT: Duration = Duration::from_secs(4);
+/// Most times one request may be extended by listening again after an unfinished transcript.
+pub const MAX_CONTINUATIONS: u8 = 2;
+
 /// Utterances spoken inside a follow-up window must be at least this well recognised: a
-/// television in the next room should not be able to keep a conversation alive.
-pub const FOLLOW_UP_MIN_CONFIDENCE: f32 = 0.6;
+/// television in the next room should not be able to keep a conversation alive. Kept low
+/// enough for accented speech; the speech must still start inside the follow-up window, and
+/// that window is what really keeps a TV out.
+pub const FOLLOW_UP_MIN_CONFIDENCE: f32 = 0.45;
 /// Consecutive "nothing usable was heard" results after which a conversation gives up.
-pub const MAX_MISSES: u8 = 2;
+pub const MAX_MISSES: u8 = 3;
 
 /// Announcements waiting for the conversation to pause; the oldest are dropped beyond this.
 pub const MAX_QUEUED_ANNOUNCEMENTS: usize = 4;
@@ -127,6 +141,10 @@ pub enum Event {
         confidence: f32,
         /// What was heard (checked against the end phrases).
         text: String,
+        /// The user already got extra time to finish this sentence (the microphone stayed open
+        /// longer because the early transcript looked unfinished), so it is not held to wait
+        /// for more.
+        patient: bool,
     },
     /// Speech recognition failed.
     TranscribeFailed {
@@ -208,6 +226,16 @@ pub enum Action {
     ArmNoSpeechTimeout,
     /// Stop the no-speech watchdog.
     DisarmNoSpeechTimeout,
+    /// Start the watchdog for the rest of an unfinished sentence ([`CONTINUE_WAIT`]); it ends
+    /// with [`Event::NoSpeechTimeout`] like the other one.
+    ArmContinueTimeout,
+    /// Keep this job's transcript: the user has not finished, more will follow.
+    HoldTranscript {
+        /// Utterance id.
+        job: JobId,
+    },
+    /// Forget any kept transcript (the request was cancelled).
+    DropHeld,
     /// Run speech recognition on the captured utterance.
     Transcribe {
         /// Utterance id.
@@ -352,6 +380,13 @@ pub struct Machine {
     /// The conversation was started by the wake word: the microphone opens without a beep
     /// (it would play over the first words).
     quiet_start: bool,
+    /// The recording that was just finished was a held key (a deliberate release).
+    last_hold: bool,
+    /// The microphone is open again for the rest of an unfinished sentence, whose first part
+    /// the shell keeps.
+    continuing: bool,
+    /// Times the current request was extended this way.
+    continuations: u8,
     /// Finished background tasks, as the sentences to say, waiting for the conversation to
     /// pause. They are spoken one at a time, right after the current reply.
     announcements: VecDeque<(String, Option<Cue>)>,
@@ -511,6 +546,9 @@ impl Machine {
             misses: 0,
             follow_ups: 0,
             quiet_start: false,
+            last_hold: false,
+            continuing: false,
+            continuations: 0,
             announcements: VecDeque::new(),
         }
     }
@@ -549,6 +587,8 @@ impl Machine {
         self.misses = 0;
         self.follow_ups = 0;
         self.quiet_start = false;
+        self.continuing = false;
+        self.continuations = 0;
         out.push(Action::Publish(AssistantState::Idle));
     }
 
@@ -628,6 +668,12 @@ impl Machine {
         let first_false_start = self.from_follow_up && self.misses == 0;
         self.misses += 1;
         let keep_going = self.misses < MAX_MISSES && self.wants_follow_up();
+        if !keep_going {
+            tracing::info!(
+                misses = self.misses,
+                "conversation ended: gave up after too many misses"
+            );
+        }
         self.from_follow_up = false;
         if first_false_start && keep_going {
             self.enter_follow_up(out);
@@ -668,6 +714,8 @@ impl Machine {
         self.misses = 0;
         self.follow_ups = 0;
         self.quiet_start = source == Source::Wake;
+        self.continuing = false;
+        self.continuations = 0;
         if from_idle {
             out.push(Action::ExpireSession);
         }
@@ -703,6 +751,8 @@ impl Machine {
         self.from_follow_up = false;
         self.follow_ups = 0;
         self.quiet_start = false;
+        self.continuing = false;
+        self.continuations = 0;
         out.push(Action::DisarmFollowUpTimeout);
         if opened {
             out.push(Action::Cue(Cue::ListenStart));
@@ -716,6 +766,7 @@ impl Machine {
 
     fn finish_listening(&mut self, out: &mut Vec<Action>) {
         let job = self.alloc_job();
+        self.last_hold = matches!(self.phase, Phase::Listening { hold: true, .. });
         self.phase = Phase::Finishing { job };
         out.push(Action::DisarmNoSpeechTimeout);
         out.push(Action::Cue(Cue::ListenStop));
@@ -813,7 +864,16 @@ impl Machine {
         }
     }
 
+    /// Forget a kept half-sentence (the shell drops its copy).
+    fn drop_held(&mut self, out: &mut Vec<Action>) {
+        if self.continuing {
+            self.continuing = false;
+            out.push(Action::DropHeld);
+        }
+    }
+
     fn cancel(&mut self, out: &mut Vec<Action>) {
+        self.drop_held(out);
         match self.phase {
             Phase::Listening { .. } => {
                 out.push(Action::DisarmNoSpeechTimeout);
@@ -877,6 +937,7 @@ impl Machine {
     }
 
     fn shutdown(&mut self, out: &mut Vec<Action>) {
+        self.drop_held(out);
         match self.phase {
             Phase::Listening { .. } => {
                 out.push(Action::DisarmNoSpeechTimeout);
@@ -896,34 +957,84 @@ impl Machine {
     }
 
     /// A transcript the model should see, or a request to end the conversation.
-    fn understood(&mut self, job: JobId, text: &str, out: &mut Vec<Action>) {
+    fn understood(
+        &mut self,
+        job: JobId,
+        text: &str,
+        patient: bool,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
         match self.policy.end_phrases.classify(text) {
             Some(EndIntent::Thanks) => {
+                tracing::info!("conversation ended by the user");
                 out.push(Action::EndSession);
                 let text = errors::say(Msg::Welcome);
                 self.notice(text, None, out);
             }
             Some(EndIntent::Quiet) => {
+                tracing::info!("conversation ended by the user");
                 // No words: the soft "done" cue is the whole answer.
                 out.push(Action::EndSession);
                 out.push(Action::Cue(Cue::ListenStop));
                 self.go_idle(out);
             }
-            None => {
-                self.phase = Phase::Responding {
-                    job,
-                    speaking: false,
+            None if !patient && self.should_continue(text) => {
+                self.continuations += 1;
+                self.continuing = true;
+                // The microphone reopens quietly: the user is mid-sentence.
+                self.quiet_start = true;
+                self.phase = Phase::Listening {
+                    hold: false,
+                    pressed_at: now,
+                    speech_started: false,
                 };
-                self.after_reply = After::FollowUp;
-                if self.from_follow_up {
-                    self.follow_ups += 1;
-                }
-                self.from_follow_up = false;
-                self.misses = 0;
-                out.push(Action::Publish(AssistantState::Thinking { tool: None }));
-                out.push(Action::StartTurn { job });
+                tracing::info!(
+                    continuations = self.continuations,
+                    "transcript looks unfinished; listening for the rest"
+                );
+                out.push(Action::HoldTranscript { job });
+                out.push(Action::Publish(AssistantState::Listening));
+                out.push(Action::StartCapture { preroll_from: None });
+                out.push(Action::ArmContinueTimeout);
             }
+            None => self.begin_turn(job, out),
         }
+    }
+
+    /// Should this transcript be held while the user finishes the sentence? Not after a key
+    /// that was held down (released on purpose), not past the cap, not when Emily is off.
+    fn should_continue(&self, text: &str) -> bool {
+        !self.last_hold
+            && self.continuations < MAX_CONTINUATIONS
+            && self.policy.assistant != AssistantMode::Off
+            && self.policy.setup_hint.is_none()
+            && looks_unfinished(text)
+    }
+
+    /// The request is complete: run the agent on it.
+    fn begin_turn(&mut self, job: JobId, out: &mut Vec<Action>) {
+        self.phase = Phase::Responding {
+            job,
+            speaking: false,
+        };
+        self.after_reply = After::FollowUp;
+        if self.from_follow_up {
+            self.follow_ups += 1;
+        }
+        self.from_follow_up = false;
+        self.misses = 0;
+        self.continuing = false;
+        self.continuations = 0;
+        out.push(Action::Publish(AssistantState::Thinking { tool: None }));
+        out.push(Action::StartTurn { job });
+    }
+
+    /// Nothing more came after an unfinished sentence: answer what was kept (the shell has it
+    /// under no particular job, so this one takes it).
+    fn answer_held(&mut self, out: &mut Vec<Action>) {
+        let job = self.alloc_job();
+        self.begin_turn(job, out);
     }
 
     fn step(&mut self, event: Event, now: Instant, out: &mut Vec<Action>) {
@@ -957,6 +1068,7 @@ impl Machine {
             Event::FollowUpTimeout => {
                 if matches!(self.phase, Phase::FollowUp { .. }) {
                     // Nobody answered: say goodbye softly.
+                    tracing::info!("conversation ended: no speech started in the follow-up window");
                     out.push(Action::DisarmFollowUpTimeout);
                     out.push(Action::CancelCapture);
                     out.push(Action::Cue(Cue::ListenStop));
@@ -987,6 +1099,11 @@ impl Machine {
                 _ => out.push(Action::CancelCapture),
             },
             Event::CaptureFailed { spoken } => match self.phase {
+                Phase::Listening { .. } if self.continuing => {
+                    // Cannot listen for the rest: answer what was heard.
+                    out.push(Action::DisarmNoSpeechTimeout);
+                    self.answer_held(out);
+                }
                 Phase::Listening { .. } => {
                     out.push(Action::DisarmNoSpeechTimeout);
                     self.notice(spoken, Some(Cue::Error), out);
@@ -1039,7 +1156,13 @@ impl Machine {
                         ..
                     }
                 ) {
-                    self.cancel(out);
+                    if self.continuing {
+                        tracing::info!("no more speech; answering what was heard");
+                        out.push(Action::CancelCapture);
+                        self.answer_held(out);
+                    } else {
+                        self.cancel(out);
+                    }
                 }
             }
             Event::Captured {
@@ -1050,7 +1173,11 @@ impl Machine {
                 if let Phase::Finishing { job } = self.phase
                     && job == captured
                 {
-                    if silent_input {
+                    if self.continuing && (silent_input || speech_ms < self.policy.min_speech_ms) {
+                        // Only a cough or a click after the pause: answer what was said.
+                        tracing::info!("no more speech; answering what was heard");
+                        self.answer_held(out);
+                    } else if silent_input {
                         // A denied microphone permission looks like silence: say so, whatever
                         // `speech_ms` is, instead of treating it as an accidental tap.
                         out.push(Action::Notify(errors::MIC_PERMISSION_STATUS.to_owned()));
@@ -1068,7 +1195,11 @@ impl Machine {
             }
             Event::CaptureLost { job, spoken } => {
                 if self.phase == (Phase::Finishing { job }) {
-                    self.notice(spoken, Some(Cue::Error), out);
+                    if self.continuing {
+                        self.answer_held(out);
+                    } else {
+                        self.notice(spoken, Some(Cue::Error), out);
+                    }
                 }
             }
             Event::Transcribed {
@@ -1076,11 +1207,12 @@ impl Machine {
                 empty,
                 confidence,
                 text,
+                patient,
             } => {
                 if self.phase == (Phase::Transcribing { job }) {
                     // What is said in a follow-up window must be understood well: it did not
                     // start with the wake word, so background speech must not get through.
-                    let min = if self.from_follow_up {
+                    let min = if self.from_follow_up && !self.continuing {
                         self.policy
                             .min_confidence
                             .max(self.policy.follow_up_min_confidence)
@@ -1088,14 +1220,34 @@ impl Machine {
                         self.policy.min_confidence
                     };
                     match classify_transcript(empty, confidence, min) {
-                        Heard::NotCaught => self.missed(true, out),
-                        Heard::Understood => self.understood(job, &text, out),
+                        Heard::NotCaught if self.continuing => {
+                            tracing::info!(
+                                "no usable speech after an unfinished sentence; answering what was heard"
+                            );
+                            self.answer_held(out);
+                        }
+                        Heard::NotCaught => {
+                            tracing::info!(
+                                confidence,
+                                threshold = min,
+                                empty,
+                                follow_up = self.from_follow_up,
+                                misses = self.misses + 1,
+                                "transcript rejected as not caught"
+                            );
+                            self.missed(true, out);
+                        }
+                        Heard::Understood => self.understood(job, &text, patient, now, out),
                     }
                 }
             }
             Event::TranscribeFailed { job, spoken } => {
                 if self.phase == (Phase::Transcribing { job }) {
-                    self.notice(spoken, Some(Cue::Error), out);
+                    if self.continuing {
+                        self.answer_held(out);
+                    } else {
+                        self.notice(spoken, Some(Cue::Error), out);
+                    }
                 }
             }
             Event::JobProgress { job, state } => {
@@ -1430,6 +1582,7 @@ mod tests {
         let a = s.at(
             1900,
             Event::Transcribed {
+                patient: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -1469,6 +1622,7 @@ mod tests {
             let a = s.at(
                 1900,
                 Event::Transcribed {
+                    patient: false,
                     job,
                     empty,
                     confidence,
@@ -1499,6 +1653,7 @@ mod tests {
         s.at(
             1900,
             Event::Transcribed {
+                patient: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -1692,6 +1847,7 @@ mod tests {
         s.at(
             1900,
             Event::Transcribed {
+                patient: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -1744,6 +1900,7 @@ mod tests {
         s.at(
             1800,
             Event::Transcribed {
+                patient: false,
                 job,
                 empty: false,
                 confidence: 0.8,
@@ -1785,6 +1942,7 @@ mod tests {
             s.at(
                 1900,
                 Event::Transcribed {
+                    patient: false,
                     job,
                     empty: false,
                     confidence: 0.9,
@@ -1813,6 +1971,7 @@ mod tests {
         s.at(
             1900,
             Event::Transcribed {
+                patient: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -1928,6 +2087,7 @@ mod tests {
         s.at(
             1900,
             Event::Transcribed {
+                patient: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -1961,6 +2121,7 @@ mod tests {
             s.at(
                 base + 1900,
                 Event::Transcribed {
+                    patient: false,
                     job,
                     empty: false,
                     confidence: 0.9,
@@ -2012,6 +2173,7 @@ mod tests {
             self.at(
                 ms + 30,
                 Event::Transcribed {
+                    patient: false,
                     job,
                     empty: text.is_empty(),
                     confidence,
@@ -2407,6 +2569,7 @@ mod tests {
         let a = s.at(
             7500,
             Event::Transcribed {
+                patient: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2607,6 +2770,7 @@ mod tests {
             let a = s.at(
                 6900,
                 Event::Transcribed {
+                    patient: false,
                     job,
                     empty: false,
                     confidence: 0.9,
@@ -2694,12 +2858,20 @@ mod tests {
             s.at(900, Event::JobFinished { job }),
             FOLLOW_UP_OPEN.to_vec()
         );
-        // ...and a second miss in a row ends the conversation after its apology.
+        // ...a second miss in a row apologises again and keeps listening...
         s.at(950, Event::CaptureStarted);
         s.heard(1000, "", 0.0);
         let job = s.job();
         assert_eq!(
             s.at(1900, Event::JobFinished { job }),
+            FOLLOW_UP_OPEN.to_vec()
+        );
+        // ...and a third ends the conversation after its apology.
+        s.at(1950, Event::CaptureStarted);
+        s.heard(2000, "", 0.0);
+        let job = s.job();
+        assert_eq!(
+            s.at(2900, Event::JobFinished { job }),
             vec![Action::Publish(AssistantState::Idle)]
         );
     }
@@ -2915,6 +3087,7 @@ mod tests {
         s.at(
             300,
             Event::Transcribed {
+                patient: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2999,6 +3172,7 @@ mod tests {
             self.at(
                 ms + 800,
                 Event::Transcribed {
+                    patient: false,
                     job,
                     empty: text.is_empty(),
                     confidence,
@@ -3074,6 +3248,7 @@ mod tests {
         s.at(
             5900,
             Event::Transcribed {
+                patient: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -3123,7 +3298,7 @@ mod tests {
         s.through_a_reply();
         s.open_follow_up(5000);
         // 0.5 is fine for a request that began with the wake word (min 0.25) but not here.
-        let a = s.follow_up_says(5500, "background chatter", 0.5);
+        let a = s.follow_up_says(5500, "background chatter", 0.4);
         assert!(
             !a.iter().any(|x| matches!(x, Action::StartTurn { .. })),
             "{a:?}"
@@ -3154,7 +3329,7 @@ mod tests {
         s.open_follow_up(5000);
         s.follow_up_says(5500, "tv noise", 0.4);
         s.at(6000, Event::CaptureStarted);
-        // The second weak transcript in a row ends the conversation.
+        // The second weak transcript says it did not catch that but keeps listening.
         let a = s.follow_up_says(6500, "more tv noise", 0.4);
         assert!(
             a.iter().any(|x| matches!(x, Action::Speak { .. })),
@@ -3162,6 +3337,17 @@ mod tests {
         );
         let notice = s.job();
         s.at(9000, Event::JobFinished { job: notice });
+        assert!(
+            matches!(s.m.phase, Phase::FollowUp { .. }),
+            "two misses do not end it: {:?}",
+            s.m.phase
+        );
+        // The third gives up.
+        s.at(9500, Event::CaptureStarted);
+        let a = s.follow_up_says(10_000, "even more tv noise", 0.4);
+        assert!(a.iter().any(|x| matches!(x, Action::Speak { .. })), "{a:?}");
+        let notice = s.job();
+        s.at(12_000, Event::JobFinished { job: notice });
         // MAX_MISSES reached: standby, no new window.
         assert_eq!(s.m.phase, Phase::Idle);
     }
@@ -3574,5 +3760,221 @@ mod tests {
             announcement("report", JobOutcome::Done, "  ").as_deref(),
             Some("Your report is ready.")
         );
+    }
+
+    // ---- unfinished sentences ----
+
+    fn started(s: &mut Sim) {
+        s.input(0, Input::Toggle);
+        s.at(5, Event::CaptureStarted);
+    }
+
+    fn has_turn(a: &[Action]) -> bool {
+        a.iter().any(|x| matches!(x, Action::StartTurn { .. }))
+    }
+
+    #[test]
+    fn an_unfinished_sentence_reopens_the_microphone_for_the_rest() {
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        started(&mut s);
+        let a = s.heard(100, "Can you check the weather for", 0.9);
+        let Action::HoldTranscript { job: held } = a[0] else {
+            panic!("expected a hold, got {a:?}");
+        };
+        assert_eq!(
+            a,
+            vec![
+                Action::HoldTranscript { job: held },
+                Action::Publish(AssistantState::Listening),
+                Action::StartCapture { preroll_from: None },
+                Action::ArmContinueTimeout,
+            ]
+        );
+        assert!(matches!(s.m.phase, Phase::Listening { hold: false, .. }));
+        // No beep when the microphone reopens.
+        let a = s.at(400, Event::CaptureStarted);
+        assert!(!a.contains(&Action::Cue(Cue::ListenStart)));
+        let a = s.heard(500, "Paris", 0.9);
+        assert_eq!(
+            a.iter()
+                .filter(|x| matches!(x, Action::StartTurn { .. }))
+                .count(),
+            1
+        );
+        assert!(!a.contains(&Action::Speak {
+            job: 0,
+            text: didnt_catch()
+        }));
+        assert!(matches!(s.m.phase, Phase::Responding { .. }));
+    }
+
+    #[test]
+    fn silence_after_an_unfinished_sentence_answers_what_was_heard() {
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        started(&mut s);
+        s.heard(100, "I want to know about the", 0.9);
+        s.at(400, Event::CaptureStarted);
+        let a = s.at(4_400, Event::NoSpeechTimeout);
+        assert_eq!(a[0], Action::CancelCapture);
+        assert!(has_turn(&a));
+        assert!(!a.iter().any(|x| matches!(x, Action::Speak { .. })));
+        assert_eq!(s.m.misses, 0);
+        assert!(matches!(s.m.phase, Phase::Responding { .. }));
+    }
+
+    #[test]
+    fn noise_or_an_empty_result_after_the_pause_answers_what_was_heard() {
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        started(&mut s);
+        s.heard(100, "remind me to call my mom and", 0.9);
+        s.at(400, Event::CaptureStarted);
+        let a = s.heard(500, "", 0.0);
+        assert!(has_turn(&a));
+        assert!(!a.iter().any(|x| matches!(x, Action::Speak { .. })));
+        assert_eq!(s.m.misses, 0);
+    }
+
+    #[test]
+    fn a_patient_transcript_is_answered_not_held() {
+        // The microphone already stayed open longer for this sentence: no second wait.
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        started(&mut s);
+        s.at(110, Event::SpeechStarted);
+        s.at(120, Event::SpeechEnded);
+        let job = s.job();
+        s.at(
+            130,
+            Event::Captured {
+                job,
+                speech_ms: 1200,
+                silent_input: false,
+            },
+        );
+        let a = s.at(
+            140,
+            Event::Transcribed {
+                patient: true,
+                job,
+                empty: false,
+                confidence: 0.9,
+                text: "can you check the".into(),
+            },
+        );
+        assert!(has_turn(&a));
+        assert!(!a.iter().any(|x| matches!(x, Action::HoldTranscript { .. })));
+        assert_eq!(s.m.continuations, 0);
+    }
+
+    #[test]
+    fn a_held_key_is_a_deliberate_end() {
+        let mut s = Sim::new(HotkeyMode::Hold);
+        s.input(0, Input::HotkeyDown);
+        s.at(5, Event::CaptureStarted);
+        s.input(1000, Input::HotkeyUp);
+        let job = s.job();
+        s.at(
+            1010,
+            Event::Captured {
+                job,
+                speech_ms: 900,
+                silent_input: false,
+            },
+        );
+        let a = s.at(
+            1100,
+            Event::Transcribed {
+                patient: false,
+                job,
+                empty: false,
+                confidence: 0.9,
+                text: "what is the weather for".into(),
+            },
+        );
+        assert!(has_turn(&a));
+        assert!(!a.iter().any(|x| matches!(x, Action::HoldTranscript { .. })));
+    }
+
+    #[test]
+    fn at_most_two_continuations_per_request() {
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        started(&mut s);
+        for round in 0..2u64 {
+            let a = s.heard(100 + round * 1000, "and the", 0.9);
+            assert!(!has_turn(&a), "round {round}");
+            s.at(150 + round * 1000, Event::CaptureStarted);
+        }
+        let a = s.heard(3000, "and the", 0.9);
+        assert!(has_turn(&a));
+        assert!(!a.iter().any(|x| matches!(x, Action::HoldTranscript { .. })));
+        assert_eq!(s.m.continuations, 0);
+    }
+
+    #[test]
+    fn cancel_during_the_wait_drops_the_held_text() {
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        started(&mut s);
+        s.heard(100, "can you check the", 0.9);
+        s.at(400, Event::CaptureStarted);
+        let a = s.input(1000, Input::Cancel);
+        assert_eq!(a[0], Action::DropHeld);
+        assert!(a.contains(&Action::CancelCapture));
+        assert_eq!(s.m.phase, Phase::Idle);
+        assert!(!s.m.continuing);
+        // A later request starts clean.
+        started(&mut s);
+        let a = s.heard(2000, "what time is it", 0.9);
+        assert!(has_turn(&a));
+    }
+
+    #[test]
+    fn a_finished_sentence_is_answered_exactly_as_before() {
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        started(&mut s);
+        let a = s.heard(100, "What time is it", 0.9);
+        let job = s.job();
+        assert_eq!(
+            a,
+            vec![
+                Action::Publish(AssistantState::Thinking { tool: None }),
+                Action::StartTurn { job },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_follow_up_split_in_two_counts_as_one_utterance() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        let job = s.job();
+        s.at(2000, Event::JobFinished { job });
+        // The user carries on mid-sentence in the follow-up window.
+        s.at(2100, Event::SpeechStarted);
+        s.at(2200, Event::SpeechEnded);
+        let job = s.job();
+        s.at(
+            2210,
+            Event::Captured {
+                job,
+                speech_ms: 900,
+                silent_input: false,
+            },
+        );
+        let a = s.at(
+            2300,
+            Event::Transcribed {
+                patient: false,
+                job,
+                empty: false,
+                confidence: 0.9,
+                text: "and also the".into(),
+            },
+        );
+        assert!(a.iter().any(|x| matches!(x, Action::HoldTranscript { .. })));
+        // The rest is weaker than the follow-up bar but above the normal one: it is accepted.
+        s.at(2400, Event::CaptureStarted);
+        let a = s.heard(2500, "weather", 0.3);
+        assert!(has_turn(&a));
+        assert_eq!(s.m.follow_ups, 1);
+        assert_eq!(s.m.misses, 0);
     }
 }

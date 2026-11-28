@@ -122,9 +122,95 @@ fn is_thanks(words: &[String]) -> bool {
         .any(|w| w == "thanks" || w == "thank" || w == "thx")
 }
 
+/// Words a finished sentence does not normally end on. Conservative on purpose: a wrong guess
+/// makes Emily wait seconds for nothing, so words that end real requests stay out: "it",
+/// "that", "up", "out", "me", "you", "there", "on" ("turn the lights on"), "in" ("log in"),
+/// "her"/"his" ("call her"), "is" ("where it is"), "so" ("I think so"), "from", "about",
+/// "this", "can"/"will"/"should" ("yes I can"), "like", "then", "at".
+const DANGLING_WORDS: &[&str] = &[
+    "and", "or", "but", "because", "cause", "the", "a", "an", "to", "of", "for", "with", "into",
+    "my", "your", "their", "our", "if", "than", "um", "uh", "uhm", "erm", "hmm",
+];
+
+/// Does the transcript look cut off mid-sentence (the user paused to think)? It ends in a
+/// trailing "...", comma or dash, or on a word a sentence cannot end on ("the", "and", "um").
+/// A question or exclamation mark means finished. The caller checks the end phrases first.
+pub fn looks_unfinished(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    if text.ends_with('?') || text.ends_with('!') {
+        return false;
+    }
+    if text.ends_with("...")
+        || text.ends_with('\u{2026}')
+        || text.ends_with(',')
+        || text.ends_with('-')
+        || text.ends_with('\u{2013}')
+    {
+        // "..." alone carries no words: nothing to wait for.
+        return text.chars().any(char::is_alphanumeric);
+    }
+    text.rsplit(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .find(|w| !w.is_empty())
+        .is_some_and(|last| DANGLING_WORDS.contains(&last))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_transcripts_are_recognised() {
+        for text in [
+            "Can you check the weather for",
+            "I want to know about the",
+            "Remind me to call my mom and",
+            "Um",
+            "uh...",
+            "Hmm.",
+            "what is the capital of,",
+            "so -",
+            "Tell me about the\u{2026}",
+            "it is because.",
+        ] {
+            assert!(looks_unfinished(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn finished_transcripts_are_left_alone() {
+        for text in [
+            "What time is it",
+            "What's the weather in Paris?",
+            "Turn it up.",
+            "Tell me",
+            "I love you",
+            "Call my mom!",
+            "Open that",
+            "Is the door open?",
+            "What is the weather in?",
+            "Turn the lights on",
+            "Call her",
+            "Yes I can",
+            "I think so",
+            "Where are you from",
+            "What is this",
+            "Log in",
+            "",
+            "...",
+        ] {
+            assert!(!looks_unfinished(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn end_phrases_are_not_touched_by_the_check() {
+        // The machine checks end phrases first; none of the defaults ends on a dangling word.
+        let p = phrases();
+        for text in ["Thanks", "That's all", "Stop", "Never mind"] {
+            assert!(p.classify(text).is_some());
+            assert!(!looks_unfinished(text), "{text:?}");
+        }
+    }
 
     fn phrases() -> EndPhrases {
         EndPhrases::new(
