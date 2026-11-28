@@ -24,6 +24,7 @@ use emily_agent::agent::UserTurn;
 use emily_agent::{JobEvent, JobOutcome, JobStatus, TimerEvent};
 use emily_audio::{
     AudioError, BargeInWatcher, Capture, CaptureEvent, CaptureOptions, Cue, MicHub, Utterance,
+    Verdict, VoiceGate,
 };
 use emily_core::config::AssistantMode;
 use emily_core::{AssistantState, Config};
@@ -128,6 +129,12 @@ fn merge_heard(held: Option<Heard>, heard: Option<Heard>) -> Option<Heard> {
         (Some(first), Some(next)) => Some(first.then(next)),
         (first, next) => first.or(next),
     }
+}
+
+/// Did the voice gate throw this recording out as another voice?
+fn ignored_as_another_voice(utterance: &Utterance) -> bool {
+    utterance.voice.is_some_and(Verdict::is_not_mine)
+        || (utterance.voice.is_some() && utterance.speech_ms == 0 && utterance.ignored_ms > 0)
 }
 
 /// A speculative transcription of the audio up to a pause, started while the microphone is
@@ -540,6 +547,8 @@ pub struct Orchestrator {
     avoid_bluetooth: bool,
     /// Echo cancellation and barge-in for the current conversation.
     echo: EchoSession,
+    /// Tells the user's voice from other voices (a video, the TV); `None` accepts every voice.
+    voice: Option<VoiceGate>,
     /// When the running detector started: the microphone is judged only after it has had time
     /// to deliver something.
     wake_started_at: Option<Instant>,
@@ -568,6 +577,14 @@ pub struct Orchestrator {
 }
 
 impl Orchestrator {
+    /// Use (or stop using) a voice gate for the conversations that start from now on: speech
+    /// that is judged to be another voice neither interrupts Emily nor ends up in what she
+    /// transcribes. `None` (the default) accepts every voice.
+    #[allow(dead_code)] // the runtime wires it up later
+    pub fn set_voice_gate(&mut self, gate: Option<VoiceGate>) {
+        self.voice = gate;
+    }
+
     /// Create the orchestrator around built components.
     pub fn new(
         rt: Runtime,
@@ -628,6 +645,7 @@ impl Orchestrator {
             wake_notified: false,
             avoid_bluetooth: false,
             echo: EchoSession::default(),
+            voice: None,
             wake_started_at: None,
             training: None,
             next_training: 0,
@@ -892,6 +910,7 @@ impl Orchestrator {
             let _ = previous.await;
         }
         let watch = audio.use_barge_in();
+        let voice = self.voice.clone();
         let tx = self.msgs_tx.clone();
         self.echo.engaged = true;
         self.echo.hub = Some(hub.clone());
@@ -904,7 +923,7 @@ impl Orchestrator {
             if !watch {
                 return Ok(None);
             }
-            BargeInWatcher::start(&hub, hub.echo_link(), move |found| {
+            BargeInWatcher::start(&hub, hub.echo_link(), voice, move |found| {
                 let _ = tx.send(TaskMsg::BargeIn {
                     at: found.at,
                     speech_ms: found.speech_ms,
@@ -1522,6 +1541,7 @@ impl Orchestrator {
             end_silence: Duration::from_millis(u64::from(a.end_silence_ms)),
             min_speech: Duration::from_millis(u64::from(a.min_speech_ms)),
             pause_after: Some(PAUSE_AFTER),
+            voice: self.voice.clone(),
         }
     }
 
@@ -1755,7 +1775,17 @@ impl Orchestrator {
         }
         let event = match result {
             Ok(utterance) => {
-                let (speech_ms, silent_input) = (utterance.speech_ms, utterance.silent_input);
+                let (mut speech_ms, silent_input) = (utterance.speech_ms, utterance.silent_input);
+                if ignored_as_another_voice(&utterance) {
+                    // Heard, but not the user (a video, the TV): the same as hearing nothing,
+                    // so it is a quiet miss and never a spoken "sorry, I didn't catch that".
+                    tracing::info!(
+                        score = ?utterance.voice.and_then(Verdict::score),
+                        ignored_ms = utterance.ignored_ms,
+                        "ignored another voice"
+                    );
+                    speech_ms = 0;
+                }
                 if silent_input {
                     tracing::warn!("the microphone delivered only silence; is access denied?");
                 }
@@ -2804,7 +2834,80 @@ mod tests {
             silent_input,
             pause_id: None,
             extended: false,
+            voice: None,
+            ignored_ms: 0,
         }
+    }
+
+    fn other_voice(speech_ms: u32) -> Utterance {
+        Utterance {
+            voice: Some(Verdict::NotMine(0.1)),
+            ignored_ms: 1200,
+            ..silence(speech_ms, false)
+        }
+    }
+
+    #[tokio::test]
+    async fn another_voice_is_a_quiet_miss_not_a_spoken_apology() {
+        let (mut o, ui) = orchestrator().await;
+        o.rt.stt = Some(Arc::new(InstantStt));
+        o.machine.phase = Phase::Finishing { job: 3 };
+        let now = Instant::now();
+        // Plenty of "speech", but all of it someone else's.
+        o.on_capture_finished(3, now, Ok(other_voice(1500)), now)
+            .await;
+        assert_eq!(o.machine.phase, Phase::Idle, "nothing to transcribe or say");
+        assert!(o.utterance.is_none());
+        assert!(o.stt_cancel.is_none(), "no transcription started");
+        assert!(o.early.is_none());
+        assert!(
+            !ui.notices().iter().any(|n| n.contains("catch")),
+            "{:?}",
+            ui.notices()
+        );
+    }
+
+    #[tokio::test]
+    async fn speech_ignored_as_another_voice_counts_even_if_the_verdict_is_unsure() {
+        let (mut o, _ui) = orchestrator().await;
+        o.machine.phase = Phase::Finishing { job: 3 };
+        let now = Instant::now();
+        let u = Utterance {
+            voice: Some(Verdict::Unsure(None)),
+            ignored_ms: 900,
+            ..silence(0, false)
+        };
+        assert!(ignored_as_another_voice(&u));
+        o.on_capture_finished(3, now, Ok(u), now).await;
+        assert_eq!(o.machine.phase, Phase::Idle);
+        // An unsure or accepted voice is the user.
+        assert!(!ignored_as_another_voice(&Utterance {
+            voice: Some(Verdict::Unsure(Some(0.3))),
+            ..silence(1500, false)
+        }));
+        assert!(!ignored_as_another_voice(&silence(1500, false)));
+    }
+
+    #[tokio::test]
+    async fn the_user_with_a_gate_goes_on_to_transcription() {
+        let (mut o, _ui) = orchestrator().await;
+        o.rt.stt = Some(Arc::new(InstantStt));
+        o.machine.phase = Phase::Finishing { job: 3 };
+        let now = Instant::now();
+        let u = Utterance {
+            voice: Some(Verdict::Mine(0.7)),
+            ignored_ms: 800,
+            ..silence(1500, false)
+        };
+        o.on_capture_finished(3, now, Ok(u), now).await;
+        assert_eq!(o.machine.phase, Phase::Transcribing { job: 3 });
+    }
+
+    #[test]
+    fn an_early_transcript_never_stands_in_for_audio_that_lost_a_voice() {
+        // A snapshot taken before another voice was cut out no longer equals the final
+        // audio: the capture then reports no matching pause, and nothing is reused.
+        assert!(!can_reuse_early(3, 2, 3, None));
     }
 
     /// Receive the next background message and handle it.

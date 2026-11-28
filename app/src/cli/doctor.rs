@@ -450,6 +450,7 @@ async fn check_microphone(cfg: &Config) -> Check {
         end_silence: Duration::from_millis(u64::from(cfg.audio.end_silence_ms)),
         min_speech: Duration::from_millis(u64::from(cfg.audio.min_speech_ms)),
         pause_after: None,
+        voice: None,
     };
     let probe = tokio::task::spawn_blocking(move || -> Result<f32, emily_audio::AudioError> {
         let (capture, _events) = Capture::start(opts)?;
