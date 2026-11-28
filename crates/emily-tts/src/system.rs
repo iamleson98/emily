@@ -129,6 +129,35 @@ impl TextToSpeech for SystemTts {
                 sample_rate: SAY_SAMPLE_RATE,
             });
         }
+        let speech = self.say(text)?;
+        if self.voice.is_none() && speech.samples.len() < MIN_SAMPLES {
+            // The system voice can speak aloud but writes an empty file: Siri voices cannot be
+            // rendered by `say -o`. Use a standard voice instead of saying nothing.
+            let fallback = fallback_voice(text);
+            tracing::warn!(
+                fallback,
+                "the system voice gave no audio (a Siri voice?); using a standard voice"
+            );
+            return SystemTts::new(Some(fallback.into()), self.speed).say(text);
+        }
+        Ok(speech)
+    }
+}
+
+/// Fewer samples than this (0.1 s) for non-empty text means `say` produced no speech.
+const MIN_SAMPLES: usize = SAY_SAMPLE_RATE as usize / 10;
+/// A standard macOS voice that renders to files, for the script of `text`.
+fn fallback_voice(text: &str) -> &'static str {
+    match crate::lang::detect_language(text) {
+        Some("zh") => "Tingting",
+        Some("ja") => "Kyoko",
+        _ => "Samantha",
+    }
+}
+
+impl SystemTts {
+    /// One `say` run into a temporary file, decoded.
+    fn say(&self, text: &str) -> Result<Speech, TtsError> {
         // Unique temp file, deleted when `tmp` drops (including on error paths).
         let tmp = tempfile::Builder::new()
             .prefix("emily-say-")
@@ -169,6 +198,13 @@ mod tests {
             w.finalize().expect("finalize");
         }
         cur.into_inner()
+    }
+
+    #[test]
+    fn the_fallback_voice_matches_the_script() {
+        assert_eq!(fallback_voice("Hello there"), "Samantha");
+        assert_eq!(fallback_voice("今天天气怎么样？"), "Tingting");
+        assert_eq!(fallback_voice("こんにちは"), "Kyoko");
     }
 
     #[test]

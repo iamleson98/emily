@@ -437,7 +437,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("emily-replay-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let wav = dir.join("say.wav");
+        // A named voice: the system default may be a Siri voice, which `say -o` cannot render.
         let made = std::process::Command::new("say")
+            .args(["-v", "Samantha"])
             .arg("-o")
             .arg(&wav)
             .arg("--data-format=LEI16@16000")
