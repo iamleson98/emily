@@ -13,8 +13,9 @@
 //! the writer to free.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::source::lock;
 
@@ -136,10 +137,71 @@ impl Lane {
     }
 }
 
+/// Buffers whose levels are remembered: at 512 frames a buffer and 48 kHz that is over a second,
+/// and still 300 ms with buffers of 32 frames.
+const LEVEL_SLOTS: usize = 512;
+/// A sample rate to assume before the unit has said which one it runs at.
+const DEFAULT_RATE: u32 = 48_000;
+
+/// How loud the playback has been, buffer by buffer: the render callback writes one entry per
+/// buffer it fills (an RMS and a frame count), the barge-in detector reads the recent maximum.
+/// Lock-free and allocation-free on the writing side. There is one writer; a reader may see an
+/// entry that is being replaced, which only blurs a level by one buffer.
+struct PlaybackLevel {
+    rms: Vec<AtomicU32>,
+    frames: Vec<AtomicU32>,
+    /// Buffers written so far (a counter, so the reader knows what is new and what is stale).
+    count: AtomicU64,
+}
+
+impl PlaybackLevel {
+    fn new() -> Self {
+        Self {
+            rms: (0..LEVEL_SLOTS).map(|_| AtomicU32::new(0)).collect(),
+            frames: (0..LEVEL_SLOTS).map(|_| AtomicU32::new(0)).collect(),
+            count: AtomicU64::new(0),
+        }
+    }
+
+    /// Record the buffer just filled (realtime side).
+    fn publish(&self, out: &[f32]) {
+        if out.is_empty() {
+            return;
+        }
+        let sum: f32 = out.iter().map(|s| s * s).sum();
+        let rms = (sum / out.len() as f32).sqrt();
+        let n = self.count.load(Ordering::Relaxed);
+        let slot = (n % LEVEL_SLOTS as u64) as usize;
+        self.rms[slot].store(rms.to_bits(), Ordering::Relaxed);
+        self.frames[slot].store(out.len() as u32, Ordering::Relaxed);
+        self.count.store(n + 1, Ordering::Release);
+    }
+
+    /// The loudest buffer (RMS) among the last `window_frames` frames played.
+    fn recent_max(&self, window_frames: u64) -> f32 {
+        let n = self.count.load(Ordering::Acquire);
+        let mut covered = 0u64;
+        let mut max = 0.0f32;
+        for back in 1..=n.min(LEVEL_SLOTS as u64) {
+            let slot = ((n - back) % LEVEL_SLOTS as u64) as usize;
+            let rms = f32::from_bits(self.rms[slot].load(Ordering::Relaxed));
+            if rms.is_finite() {
+                max = max.max(rms);
+            }
+            covered += u64::from(self.frames[slot].load(Ordering::Relaxed));
+            if covered >= window_frames {
+                break;
+            }
+        }
+        max
+    }
+}
+
 /// The two playback lanes: speech (clearable) and cues (mixed on top, never cleared by a stop).
 pub(crate) struct Playback {
     pub(crate) speech: Lane,
     pub(crate) cues: Lane,
+    level: PlaybackLevel,
 }
 
 impl Playback {
@@ -147,6 +209,7 @@ impl Playback {
         Self {
             speech: Lane::new(),
             cues: Lane::new(),
+            level: PlaybackLevel::new(),
         }
     }
 
@@ -160,6 +223,7 @@ impl Playback {
                 *s = s.clamp(-1.0, 1.0);
             }
         }
+        self.level.publish(out);
     }
 }
 
@@ -232,6 +296,17 @@ impl EchoLink {
 
     pub(crate) fn set_rate(&self, rate: u32) {
         self.inner.rate.store(rate, Ordering::Release);
+    }
+
+    /// The loudest (RMS) the playback was over the last `window`: what the speakers did lately,
+    /// including the acoustic delay and the room's tail. Zero before anything played.
+    pub(crate) fn recent_playback_rms(&self, window: Duration) -> f32 {
+        let rate = match self.rate() {
+            0 => DEFAULT_RATE,
+            r => r,
+        };
+        let frames = (window.as_secs_f64() * f64::from(rate)).ceil() as u64;
+        self.inner.playback.level.recent_max(frames.max(1))
     }
 
     pub(crate) fn playback(&self) -> &Playback {
@@ -341,6 +416,38 @@ mod tests {
         let mut out = vec![0.0; expected + 10];
         assert_eq!(pb.speech.mix_into(&mut out), expected);
         assert!(pb.speech.is_empty());
+    }
+
+    #[test]
+    fn recent_playback_level_is_the_maximum_over_the_window() {
+        let link = EchoLink::new();
+        link.set_rate(1000);
+        assert_eq!(link.recent_playback_rms(Duration::from_millis(300)), 0.0);
+        let mut quiet = vec![0.0; 100];
+        // 100 frames at 1 kHz = 100 ms per buffer: loud, then quiet, quiet, quiet.
+        link.playback().speech.push(vec![0.4; 100]);
+        link.playback().fill(&mut quiet);
+        for _ in 0..3 {
+            link.playback().fill(&mut quiet);
+        }
+        // The last 300 ms are all quiet again; the loud buffer is 400 ms ago.
+        assert!(link.recent_playback_rms(Duration::from_millis(300)) < 1e-6);
+        // A longer window still sees it.
+        let seen = link.recent_playback_rms(Duration::from_millis(500));
+        assert!((seen - 0.4).abs() < 1e-5, "{seen}");
+    }
+
+    #[test]
+    fn many_buffers_do_not_confuse_the_level_history() {
+        let link = EchoLink::new();
+        link.set_rate(1000);
+        let mut out = vec![0.0; 10];
+        link.playback().speech.push(vec![0.2; 10]);
+        link.playback().fill(&mut out);
+        for _ in 0..(LEVEL_SLOTS * 2) {
+            link.playback().fill(&mut out);
+        }
+        assert_eq!(link.recent_playback_rms(Duration::from_secs(60)), 0.0);
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod intent;
 pub mod machine;
 pub mod notify;
 pub mod progress;
+mod voice_slot;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -88,6 +89,9 @@ impl InputSender {
             .is_ok()
     }
 }
+
+/// The longest a recording waits for the voice gate to finish loading.
+const VOICE_LOAD_WAIT: Duration = Duration::from_secs(3);
 
 /// The receiving end handed to [`Orchestrator::new`].
 pub struct InputReceiver(UnboundedReceiver<Stamped>);
@@ -233,6 +237,16 @@ enum TaskMsg {
         at: Instant,
         /// How much speech was heard before this fired (for the log).
         speech_ms: u32,
+    },
+    /// The "only my voice" gate finished loading (or failed to).
+    VoiceGate {
+        id: u64,
+        result: Result<Option<VoiceGate>, String>,
+        load_ms: u64,
+    },
+    /// The idle period after a use of the models ended (see `VoiceSlot::use_mark`).
+    VoiceIdle {
+        mark: u64,
     },
     /// The wake-word detector finished starting (or failed to).
     WakeStarted {
@@ -549,6 +563,8 @@ pub struct Orchestrator {
     echo: EchoSession,
     /// Tells the user's voice from other voices (a video, the TV); `None` accepts every voice.
     voice: Option<VoiceGate>,
+    /// When that gate is loaded and unloaded.
+    voice_slot: voice_slot::VoiceSlot,
     /// When the running detector started: the microphone is judged only after it has had time
     /// to deliver something.
     wake_started_at: Option<Instant>,
@@ -580,7 +596,6 @@ impl Orchestrator {
     /// Use (or stop using) a voice gate for the conversations that start from now on: speech
     /// that is judged to be another voice neither interrupts Emily nor ends up in what she
     /// transcribes. `None` (the default) accepts every voice.
-    #[allow(dead_code)] // the runtime wires it up later
     pub fn set_voice_gate(&mut self, gate: Option<VoiceGate>) {
         self.voice = gate;
     }
@@ -646,6 +661,7 @@ impl Orchestrator {
             avoid_bluetooth: false,
             echo: EchoSession::default(),
             voice: None,
+            voice_slot: voice_slot::VoiceSlot::new(voice_slot::Source::real()),
             wake_started_at: None,
             training: None,
             next_training: 0,
@@ -853,6 +869,12 @@ impl Orchestrator {
                 self.on_reloaded(result);
             }
             TaskMsg::BargeIn { at, speech_ms } => self.on_barge_in(at, speech_ms, now).await,
+            TaskMsg::VoiceGate {
+                id,
+                result,
+                load_ms,
+            } => self.on_voice_gate(id, result, load_ms),
+            TaskMsg::VoiceIdle { mark } => self.on_voice_idle(mark),
             TaskMsg::WakeStarted { generation, result } => self.on_wake_started(generation, result),
             TaskMsg::WakeModel(result) => self.on_wake_model(result),
             TaskMsg::ModeSaved(Ok(())) => {}
@@ -872,7 +894,7 @@ impl Orchestrator {
     /// The user talked over Emily's reply. Only counts while a conversation is on the echo
     /// canceller and a reply is under way; anything else is a late or stray detection.
     async fn on_barge_in(&mut self, at: Instant, speech_ms: u32, now: Instant) {
-        if !self.echo.engaged || !matches!(self.machine.phase, Phase::Responding { .. }) {
+        if !self.echo.engaged || !self.machine.barge_in_allowed() {
             tracing::debug!(speech_ms, "ignoring a barge-in outside a reply");
             return;
         }
@@ -941,6 +963,15 @@ impl Orchestrator {
             Ok(Ok(watcher)) => self.echo.watcher = watcher,
             Ok(Err(e)) => tracing::warn!("could not listen for talking over Emily: {e}"),
             Err(e) => tracing::warn!("starting echo cancellation failed: {e}"),
+        }
+    }
+
+    /// Stop listening for the user talking over Emily until the next conversation (the reducer
+    /// decided it only hears things that are not the user). The unit and the playback go on.
+    fn stop_barge_in(&mut self) {
+        if let Some(watcher) = self.echo.watcher.take() {
+            // Dropping joins the watcher's thread: off the event loop.
+            tokio::task::spawn_blocking(move || drop(watcher));
         }
     }
 
@@ -1598,6 +1629,7 @@ impl Orchestrator {
             }
             Action::Speak { job, text } => self.start_notice(job, text),
             Action::CancelJob => self.cancel_job(),
+            Action::StopBargeIn => self.stop_barge_in(),
             Action::WarmProvider => {
                 if let Some(provider) = self.rt.fast.clone() {
                     tokio::spawn(async move { provider.warm().await });
@@ -1613,8 +1645,95 @@ impl Orchestrator {
 
     /// Load the recogniser and the voice in the background (both at once) so they are ready by
     /// the time they are needed.
-    fn prewarm_models(&self) {
+    fn prewarm_models(&mut self) {
         self.rt.prewarm_models();
+        self.prewarm_voice_gate();
+    }
+
+    // ---- the "only my voice" gate -------------------------------------------------------------
+
+    /// A conversation starts or goes on: load the gate (in the background) if there is a voice
+    /// profile it does not match yet, and set the idle timer that drops it again. With no
+    /// profile, or "only my voice" off, the model is never loaded.
+    fn prewarm_voice_gate(&mut self) {
+        match self.voice_slot.on_use(&self.rt.cfg, self.voice.is_some()) {
+            voice_slot::Plan::Drop => {
+                self.set_voice_gate(None);
+                return;
+            }
+            voice_slot::Plan::Load(id) => self.spawn_voice_load(id),
+            voice_slot::Plan::Keep => {}
+        }
+        self.schedule_voice_unload();
+    }
+
+    fn spawn_voice_load(&mut self, id: u64) {
+        let cfg = Arc::clone(&self.rt.cfg);
+        let load = self.voice_slot.source.load;
+        let (done, pending) = tokio::sync::watch::channel(None);
+        self.voice_slot.set_loading(pending);
+        let tx = self.msgs_tx.clone();
+        tokio::spawn(async move {
+            let began = Instant::now();
+            let result = tokio::task::spawn_blocking(move || load(&cfg))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            // Recordings that opened meanwhile are waiting for this.
+            let _ = done.send(Some(result.as_ref().ok().cloned().flatten()));
+            let _ = tx.send(TaskMsg::VoiceGate {
+                id,
+                result,
+                load_ms: began.elapsed().as_millis() as u64,
+            });
+        });
+    }
+
+    fn on_voice_gate(&mut self, id: u64, result: Result<Option<VoiceGate>, String>, load_ms: u64) {
+        match self.voice_slot.loaded(id, result) {
+            voice_slot::Loaded::Stale => {}
+            voice_slot::Loaded::Use(gate) => {
+                self.set_voice_gate(Some(gate));
+                tracing::info!(load_ms, "only my voice is on");
+            }
+            voice_slot::Loaded::Nothing => self.set_voice_gate(None),
+            voice_slot::Loaded::Failed(e) => {
+                tracing::warn!(
+                    "only my voice could not be turned on ({e}); every voice is accepted"
+                );
+                self.set_voice_gate(None);
+            }
+        }
+    }
+
+    /// Drop the gate (and its model) once the other models unload, at the next quiet moment.
+    fn schedule_voice_unload(&self) {
+        let idle = crate::runtime::idle_unload(&self.rt.cfg);
+        if idle.is_zero() {
+            return;
+        }
+        let mark = self.voice_slot.use_mark();
+        let tx = self.msgs_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(idle).await;
+            let _ = tx.send(TaskMsg::VoiceIdle { mark });
+        });
+    }
+
+    fn on_voice_idle(&mut self, mark: u64) {
+        if !self.voice_slot.is_idle_since(mark) {
+            return;
+        }
+        if self.machine.phase != Phase::Idle {
+            // A long conversation: look again later.
+            self.schedule_voice_unload();
+            return;
+        }
+        if self.voice.is_some() {
+            tracing::info!(model = "voice-id", "models unloaded");
+        }
+        self.voice_slot.unload();
+        self.set_voice_gate(None);
     }
 
     fn expire_session(&mut self) {
@@ -1652,10 +1771,20 @@ impl Orchestrator {
             generation,
             finish: None,
         };
-        let opts = self.capture_options();
+        let mut opts = self.capture_options();
+        // A gate that is still loading (the first conversation after the models were
+        // unloaded): the audio waits in the hub's buffer, so the recording opens once it is
+        // there instead of judging the first words with no gate.
+        let loading = self.voice_slot.pending();
         let hub = self.hub();
         let tx = self.msgs_tx.clone();
         self.tasks.spawn(async move {
+            if let Some(mut loading) = loading
+                && let Ok(Ok(done)) =
+                    tokio::time::timeout(VOICE_LOAD_WAIT, loading.wait_for(|g| g.is_some())).await
+            {
+                opts.voice = done.clone().flatten();
+            }
             let result = tokio::task::spawn_blocking(move || match hub {
                 Some(hub) => Capture::start_from_hub(&hub, opts, preroll_from),
                 None => Capture::start(opts),
@@ -2280,6 +2409,9 @@ impl Orchestrator {
             return;
         };
         let old = std::mem::replace(&mut self.rt, *new);
+        // The setting or the profile may have changed: the next conversation loads afresh.
+        self.voice_slot.unload();
+        self.set_voice_gate(None);
         // The registry is the same object (a reload keeps it); this makes sure it is ours.
         self.rt.jobs.set_listener(self.job_tx.clone());
         self.rt.timers.set_listener(self.timer_tx.clone());
@@ -2812,6 +2944,7 @@ mod tests {
         // Tests must never open the microphone, download a model or touch the real config.
         orchestrator.machine.policy.follow_up = Duration::ZERO;
         orchestrator.models_dir = None;
+        orchestrator.voice_slot.source = voice_slot::Source::none();
         orchestrator.notifier = Arc::new(|_, _| {});
         (orchestrator, ui)
     }
@@ -3058,6 +3191,96 @@ mod tests {
             assert_eq!(counts.stt.load(Ordering::SeqCst), 1, "{first:?}");
             assert_eq!(counts.tts.load(Ordering::SeqCst), 1, "{first:?}");
         }
+    }
+
+    struct AnyScore;
+    impl emily_audio::SpeakerScorer for AnyScore {
+        fn score(&self, _: &[f32]) -> Option<f32> {
+            Some(0.9)
+        }
+    }
+
+    fn some_profile() -> voice_slot::Source {
+        voice_slot::Source {
+            stamp: || Some(std::time::SystemTime::UNIX_EPOCH),
+            load: |_| Ok(Some(VoiceGate::new(Arc::new(AnyScore)))),
+        }
+    }
+
+    async fn next_msg(o: &mut Orchestrator) -> TaskMsg {
+        tokio::time::timeout(Duration::from_secs(5), o.msgs_rx.recv())
+            .await
+            .expect("a message")
+            .expect("open channel")
+    }
+
+    #[tokio::test]
+    async fn the_voice_gate_loads_with_the_conversation_and_unloads_when_idle() {
+        let (mut o, _ui) = orchestrator().await;
+        o.voice_slot.source = some_profile();
+        assert!(o.voice.is_none());
+        o.perform(Action::PrewarmModels).await;
+        let msg = next_msg(&mut o).await;
+        assert!(matches!(msg, TaskMsg::VoiceGate { .. }));
+        o.on_task_msg(msg).await;
+        assert!(o.voice.is_some(), "the gate is in use");
+
+        // The next conversation reuses it: nothing loads again.
+        o.perform(Action::PrewarmModels).await;
+        assert!(o.msgs_rx.try_recv().is_err());
+
+        // A timer from before the last use does nothing; the latest one drops the gate.
+        o.on_task_msg(TaskMsg::VoiceIdle { mark: 1 }).await;
+        assert!(o.voice.is_some());
+        let mark = o.voice_slot.use_mark();
+        o.on_task_msg(TaskMsg::VoiceIdle { mark }).await;
+        assert!(o.voice.is_none(), "unloaded with the other models");
+
+        // The conversation after that loads it again.
+        o.perform(Action::PrewarmModels).await;
+        let msg = next_msg(&mut o).await;
+        o.on_task_msg(msg).await;
+        assert!(o.voice.is_some());
+    }
+
+    #[tokio::test]
+    async fn without_a_profile_the_model_is_never_loaded() {
+        let (mut o, _ui) = orchestrator().await;
+        o.voice_slot.source = voice_slot::Source {
+            stamp: || None,
+            load: |_| panic!("the model must not be loaded without a profile"),
+        };
+        o.perform(Action::PrewarmModels).await;
+        assert!(o.voice.is_none());
+        assert!(o.msgs_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_load_leaves_emily_working_without_a_gate() {
+        let (mut o, _ui) = orchestrator().await;
+        o.voice_slot.source = voice_slot::Source {
+            stamp: || Some(std::time::SystemTime::UNIX_EPOCH),
+            load: |_| Err(emily_voiceid::VoiceIdError::Model("boom".into())),
+        };
+        o.perform(Action::PrewarmModels).await;
+        let msg = next_msg(&mut o).await;
+        o.on_task_msg(msg).await;
+        assert!(o.voice.is_none());
+        // Not tried again for the same profile: one warning, not one per conversation.
+        o.perform(Action::PrewarmModels).await;
+        assert!(o.msgs_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_recording_waits_for_a_gate_that_is_still_loading() {
+        let (mut o, _ui) = orchestrator().await;
+        o.voice_slot.source = some_profile();
+        o.perform(Action::PrewarmModels).await;
+        // The load is under way; a recording would wait on it.
+        assert!(o.voice_slot.pending().is_some());
+        let msg = next_msg(&mut o).await;
+        o.on_task_msg(msg).await;
+        assert!(o.voice_slot.pending().is_none());
     }
 
     #[tokio::test]
@@ -4663,6 +4886,7 @@ mod tests {
             Needs::default(),
         );
         o.models_dir = None;
+        o.voice_slot.source = voice_slot::Source::none();
         assert!(matches!(
             next_job_event(&mut o).await,
             JobEvent::Finished(_)

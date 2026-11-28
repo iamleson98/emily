@@ -114,6 +114,9 @@ idle_unload_secs = 300         # unload the speech models after this long withou
 # she does not hear herself and you can interrupt her just by talking. It uses the default
 # microphone and speakers (naming an input_device or output_device turns it off) and lowers other
 # apps' volume a little while a conversation lasts. A Bluetooth headset microphone is not used.
+# Emily only counts sound as you talking over her when it is clearly louder than her own voice
+# coming back. If she is interrupted twice by something that is not you, she stops listening for
+# interruptions until the next conversation (the log says so).
 echo_cancel = true             # false = plain microphone and speakers; only "stop"/"Hey Emily" interrupt
 barge_in = true                # talk over Emily to interrupt her (needs echo_cancel)
 only_my_voice = true           # after `emily voice enroll`, ignore other voices (videos, TV, people)

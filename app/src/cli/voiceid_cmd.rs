@@ -183,6 +183,8 @@ impl Studio for Booth {
             end_silence: END_SILENCE,
             min_speech: Duration::from_millis(300),
             pause_after: None,
+            // Enrolling: every voice is welcome.
+            voice: None,
         };
         let (capture, mut events) = Capture::start_from_hub(&self.hub, opts, None).context(
             "could not start recording (is microphone access allowed for this terminal?)",

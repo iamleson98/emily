@@ -47,6 +47,9 @@ pub const MAX_CONTINUATIONS: u8 = 2;
 pub const FOLLOW_UP_MIN_CONFIDENCE: f32 = 0.45;
 /// Consecutive "nothing usable was heard" results after which a conversation gives up.
 pub const MAX_MISSES: u8 = 3;
+/// False barge-ins (a "barge-in" after which nothing usable was heard) after which barge-in is
+/// turned off for the rest of the conversation: it keeps hearing something that is not the user.
+pub const MAX_FALSE_BARGE_INS: u8 = 2;
 
 /// Announcements waiting for the conversation to pause; the oldest are dropped beyond this.
 pub const MAX_QUEUED_ANNOUNCEMENTS: usize = 4;
@@ -260,6 +263,9 @@ pub enum Action {
     },
     /// Cancel the running transcription or turn and silence the speaker immediately.
     CancelJob,
+    /// Stop listening for the user talking over Emily for the rest of this conversation (it
+    /// kept hearing something that was not the user). The next conversation starts it again.
+    StopBargeIn,
     /// Pre-open the model connection while the user is still talking.
     WarmProvider,
     /// Start loading the speech models (recogniser and voice) in the background: they are
@@ -392,6 +398,15 @@ pub struct Machine {
     continuing: bool,
     /// Times the current request was extended this way.
     continuations: u8,
+    /// The recording being listened to (or transcribed) began with a barge-in: if it holds no
+    /// usable speech, the barge-in was false.
+    barge_listening: bool,
+    /// False barge-ins in this conversation.
+    false_barge_ins: u8,
+    /// Barge-in is turned off for the rest of this conversation.
+    barge_off: bool,
+    /// The job that is a short spoken notice (not a real reply): nobody can talk over those.
+    notice_job: Option<JobId>,
     /// Finished background tasks, as the sentences to say, waiting for the conversation to
     /// pause. They are spoken one at a time, right after the current reply.
     announcements: VecDeque<(String, Option<Cue>)>,
@@ -554,6 +569,10 @@ impl Machine {
             last_hold: false,
             continuing: false,
             continuations: 0,
+            barge_listening: false,
+            false_barge_ins: 0,
+            barge_off: false,
+            notice_job: None,
             announcements: VecDeque::new(),
         }
     }
@@ -578,6 +597,8 @@ impl Machine {
             job,
             speaking: true,
         };
+        self.notice_job = Some(job);
+        self.barge_listening = false;
         self.after_reply = After::Standby;
         out.extend(cue.map(Action::Cue));
         out.push(Action::Publish(AssistantState::Speaking));
@@ -594,6 +615,10 @@ impl Machine {
         self.quiet_start = false;
         self.continuing = false;
         self.continuations = 0;
+        self.barge_listening = false;
+        self.false_barge_ins = 0;
+        self.barge_off = false;
+        self.notice_job = None;
         out.push(Action::Publish(AssistantState::Idle));
     }
 
@@ -670,6 +695,10 @@ impl Machine {
     /// cough, a chair); after that Emily asks again, and after [`MAX_MISSES`] in a row it
     /// gives up.
     fn missed(&mut self, speak: bool, out: &mut Vec<Action>) {
+        if self.barge_listening {
+            self.false_barge_in(out);
+            return;
+        }
         let first_false_start = self.from_follow_up && self.misses == 0;
         self.misses += 1;
         let keep_going = self.misses < MAX_MISSES && self.wants_follow_up();
@@ -694,6 +723,43 @@ impl Machine {
         }
     }
 
+    /// The recording that followed a barge-in held nothing usable: what interrupted Emily was
+    /// not the user (her own voice leaking back, a noise). Say nothing (an apology would be
+    /// spoken over by the next false barge-in), count it as a miss so that the conversation
+    /// always ends, and after [`MAX_FALSE_BARGE_INS`] of them stop listening for barge-in.
+    fn false_barge_in(&mut self, out: &mut Vec<Action>) {
+        self.barge_listening = false;
+        self.false_barge_ins += 1;
+        self.misses += 1;
+        tracing::info!(
+            false_barge_ins = self.false_barge_ins,
+            misses = self.misses,
+            "false barge-in: nothing usable was heard after it"
+        );
+        if self.false_barge_ins >= MAX_FALSE_BARGE_INS && !self.barge_off {
+            self.barge_off = true;
+            tracing::info!(
+                "barge-in turned off for this conversation: it kept hearing something that was \
+                 not you"
+            );
+            out.push(Action::StopBargeIn);
+        }
+        let keep_going = self.misses < MAX_MISSES && self.wants_follow_up();
+        if !keep_going {
+            tracing::info!(
+                misses = self.misses,
+                "conversation ended: gave up after too many misses"
+            );
+        }
+        self.from_follow_up = false;
+        if keep_going {
+            self.enter_follow_up(out);
+        } else {
+            out.push(Action::Cue(Cue::Cancelled));
+            self.go_idle(out);
+        }
+    }
+
     /// Start a session: listen, or explain what is missing. `preroll_from` is when the wake
     /// word was detected, so that the words spoken right after it are part of the recording.
     fn start_session(
@@ -702,6 +768,20 @@ impl Machine {
         from_idle: bool,
         now: Instant,
         preroll_from: Option<Instant>,
+        out: &mut Vec<Action>,
+    ) {
+        self.start_listening(source, from_idle, now, preroll_from, false, out);
+    }
+
+    /// `barge_in`: the user talked over the reply, so this goes on with the same conversation
+    /// (its misses, follow-ups and false barge-ins carry on) instead of starting a new one.
+    fn start_listening(
+        &mut self,
+        source: Source,
+        from_idle: bool,
+        now: Instant,
+        preroll_from: Option<Instant>,
+        barge_in: bool,
         out: &mut Vec<Action>,
     ) {
         if let Some(hint) = self.policy.setup_hint.clone() {
@@ -716,8 +796,14 @@ impl Machine {
         };
         self.after_reply = After::Standby;
         self.from_follow_up = false;
-        self.misses = 0;
-        self.follow_ups = 0;
+        if !barge_in {
+            self.misses = 0;
+            self.follow_ups = 0;
+            self.false_barge_ins = 0;
+            self.barge_off = false;
+        }
+        self.barge_listening = barge_in;
+        self.notice_job = None;
         self.quiet_start = source == Source::Wake;
         self.continuing = false;
         self.continuations = 0;
@@ -754,6 +840,7 @@ impl Machine {
         };
         // An explicit press is a new request, not a chain of follow-ups.
         self.from_follow_up = false;
+        self.barge_listening = false;
         self.follow_ups = 0;
         self.quiet_start = false;
         self.continuing = false;
@@ -845,13 +932,20 @@ impl Machine {
     /// The user talked over the reply: what "Hey Emily" does while she is answering (stop the
     /// audio, cancel the turn, listen from the first word), and nothing at any other time.
     fn barge_in(&mut self, at: Instant, now: Instant, out: &mut Vec<Action>) {
-        if self.policy.assistant == AssistantMode::Off
-            || !matches!(self.phase, Phase::Responding { .. })
-        {
+        if !self.barge_in_allowed() {
             return;
         }
         out.push(Action::CancelJob);
-        self.start_session(Source::Wake, false, now, Some(at), out);
+        self.start_listening(Source::Wake, false, now, Some(at), true, out);
+    }
+
+    /// Can the user talk over what is playing now? Only over a real reply: a short notice ("Sorry,
+    /// I didn't catch that") is not worth interrupting, and its own sound would only trigger
+    /// another false barge-in. Not once barge-in was turned off for the conversation.
+    pub fn barge_in_allowed(&self) -> bool {
+        self.policy.assistant != AssistantMode::Off
+            && !self.barge_off
+            && matches!(self.phase, Phase::Responding { job, .. } if self.notice_job != Some(job))
     }
 
     fn release(&mut self, now: Instant, out: &mut Vec<Action>) {
@@ -1043,6 +1137,8 @@ impl Machine {
         self.misses = 0;
         self.continuing = false;
         self.continuations = 0;
+        self.barge_listening = false;
+        self.notice_job = None;
         out.push(Action::Publish(AssistantState::Thinking { tool: None }));
         out.push(Action::StartTurn { job });
     }
@@ -4121,5 +4217,238 @@ mod tests {
         assert!(has_turn(&a));
         assert_eq!(s.m.follow_ups, 1);
         assert_eq!(s.m.misses, 0);
+    }
+
+    // ---- false barge-ins ---------------------------------------------------------------------
+
+    impl Sim {
+        /// A reply is playing and the barge-in detector fires; the microphone opens.
+        fn barge(&mut self, ms: u64) -> Vec<Action> {
+            let at = self.t(ms - 200);
+            let a = self.at(ms, Event::BargeIn { at });
+            self.at(ms + 10, Event::CaptureStarted);
+            a
+        }
+
+        /// What followed the barge-in was a recording with `speech_ms` of speech.
+        fn barge_recording(&mut self, ms: u64, speech_ms: u32) -> Vec<Action> {
+            self.at(ms, Event::SpeechStarted);
+            self.at(ms + 400, Event::SpeechEnded);
+            let job = self.job();
+            self.at(
+                ms + 410,
+                Event::Captured {
+                    job,
+                    speech_ms,
+                    silent_input: false,
+                },
+            )
+        }
+
+        fn not_caught(&mut self, ms: u64) -> Vec<Action> {
+            let job = self.job();
+            self.at(
+                ms,
+                Event::Transcribed {
+                    patient: false,
+                    job,
+                    empty: true,
+                    confidence: 0.0,
+                    text: String::new(),
+                },
+            )
+        }
+
+        fn a_reply(&mut self, ms: u64) {
+            // A new request and its spoken reply, from a follow-up window that is open.
+            self.at(ms, Event::SpeechStarted);
+            self.at(ms + 400, Event::SpeechEnded);
+            let job = self.job();
+            self.at(
+                ms + 410,
+                Event::Captured {
+                    job,
+                    speech_ms: 900,
+                    silent_input: false,
+                },
+            );
+            self.at(
+                ms + 800,
+                Event::Transcribed {
+                    patient: false,
+                    job,
+                    empty: false,
+                    confidence: 0.9,
+                    text: "and tomorrow".into(),
+                },
+            );
+            self.at(
+                ms + 1000,
+                Event::JobProgress {
+                    job,
+                    state: AssistantState::Speaking,
+                },
+            );
+        }
+    }
+
+    fn speaks(a: &[Action]) -> bool {
+        a.iter().any(|x| matches!(x, Action::Speak { .. }))
+    }
+
+    #[test]
+    fn a_barge_in_continues_the_conversation() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.m.misses = 1;
+        s.m.follow_ups = 2;
+        let a = s.barge(2000);
+        assert!(a.contains(&Action::CancelJob));
+        assert!(matches!(s.m.phase, Phase::Listening { .. }));
+        assert_eq!(s.m.misses, 1, "misses carry on");
+        assert_eq!(s.m.follow_ups, 2, "follow-ups carry on");
+        assert!(s.m.barge_listening);
+    }
+
+    #[test]
+    fn a_wake_word_or_click_over_a_reply_still_starts_afresh() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.m.misses = 2;
+        s.m.follow_ups = 2;
+        s.m.false_barge_ins = 1;
+        s.wake(2000);
+        assert_eq!((s.m.misses, s.m.follow_ups, s.m.false_barge_ins), (0, 0, 0));
+        assert!(!s.m.barge_listening);
+    }
+
+    #[test]
+    fn no_speech_after_a_barge_in_is_a_quiet_miss() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.barge(2000);
+        // Nothing usable (the voice gate threw it out, or it was her own voice).
+        let a = s.barge_recording(2100, 0);
+        assert!(!speaks(&a), "no apology: {a:?}");
+        assert!(
+            matches!(s.m.phase, Phase::FollowUp { .. }),
+            "{:?}",
+            s.m.phase
+        );
+        assert_eq!(s.m.misses, 1);
+        assert_eq!(s.m.false_barge_ins, 1);
+        assert!(!a.contains(&Action::StopBargeIn));
+    }
+
+    #[test]
+    fn an_unrecognised_transcript_after_a_barge_in_is_a_quiet_miss() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.barge(2000);
+        let a = s.barge_recording(2100, 900);
+        assert!(matches!(s.m.phase, Phase::Transcribing { .. }), "{a:?}");
+        let a = s.not_caught(2700);
+        assert!(!speaks(&a), "no apology: {a:?}");
+        assert!(
+            matches!(s.m.phase, Phase::FollowUp { .. }),
+            "{:?}",
+            s.m.phase
+        );
+        assert_eq!(s.m.misses, 1);
+        assert_eq!(s.m.false_barge_ins, 1);
+    }
+
+    #[test]
+    fn the_second_false_barge_in_turns_barge_in_off_for_the_conversation() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.barge(2000);
+        assert!(!s.barge_recording(2100, 0).contains(&Action::StopBargeIn));
+        // The user answers; a second reply starts, and is interrupted falsely again.
+        s.at(2600, Event::CaptureStarted);
+        s.a_reply(3000);
+        s.barge(5000);
+        let a = s.barge_recording(5100, 0);
+        assert_eq!(
+            a.iter().filter(|x| **x == Action::StopBargeIn).count(),
+            1,
+            "{a:?}"
+        );
+        assert!(!speaks(&a));
+        assert!(s.m.barge_off);
+
+        // A third reply in the same conversation cannot be interrupted any more.
+        s.at(5600, Event::CaptureStarted);
+        s.a_reply(6000);
+        assert!(matches!(s.m.phase, Phase::Responding { .. }));
+        assert!(!s.m.barge_in_allowed());
+        assert!(s.at(8000, Event::BargeIn { at: s.t(7800) }).is_empty());
+        assert!(matches!(s.m.phase, Phase::Responding { .. }));
+    }
+
+    #[test]
+    fn barge_in_comes_back_with_the_next_conversation() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.m.false_barge_ins = 2;
+        s.m.barge_off = true;
+        s.m.go_idle(&mut Vec::new());
+        assert!(!s.m.barge_off);
+        assert_eq!(s.m.false_barge_ins, 0);
+        s.through_a_reply();
+        assert!(s.m.barge_in_allowed());
+    }
+
+    #[test]
+    fn false_barge_ins_count_towards_giving_up() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.m.misses = MAX_MISSES - 1;
+        s.barge(2000);
+        let a = s.barge_recording(2100, 0);
+        assert_eq!(s.m.phase, Phase::Idle, "{a:?}");
+        assert!(!speaks(&a));
+        assert!(a.contains(&Action::Cue(Cue::Cancelled)));
+    }
+
+    #[test]
+    fn real_speech_after_a_barge_in_is_answered() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.barge(2000);
+        s.barge_recording(2100, 900);
+        let job = s.job();
+        let a = s.at(
+            2800,
+            Event::Transcribed {
+                patient: false,
+                job,
+                empty: false,
+                confidence: 0.9,
+                text: "no, the other one".into(),
+            },
+        );
+        assert!(a.contains(&Action::StartTurn { job }), "{a:?}");
+        assert!(!s.m.barge_listening);
+        assert_eq!(s.m.false_barge_ins, 0);
+    }
+
+    #[test]
+    fn nobody_can_talk_over_a_short_notice() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.at(0, Event::SpeechStarted); // ignored: idle
+        s.wake(0);
+        s.at(5, Event::CaptureStarted);
+        s.at(100, Event::SpeechStarted);
+        s.at(500, Event::SpeechEnded);
+        s.captured(510, 900);
+        let a = s.not_caught(800);
+        assert!(a.contains(&Action::Speak {
+            job: s.job(),
+            text: didnt_catch()
+        }));
+        assert!(!s.m.barge_in_allowed());
+        let phase = s.m.phase.clone();
+        assert!(s.at(1000, Event::BargeIn { at: s.t(900) }).is_empty());
+        assert_eq!(s.m.phase, phase, "the notice goes on");
     }
 }

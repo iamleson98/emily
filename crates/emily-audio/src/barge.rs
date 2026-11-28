@@ -36,6 +36,34 @@ const POLL: Duration = Duration::from_millis(100);
 /// Timeout for joining the watcher thread.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How far back the playback level looks (acoustic delay, the room's tail, the canceller's
+/// lag): the loudest the speakers were over this long is what an echo can still be made of.
+pub const PLAYBACK_WINDOW: Duration = Duration::from_millis(300);
+/// The mic must be quieter than this to never count as the user, whatever the playback does
+/// (RMS, full scale 1.0; about -46 dBFS). Speech quieter than this is not worth interrupting for.
+const ABS_FLOOR: f32 = 0.005;
+/// How much louder than the echo the user must be: 3 times in level, about +10 dB.
+const MARGIN: f32 = 3.0;
+/// The echo coupling (mic level over playback level) assumed before it is learned. High on
+/// purpose: until the room has been heard, only a loud voice may interrupt. Real residual
+/// echoes after the canceller are a fraction of this.
+const INITIAL_COUPLING: f32 = 0.3;
+/// The coupling is kept within these.
+const MIN_COUPLING: f32 = 0.02;
+/// An echo louder than half the playback is not an echo a canceller leaves behind; a ratio like
+/// that is the user (or a failed canceller), so it is neither learned nor allowed to raise the
+/// bar beyond 1.5 times the playback level.
+const MAX_COUPLING: f32 = 0.5;
+/// Playback quieter than this (RMS) teaches nothing and has no echo worth discounting.
+const MIN_PLAYBACK_RMS: f32 = 0.005;
+/// Learning steps: the estimate follows a louder echo quickly and a quieter one slowly, so it
+/// settles near the upper range of what echo does (an expectile of about the 85th percentile).
+const LEARN_UP: f32 = 0.1;
+const LEARN_DOWN: f32 = 0.02;
+/// The first this-many samples move the estimate down fast, to leave the cautious start.
+const LEARN_FAST_SAMPLES: u32 = 20;
+const LEARN_DOWN_FAST: f32 = 0.15;
+
 /// With a voice gate: speech needed before the first judgement.
 const FIRST_JUDGE_MS: u32 = 800;
 /// With a voice gate: speech between judgements while it keeps being rejected.
@@ -89,6 +117,22 @@ pub(crate) struct BargeInDetector<C: SpeechClassifier> {
     quiet: u32,
     /// The "ignored another voice" line has been logged for this stretch.
     logged: bool,
+    /// How loud the microphone is compared with what is being played (an echo's coupling),
+    /// learned while Emily speaks and kept for the whole conversation.
+    coupling: f32,
+    /// Samples the coupling has learned from.
+    learned: u32,
+    /// Smoothed-speech milliseconds of this stretch of playback that were too quiet to be the
+    /// user (judged to be Emily's echo), and the loudest of them.
+    echo_ms: u32,
+    echo_peak_mic: f32,
+    echo_playback: f32,
+    echo_logged: bool,
+    /// Sum of the mic levels of the frames counted as the user, and how many.
+    user_sum: f32,
+    user_frames: u32,
+    /// The latest playback level seen (for the logs).
+    last_playback: f32,
 }
 
 impl<C: SpeechClassifier> BargeInDetector<C> {
@@ -114,6 +158,15 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
             judged: false,
             quiet: 0,
             logged: false,
+            coupling: INITIAL_COUPLING,
+            learned: 0,
+            echo_ms: 0,
+            echo_peak_mic: 0.0,
+            echo_playback: 0.0,
+            echo_logged: false,
+            user_sum: 0.0,
+            user_frames: 0,
+            last_playback: 0.0,
         }
     }
 
@@ -137,14 +190,84 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
         self.judged = false;
         self.quiet = 0;
         self.logged = false;
+        self.user_sum = 0.0;
+        self.user_frames = 0;
     }
 
-    /// Feed one chunk. `speaking` is whether Emily's speech is playing right now.
+    /// The level the microphone must exceed, per frame, for speech to count as the user: the
+    /// echo Emily's playback can have made, with a margin. Without playback, only the floor.
+    fn threshold(&self, playback_rms: f32) -> f32 {
+        if playback_rms < MIN_PLAYBACK_RMS {
+            ABS_FLOOR
+        } else {
+            ABS_FLOOR.max(MARGIN * self.coupling * playback_rms)
+        }
+    }
+
+    /// Learn the coupling from one measurement (mic level over playback level).
+    fn learn(&mut self, mic_rms: f32, playback_rms: f32) {
+        if playback_rms < MIN_PLAYBACK_RMS || !mic_rms.is_finite() {
+            return;
+        }
+        let ratio = mic_rms / playback_rms;
+        if ratio > MAX_COUPLING {
+            return;
+        }
+        let ratio = ratio.max(MIN_COUPLING);
+        let down = if self.learned < LEARN_FAST_SAMPLES {
+            LEARN_DOWN_FAST
+        } else {
+            LEARN_DOWN
+        };
+        let rate = if ratio > self.coupling {
+            LEARN_UP
+        } else {
+            down
+        };
+        self.coupling =
+            (self.coupling + rate * (ratio - self.coupling)).clamp(MIN_COUPLING, MAX_COUPLING);
+        self.learned = self.learned.saturating_add(1);
+    }
+
+    fn log_fired(&self, speech_ms: u32) {
+        let mic = if self.user_frames > 0 {
+            self.user_sum / self.user_frames as f32
+        } else {
+            0.0
+        };
+        tracing::info!(
+            speech_ms,
+            mic_rms = r4(mic),
+            playback_rms = r4(self.last_playback),
+            coupling = r4(self.coupling),
+            threshold = r4(self.threshold(self.last_playback)),
+            "barge-in levels"
+        );
+    }
+
+    fn log_echo_rejected(&mut self) {
+        if self.echo_logged || self.echo_ms < BARGE_IN_SPEECH_MS {
+            return;
+        }
+        self.echo_logged = true;
+        tracing::info!(
+            speech_ms = self.echo_ms,
+            mic_rms = r4(self.echo_peak_mic),
+            playback_rms = r4(self.echo_playback),
+            coupling = r4(self.coupling),
+            threshold = r4(self.threshold(self.echo_playback)),
+            "barge-in ignored: sounded like Emily's own voice"
+        );
+    }
+
+    /// Feed one chunk. `speaking` is whether Emily's speech is playing right now;
+    /// `playback_rms` is the loudest her playback was over the last [`PLAYBACK_WINDOW`] (RMS).
     pub(crate) fn feed(
         &mut self,
         samples: &[f32],
         end: Instant,
         speaking: bool,
+        playback_rms: f32,
     ) -> Option<BargeIn> {
         if !speaking {
             // A short gap between sentences keeps the stretch (and the warm-up) going.
@@ -154,26 +277,49 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
             if gap_over {
                 self.speaking_since = None;
                 self.fired = false;
+                self.echo_ms = 0;
+                self.echo_peak_mic = 0.0;
+                self.echo_logged = false;
                 self.reset();
             }
             return None;
         }
         self.last_speaking = Some(end);
+        self.last_playback = playback_rms;
         let since = *self.speaking_since.get_or_insert(end);
         if self.fired {
             return None;
         }
         if end.saturating_duration_since(since) < BARGE_IN_WARMUP {
+            // Nothing counts yet, but the echo is already there to be measured: whatever the
+            // microphone hears now is (nearly always) Emily.
+            self.learn(rms(samples), playback_rms);
             self.reset();
             return None;
         }
 
         self.pending.extend_from_slice(samples);
+        // Taken out so that the frames can be read while the rest of `self` is updated.
+        let mut pending = std::mem::take(&mut self.pending);
         let mut start = 0;
         let mut found = None;
-        while self.pending.len() - start >= FRAME_SAMPLES {
-            let frame = &self.pending[start..start + FRAME_SAMPLES];
-            let raw = self.classifier.is_speech(frame);
+        while pending.len() - start >= FRAME_SAMPLES {
+            let frame = &pending[start..start + FRAME_SAMPLES];
+            let speech = self.classifier.is_speech(frame);
+            let level = rms(frame);
+            // Speech only counts as the user when it is louder than Emily's echo could be.
+            let raw = speech && level > self.threshold(playback_rms);
+            if speech {
+                if raw {
+                    self.user_sum += level;
+                    self.user_frames += 1;
+                } else {
+                    self.echo_ms += FRAME_MS;
+                    self.echo_peak_mic = self.echo_peak_mic.max(level);
+                    self.echo_playback = self.echo_playback.max(playback_rms);
+                    self.learn(level, playback_rms);
+                }
+            }
             if self.voice.is_some() {
                 self.hist.extend_from_slice(frame);
                 self.hist_raw.push(raw);
@@ -185,12 +331,15 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
                 found = Some(self.endpoint.speech_ms());
             }
         }
-        self.pending.drain(..start);
+        pending.drain(..start);
+        self.pending = pending;
+        self.log_echo_rejected();
         if self.voice.is_some() {
             return self.gated(found, end);
         }
         let speech_ms = found?;
         self.fired = true;
+        self.log_fired(speech_ms);
         let began = end
             .checked_sub(Duration::from_millis(u64::from(speech_ms)))
             .unwrap_or(end);
@@ -270,6 +419,7 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
 
     fn fire(&mut self, end: Instant, speech_ms: u32) -> BargeIn {
         self.fired = true;
+        self.log_fired(speech_ms);
         let began = self.began.unwrap_or(end);
         let floor = end
             .checked_sub(Duration::from_millis(u64::from(WINDOW_MS)) + LEAD)
@@ -277,6 +427,19 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
         let at = began.checked_sub(LEAD).unwrap_or(began).max(floor);
         BargeIn { at, speech_ms }
     }
+}
+
+/// Root mean square of `samples` (zero for none).
+fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+/// A level rounded for the logs.
+fn r4(x: f32) -> f32 {
+    (x * 10_000.0).round() / 10_000.0
 }
 
 /// A background thread that watches the microphone for the user talking over Emily and calls
@@ -338,7 +501,12 @@ fn watch<C: SpeechClassifier>(
             continue;
         };
         let speaking = link.is_active() && link.is_playing();
-        if let Some(found) = detector.feed(&samples, end, speaking) {
+        let playback = if speaking {
+            link.recent_playback_rms(PLAYBACK_WINDOW)
+        } else {
+            0.0
+        };
+        if let Some(found) = detector.feed(&samples, end, speaking, playback) {
             on_barge_in(found);
         }
     }
@@ -410,7 +578,7 @@ mod tests {
                 self.samples += CHUNK_SAMPLES as u64;
                 let end = self.t0 + Duration::from_secs_f64(self.samples as f64 / 16_000.0);
                 let chunk = vec![if speech { 0.5 } else { 0.0 }; CHUNK_SAMPLES];
-                if let Some(b) = d.feed(&chunk, end, speaking) {
+                if let Some(b) = d.feed(&chunk, end, speaking, 0.0) {
                     fired.get_or_insert(b);
                 }
             }
@@ -431,7 +599,7 @@ mod tests {
                 self.samples += CHUNK_SAMPLES as u64;
                 let end = self.t0 + Duration::from_secs_f64(self.samples as f64 / 16_000.0);
                 let chunk = vec![level; CHUNK_SAMPLES];
-                if let Some(b) = d.feed(&chunk, end, true) {
+                if let Some(b) = d.feed(&chunk, end, true, 0.0) {
                     fired.get_or_insert(b);
                 }
             }
@@ -573,5 +741,162 @@ mod tests {
         // Playback starts again with the user already talking: warm-up first.
         assert!(c.run(&mut d, 300, true, true).is_none());
         assert!(c.run(&mut d, 600, true, true).is_some());
+    }
+
+    // ---- echo-aware ---------------------------------------------------------------------------
+
+    /// A room with a speaker and a microphone: the microphone hears a scaled, delayed copy of
+    /// the playback plus whatever the "user" does.
+    struct Room {
+        t0: Instant,
+        n: u64,
+        gain: f32,
+        delay_chunks: usize,
+        played: Vec<Vec<f32>>,
+        rms_of: Vec<f32>,
+    }
+
+    impl Room {
+        fn new(gain: f32) -> Self {
+            Self {
+                t0: Instant::now(),
+                n: 0,
+                gain,
+                delay_chunks: 2,
+                played: Vec::new(),
+                rms_of: Vec::new(),
+            }
+        }
+
+        /// One 20 ms chunk: Emily plays at `amp` (0: silent), the user talks at `user`.
+        fn step(
+            &mut self,
+            d: &mut BargeInDetector<Marker>,
+            amp: f32,
+            user: f32,
+        ) -> Option<BargeIn> {
+            let g0 = self.n * CHUNK_SAMPLES as u64;
+            let play: Vec<f32> = (0..CHUNK_SAMPLES as u64)
+                .map(|i| {
+                    let g = (g0 + i) as f32;
+                    amp * ((0.05 * g + 0.3).sin() + 0.5 * (0.131 * g + 1.0).sin())
+                })
+                .collect();
+            let level = rms(&play);
+            self.played.push(play);
+            self.rms_of.push(level);
+            let k = self.played.len() - 1;
+            let mic: Vec<f32> = (0..CHUNK_SAMPLES)
+                .map(|i| {
+                    let g = (g0 + i as u64) as f32;
+                    let echo = k
+                        .checked_sub(self.delay_chunks)
+                        .map_or(0.0, |j| self.played[j][i] * self.gain);
+                    echo + user * (0.9 * g + 0.7).sin()
+                })
+                .collect();
+            let recent = self.rms_of[self.rms_of.len().saturating_sub(15)..]
+                .iter()
+                .fold(0.0f32, |m, v| m.max(*v));
+            self.n += 1;
+            let end = self.t0
+                + Duration::from_secs_f64((self.n * CHUNK_SAMPLES as u64) as f64 / 16_000.0);
+            d.feed(&mic, end, amp > 0.0, recent)
+        }
+
+        fn run(
+            &mut self,
+            d: &mut BargeInDetector<Marker>,
+            ms: u32,
+            amp: f32,
+            user: f32,
+        ) -> Option<BargeIn> {
+            let mut fired = None;
+            for _ in 0..ms / 20 {
+                if let Some(b) = self.step(d, amp, user) {
+                    fired.get_or_insert(b);
+                }
+            }
+            fired
+        }
+    }
+
+    #[test]
+    fn echo_alone_never_fires() {
+        for gain in [0.05, 0.15, 0.4] {
+            let mut d = BargeInDetector::new(Marker);
+            let mut room = Room::new(gain);
+            assert!(
+                room.run(&mut d, 6000, 0.3, 0.0).is_none(),
+                "echo gain {gain}"
+            );
+            assert!(d.echo_logged, "the rejection is logged once (gain {gain})");
+        }
+    }
+
+    #[test]
+    fn echo_that_gets_louder_and_softer_never_fires() {
+        let mut d = BargeInDetector::new(Marker);
+        let mut room = Room::new(0.2);
+        for amp in [0.1, 0.4, 0.15, 0.5, 0.05, 0.3, 0.2, 0.45] {
+            assert!(room.run(&mut d, 700, amp, 0.0).is_none(), "amp {amp}");
+        }
+    }
+
+    #[test]
+    fn a_louder_user_over_the_echo_fires() {
+        let mut d = BargeInDetector::new(Marker);
+        let mut room = Room::new(0.15);
+        assert!(room.run(&mut d, 2000, 0.3, 0.0).is_none());
+        let b = room.run(&mut d, 1000, 0.3, 0.3).expect("the user is heard");
+        assert!(b.speech_ms >= BARGE_IN_SPEECH_MS);
+    }
+
+    #[test]
+    fn the_coupling_is_learned_and_kept_between_replies() {
+        let mut d = BargeInDetector::new(Marker);
+        let mut room = Room::new(0.1);
+        room.run(&mut d, 3000, 0.3, 0.0);
+        let learned = d.coupling;
+        assert!(learned < INITIAL_COUPLING, "{learned}");
+        assert!(learned > 0.05, "{learned}");
+        // Emily stops, a pause, and the next reply starts: the estimate stays.
+        room.run(&mut d, 1000, 0.0, 0.0);
+        room.run(&mut d, 100, 0.3, 0.0);
+        assert!(
+            (d.coupling - learned).abs() < 0.05,
+            "{} vs {learned}",
+            d.coupling
+        );
+        // And the user is heard at once over the next reply, after its warm-up.
+        assert!(room.run(&mut d, 1500, 0.3, 0.6).is_some());
+    }
+
+    #[test]
+    fn with_silent_playback_any_speech_above_the_floor_counts() {
+        let mut d = BargeInDetector::new(Marker);
+        let mut room = Room::new(0.15);
+        // "Playing" a very quiet reply: nothing to discount.
+        room.run(&mut d, 500, 0.0005, 0.0);
+        assert!(room.run(&mut d, 600, 0.0005, 0.05).is_some());
+    }
+
+    #[test]
+    fn speech_below_the_floor_never_counts() {
+        let mut d = BargeInDetector::new(Marker);
+        let mut room = Room::new(0.15);
+        room.run(&mut d, 500, 0.0005, 0.0);
+        // About -60 dBFS: hiss, not a person.
+        assert!(room.run(&mut d, 2000, 0.0005, 0.0015).is_none());
+    }
+
+    #[test]
+    fn the_echo_and_the_voice_gate_must_both_agree() {
+        // The gate calls loud audio "another voice" (see `ByLevel`): a loud user over the
+        // echo is still not fired while it is judged to be somebody else.
+        let mut d = gated();
+        let mut room = Room::new(0.1);
+        room.run(&mut d, 1000, 0.3, 0.0);
+        assert!(room.run(&mut d, 3000, 0.3, 0.9).is_none());
     }
 }
