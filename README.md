@@ -116,6 +116,7 @@ idle_unload_secs = 300         # unload the speech models after this long withou
 # apps' volume a little while a conversation lasts. A Bluetooth headset microphone is not used.
 echo_cancel = true             # false = plain microphone and speakers; only "stop"/"Hey Emily" interrupt
 barge_in = true                # talk over Emily to interrupt her (needs echo_cancel)
+only_my_voice = true           # after `emily voice enroll`, ignore other voices (videos, TV, people)
 
 [agent]
 # name = "Emily"               # what the assistant calls itself (system prompt, menu, notifications);

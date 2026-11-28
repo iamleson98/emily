@@ -322,6 +322,10 @@ pub struct AudioConfig {
     /// Talk over Emily to interrupt her, without saying "stop" or "Hey Emily". Needs
     /// `echo_cancel`.
     pub barge_in: bool,
+    /// Once your voice is learned (`emily voice enroll`), ignore other voices (videos, the TV,
+    /// other people): they no longer interrupt Emily or end up in what she hears. Without a
+    /// learned voice this does nothing.
+    pub only_my_voice: bool,
 }
 
 impl AudioConfig {
@@ -350,6 +354,7 @@ impl Default for AudioConfig {
             earcons: true,
             echo_cancel: true,
             barge_in: true,
+            only_my_voice: true,
         }
     }
 }

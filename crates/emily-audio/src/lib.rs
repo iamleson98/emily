@@ -26,6 +26,7 @@ mod replay;
 mod resample;
 mod source;
 mod vad;
+mod voice;
 #[cfg(target_os = "macos")]
 mod vpio;
 mod wav;
@@ -41,6 +42,7 @@ pub use player::Player;
 pub use replay::{EndpointReplay, ReplayOptions, StreamingEndpointer, replay_endpointing};
 pub use resample::{StreamResampler, resample_mono};
 pub use vad::{EndpointConfig, EndpointEvent, Endpointer, trim_to_speech};
+pub use voice::{ACCEPT_AT, MIN_SCORED_MS, REJECT_BELOW, SpeakerScorer, Verdict, VoiceGate};
 pub use wav::{read_wav_16k_mono, write_wav};
 
 /// Sample rate everything downstream of capture uses.
