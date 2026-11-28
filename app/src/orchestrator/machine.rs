@@ -1275,6 +1275,10 @@ impl Machine {
                         out.push(Action::CancelCapture);
                         self.answer_held(out);
                     } else {
+                        tracing::info!(
+                            from_barge_in = self.barge_listening,
+                            "stopped listening: no speech started within 10 s"
+                        );
                         self.cancel(out);
                     }
                 }

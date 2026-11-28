@@ -514,6 +514,12 @@ struct GateState {
     cleared: bool,
     /// `SpeechStarted` has been sent.
     started: bool,
+    /// Windows judged, and how many of them were another voice (for the summary log).
+    judged: u32,
+    rejected: u32,
+    /// Lowest and highest window score seen (for the summary log).
+    min_score: Option<f32>,
+    max_score: Option<f32>,
     /// The endpointer started but the first verdict is not in, so `SpeechStarted` is held.
     pending_start: bool,
 }
@@ -707,6 +713,12 @@ impl<C: SpeechClassifier> Pipeline<C> {
         self.gate.since_judge = 0;
         let verdict = gate.judge(&audio, ms);
         self.gate.last = Some(verdict);
+        self.gate.judged += 1;
+        self.gate.rejected += u32::from(verdict.is_not_mine());
+        if let Some(score) = verdict.score() {
+            self.gate.min_score = Some(self.gate.min_score.map_or(score, |m| m.min(score)));
+            self.gate.max_score = Some(self.gate.max_score.map_or(score, |m| m.max(score)));
+        }
         if verdict.is_not_mine() {
             self.reject_window(emit);
         } else {
@@ -834,6 +846,18 @@ impl<C: SpeechClassifier> Pipeline<C> {
             .filter(|&(&ig, &raw)| ig && raw)
             .count() as u32
             * FRAME_MS;
+        if self.voice.is_some() {
+            // One line per recording, to tune the thresholds from real use (scores only).
+            tracing::info!(
+                windows = self.gate.judged,
+                other_voice_windows = self.gate.rejected,
+                min_score = ?self.gate.min_score,
+                max_score = ?self.gate.max_score,
+                final_score = ?voice.and_then(Verdict::score),
+                ignored_ms,
+                "voice check"
+            );
+        }
         if let Some(range) = self.kept_range() {
             self.flush_start(emit);
             let matched = self
