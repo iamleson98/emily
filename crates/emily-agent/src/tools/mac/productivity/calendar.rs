@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::super::osa::{self, Lang};
 use super::{clip, fmt_day, fmt_when, now_local, parse_json, parse_local, script, to_iso};
 use crate::error::AgentError;
-use crate::tools::{Tool, ToolContext, opt_str_field, str_field};
+use crate::tools::{Tool, ToolContext, opt_str_field, str_field, summary_excerpt};
 
 /// Listing a big calendar can be slow.
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -271,6 +271,12 @@ impl Tool for CalendarAdd {
 
     fn sensitive(&self) -> bool {
         true
+    }
+
+    fn confirm_summary(&self, input: &Value) -> Option<String> {
+        let title = summary_excerpt(opt_str_field(input, "title")?, 50);
+        let start = summary_excerpt(opt_str_field(input, "start")?, 20);
+        Some(format!("add “{title}” to your calendar at {start}"))
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {

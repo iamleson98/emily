@@ -223,6 +223,16 @@ impl Tool for Apps {
         input.get("action").and_then(Value::as_str) != Some("list")
     }
 
+    fn confirm_summary(&self, input: &Value) -> Option<String> {
+        let name = crate::tools::summary_excerpt(opt_str_field(input, "name")?, 40);
+        match input.get("action").and_then(Value::as_str)? {
+            "open" => Some(format!("open the app {name}")),
+            "quit" => Some(format!("quit the app {name}")),
+            "focus" => Some(format!("switch to the app {name}")),
+            _ => None,
+        }
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
         match enum_field(&input, "action", ACTIONS)?.as_str() {
             "list" => {

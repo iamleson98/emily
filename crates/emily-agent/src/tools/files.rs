@@ -14,7 +14,7 @@ use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 
 use super::file_ops::{FileOps, Mode, is_workspace_relative};
-use super::{Tool, ToolContext, opt_str_field, str_field};
+use super::{Tool, ToolContext, opt_str_field, str_field, summary_excerpt};
 use crate::error::AgentError;
 
 /// Largest file `read_file` will open.
@@ -240,6 +240,15 @@ pub(crate) fn window(text: &str, offset: usize) -> String {
     }
 }
 
+/// "512 bytes", "2 KB" for a confirmation summary.
+fn size_text(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} bytes")
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
 /// Writes (creates or overwrites) a text file in the workspace; with [`FileOps`] also under the
 /// home folder, after the user confirmed.
 pub struct WriteFile(pub(crate) Option<FileOps>);
@@ -255,6 +264,12 @@ impl Tool for WriteFile {
     /// after untrusted content was read.
     fn sensitive_for(&self, input: &Value) -> bool {
         self.0.is_none() || !path_outside_workspace(input)
+    }
+
+    fn confirm_summary(&self, input: &Value) -> Option<String> {
+        let path = summary_excerpt(opt_str_field(input, "path")?, 60);
+        let bytes = input.get("content").and_then(Value::as_str)?.len();
+        Some(format!("write {} to {path}", size_text(bytes)))
     }
 
     fn spec(&self) -> ToolSpec {
@@ -341,6 +356,12 @@ pub struct AppendFile;
 impl Tool for AppendFile {
     fn sensitive(&self) -> bool {
         true
+    }
+
+    fn confirm_summary(&self, input: &Value) -> Option<String> {
+        let path = summary_excerpt(opt_str_field(input, "path")?, 60);
+        let bytes = input.get("content").and_then(Value::as_str)?.len();
+        Some(format!("add {} to the end of {path}", size_text(bytes)))
     }
 
     fn spec(&self) -> ToolSpec {
@@ -582,6 +603,13 @@ pub struct OpenFile;
 impl Tool for OpenFile {
     fn sensitive(&self) -> bool {
         true
+    }
+
+    fn confirm_summary(&self, input: &Value) -> Option<String> {
+        Some(format!(
+            "open {} with its default app",
+            summary_excerpt(opt_str_field(input, "path")?, 60)
+        ))
     }
 
     fn spec(&self) -> ToolSpec {

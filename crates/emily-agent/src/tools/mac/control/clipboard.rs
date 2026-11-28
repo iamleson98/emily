@@ -87,6 +87,9 @@ impl Tool for ClipboardWrite {
         true
     }
 
+    // No `confirm_summary`: after web content the text to copy may be a harmful command the
+    // user would paste later, and a spoken summary cannot show it; stay blocked instead.
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
         let text = input
             .get("text")

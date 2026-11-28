@@ -112,6 +112,21 @@ impl Tool for OpenUrl {
         true
     }
 
+    fn confirm_summary(&self, input: &Value) -> Option<String> {
+        if let Some(to) = opt_str_field(input, "directions_to") {
+            return Some(format!(
+                "open Apple Maps directions to {}",
+                crate::tools::summary_excerpt(to, 50)
+            ));
+        }
+        let url = opt_str_field(input, "url")?;
+        Some(if url.to_ascii_lowercase().starts_with("maps:") {
+            "open a search in Apple Maps".to_owned()
+        } else {
+            format!("open {} in your browser", crate::tools::summary_url(url))
+        })
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
         let (url, what) = match (
             opt_str_field(&input, "url"),

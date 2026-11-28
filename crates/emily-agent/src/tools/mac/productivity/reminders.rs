@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::super::osa::{self, Lang};
 use super::{clip, fmt_when, now_local, parse_json, parse_local, script, to_iso};
 use crate::error::AgentError;
-use crate::tools::{Tool, ToolContext, opt_str_field, str_field};
+use crate::tools::{Tool, ToolContext, opt_str_field, str_field, summary_excerpt};
 
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_LISTED: usize = 20;
@@ -203,6 +203,15 @@ impl Tool for Reminders {
 
     fn sensitive(&self) -> bool {
         true
+    }
+
+    fn confirm_summary(&self, input: &Value) -> Option<String> {
+        let title = summary_excerpt(opt_str_field(input, "title")?, 50);
+        match input.get("action").and_then(Value::as_str)? {
+            "add" => Some(format!("add the reminder “{title}”")),
+            "complete" => Some(format!("mark the reminder “{title}” as done")),
+            _ => None,
+        }
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {

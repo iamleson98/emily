@@ -320,6 +320,12 @@ impl Downmixer {
     }
 }
 
+/// Does this stream error end the stream? A buffer underrun/overrun (xrun) is only a glitch:
+/// cpal documents that the stream keeps running.
+fn is_fatal_stream_error(kind: cpal::ErrorKind) -> bool {
+    !matches!(kind, cpal::ErrorKind::Xrun)
+}
+
 fn build_stream(
     selection: &DeviceSelection,
     data_tx: SyncSender<RawChunk>,
@@ -344,6 +350,12 @@ fn build_stream(
     }
     let mut mixer = Downmixer::new(channels, rate, data_tx, free_rx, overruns);
     let on_err = move |e: cpal::Error| {
+        if !is_fatal_stream_error(e.kind()) {
+            // A glitch; the stream keeps running (a truly dead stream is caught by the hub's
+            // stall check). Closing the microphone for it cost the wake word 30 s.
+            tracing::debug!(error = %e, "input stream glitch; keeping the stream");
+            return;
+        }
         tracing::error!(error = %e, "input stream error");
         failure.set(AudioError::from_cpal(&e, true));
     };
@@ -491,6 +503,18 @@ mod tests {
         d.process(&[0.75f32, 0.75]);
         assert_eq!(rx.try_recv().unwrap().samples, vec![0.25, 0.75]);
         assert_eq!(overruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn only_glitches_keep_the_stream_open() {
+        assert!(!is_fatal_stream_error(cpal::ErrorKind::Xrun));
+        for kind in [
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::PermissionDenied,
+            cpal::ErrorKind::DeviceChanged,
+        ] {
+            assert!(is_fatal_stream_error(kind), "{kind:?}");
+        }
     }
 
     #[test]

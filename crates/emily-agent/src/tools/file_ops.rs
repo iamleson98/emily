@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 
 use super::files::{MAX_READ_BYTES, MAX_WRITE_BYTES, write_atomic};
 use super::mac::osa;
-use super::{Tool, ToolContext, str_field};
+use super::{Tool, ToolContext, str_field, summary_excerpt};
 use crate::confirm::PendingAction;
 use crate::error::AgentError;
 
@@ -554,6 +554,11 @@ impl Tool for EditFile {
             .is_none_or(is_workspace_relative)
     }
 
+    fn confirm_summary(&self, input: &Value) -> Option<String> {
+        let path = summary_excerpt(input.get("path")?.as_str()?, 60);
+        Some(format!("edit {path} (replace some of its text)"))
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit_file".into(),
@@ -834,6 +839,12 @@ impl Tool for MoveFile {
                 .and_then(Value::as_str)
                 .is_none_or(is_workspace_relative)
         })
+    }
+
+    fn confirm_summary(&self, input: &Value) -> Option<String> {
+        let from = summary_excerpt(input.get("from")?.as_str()?, 50);
+        let to = summary_excerpt(input.get("to")?.as_str()?, 50);
+        Some(format!("move {from} to {to}"))
     }
 
     fn spec(&self) -> ToolSpec {

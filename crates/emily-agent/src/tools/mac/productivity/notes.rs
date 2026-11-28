@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use super::super::osa::{self, Lang};
 use super::{clip, parse_json, script};
 use crate::error::AgentError;
-use crate::tools::{Tool, ToolContext, opt_str_field, str_field, truncate_with_note};
+use crate::tools::{
+    Tool, ToolContext, opt_str_field, str_field, summary_excerpt, truncate_with_note,
+};
 
 /// Searching bodies of a big Notes library is slow.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -306,6 +308,13 @@ impl Tool for NotesCreate {
 
     fn sensitive(&self) -> bool {
         true
+    }
+
+    fn confirm_summary(&self, input: &Value) -> Option<String> {
+        Some(format!(
+            "create a note titled “{}”",
+            summary_excerpt(opt_str_field(input, "title")?, 50)
+        ))
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {

@@ -196,6 +196,15 @@ pub trait Tool: Send + Sync {
         self.sensitive()
     }
 
+    /// A short description of what this exact call would do, for the confirmation question
+    /// when the call was blocked because the turn read untrusted content. Built by code from
+    /// the arguments only, with fixed wording and short, sanitised excerpts ("open
+    /// example.com/page in your browser"); never a long untrusted text. `None` (the default):
+    /// no honest short summary exists, so the call stays blocked ([`BLOCKED_BY_TAINT`]).
+    fn confirm_summary(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
     /// Called when the conversation is reset or its session ends; tools holding per-session
     /// state drop it here.
     fn reset_session(&self) {}
@@ -518,6 +527,33 @@ pub(crate) fn opt_str_field<'a>(input: &'a serde_json::Value, key: &str) -> Opti
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+/// An excerpt of `text` for a confirmation summary: invisible and control characters shown as
+/// escapes, URLs reduced to their host, cut to `max` characters.
+pub(crate) fn summary_excerpt(text: &str, max: usize) -> String {
+    let cut: String = text.trim().chars().take(max + 1).collect();
+    let mut out = crate::confirm::sanitize_description(&cut);
+    if out.chars().count() > max {
+        out = out.chars().take(max).collect();
+        out.push('…');
+    }
+    out
+}
+
+/// A link for a confirmation summary: host and a short path, without scheme, credentials,
+/// query or fragment ("example.com/docs/page"). Not a URL any more, so it cannot be clicked.
+pub(crate) fn summary_url(url: &str) -> String {
+    let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let shown = if path.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{host}/{path}")
+    };
+    summary_excerpt(&shown, 60)
 }
 
 /// Await `fut` unless `cancel` fires first.
