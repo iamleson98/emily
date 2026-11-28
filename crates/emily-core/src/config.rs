@@ -313,6 +313,30 @@ pub struct AudioConfig {
     pub min_speech_ms: u32,
     /// Play short start/stop/error sounds.
     pub earcons: bool,
+    /// During a conversation, play Emily's voice and record the microphone through macOS's
+    /// built-in echo canceller (a Voice-Processing I/O unit), so her own voice is removed from
+    /// what the microphone hears. Needs the default input and output devices (it is not used
+    /// when `input_device` or `output_device` is set) and slightly lowers other apps' volume
+    /// while a conversation lasts.
+    pub echo_cancel: bool,
+    /// Talk over Emily to interrupt her, without saying "stop" or "Hey Emily". Needs
+    /// `echo_cancel`.
+    pub barge_in: bool,
+}
+
+impl AudioConfig {
+    /// Should conversations use the echo canceller? It binds to the default devices, so
+    /// naming an input or output device turns it off.
+    pub fn use_echo_cancel(&self) -> bool {
+        self.echo_cancel
+            && self.input_device.trim().is_empty()
+            && self.output_device.trim().is_empty()
+    }
+
+    /// Should the user be able to interrupt by talking? Needs the echo canceller.
+    pub fn use_barge_in(&self) -> bool {
+        self.barge_in && self.use_echo_cancel()
+    }
 }
 
 impl Default for AudioConfig {
@@ -324,6 +348,8 @@ impl Default for AudioConfig {
             end_silence_ms: 1400,
             min_speech_ms: 250,
             earcons: true,
+            echo_cancel: true,
+            barge_in: true,
         }
     }
 }
@@ -1081,6 +1107,37 @@ mod tests {
     fn default_roundtrips_through_toml() {
         let text = Config::default().to_toml().unwrap();
         assert_eq!(Config::from_toml(&text).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn echo_cancel_and_barge_in_are_on_by_default() {
+        let a = Config::default().audio;
+        assert!(a.echo_cancel && a.barge_in);
+        assert!(a.use_echo_cancel() && a.use_barge_in());
+        // Absent from an older config file: still on.
+        let cfg = Config::from_toml("[audio]\nearcons = false\n").unwrap();
+        assert!(cfg.audio.use_echo_cancel() && cfg.audio.use_barge_in());
+    }
+
+    #[test]
+    fn a_named_device_turns_echo_cancellation_off() {
+        let mut a = Config::default().audio;
+        a.input_device = "USB Mic".into();
+        assert!(!a.use_echo_cancel() && !a.use_barge_in());
+        a.input_device = "  ".into();
+        assert!(a.use_echo_cancel(), "blank means the default");
+        a.output_device = "Speakers".into();
+        assert!(!a.use_echo_cancel() && !a.use_barge_in());
+    }
+
+    #[test]
+    fn barge_in_needs_echo_cancellation() {
+        let mut a = Config::default().audio;
+        a.echo_cancel = false;
+        assert!(!a.use_echo_cancel() && !a.use_barge_in());
+        a.echo_cancel = true;
+        a.barge_in = false;
+        assert!(a.use_echo_cancel() && !a.use_barge_in());
     }
 
     #[test]

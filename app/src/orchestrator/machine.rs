@@ -96,6 +96,11 @@ pub enum Event {
         /// words right after "Hey Emily" are kept.
         at: Instant,
     },
+    /// The user started talking over Emily's reply (heard on the echo-cancelled microphone).
+    BargeIn {
+        /// Where the recording should start: a little before their first word, so it is in it.
+        at: Instant,
+    },
     /// Learning the wake word finished (or could not start).
     TrainingFinished,
     /// Nobody spoke within the follow-up window.
@@ -837,6 +842,18 @@ impl Machine {
         }
     }
 
+    /// The user talked over the reply: what "Hey Emily" does while she is answering (stop the
+    /// audio, cancel the turn, listen from the first word), and nothing at any other time.
+    fn barge_in(&mut self, at: Instant, now: Instant, out: &mut Vec<Action>) {
+        if self.policy.assistant == AssistantMode::Off
+            || !matches!(self.phase, Phase::Responding { .. })
+        {
+            return;
+        }
+        out.push(Action::CancelJob);
+        self.start_session(Source::Wake, false, now, Some(at), out);
+    }
+
     fn release(&mut self, now: Instant, out: &mut Vec<Action>) {
         if let Phase::Listening {
             hold: true,
@@ -1065,6 +1082,7 @@ impl Machine {
                 }
             }
             Event::Wake { kind, own_name, at } => self.wake(kind, own_name, at, out),
+            Event::BargeIn { at } => self.barge_in(at, now, out),
             Event::FollowUpTimeout => {
                 if matches!(self.phase, Phase::FollowUp { .. }) {
                     // Nobody answered: say goodbye softly.
@@ -2399,6 +2417,95 @@ mod tests {
         // The cancelled turn winding down changes nothing.
         assert!(s.at(2100, Event::JobFinished { job }).is_empty());
         assert!(matches!(s.m.phase, Phase::Listening { .. }));
+    }
+
+    #[test]
+    fn talking_over_a_reply_does_what_the_wake_word_does() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let job = s.through_a_reply();
+        let began = s.t(1800);
+        let a = s.at(2000, Event::BargeIn { at: began });
+        assert_eq!(
+            a,
+            vec![
+                Action::CancelJob,
+                Action::PrewarmModels,
+                Action::WakeAck,
+                Action::StartCapture {
+                    preroll_from: Some(began)
+                },
+                Action::ArmNoSpeechTimeout
+            ],
+            "stop the audio, cancel the turn, listen from the first word, no earcon"
+        );
+        assert!(matches!(s.m.phase, Phase::Listening { hold: false, .. }));
+        assert!(s.at(2100, Event::JobFinished { job }).is_empty());
+        assert!(matches!(s.m.phase, Phase::Listening { .. }));
+    }
+
+    #[test]
+    fn talking_over_a_reply_works_in_click_mode() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let _ = s.through_a_reply();
+        s.m.policy.assistant = AssistantMode::Click;
+        let a = s.at(2000, Event::BargeIn { at: s.t(1800) });
+        assert_eq!(a[0], Action::CancelJob);
+        assert!(matches!(s.m.phase, Phase::Listening { .. }));
+    }
+
+    #[test]
+    fn talking_is_ignored_outside_a_reply() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let barge = |s: &mut Sim, ms: u64| s.at(ms, Event::BargeIn { at: s.t(ms) });
+        // Idle.
+        let before = s.m.clone();
+        assert!(barge(&mut s, 10).is_empty());
+        assert_eq!(s.m, before);
+        // Listening, then finishing and transcribing.
+        s.wake(100);
+        s.at(105, Event::CaptureStarted);
+        let before = s.m.clone();
+        assert!(barge(&mut s, 200).is_empty());
+        assert_eq!(s.m, before);
+        s.at(300, Event::SpeechStarted);
+        s.at(310, Event::SpeechEnded);
+        assert!(matches!(s.m.phase, Phase::Finishing { .. }));
+        assert!(barge(&mut s, 320).is_empty());
+        let job = s.job();
+        s.at(
+            330,
+            Event::Captured {
+                job,
+                speech_ms: 1200,
+                silent_input: false,
+            },
+        );
+        assert!(matches!(s.m.phase, Phase::Transcribing { .. }));
+        assert!(barge(&mut s, 340).is_empty());
+        assert!(matches!(s.m.phase, Phase::Transcribing { .. }));
+    }
+
+    #[test]
+    fn talking_is_ignored_in_a_follow_up_window() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let job = s.through_a_reply();
+        s.at(3000, Event::JobFinished { job });
+        assert!(
+            matches!(s.m.phase, Phase::FollowUp { .. }),
+            "{:?}",
+            s.m.phase
+        );
+        let before = s.m.clone();
+        assert!(s.at(3100, Event::BargeIn { at: s.t(3000) }).is_empty());
+        assert_eq!(s.m, before);
+    }
+
+    #[test]
+    fn talking_is_ignored_when_emily_is_off() {
+        let mut s = Sim::siri(AssistantMode::Off);
+        let before = s.m.clone();
+        assert!(s.at(10, Event::BargeIn { at: s.t(0) }).is_empty());
+        assert_eq!(s.m, before);
     }
 
     #[test]

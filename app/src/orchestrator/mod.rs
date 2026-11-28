@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 
 use emily_agent::agent::UserTurn;
 use emily_agent::{JobEvent, JobOutcome, JobStatus, TimerEvent};
-use emily_audio::{AudioError, Capture, CaptureEvent, CaptureOptions, Cue, MicHub, Utterance};
+use emily_audio::{
+    AudioError, BargeInWatcher, Capture, CaptureEvent, CaptureOptions, Cue, MicHub, Utterance,
+};
 use emily_core::config::AssistantMode;
 use emily_core::{AssistantState, Config};
 use emily_stt::{SttError, TranscribeOptions};
@@ -218,6 +220,13 @@ enum TaskMsg {
         job: JobId,
     },
     Reloaded(Result<Box<Runtime>, String>),
+    /// The user started talking over Emily's reply (heard on the echo-cancelled microphone).
+    BargeIn {
+        /// Where the recording of their words starts.
+        at: Instant,
+        /// How much speech was heard before this fired (for the log).
+        speech_ms: u32,
+    },
     /// The wake-word detector finished starting (or failed to).
     WakeStarted {
         generation: u64,
@@ -267,6 +276,23 @@ struct WakeKey {
     phrase: String,
     sensitivity: f32,
     extra_keywords: Vec<String>,
+}
+
+/// Echo cancellation for the length of one conversation: the microphone hub is switched to the
+/// echo-cancelling stream (which also plays Emily's voice) when the first turn starts and back
+/// when the machine goes idle, and while it is on a watcher listens for the user talking over
+/// her.
+#[derive(Default)]
+struct EchoSession {
+    /// The hub (the one that was switched, whatever a reload does to the runtime).
+    hub: Option<MicHub>,
+    /// Switched on and not yet released.
+    engaged: bool,
+    watcher: Option<BargeInWatcher>,
+    /// Switching back, in the background; the next conversation waits for it.
+    releasing: Option<JoinHandle<()>>,
+    /// The "a device is named in the config" rule has been logged.
+    rule_logged: bool,
 }
 
 /// The wake-word detector's place in the app.
@@ -512,6 +538,8 @@ pub struct Orchestrator {
     wake_extra: Vec<String>,
     /// The hub is told to avoid a Bluetooth microphone (only while the wake word listens).
     avoid_bluetooth: bool,
+    /// Echo cancellation and barge-in for the current conversation.
+    echo: EchoSession,
     /// When the running detector started: the microphone is judged only after it has had time
     /// to deliver something.
     wake_started_at: Option<Instant>,
@@ -599,6 +627,7 @@ impl Orchestrator {
             wake_backoff: Backoff::default(),
             wake_notified: false,
             avoid_bluetooth: false,
+            echo: EchoSession::default(),
             wake_started_at: None,
             training: None,
             next_training: 0,
@@ -734,6 +763,7 @@ impl Orchestrator {
             }
             at = Instant::now();
         }
+        self.sync_echo();
         self.apply_parked_reload();
         self.sync_wake();
     }
@@ -804,6 +834,7 @@ impl Orchestrator {
                 self.reload_in_flight = false;
                 self.on_reloaded(result);
             }
+            TaskMsg::BargeIn { at, speech_ms } => self.on_barge_in(at, speech_ms, now).await,
             TaskMsg::WakeStarted { generation, result } => self.on_wake_started(generation, result),
             TaskMsg::WakeModel(result) => self.on_wake_model(result),
             TaskMsg::ModeSaved(Ok(())) => {}
@@ -813,8 +844,110 @@ impl Orchestrator {
                     .emit(UiEvent::Notice(format!("Couldn't save the mode: {e}")));
             }
         }
+        self.sync_echo();
         self.apply_parked_reload();
         self.sync_wake();
+    }
+
+    // ---- echo cancellation and barge-in -------------------------------------------------------
+
+    /// The user talked over Emily's reply. Only counts while a conversation is on the echo
+    /// canceller and a reply is under way; anything else is a late or stray detection.
+    async fn on_barge_in(&mut self, at: Instant, speech_ms: u32, now: Instant) {
+        if !self.echo.engaged || !matches!(self.machine.phase, Phase::Responding { .. }) {
+            tracing::debug!(speech_ms, "ignoring a barge-in outside a reply");
+            return;
+        }
+        tracing::info!(speech_ms, "barge-in");
+        self.step(Event::BargeIn { at }, now).await;
+    }
+
+    /// Start of a turn: switch the microphone to the echo canceller (it also plays the reply),
+    /// and listen for the user talking over it. The switch happens before the turn starts, so
+    /// the first sentence already goes through it. Never fails: without the echo canceller
+    /// everything works as before, minus talking over Emily.
+    async fn engage_echo(&mut self) {
+        if self.echo.engaged {
+            return;
+        }
+        let audio = &self.rt.cfg.audio;
+        if !audio.echo_cancel {
+            return;
+        }
+        if !audio.use_echo_cancel() {
+            if !std::mem::replace(&mut self.echo.rule_logged, true) {
+                tracing::info!(
+                    "echo cancellation is off because an input or output device is set in the \
+                     config (it needs the default devices); say \"stop\" or \"Hey Emily\" to \
+                     interrupt"
+                );
+            }
+            return;
+        }
+        let Some(hub) = self.hub() else { return };
+        if self.rt.player.is_none() {
+            return;
+        }
+        if let Some(previous) = self.echo.releasing.take() {
+            let _ = previous.await;
+        }
+        let watch = audio.use_barge_in();
+        let tx = self.msgs_tx.clone();
+        self.echo.engaged = true;
+        self.echo.hub = Some(hub.clone());
+        // Opening the unit takes a moment and blocks: off the async threads. The turn waits
+        // for it, so its cost is logged (`engage_ms`) to check it stays small.
+        let began = Instant::now();
+        let link = hub.echo_link();
+        let started = tokio::task::spawn_blocking(move || {
+            hub.set_echo_cancel(true);
+            if !watch {
+                return Ok(None);
+            }
+            BargeInWatcher::start(&hub, hub.echo_link(), move |found| {
+                let _ = tx.send(TaskMsg::BargeIn {
+                    at: found.at,
+                    speech_ms: found.speech_ms,
+                });
+            })
+            .map(Some)
+        })
+        .await;
+        tracing::info!(
+            engage_ms = began.elapsed().as_millis() as u64,
+            active = link.is_active(),
+            "echo cancellation engaged for this conversation"
+        );
+        match started {
+            Ok(Ok(watcher)) => self.echo.watcher = watcher,
+            Ok(Err(e)) => tracing::warn!("could not listen for talking over Emily: {e}"),
+            Err(e) => tracing::warn!("starting echo cancellation failed: {e}"),
+        }
+    }
+
+    /// Back to the plain microphone and speakers once the conversation is over.
+    fn sync_echo(&mut self) {
+        if self.echo.engaged && self.machine.phase == Phase::Idle {
+            self.release_echo();
+        }
+    }
+
+    /// Stop listening for barge-in and switch the hub back (in the background; the audio of
+    /// subscribers such as the wake word continues on the plain microphone).
+    fn release_echo(&mut self) {
+        if !self.echo.engaged {
+            return;
+        }
+        self.echo.engaged = false;
+        let watcher = self.echo.watcher.take();
+        let Some(hub) = self.echo.hub.take() else {
+            return;
+        };
+        // The previous release, if any, was awaited when this conversation engaged.
+        self.echo.releasing = Some(tokio::task::spawn_blocking(move || {
+            drop(watcher);
+            hub.set_echo_cancel(false);
+        }));
     }
 
     // ---- the background task ------------------------------------------------------------------
@@ -1439,7 +1572,10 @@ impl Orchestrator {
             Action::EndSession => self.end_session(),
             Action::SetMode(mode) => self.on_mode_set(mode),
             Action::Transcribe { job } => return self.transcribe(job),
-            Action::StartTurn { job } => self.start_turn(job),
+            Action::StartTurn { job } => {
+                self.engage_echo().await;
+                self.start_turn(job);
+            }
             Action::Speak { job, text } => self.start_notice(job, text),
             Action::CancelJob => self.cancel_job(),
             Action::WarmProvider => {
@@ -2155,6 +2291,10 @@ impl Orchestrator {
         self.cancel_job();
         self.cancel_training();
         self.discard_capture();
+        self.release_echo();
+        if let Some(releasing) = self.echo.releasing.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), releasing).await;
+        }
         if let WakeSlot::Running { listener, .. } = std::mem::replace(&mut self.wake, WakeSlot::Off)
         {
             let _ = tokio::task::spawn_blocking(move || listener.stop()).await;
@@ -3564,6 +3704,65 @@ mod tests {
         o.on_wake_event(detected(WakeLabel::Wake)).await;
         assert!(matches!(o.machine.phase, Phase::Listening { .. }));
         assert!(o.job.is_none());
+    }
+
+    #[tokio::test]
+    async fn talking_over_a_reply_interrupts_it_while_echo_cancellation_is_on() {
+        let (mut o, _ui) = orchestrator().await;
+        let gate = gate_saying(&["It will be sunny all week."]);
+        o.job = Some(job_handle(5, &gate));
+        o.machine.phase = Phase::Responding {
+            job: 5,
+            speaking: true,
+        };
+        o.echo.engaged = true;
+        let at = Instant::now();
+        o.on_task_msg(TaskMsg::BargeIn { at, speech_ms: 360 }).await;
+        assert!(matches!(o.machine.phase, Phase::Listening { .. }));
+        assert!(o.job.is_none(), "the turn was cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_stray_barge_in_changes_nothing() {
+        let (mut o, _ui) = orchestrator().await;
+        let gate = gate_saying(&["It will be sunny all week."]);
+        o.job = Some(job_handle(5, &gate));
+        o.machine.phase = Phase::Responding {
+            job: 5,
+            speaking: true,
+        };
+        // Not engaged (a late message from a watcher that was already released).
+        o.on_task_msg(TaskMsg::BargeIn {
+            at: Instant::now(),
+            speech_ms: 360,
+        })
+        .await;
+        assert!(matches!(o.machine.phase, Phase::Responding { .. }));
+        assert!(o.job.is_some());
+        // Engaged but not replying.
+        o.echo.engaged = true;
+        o.machine.phase = Phase::Idle;
+        o.on_task_msg(TaskMsg::BargeIn {
+            at: Instant::now(),
+            speech_ms: 360,
+        })
+        .await;
+        assert_eq!(o.machine.phase, Phase::Idle);
+    }
+
+    #[tokio::test]
+    async fn echo_cancellation_ends_when_the_machine_goes_idle() {
+        let (mut o, _ui) = orchestrator().await;
+        o.echo.engaged = true;
+        o.machine.phase = Phase::Responding {
+            job: 1,
+            speaking: false,
+        };
+        o.sync_echo();
+        assert!(o.echo.engaged, "still in the conversation");
+        o.machine.phase = Phase::Idle;
+        o.sync_echo();
+        assert!(!o.echo.engaged);
     }
 
     #[tokio::test]

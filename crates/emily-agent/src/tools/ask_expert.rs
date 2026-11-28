@@ -151,7 +151,7 @@ impl Tool for AskExpert {
     }
 
     fn spoken_hint(&self, _input: &Value) -> Option<String> {
-        Some("Let me think about that properly.".into())
+        Some("Let me think about that properly. It may take a minute.".into())
     }
 
     fn timeout(&self) -> Duration {
@@ -451,7 +451,7 @@ mod tests {
 
         assert_eq!(
             tool.spoken_hint(&json!({})).as_deref(),
-            Some("Let me think about that properly.")
+            Some("Let me think about that properly. It may take a minute.")
         );
         assert_eq!(tool.timeout(), Duration::from_secs(90));
         assert!(!tool.sensitive());

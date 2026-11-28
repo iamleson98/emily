@@ -13,9 +13,11 @@
 #![warn(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod barge;
 mod capture;
 mod cues;
 mod devices;
+mod echo;
 mod error;
 mod hub;
 mod player;
@@ -24,11 +26,15 @@ mod replay;
 mod resample;
 mod source;
 mod vad;
+#[cfg(target_os = "macos")]
+mod vpio;
 mod wav;
 
+pub use barge::{BARGE_IN_SPEECH_MS, BARGE_IN_WARMUP, BargeIn, BargeInWatcher};
 pub use capture::{Capture, CaptureEvent, CaptureOptions, Utterance};
 pub use cues::{Cue, synthesize_cue};
 pub use devices::{list_input_devices, list_output_devices};
+pub use echo::EchoLink;
 pub use error::AudioError;
 pub use hub::{CHUNK_SAMPLES as MIC_CHUNK_SAMPLES, MicChunk, MicFeeder, MicHub, MicSubscription};
 pub use player::Player;

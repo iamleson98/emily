@@ -28,6 +28,7 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use crate::STT_SAMPLE_RATE;
+use crate::echo::EchoLink;
 use crate::error::AudioError;
 use crate::probe::ZeroProbe;
 use crate::resample::StreamResampler;
@@ -211,12 +212,15 @@ impl Core {
         self.subscriber_count.load(Ordering::Acquire)
     }
 
-    /// A new stream is about to start: the ring would otherwise splice two timelines.
-    fn begin_run(&self) {
-        let mut st = lock(&self.state);
-        st.ring.clear();
-        st.ring_samples = 0;
-        drop(st);
+    /// A new stream is about to start: the ring would otherwise splice two timelines (unless
+    /// `keep_ring`: a switch between the plain and the echo-cancelled microphone, where the
+    /// history stays useful and a short gap in it is harmless).
+    fn begin_run(&self, keep_ring: bool) {
+        if !keep_ring {
+            let mut st = lock(&self.state);
+            st.ring.clear();
+            st.ring_samples = 0;
+        }
         self.silent.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.open.store(true, Ordering::Release);
@@ -224,10 +228,15 @@ impl Core {
 
     /// The stream ended without failure (idle close, or being replaced).
     fn end_run(&self) {
-        self.open.store(false, Ordering::Release);
+        self.end_run_keep_ring();
         let mut st = lock(&self.state);
         st.ring.clear();
         st.ring_samples = 0;
+    }
+
+    /// The stream is being swapped for another one that continues the same timeline.
+    fn end_run_keep_ring(&self) {
+        self.open.store(false, Ordering::Release);
     }
 
     /// The stream failed: close every subscription (their queues drain, then disconnect).
@@ -290,6 +299,9 @@ struct Run {
     selection: DeviceSelection,
     bluetooth: bool,
     avoided_bluetooth: bool,
+    /// The stream is the echo-cancelling one (playback goes through it while it runs).
+    duplex: bool,
+    link: EchoLink,
 }
 
 impl Run {
@@ -298,6 +310,9 @@ impl Run {
     fn shutdown(mut self) {
         self.stop.store(true, Ordering::Release);
         drop(self.guard.take());
+        if self.duplex {
+            self.link.deactivate();
+        }
         if let Some(h) = self.pump.take()
             && thread::current().id() != self.pump_thread
         {
@@ -323,6 +338,11 @@ impl Run {
 
 struct Inner {
     source: Arc<dyn InputSource>,
+    /// The echo-cancelling source (macOS voice-processing unit), if this platform has one.
+    duplex: Option<Arc<dyn InputSource>>,
+    link: EchoLink,
+    /// The hub was asked to use the echo-cancelling source while a conversation lasts.
+    want_duplex: AtomicBool,
     timings: HubTimings,
     cfg: Mutex<DeviceSelection>,
     /// `Some` while a stream is open. Held across open/close so those serialize; always taken
@@ -349,9 +369,9 @@ impl Drop for Inner {
 
 impl Inner {
     /// Open the stream and start the pump. Called with the lifecycle lock held.
-    fn start_run(self: &Arc<Self>) -> Result<Run, AudioError> {
+    fn start_run(self: &Arc<Self>, keep_ring: bool) -> Result<Run, AudioError> {
         let selection = lock(&self.cfg).clone();
-        let input = self.source.open(&selection)?;
+        let (input, duplex) = self.open_input(&selection)?;
         if input.avoided_bluetooth && !self.bluetooth_logged.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 device = %input.device,
@@ -386,7 +406,9 @@ impl Inner {
             resampler,
             ratio: f64::from(STT_SAMPLE_RATE) / f64::from(rate),
             rate,
-            probe: ZeroProbe::new(rate),
+            // The voice-processing unit may start with exact zeros while it adapts, and
+            // microphone permission was already proven by the plain stream before it.
+            probe: (!duplex).then(|| ZeroProbe::new(rate)),
             in_frames: 0,
             last_in_end: Instant::now(),
             out_total: 0,
@@ -397,7 +419,7 @@ impl Inner {
             logged_overruns: 0,
             last_overrun_check: Instant::now(),
         };
-        self.core.begin_run();
+        self.core.begin_run(keep_ring);
         let handle = thread::Builder::new()
             .name("emily-mic-hub".into())
             .spawn(move || pump.run())
@@ -405,7 +427,14 @@ impl Inner {
                 self.core.end_run();
                 AudioError::Thread(e.to_string())
             })?;
-        tracing::debug!(sample_rate = rate, %device, "microphone hub opened");
+        tracing::debug!(sample_rate = rate, %device, duplex, "microphone hub opened");
+        if duplex {
+            // Playback may go through the stream from now on.
+            self.link.activate();
+            tracing::info!(
+                "echo cancellation is on: the microphone and the speaker share one unit"
+            );
+        }
         Ok(Run {
             id,
             stop,
@@ -415,21 +444,65 @@ impl Inner {
             selection,
             bluetooth,
             avoided_bluetooth,
+            duplex,
+            link: self.link.clone(),
         })
     }
 
-    /// Reopen the stream if the current config would pick a different device.
+    /// Should the next stream be the echo-cancelling one?
+    fn effective_duplex(&self, cfg: &DeviceSelection) -> bool {
+        self.duplex.is_some()
+            && self.want_duplex.load(Ordering::Acquire)
+            && !self.link.is_disabled()
+            // The unit binds to the default devices.
+            && cfg.device.is_none()
+    }
+
+    /// Open the input: the echo-cancelling one when wanted (falling back to the plain one,
+    /// with a warning, when it cannot be opened), else the plain one.
+    fn open_input(&self, selection: &DeviceSelection) -> Result<(InputStream, bool), AudioError> {
+        if self.effective_duplex(selection)
+            && let Some(duplex) = &self.duplex
+        {
+            match duplex.open(selection) {
+                Ok(input) => return Ok((input, true)),
+                Err(e) => {
+                    self.link.set_disabled(true);
+                    tracing::warn!(
+                        error = %e,
+                        "echo cancellation is not available; talking over Emily will not work \
+                         in this conversation"
+                    );
+                }
+            }
+        }
+        self.source.open(selection).map(|input| (input, false))
+    }
+
+    /// Reopen the stream if the current config would pick a different device, or the other
+    /// kind of stream (plain or echo-cancelling).
     fn reopen_if_stale(self: &Arc<Self>) {
         let mut lc = lock(&self.lifecycle);
         let cfg = lock(&self.cfg).clone();
-        if !lc.as_ref().is_some_and(|r| r.is_stale(&cfg)) {
+        let Some(run) = lc.as_ref() else {
+            return;
+        };
+        let device_stale = run.is_stale(&cfg);
+        let duplex_stale = run.duplex != self.effective_duplex(&cfg);
+        if !device_stale && !duplex_stale {
             return;
         }
         if let Some(old) = lc.take() {
             old.shutdown();
         }
-        self.core.end_run();
-        match self.start_run() {
+        // Between the plain and the echo-cancelling microphone the history is kept.
+        let keep_ring = !device_stale;
+        if keep_ring {
+            self.core.end_run_keep_ring();
+        } else {
+            self.core.end_run();
+        }
+        match self.start_run(keep_ring) {
             Ok(run) => *lc = Some(run),
             Err(e) => {
                 tracing::warn!(error = %e, "could not reopen the microphone after a settings change");
@@ -453,16 +526,35 @@ impl Inner {
         true
     }
 
-    /// Pump callback: the stream died; close it and every subscription.
-    fn fail_run(&self, run_id: u64, err: &AudioError) {
+    /// Pump callback: the stream died; close it and every subscription. A dead
+    /// echo-cancelling stream is replaced by the plain one instead (subscribers keep going).
+    fn fail_run(self: &Arc<Self>, run_id: u64, err: &AudioError) {
         let mut lc = lock(&self.lifecycle);
         if lc.as_ref().is_none_or(|r| r.id != run_id) {
             return;
         }
-        tracing::warn!(error = %err, "microphone stream failed; closing it");
+        let was_duplex = lc.as_ref().is_some_and(|r| r.duplex);
         if let Some(run) = lc.take() {
             run.shutdown();
         }
+        if was_duplex {
+            self.link.set_disabled(true);
+            tracing::warn!(
+                error = %err,
+                "the echo-cancelling microphone failed; continuing on the plain one without \
+                 talking over Emily"
+            );
+            self.core.end_run_keep_ring();
+            match self.start_run(true) {
+                Ok(run) => *lc = Some(run),
+                Err(e) => {
+                    tracing::warn!(error = %e, "microphone stream failed; closing it");
+                    self.core.fail_all(&e);
+                }
+            }
+            return;
+        }
+        tracing::warn!(error = %err, "microphone stream failed; closing it");
         self.core.fail_all(err);
     }
 }
@@ -486,7 +578,19 @@ impl MicHub {
     /// is not found, means the default input). Touches no hardware until the first
     /// [`subscribe`](Self::subscribe).
     pub fn new(device: Option<String>) -> MicHub {
-        Self::with_source(Arc::new(CpalSource), device, HubTimings::default())
+        let link = EchoLink::new();
+        #[cfg(target_os = "macos")]
+        let duplex: Option<Arc<dyn InputSource>> =
+            Some(Arc::new(crate::vpio::VpioSource::new(link.clone())));
+        #[cfg(not(target_os = "macos"))]
+        let duplex: Option<Arc<dyn InputSource>> = None;
+        Self::with_sources(
+            Arc::new(CpalSource),
+            duplex,
+            link,
+            device,
+            HubTimings::default(),
+        )
     }
 
     pub(crate) fn with_source(
@@ -494,9 +598,22 @@ impl MicHub {
         device: Option<String>,
         timings: HubTimings,
     ) -> MicHub {
+        Self::with_sources(source, None, EchoLink::new(), device, timings)
+    }
+
+    pub(crate) fn with_sources(
+        source: Arc<dyn InputSource>,
+        duplex: Option<Arc<dyn InputSource>>,
+        link: EchoLink,
+        device: Option<String>,
+        timings: HubTimings,
+    ) -> MicHub {
         MicHub {
             inner: Arc::new(Inner {
                 source,
+                duplex,
+                link,
+                want_duplex: AtomicBool::new(false),
                 timings,
                 cfg: Mutex::new(DeviceSelection {
                     device,
@@ -508,6 +625,39 @@ impl MicHub {
                 bluetooth_logged: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// The link a [`crate::Player`] uses to play through the echo-cancelling stream while it
+    /// runs (see [`Player::set_echo`](crate::Player::set_echo)).
+    pub fn echo_link(&self) -> EchoLink {
+        self.inner.link.clone()
+    }
+
+    /// Use the echo-cancelling microphone (macOS voice-processing unit, which also plays
+    /// Emily's voice) instead of the plain one, or go back. Meant for the duration of a
+    /// conversation: while it is on, other apps' audio is ducked slightly.
+    ///
+    /// If the stream is open it is swapped right away (this blocks while the new one opens);
+    /// subscribers and the ring buffer stay, with a short gap in the audio. If it is closed the
+    /// next [`subscribe`](Self::subscribe) opens the right kind. Any failure falls back to the
+    /// plain microphone with a warning and leaves the unit off until this is called with `false`
+    /// (which ends that conversation's failure).
+    ///
+    /// Has no effect on platforms without the unit, or when an input device is selected by name
+    /// (the unit binds to the default devices).
+    pub fn set_echo_cancel(&self, on: bool) {
+        self.inner.want_duplex.store(on, Ordering::Release);
+        if !on {
+            self.inner.link.set_disabled(false);
+        }
+        self.inner.reopen_if_stale();
+    }
+
+    /// Is echo cancellation what the hub was asked for and able to do (the stream may still be
+    /// closed)? `false` after a failure.
+    pub fn echo_cancel_possible(&self) -> bool {
+        let cfg = lock(&self.inner.cfg).clone();
+        self.inner.effective_duplex(&cfg)
     }
 
     /// Subscribe to the live audio, opening the stream if this is the first subscriber.
@@ -536,7 +686,7 @@ impl MicHub {
     ) -> Result<(MicSubscription, Vec<f32>), AudioError> {
         let mut lc = lock(&self.inner.lifecycle);
         if lc.is_none() {
-            *lc = Some(self.inner.start_run()?);
+            *lc = Some(self.inner.start_run(false)?);
         }
         let (id, rx, shared, preroll) = self.inner.core.add_subscriber(since);
         drop(lc);
@@ -717,7 +867,8 @@ struct Pump {
     /// Output samples per input sample.
     ratio: f64,
     rate: u32,
-    probe: ZeroProbe,
+    /// `None` for the echo-cancelling stream (see `start_run`).
+    probe: Option<ZeroProbe>,
     /// Input frames received so far, and when the latest of them was captured.
     in_frames: u64,
     last_in_end: Instant,
@@ -798,7 +949,7 @@ impl Pump {
     }
 
     fn handle(&mut self, raw: RawChunk) {
-        if self.probe.feed(&raw.samples) {
+        if self.probe.as_mut().is_some_and(|p| p.feed(&raw.samples)) {
             self.core.silent.store(true, Ordering::Release);
             tracing::warn!(
                 "microphone is delivering only silence (exact zeros); macOS may be denying access — \
@@ -1405,6 +1556,139 @@ mod tests {
         assert!(feeder.is_open(), "the subscription keeps the hub alive");
         drop(sub);
         wait_for("close", || !feeder.is_open());
+    }
+
+    /// A hub with a plain feeder and a separate "echo-cancelling" feeder.
+    fn echo_hub() -> (MicHub, MicFeeder, MicFeeder) {
+        let plain = Arc::new(FeederShared::new(16_000));
+        let duplex = Arc::new(FeederShared::new(16_000));
+        let hub = MicHub::with_sources(
+            Arc::new(FeederSource {
+                shared: Arc::clone(&plain),
+            }),
+            Some(Arc::new(FeederSource {
+                shared: Arc::clone(&duplex),
+            })),
+            EchoLink::new(),
+            None,
+            quick(),
+        );
+        (
+            hub,
+            MicFeeder { shared: plain },
+            MicFeeder { shared: duplex },
+        )
+    }
+
+    #[test]
+    fn echo_switch_keeps_subscribers_and_the_ring_buffer() {
+        let (hub, plain, duplex) = echo_hub();
+        let link = hub.echo_link();
+        let sub = hub.subscribe().unwrap();
+        let t0 = Instant::now();
+        feed_chunks(&hub, &plain, 0, 5, t0);
+        assert!(!link.is_active());
+
+        hub.set_echo_cancel(true);
+        assert!(link.is_active());
+        assert!(!plain.is_open() && duplex.is_open());
+        assert_eq!((plain.opens(), plain.closes(), duplex.opens()), (1, 1, 1));
+        assert_eq!(
+            hub.preroll_since(t0).len(),
+            5 * CHUNK_SAMPLES,
+            "history survives the switch"
+        );
+        assert_eq!(hub.subscriber_count(), 1);
+
+        feed_chunks(&hub, &duplex, 5, 2, t0);
+        assert_eq!(hub.preroll_since(t0).len(), 7 * CHUNK_SAMPLES);
+        // The same subscription sees the old stream's chunks and then the new one's.
+        let got: Vec<MicChunk> = sub.try_iter().collect();
+        assert_eq!(got.len(), 7);
+        assert_eq!(index_of(got[6].samples[0]), 6 * CHUNK_SAMPLES);
+
+        hub.set_echo_cancel(false);
+        assert!(!link.is_active());
+        assert!(plain.is_open() && !duplex.is_open());
+        assert_eq!(plain.opens(), 2);
+        // Asking for the same thing again does nothing.
+        hub.set_echo_cancel(false);
+        assert_eq!(plain.opens(), 2);
+    }
+
+    #[test]
+    fn echo_on_a_closed_hub_opens_the_echo_stream_on_subscribe() {
+        let (hub, plain, duplex) = echo_hub();
+        hub.set_echo_cancel(true);
+        assert!(!duplex.is_open(), "nothing opens without a subscriber");
+        let _sub = hub.subscribe().unwrap();
+        assert!(duplex.is_open() && !plain.is_open());
+        assert!(hub.echo_link().is_active());
+    }
+
+    #[test]
+    fn echo_open_failure_falls_back_to_the_plain_microphone_until_the_conversation_ends() {
+        let (hub, plain, duplex) = echo_hub();
+        let link = hub.echo_link();
+        let sub = hub.subscribe().unwrap();
+        duplex.fail_next_open(AudioError::Device("no unit".into()));
+        hub.set_echo_cancel(true);
+        assert!(link.is_disabled() && !link.is_active());
+        assert!(plain.is_open(), "the microphone is never left closed");
+        assert_eq!(plain.opens(), 2);
+        assert!(plain.push(&ramp(0, CHUNK_SAMPLES)));
+        assert!(sub.recv_timeout(Duration::from_secs(2)).is_some());
+        assert!(!hub.echo_cancel_possible());
+        // Still wanted, but not retried within this conversation.
+        hub.set_echo_cancel(true);
+        assert_eq!(duplex.opens(), 0);
+        // The next conversation tries again.
+        hub.set_echo_cancel(false);
+        assert!(!link.is_disabled());
+        hub.set_echo_cancel(true);
+        assert!(link.is_active() && duplex.is_open());
+    }
+
+    #[test]
+    fn a_dying_echo_stream_is_replaced_by_the_plain_one_without_losing_subscribers() {
+        let (hub, plain, duplex) = echo_hub();
+        let link = hub.echo_link();
+        let sub = hub.subscribe().unwrap();
+        hub.set_echo_cancel(true);
+        assert!(link.is_active());
+        duplex.fail_stream(AudioError::Device("device changed".into()));
+        wait_for("fallback to the plain microphone", || {
+            plain.opens() == 2 && plain.is_open()
+        });
+        assert!(!link.is_active() && link.is_disabled());
+        assert!(!sub.is_closed());
+        assert!(plain.push(&ramp(0, CHUNK_SAMPLES)));
+        assert!(sub.recv_timeout(Duration::from_secs(2)).is_some());
+    }
+
+    #[test]
+    fn echo_is_not_used_with_a_named_input_device() {
+        let (hub, plain, duplex) = echo_hub();
+        hub.set_device(Some("USB Mic".into()));
+        let _sub = hub.subscribe().unwrap();
+        hub.set_echo_cancel(true);
+        assert!(!hub.echo_cancel_possible());
+        assert!(plain.is_open() && duplex.opens() == 0);
+        assert!(!hub.echo_link().is_active());
+    }
+
+    #[test]
+    fn echo_stream_does_not_trip_the_silence_probe() {
+        let (hub, _plain, duplex) = echo_hub();
+        hub.set_echo_cancel(true);
+        let _sub = hub.subscribe().unwrap();
+        let t0 = Instant::now();
+        for k in 0..40 {
+            let end = t0 + samples_to_duration((k + 1) * CHUNK_SAMPLES);
+            assert!(duplex.push_at(&[0.0; CHUNK_SAMPLES], end));
+        }
+        wait_for("chunks", || hub.published() >= 40);
+        assert!(!hub.silent_input());
     }
 
     #[test]

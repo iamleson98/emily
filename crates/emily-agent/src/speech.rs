@@ -17,12 +17,15 @@ const FORCE_CLAUSE_MIN_CHARS: usize = 100;
 /// Text with no whitespace at all (e.g. unpunctuated CJK) is hard-split beyond this length.
 const HARD_SPLIT_CHARS: usize = 400;
 /// The first chunk may end at a clause break (`, ; :` or a dash, followed by a space) once it has
-/// this many characters. Earlier breaks sound like a sentence end, so we wait for a full phrase.
-const FIRST_CLAUSE_MIN_CHARS: usize = 80;
+/// this many characters. Measured: Kokoro synthesis costs about 12 ms per character, so 50 instead of 80 saves ~0.3 s
+/// to first audio; earlier breaks start to sound like a sentence end.
+const FIRST_CLAUSE_MIN_CHARS: usize = 50;
+/// Where the soft cut may fall at the earliest (it has no punctuation to lean on).
+const FIRST_SOFT_CUT_MIN_CHARS: usize = 80;
 /// Same for CJK clause marks (`，；：、`), where a character carries much more speech.
 const FIRST_CJK_CLAUSE_MIN_CHARS: usize = 30;
 /// Fallback: if the first chunk has no sentence or clause boundary by this many characters, cut
-/// it at a word boundary (at least [`FIRST_CLAUSE_MIN_CHARS`] in) so speech does start.
+/// it at a word boundary (at least [`FIRST_SOFT_CUT_MIN_CHARS`] in) so speech does start.
 const FIRST_SOFT_CUT_CHARS: usize = 160;
 
 /// Words whose trailing period does not end a sentence.
@@ -43,7 +46,7 @@ enum Seg {
 /// Incrementally splits streamed text into speakable chunks.
 ///
 /// Chunks end at sentence boundaries and at line breaks. The first chunk may instead end at a
-/// clause break (`,` `;` `:` or a dash followed by a space) once it is at least 80 characters
+/// clause break (`,` `;` `:` or a dash followed by a space) once it is at least 50 characters
 /// long, for a faster first audio without an unnatural mid-phrase cut. Numbers (`3.14`, `1,000`), common abbreviations (`e.g.`, `Mr.`, `U.S.`),
 /// list markers (`1.`), ellipses and URLs never end a chunk. Fenced code blocks are dropped, even
 /// when the fence is split across deltas. A sentence that runs past about 300 characters is
@@ -200,7 +203,7 @@ fn find_boundary(buf: &str, first: bool) -> Option<usize> {
             return Some(pos);
         }
         if first && i == FIRST_SOFT_CUT_CHARS {
-            if let Some(&(p, _)) = chars[FIRST_CLAUSE_MIN_CHARS..i]
+            if let Some(&(p, _)) = chars[FIRST_SOFT_CUT_MIN_CHARS..i]
                 .iter()
                 .rev()
                 .find(|(_, ch)| ch.is_whitespace())
@@ -747,12 +750,12 @@ mod tests {
     }
 
     #[test]
-    fn early_flush_needs_80_chars_and_following_space() {
+    fn early_flush_needs_50_chars_and_following_space() {
         assert_eq!(
             chunks(&["Yes, of course. Sure."]),
             ["Yes, of course.", "Sure."]
         );
-        // 80+ chars but the colon is in a time, not followed by a space.
+        // 50+ chars but the colon is in a time, not followed by a space.
         assert_eq!(
             chunks(&[
                 "The meeting about the quarterly planning for all teams is at exactly 12:30 tomorrow. Ok."
@@ -773,13 +776,13 @@ mod tests {
 
     #[test]
     fn short_first_clause_does_not_split() {
-        // Under 80 chars a comma, semicolon, colon or dash is not a break.
-        let text = "Well, it is sunny; clear skies - and warm: perfect for a walk, I think, today.";
+        // Under 50 chars a comma, semicolon, colon or dash is not a break.
+        let text = "Well, it is sunny; clear skies - and warm: good, so ok.";
         assert_eq!(chunks(&[text]), [text]);
     }
 
     #[test]
-    fn first_chunk_breaks_at_a_dash_after_80_chars() {
+    fn first_chunk_breaks_at_a_dash_after_50_chars() {
         let head =
             "The forecast for the whole week across the northern region looks calm and bright";
         for dash in [" -", "—", "–"] {

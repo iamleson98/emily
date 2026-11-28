@@ -655,6 +655,10 @@ impl Runtime {
         let hub = needs
             .mic
             .then(|| microphone_hub(&cfg, old.and_then(|r| r.hub.clone())));
+        // Speech plays through the echo-cancelling stream while the hub runs it.
+        if let (Some(player), Some(hub)) = (&player, &hub) {
+            player.set_echo(Some(hub.echo_link()));
+        }
         let fast_provider_id = cfg
             .llm
             .profile(&cfg.llm.fast_profile)

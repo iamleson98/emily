@@ -36,7 +36,7 @@ Then open **Emily** from Applications (or log out and in). A dot appears in the 
 |---|---|
 | Start | Say **"Hey Emily"**, click the menu-bar icon, or hold **⌥ Space** |
 | Follow up | Just keep talking within ~6 s after it answers. No wake word needed |
-| Interrupt | Say **"stop"** (or "Emily, stop", or "Hey Emily") while it speaks, click the orb, or press ⌥ Space |
+| Interrupt | Just start talking while it speaks, or say **"stop"** (or "Emily, stop", or "Hey Emily"), click the orb, or press ⌥ Space |
 | Finish | Say **"stop"**, **"thanks"**, **"that's all"**, click the orb, or stay quiet |
 | Wake word misses you? | Menu bar → **Train Wake Word for My Voice…** (or `emily wake calibrate`): say "Hey Emily" 3 times |
 | Pause listening | Menu bar → Mode → **Click / hotkey only** or **Off** (the mic fully closes) |
@@ -108,6 +108,14 @@ wake_sensitivity = 0.5         # higher = wakes more easily
 follow_up_secs = 12            # how long Emily keeps listening after a reply
 # max_follow_ups = 0           # 0 = a conversation lasts as long as you keep talking
 idle_unload_secs = 300         # unload the speech models after this long without a conversation (0 = never); idle memory ~150 MB instead of ~1.9 GB
+
+[audio]
+# During a conversation Emily's voice and your microphone go through macOS's echo canceller, so
+# she does not hear herself and you can interrupt her just by talking. It uses the default
+# microphone and speakers (naming an input_device or output_device turns it off) and lowers other
+# apps' volume a little while a conversation lasts. A Bluetooth headset microphone is not used.
+echo_cancel = true             # false = plain microphone and speakers; only "stop"/"Hey Emily" interrupt
+barge_in = true                # talk over Emily to interrupt her (needs echo_cancel)
 
 [agent]
 # name = "Emily"               # what the assistant calls itself (system prompt, menu, notifications);

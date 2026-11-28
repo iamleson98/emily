@@ -11,9 +11,9 @@
 //! only polls while audio is queued or playing.
 
 use std::num::NonZero;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,9 @@ use tokio::sync::watch;
 
 use crate::cues::{Cue, synthesize_cue};
 use crate::devices::select_output;
+use crate::echo::EchoLink;
 use crate::error::AudioError;
+use crate::resample::resample_mono;
 
 /// How often the audio thread checks whether the queue has drained while audio is active.
 const POLL: Duration = Duration::from_millis(20);
@@ -102,6 +104,8 @@ struct Inner {
     pending: Arc<AtomicUsize>,
     /// `true` while anything is queued or playing.
     busy: watch::Sender<bool>,
+    /// The echo-cancelling stream, when the hub has one: while it runs, audio goes through it.
+    echo: Arc<RwLock<Option<EchoLink>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -133,11 +137,13 @@ impl Player {
         let pending = Arc::new(AtomicUsize::new(0));
         let (busy, _) = watch::channel(false);
 
+        let echo = Arc::new(RwLock::new(None));
         let thread_pending = Arc::clone(&pending);
         let thread_busy = busy.clone();
+        let thread_echo = Arc::clone(&echo);
         let handle = thread::Builder::new()
             .name("emily-player".into())
-            .spawn(move || audio_thread(device, rx, thread_pending, thread_busy))
+            .spawn(move || audio_thread(device, rx, thread_pending, thread_busy, thread_echo))
             .map_err(|e| AudioError::Thread(e.to_string()))?;
 
         Ok(Player {
@@ -145,6 +151,7 @@ impl Player {
                 tx,
                 pending,
                 busy,
+                echo,
                 thread: Some(handle),
             }),
         })
@@ -154,6 +161,17 @@ impl Player {
     /// is closed immediately; one that is playing finishes on the old device first.
     pub fn set_device(&self, device: Option<String>) {
         let _ = self.inner.tx.send(Command::SetDevice(device));
+    }
+
+    /// Play through `link`'s echo-cancelling stream while it is running (see
+    /// [`MicHub::echo_link`](crate::MicHub::echo_link)); otherwise, and always when this is
+    /// `None`, through the normal output. Audio already queued stays where it was.
+    pub fn set_echo(&self, link: Option<EchoLink>) {
+        *self
+            .inner
+            .echo
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = link;
     }
 
     /// Queue mono `f32` samples at `sample_rate`; plays after anything already queued.
@@ -181,6 +199,11 @@ impl Player {
 
     /// Stop immediately and clear the queue (barge-in). Does not affect cues.
     pub fn stop(&self) {
+        // Silence at once, without waiting for the audio thread to get to the command (it
+        // clears again when it does, which also catches audio queued ahead of it).
+        if let Some(link) = current_echo(&self.inner.echo) {
+            link.playback().speech.clear();
+        }
         let _ = self.inner.tx.send(Command::Stop);
     }
 
@@ -200,6 +223,31 @@ impl Player {
     /// Play a short synthesized cue without clearing or delaying the queue.
     pub fn cue(&self, cue: Cue) {
         let _ = self.inner.tx.send(Command::Cue(cue));
+    }
+}
+
+fn current_echo(slot: &RwLock<Option<EchoLink>>) -> Option<EchoLink> {
+    slot.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// The link, when it is running and can take audio.
+fn active_echo(slot: &RwLock<Option<EchoLink>>) -> Option<EchoLink> {
+    current_echo(slot).filter(|l| l.is_active() && l.rate() > 0)
+}
+
+/// Resample `samples` for the echo-cancelling stream. `None` (with a warning) if that fails.
+fn for_echo(samples: Vec<f32>, from: u32, to: u32) -> Option<Vec<f32>> {
+    if from == to {
+        return Some(samples);
+    }
+    match resample_mono(&samples, from, to) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not resample audio for playback; dropping it");
+            None
+        }
     }
 }
 
@@ -249,6 +297,7 @@ struct Engine {
     life: StreamLife,
     pending: Arc<AtomicUsize>,
     busy: watch::Sender<bool>,
+    echo: Arc<RwLock<Option<EchoLink>>>,
 }
 
 impl Engine {
@@ -280,6 +329,13 @@ impl Engine {
     fn handle(&mut self, cmd: Command) -> bool {
         match cmd {
             Command::Append { samples, rate } => {
+                if let Some(link) = active_echo(&self.echo) {
+                    if let Some(resampled) = for_echo(samples, rate, link.rate()) {
+                        link.playback().speech.push(resampled);
+                    }
+                    self.pending.fetch_sub(1, Ordering::SeqCst);
+                    return true;
+                }
                 if let (Some(ch), Some(sr)) = (NonZero::new(1u16), NonZero::new(rate))
                     && let Some(live) = self.ensure_open()
                 {
@@ -289,6 +345,9 @@ impl Engine {
                 self.pending.fetch_sub(1, Ordering::SeqCst);
             }
             Command::Stop => {
+                if let Some(link) = current_echo(&self.echo) {
+                    link.playback().speech.clear();
+                }
                 if let Some(live) = &self.live {
                     // rodio 0.23: clear() empties the queue and leaves the player paused.
                     live.speech.clear();
@@ -297,6 +356,12 @@ impl Engine {
             }
             Command::Cue(cue) => {
                 let (samples, rate) = synthesize_cue(cue);
+                if let Some(link) = active_echo(&self.echo) {
+                    if let Some(resampled) = for_echo(samples, rate, link.rate()) {
+                        link.playback().cues.push(resampled);
+                    }
+                    return true;
+                }
                 if let (Some(ch), Some(sr)) = (NonZero::new(1u16), NonZero::new(rate))
                     && let Some(live) = self.ensure_open()
                 {
@@ -313,6 +378,11 @@ impl Engine {
             Command::Shutdown => return false,
         }
         true
+    }
+
+    /// Is speech queued on the echo-cancelling stream?
+    fn echo_playing(&self) -> bool {
+        current_echo(&self.echo).is_some_and(|l| l.is_playing())
     }
 
     /// Drop a failed stream, then close an idle one; keeps `busy` truthful.
@@ -333,7 +403,7 @@ impl Engine {
         }
         // Publish idle only when nothing is pending and the speech queue is empty. Doing this
         // under the watch lock makes it atomic with respect to `enqueue`.
-        if self.live.as_ref().is_none_or(|l| l.speech.empty()) {
+        if self.live.as_ref().is_none_or(|l| l.speech.empty()) && !self.echo_playing() {
             self.busy.send_if_modified(|b| {
                 if *b && self.pending.load(Ordering::SeqCst) == 0 {
                     *b = false;
@@ -351,6 +421,7 @@ fn audio_thread(
     rx: mpsc::Receiver<Command>,
     pending: Arc<AtomicUsize>,
     busy: watch::Sender<bool>,
+    echo: Arc<RwLock<Option<EchoLink>>>,
 ) {
     let mut eng = Engine {
         device,
@@ -358,9 +429,16 @@ fn audio_thread(
         life: StreamLife::default(),
         pending,
         busy,
+        echo,
     };
     loop {
-        let cmd = match eng.life.wait(Instant::now()) {
+        // While speech plays through the echo-cancelling stream, wake often to notice it ended.
+        let wait = if eng.echo_playing() {
+            Wait::Poll
+        } else {
+            eng.life.wait(Instant::now())
+        };
+        let cmd = match wait {
             Wait::Forever => match rx.recv() {
                 Ok(c) => Some(c),
                 Err(_) => break,
@@ -475,13 +553,62 @@ mod tests {
         assert!(!p.is_busy());
     }
 
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn plays_through_the_echo_link_while_it_is_active() {
+        let p = Player::new(Some("definitely-not-a-device".into())).unwrap();
+        let link = EchoLink::new();
+        link.set_rate(16_000);
+        link.activate();
+        p.set_echo(Some(link.clone()));
+
+        // Resampled to the unit's rate (8 kHz -> 16 kHz doubles the length).
+        p.enqueue(vec![0.25; 800], 8_000);
+        wait_until("audio to be queued", || link.is_playing());
+        assert!(p.is_busy());
+        let mut out = vec![0.0; 4_000];
+        link.playback().fill(&mut out);
+        let played = out.iter().filter(|s| s.abs() > 0.05).count();
+        assert!((1_400..=1_700).contains(&played), "played {played} samples");
+        // Drained: the player notices and reports idle (and `wait_idle` resolves).
+        wait_until("idle", || !p.is_busy());
+
+        // Stop clears at once.
+        p.enqueue(vec![0.25; 16_000], 16_000);
+        wait_until("audio to be queued", || link.is_playing());
+        p.stop();
+        assert!(!link.is_playing());
+        wait_until("idle after stop", || !p.is_busy());
+    }
+
+    #[test]
+    fn cues_go_through_the_echo_link_and_survive_a_stop() {
+        let p = Player::new(Some("definitely-not-a-device".into())).unwrap();
+        let link = EchoLink::new();
+        link.set_rate(24_000);
+        link.activate();
+        p.set_echo(Some(link.clone()));
+        p.cue(Cue::ListenStart);
+        wait_until("cue to be queued", || !link.playback().cues.is_empty());
+        p.stop();
+        assert!(!link.playback().cues.is_empty());
+        assert!(!p.is_busy(), "cues are not speech");
+    }
+
     #[test]
     fn busy_is_cleared_when_thread_exits() {
         let (tx, rx) = mpsc::channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let (busy, _) = watch::channel(true);
         let b2 = busy.clone();
-        let h = thread::spawn(move || audio_thread(None, rx, pending, b2));
+        let h = thread::spawn(move || audio_thread(None, rx, pending, b2, Arc::default()));
         tx.send(Command::Shutdown).unwrap();
         h.join().unwrap();
         assert!(!*busy.borrow());
