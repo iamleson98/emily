@@ -17,6 +17,7 @@ emily-llm = { path = "crates/emily-llm" }
 emily-memory = { path = "crates/emily-memory" }
 emily-agent = { path = "crates/emily-agent" }
 emily-wake = { path = "crates/emily-wake" }
+emily-voiceid = { path = "crates/emily-voiceid" }
 
 # async + utils
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util", "signal"] }
@@ -60,6 +61,7 @@ rodio = "0.23.0"
 rubato = "5.1.0"
 earshot = "1.2.2"
 hound = "3.5.1"
+sha2 = "0.10.9"
 whisper-rs = { version = "0.16.0", features = ["metal"] }
 sherpa-rs = { version = "0.6.8", default-features = false, features = ["tts", "download-binaries", "static"] }
 

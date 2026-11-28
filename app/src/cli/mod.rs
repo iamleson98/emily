@@ -16,6 +16,7 @@ pub mod models;
 pub mod setup;
 pub mod usage_cmd;
 pub mod voice_cmd;
+pub mod voiceid_cmd;
 pub mod wake_cmd;
 
 /// Emily: a voice-first local AI agent for macOS.
@@ -94,6 +95,12 @@ pub enum Command {
         /// Subcommand.
         #[command(subcommand)]
         cmd: EvalCmd,
+    },
+    /// Teach Emily your voice so she ignores other voices ("only my voice").
+    Voice {
+        /// Subcommand.
+        #[command(subcommand)]
+        cmd: VoiceCmd,
     },
     /// Wake-word tools.
     Wake {
@@ -215,6 +222,19 @@ pub enum ConfigCmd {
 pub enum WakeCmd {
     /// Teach Emily how you say the wake phrase (records it three times).
     Calibrate,
+}
+
+/// `emily voice ...`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum VoiceCmd {
+    /// Teach Emily your voice: read 6 short sentences aloud (about 1 minute).
+    Enroll,
+    /// Say one sentence and see whether Emily would take it as your voice.
+    Test,
+    /// Show whether your voice is saved.
+    Status,
+    /// Delete your saved voice.
+    Forget,
 }
 
 /// `emily eval ...`
@@ -464,6 +484,23 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["emily", "wake"]).is_err());
         assert!(Cli::try_parse_from(["emily", "wake", "frobnicate"]).is_err());
+    }
+
+    #[test]
+    fn voice_subcommands_parse() {
+        for (word, cmd) in [
+            ("enroll", VoiceCmd::Enroll),
+            ("test", VoiceCmd::Test),
+            ("status", VoiceCmd::Status),
+            ("forget", VoiceCmd::Forget),
+        ] {
+            assert!(matches!(
+                parse(&["voice", word]).resolved_command(),
+                Command::Voice { cmd: c } if c == cmd
+            ));
+        }
+        assert!(Cli::try_parse_from(["emily", "voice"]).is_err());
+        assert!(Cli::try_parse_from(["emily", "voice", "frobnicate"]).is_err());
     }
 
     #[test]

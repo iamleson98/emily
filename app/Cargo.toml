@@ -19,6 +19,7 @@ emily-llm.workspace = true
 emily-memory.workspace = true
 emily-agent.workspace = true
 emily-wake.workspace = true
+emily-voiceid.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true

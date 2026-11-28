@@ -142,6 +142,7 @@ emily keys …         set / list / remove API keys (Keychain)
 emily models …       list / download models
 emily memory …       list / show / search / forget / tidy (`--dry-run`) memories, or open the folder
 emily wake calibrate teach the wake word your pronunciation (3 takes, ~10 s)
+emily voice …        teach Emily your voice (enroll / test / status / forget)
 emily install        copy Emily.app to Applications and start it at login
 emily say | transcribe   test the voice or speech recognition
 emily eval …         record your own voice and measure recognition on it
@@ -178,6 +179,25 @@ end-of-turn column replays each recording through the voice-activity endpointing
 sleeping (`emily_audio::replay_endpointing`): it is the wait after your last word, and
 `!cut` marks a recording where a mid-sentence pause was longer than `audio.end_silence_ms`.
 
+## Only my voice
+
+A video, the TV or another person nearby can talk to Emily by accident. Teach her your voice once,
+and she ignores voices that are clearly not yours.
+
+```
+emily voice enroll    # read 6 short sentences aloud (about 1 minute, quiet room)
+emily voice test      # say one sentence and see if Emily takes it as your voice
+emily voice status    # is your voice saved?
+emily voice forget    # delete your saved voice (you type "yes")
+```
+
+- The first `enroll` asks before it downloads a small voice model (29.6 MB). It runs on your Mac.
+- If Emily cannot tell, she listens as usual. She only ignores a voice when it is clearly not yours.
+- Your voice is saved as a list of numbers (not a recording) in
+  `~/Library/Application Support/emily/voice_profile.json`, readable only by you.
+- Turn it off with `only_my_voice = false` in the `[audio]` section of the config.
+- Restart Emily (or choose Reload Config) after you enroll.
+
 ## Privacy
 
 - Audio never leaves your Mac. Wake word, recognition and voice are all local.
@@ -190,7 +210,7 @@ sleeping (`emily_audio::replay_endpointing`): it is the wait after your last wor
 
 ## Development
 
-Rust workspace: `crates/emily-{core,audio,stt,tts,llm,memory,agent,wake}` plus `app/`.
+Rust workspace: `crates/emily-{core,audio,stt,tts,llm,memory,agent,wake,voiceid}` plus `app/`.
 See `docs/ARCHITECTURE.md` (design), `docs/CONTRACTS.md` (module APIs), `docs/APP.md`,
 `docs/SIRI_MODE.md`, `docs/PROMPT.md`.
 
