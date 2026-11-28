@@ -229,6 +229,7 @@ impl WhisperStt {
             .as_ref()
             .map(|flag| abort::install(&mut params, flag));
         let result = state.full(params, audio);
+        abort::clear_aborted();
         if abort::is_cancelled(opts.cancel.as_ref()) {
             return Err(SttError::Cancelled);
         }

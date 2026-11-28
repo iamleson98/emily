@@ -38,7 +38,11 @@ unsafe extern "C" fn trampoline(
     if msg.is_empty() {
         return;
     }
-    if level == sys::ggml_log_level_GGML_LOG_LEVEL_ERROR {
+    if level == sys::ggml_log_level_GGML_LOG_LEVEL_ERROR && crate::abort::aborted_here() {
+        // The run was stopped on purpose (speech resumed, the user interrupted): whisper
+        // reports that as a failure to encode. Not a problem.
+        tracing::debug!(target: "whisper", "{msg} (the run was cancelled)");
+    } else if level == sys::ggml_log_level_GGML_LOG_LEVEL_ERROR {
         tracing::warn!(target: "whisper", "{msg}");
     } else {
         tracing::trace!(target: "whisper", "{msg}");

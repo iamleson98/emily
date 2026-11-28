@@ -5,6 +5,7 @@
 //! is used instead, with the user-data pointing straight at the caller's `AtomicBool`.
 #![allow(unsafe_code)] // FFI callback registration.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,11 +17,32 @@ pub(crate) fn is_cancelled(flag: Option<&Arc<AtomicBool>>) -> bool {
     flag.is_some_and(|f| f.load(Ordering::Relaxed))
 }
 
+thread_local! {
+    /// whisper asked this thread's run whether to stop and was told to.
+    static ABORTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Did the run on this thread get stopped by its cancel flag? Whisper then logs an error of its
+/// own ("failed to encode") that is only our abort coming back; the log hook uses this to keep
+/// it out of the warnings.
+pub(crate) fn aborted_here() -> bool {
+    ABORTED.with(Cell::get)
+}
+
+/// Forget an abort once its run has returned, so a later real failure is not mistaken for it.
+pub(crate) fn clear_aborted() {
+    ABORTED.with(|a| a.set(false));
+}
+
 unsafe extern "C" fn trampoline(user_data: *mut c_void) -> bool {
     // SAFETY: `install` stores a pointer to a live `AtomicBool` that the `Guard` keeps borrowed
     // (via its `Arc`) until after `whisper_full` returns.
     let flag = unsafe { &*user_data.cast::<AtomicBool>() };
-    flag.load(Ordering::Relaxed)
+    let stop = flag.load(Ordering::Relaxed);
+    if stop {
+        ABORTED.with(|a| a.set(true));
+    }
+    stop
 }
 
 /// Keeps the flag alive for as long as whisper may call the callback.

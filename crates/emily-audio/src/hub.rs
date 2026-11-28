@@ -896,12 +896,20 @@ impl Pump {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    self.fail(&AudioError::Device("the input stream ended".into()));
+                    // Stopping the stream drops its callbacks, which ends this channel: that
+                    // is the stop we were asked for, not a failure. (Reporting it would wait
+                    // for the lifecycle lock that the stopper holds while it joins this
+                    // thread, and the join would time out.)
+                    if !self.stop.load(Ordering::Acquire) {
+                        self.fail(&AudioError::Device("the input stream ended".into()));
+                    }
                     return;
                 }
             }
             if let Some(e) = self.failure.take() {
-                self.fail(&e);
+                if !self.stop.load(Ordering::Acquire) {
+                    self.fail(&e);
+                }
                 return;
             }
             self.log_overruns();
@@ -1163,6 +1171,23 @@ mod tests {
 
     fn hub() -> (MicHub, MicFeeder) {
         MicHub::with_feeder_timings(16_000, quick())
+    }
+
+    #[test]
+    fn stopping_the_stream_does_not_wait_for_the_pump_to_time_out() {
+        // Stopping a stream drops its callbacks, which disconnects the pump's channel while
+        // the stopper holds the lifecycle lock and waits for the pump: the pump must just
+        // leave (it used to wait for the lock and be detached after the join timeout).
+        let (hub, feeder) = hub();
+        let _sub = hub.subscribe().unwrap();
+        assert!(feeder.is_open());
+        let started = Instant::now();
+        hub.set_device(Some("another microphone".into()));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     /// Samples whose value encodes their index, so any slice can be located exactly.
