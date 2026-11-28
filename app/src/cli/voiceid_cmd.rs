@@ -309,7 +309,7 @@ pub fn summary_text(enrolled: &Enrolled) -> String {
         ));
     }
     text.push_str(
-        "\nEmily now ignores voices that are clearly not yours. Restart Emily (or choose Reload Config) to start using it. Check it with `emily voice test`.",
+        "\nEmily now ignores voices that are clearly not yours. Her next conversation uses it (no restart needed). Check it with `emily voice test`.",
     );
     text
 }
@@ -459,7 +459,9 @@ fn forget() -> Result<()> {
         return Ok(());
     }
     forget_at(&path)?;
-    println!("Your saved voice was deleted. Restart Emily to stop using it.");
+    println!(
+        "Your saved voice was deleted. From her next conversation Emily listens to every voice again."
+    );
     Ok(())
 }
 

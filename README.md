@@ -199,7 +199,7 @@ emily voice forget    # delete your saved voice (you type "yes")
 - Your voice is saved as a list of numbers (not a recording) in
   `~/Library/Application Support/emily/voice_profile.json`, readable only by you.
 - Turn it off with `only_my_voice = false` in the `[audio]` section of the config.
-- Restart Emily (or choose Reload Config) after you enroll.
+- No restart is needed: her next conversation uses your saved voice.
 
 ## Privacy
 
