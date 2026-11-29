@@ -19,6 +19,7 @@ pub mod ask_expert;
 pub mod calculate;
 pub mod coding_agent;
 pub mod command_policy;
+pub mod command_policy_ps;
 pub mod deep_work;
 pub mod exchange_rate;
 pub mod fetch_url;
