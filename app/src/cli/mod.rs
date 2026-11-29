@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use emily_core::Config;
 
+pub mod account_cmd;
 pub mod config_cmd;
 pub mod doctor;
 pub mod install_cmd;
@@ -69,6 +70,12 @@ pub enum Command {
         /// Subcommand.
         #[command(subcommand)]
         cmd: KeysCmd,
+    },
+    /// Sign in to your Microsoft account (calendar, contacts, mail drafts, reminders, notes).
+    Account {
+        /// Subcommand.
+        #[command(subcommand)]
+        cmd: AccountCmd,
     },
     /// List and download speech models.
     Models {
@@ -193,6 +200,17 @@ pub enum KeysCmd {
         /// Secret id.
         id: String,
     },
+}
+
+/// `emily account ...`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum AccountCmd {
+    /// Sign in: Emily shows a web address and a code; you open the address yourself.
+    Login,
+    /// Show who is signed in.
+    Status,
+    /// Forget the saved sign-in on this computer.
+    Logout,
 }
 
 /// `emily models ...`
@@ -442,6 +460,21 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert!(Cli::try_parse_from(["emily", "keys", "set"]).is_err());
+    }
+
+    #[test]
+    fn account_subcommands() {
+        for (arg, want) in [
+            ("login", AccountCmd::Login),
+            ("status", AccountCmd::Status),
+            ("logout", AccountCmd::Logout),
+        ] {
+            match parse(&["account", arg]).resolved_command() {
+                Command::Account { cmd } => assert_eq!(cmd, want),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(Cli::try_parse_from(["emily", "account"]).is_err());
     }
 
     #[test]

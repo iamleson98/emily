@@ -37,6 +37,30 @@ pub struct Config {
     pub assistant: AssistantConfig,
     /// Token usage reporting (`emily usage`).
     pub usage: UsageConfig,
+    /// Microsoft account for the Windows calendar, contacts, mail drafts, reminders and notes.
+    pub microsoft: MicrosoftConfig,
+}
+
+/// The Microsoft account used by the Windows calendar, contacts, mail, reminders (Microsoft To
+/// Do) and notes (OneNote) tools. You register a free app in Microsoft Entra yourself and put
+/// its id here; then `emily account login` signs in. See the README.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MicrosoftConfig {
+    /// Application (client) id of your own Entra app. Empty = not set up.
+    pub client_id: String,
+    /// `common` (personal and work accounts), `consumers` (personal only), `organizations`
+    /// (work only), or one tenant id.
+    pub tenant: String,
+}
+
+impl Default for MicrosoftConfig {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            tenant: "common".into(),
+        }
+    }
 }
 
 /// Prices used by `emily usage` to estimate cost. Currency-neutral: whatever unit you enter
@@ -176,6 +200,27 @@ impl Config {
                     "usage.{key} must be a number of at least 0"
                 )));
             }
+        }
+        let tenant = &self.microsoft.tenant;
+        if tenant.is_empty()
+            || !tenant
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        {
+            return Err(CoreError::Invalid(
+                "microsoft.tenant must be `common`, `consumers`, `organizations` or a tenant id"
+                    .into(),
+            ));
+        }
+        let client_id = self.microsoft.client_id.trim();
+        if !client_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(CoreError::Invalid(
+                "microsoft.client_id must be the Application (client) id from Microsoft Entra"
+                    .into(),
+            ));
         }
         if !(1..=8).contains(&self.stt.beam_size) {
             return Err(CoreError::Invalid(
@@ -1161,6 +1206,20 @@ mod tests {
         assert_eq!(cfg.hotkey.key, "Alt+Space");
         assert_eq!(cfg.llm.profiles["fast"].provider, "groq");
         assert_eq!(cfg.llm.profiles["fast"].max_tokens, 1024);
+    }
+
+    #[test]
+    fn microsoft_settings_parse_and_validate() {
+        let d = Config::default();
+        assert_eq!(d.microsoft.client_id, "");
+        assert_eq!(d.microsoft.tenant, "common");
+        let cfg = Config::from_toml(
+            "[microsoft]\nclient_id = \"11111111-2222-3333-4444-555555555555\"\ntenant = \"consumers\"",
+        )
+        .unwrap();
+        assert_eq!(cfg.microsoft.tenant, "consumers");
+        assert!(Config::from_toml("[microsoft]\ntenant = \"a/b\"").is_err());
+        assert!(Config::from_toml("[microsoft]\nclient_id = \"x y\"").is_err());
     }
 
     #[test]

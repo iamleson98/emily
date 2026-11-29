@@ -40,6 +40,7 @@ mod win_ui_host {
     pub mod scripts;
 }
 pub mod memory;
+pub mod msgraph;
 mod page_text;
 pub(crate) mod platform_paths;
 pub mod project;
