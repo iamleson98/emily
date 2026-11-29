@@ -1,4 +1,5 @@
 #![allow(unsafe_code, clippy::expect_used, clippy::unwrap_used)]
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 //! Measures what the speech models cost in memory and time: loads the real recogniser and voice
 //! (read-only, from the models directory), runs them, unloads them and reports the process's
 //! physical footprint (`vmmap --summary`, the number Activity Monitor calls "Memory") at each
@@ -17,11 +18,13 @@ use emily_core::Config;
 use emily_stt::{LazyStt, SpeechToText, TranscribeOptions};
 use emily_tts::TextToSpeech;
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
 }
 
 /// Ask malloc to hand its free pages back to the OS; returns the bytes released.
+#[cfg(target_os = "macos")]
 fn relief() -> usize {
     // SAFETY: a null zone means "all zones"; the call only releases free pages.
     unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) }
@@ -83,6 +86,12 @@ fn to_16k(samples: &[f32], rate: u32) -> Vec<f32> {
         .collect()
 }
 
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("idle_footprint measures memory with macOS tools (vmmap); it only runs on macOS.");
+}
+
+#[cfg(target_os = "macos")]
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter("emily=info,emily_core=info,emily_stt=info,emily_tts=info")
