@@ -58,6 +58,7 @@ pub(crate) fn format_outcome(stdout: &str, stderr: &str, status: &str, success: 
 
 /// Send SIGTERM to the whole process group led by `pgid` (the crate forbids `unsafe`, so this
 /// goes through `kill(1)`). Failures are ignored: the group may already be gone.
+#[cfg(unix)]
 pub(crate) fn terminate_group(pgid: Option<u32>) {
     let Some(pgid) = pgid else { return };
     let status = std::process::Command::new("/bin/kill")
@@ -69,6 +70,42 @@ pub(crate) fn terminate_group(pgid: Option<u32>) {
         .status();
     if let Err(e) = status {
         tracing::debug!("could not signal the coding agent's process group: {e}");
+    }
+}
+
+/// Windows has no process groups: stop the process and every child it started with
+/// `taskkill /T /F` (the crate forbids `unsafe`, so no Job Object). Failures are ignored: the
+/// process may already be gone.
+#[cfg(windows)]
+pub(crate) fn terminate_group(pid: Option<u32>) {
+    kill_process_tree(pid);
+}
+
+/// Kill the process `pid` and all of its children with `taskkill.exe /T /F`. Shared with
+/// `run_command`. `taskkill` needs the parent alive to walk the tree, so call it before the
+/// parent is killed on its own.
+#[cfg(windows)]
+pub(crate) fn kill_process_tree(pid: Option<u32>) {
+    use std::os::windows::process::CommandExt;
+    /// Do not flash a console window.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Some(pid) = pid else { return };
+    let root = std::env::var_os("SystemRoot")
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "C:\\Windows".into());
+    let exe = std::path::Path::new(&root)
+        .join("System32")
+        .join("taskkill.exe");
+    let status = std::process::Command::new(exe)
+        .args(["/T", "/F", "/PID"])
+        .arg(pid.to_string())
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if let Err(e) = status {
+        tracing::debug!("could not stop the process tree: {e}");
     }
 }
 
@@ -113,17 +150,22 @@ impl Tool for CodingAgent {
             .split_first()
             .ok_or_else(|| AgentError::tool("no coding agent command configured"))?;
         std::fs::create_dir_all(&ctx.workspace)?;
-        let child = tokio::process::Command::new(program)
-            .args(args)
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args)
             .arg(task)
             .current_dir(&ctx.workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // Its own process group, so the whole tree can be stopped at once.
-            .process_group(0)
             // Backstop: the leader is killed if this future is dropped.
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        // Its own process group, so the whole tree can be stopped at once.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        // No console window; the tree is stopped with `taskkill /T`.
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let child = cmd
             .spawn()
             .map_err(|e| AgentError::tool(format!("could not start `{program}`: {e}")))?;
         let pgid = child.id();
@@ -184,6 +226,7 @@ mod tests {
         assert!(failed.starts_with("(no output)\n[stderr]\nboom"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn runs_command_in_workspace_with_task_last() {
         let tmp = TempDir::new("coding");
@@ -197,6 +240,7 @@ mod tests {
         assert!(out.contains("[exit status:"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn failure_timeout_and_cancel() {
         let tmp = TempDir::new("coding2");
@@ -238,6 +282,7 @@ mod tests {
     }
 
     /// Spawns a shell that starts a long-lived grandchild and records its pid.
+    #[cfg(unix)]
     fn grandchild_command(pidfile: &std::path::Path) -> Vec<String> {
         vec![
             "/bin/sh".into(),
@@ -247,6 +292,7 @@ mod tests {
         ]
     }
 
+    #[cfg(unix)]
     fn alive(pid: i32) -> bool {
         std::process::Command::new("/bin/kill")
             .args(["-0", &pid.to_string()])
@@ -255,6 +301,7 @@ mod tests {
             .is_ok_and(|s| s.success())
     }
 
+    #[cfg(unix)]
     async fn pid_from(path: &std::path::Path) -> i32 {
         for _ in 0..100 {
             if let Ok(text) = std::fs::read_to_string(path)
@@ -267,6 +314,7 @@ mod tests {
         panic!("grandchild never started");
     }
 
+    #[cfg(unix)]
     async fn gone(pid: i32) -> bool {
         for _ in 0..100 {
             if !alive(pid) {
@@ -277,6 +325,7 @@ mod tests {
         false
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn timeout_kills_grandchildren() {
         let tmp = TempDir::new("pg-timeout");
@@ -289,6 +338,7 @@ mod tests {
         assert!(gone(pid).await, "grandchild {pid} survived the timeout");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn cancel_kills_grandchildren() {
         let tmp = TempDir::new("pg-cancel");

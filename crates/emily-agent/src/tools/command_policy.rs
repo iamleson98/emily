@@ -740,7 +740,8 @@ fn is_long_option_of(arg: &str, name: &str) -> bool {
     arg.len() >= 3 && arg.starts_with("--") && name.starts_with(arg)
 }
 
-fn git_ok(args: &[String]) -> bool {
+/// Whether `git <args>` is a read-only git command (shared with the PowerShell policy).
+pub(crate) fn git_ok(args: &[String]) -> bool {
     let Some((sub, rest)) = args.split_first() else {
         return false;
     };
