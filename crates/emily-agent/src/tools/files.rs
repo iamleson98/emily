@@ -1,7 +1,9 @@
 //! Workspace file tools: `read_file`, `write_file`, `append_file`, `list_files`, `open_file`.
 //!
 //! All paths are relative to the workspace folder. Absolute paths, `..` components and symlinks
-//! that lead outside the workspace are rejected.
+//! (on Windows also junctions) that lead outside the workspace are rejected. On Windows the
+//! path tricks listed in [`super::platform_paths`] (alternate data streams, device names, UNC
+//! paths, ...) are rejected too.
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -13,7 +15,10 @@ use async_trait::async_trait;
 use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 
-use super::file_ops::{FileOps, Mode, is_workspace_relative};
+use super::file_ops::{FileOps, Mode};
+use super::platform_paths::{
+    self, WINDOWS, canonicalize, check_user_path_text, is_workspace_relative, path_starts_with,
+};
 use super::{Tool, ToolContext, opt_str_field, str_field, summary_excerpt};
 use crate::error::AgentError;
 
@@ -44,6 +49,7 @@ fn path_error(msg: &str) -> AgentError {
 /// Validate a user-supplied relative path lexically and return it without `.` components.
 fn lexical_relative(rel: &str) -> Result<PathBuf, AgentError> {
     let rel = rel.trim();
+    check_user_path_text(rel, WINDOWS).map_err(path_error)?;
     if rel.starts_with('~') {
         return Err(path_error("paths must be relative to the workspace (no ~)"));
     }
@@ -67,7 +73,7 @@ fn lexical_relative(rel: &str) -> Result<PathBuf, AgentError> {
 
 fn workspace_root(workspace: &Path) -> Result<PathBuf, AgentError> {
     std::fs::create_dir_all(workspace)?;
-    Ok(workspace.canonicalize()?)
+    Ok(canonicalize(workspace)?)
 }
 
 fn outside() -> AgentError {
@@ -78,14 +84,14 @@ fn outside() -> AgentError {
 pub(crate) fn resolve_existing(workspace: &Path, rel: &str) -> Result<PathBuf, AgentError> {
     let rel = lexical_relative(rel)?;
     let root = workspace_root(workspace)?;
-    let full = root.join(rel).canonicalize().map_err(|e| {
+    let full = canonicalize(&root.join(rel)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             path_error("no such file or folder")
         } else {
             AgentError::Io(e)
         }
     })?;
-    if full.starts_with(&root) {
+    if path_starts_with(&full, &root) {
         Ok(full)
     } else {
         Err(outside())
@@ -103,8 +109,8 @@ pub(crate) fn resolve_for_write(workspace: &Path, rel: &str) -> Result<PathBuf, 
     let target = root.join(rel);
     // A symlink at the target (even a dangling one) must not be followed out of the workspace.
     if target.symlink_metadata().is_ok() {
-        let real = target.canonicalize().map_err(|_| outside())?;
-        if !real.starts_with(&root) {
+        let real = canonicalize(&target).map_err(|_| outside())?;
+        if !path_starts_with(&real, &root) {
             return Err(outside());
         }
         if real.is_dir() {
@@ -116,8 +122,8 @@ pub(crate) fn resolve_for_write(workspace: &Path, rel: &str) -> Result<PathBuf, 
     let mut ancestor = target.parent();
     while let Some(a) = ancestor {
         if a.symlink_metadata().is_ok() {
-            let real = a.canonicalize().map_err(|_| outside())?;
-            if !real.starts_with(&root) {
+            let real = canonicalize(a).map_err(|_| outside())?;
+            if !path_starts_with(&real, &root) {
                 return Err(outside());
             }
             return Ok(real.join(target.strip_prefix(a).unwrap_or(&target)));
@@ -128,13 +134,9 @@ pub(crate) fn resolve_for_write(workspace: &Path, rel: &str) -> Result<PathBuf, 
 }
 
 fn display_rel(workspace: &Path, full: &Path) -> String {
-    let root = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
-    full.strip_prefix(&root)
-        .unwrap_or(full)
-        .to_string_lossy()
-        .into_owned()
+    let root = canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let rel = platform_paths::strip_base(full, &root).unwrap_or_else(|| full.to_path_buf());
+    platform_paths::display(&rel)
 }
 
 /// Reads a text file from the workspace (or, with [`FileOps`], from under the home folder).
@@ -596,7 +598,7 @@ pub(crate) fn open_mode(path: &Path, is_dir: bool) -> OpenMode {
     }
 }
 
-/// Opens a workspace file with the default macOS application.
+/// Opens a workspace file with the default application of the user's computer.
 pub struct OpenFile;
 
 #[async_trait]
@@ -615,7 +617,7 @@ impl Tool for OpenFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "open_file".into(),
-            description: "Open a workspace file or folder with its default app on the user's Mac \
+            description: "Open a workspace file or folder with its default app on the user's computer \
                           (e.g. show a document or reveal a folder)."
                 .into(),
             input_schema: json!({
@@ -633,30 +635,60 @@ impl Tool for OpenFile {
         let rel = str_field(&input, "path")?;
         let full = resolve_existing(&ctx.workspace, rel)?;
         let mode = open_mode(&full, full.is_dir());
-        let mut command = tokio::process::Command::new("open");
-        if let Some(flag) = mode.flag() {
-            command.arg(flag);
-        }
+        let (mut command, program) = open_command(mode, &full);
         let status = tokio::time::timeout(
             Duration::from_secs(10),
-            command.arg(&full).kill_on_drop(true).status(),
+            command.kill_on_drop(true).status(),
         )
         .await
         .map_err(|_| AgentError::tool("opening the file timed out"))?
-        .map_err(|e| AgentError::tool(format!("could not run `open`: {e}")))?;
-        if status.success() {
+        .map_err(|e| AgentError::tool(format!("could not run `{program}`: {e}")))?;
+        // `explorer.exe` often exits with 1 although it did its job, so on Windows only a
+        // failure to start counts.
+        if status.success() || WINDOWS {
             let name = display_rel(&ctx.workspace, &full);
             Ok(match mode {
                 OpenMode::Open => format!("Opened {name}"),
                 OpenMode::Text => format!("Opened {name} as text in the default editor"),
                 OpenMode::Reveal => format!(
-                    "Showed {name} in Finder without opening it (this file type could run code)"
+                    "Showed {name} in {} without opening it (this file type could run code)",
+                    platform_paths::file_manager_name()
                 ),
             })
         } else {
-            Err(AgentError::tool(format!("`open` failed with {status}")))
+            Err(AgentError::tool(format!("`{program}` failed with {status}")))
         }
     }
+}
+
+/// The command that opens `path` as `mode` says. macOS: `open` (with `-t` / `-R`). Windows: no
+/// shell and no `cmd /c start` string; see [`platform_paths::windows_open_command`]. The path
+/// has passed the workspace checks. Also returns the program's name for messages.
+#[cfg(not(windows))]
+fn open_command(mode: OpenMode, path: &Path) -> (tokio::process::Command, &'static str) {
+    let mut command = tokio::process::Command::new("open");
+    if let Some(flag) = mode.flag() {
+        command.arg(flag);
+    }
+    command.arg(path);
+    (command, "open")
+}
+
+#[cfg(windows)]
+fn open_command(mode: OpenMode, path: &Path) -> (tokio::process::Command, &'static str) {
+    use platform_paths::WinArg;
+    use std::os::windows::process::CommandExt;
+    let (program, arg) = platform_paths::windows_open_command(mode, path);
+    let mut command = tokio::process::Command::new(program);
+    match arg {
+        WinArg::Plain(a) => {
+            command.arg(a);
+        }
+        WinArg::Raw(a) => {
+            command.as_std_mut().raw_arg(a);
+        }
+    }
+    (command, program)
 }
 
 #[cfg(test)]
@@ -687,7 +719,7 @@ mod tests {
         let p = resolve_for_write(&ws, "./a/b/c.txt").unwrap();
         assert!(ws.exists());
         assert!(p.ends_with("a/b/c.txt"));
-        assert!(p.starts_with(ws.canonicalize().unwrap()));
+        assert!(p.starts_with(canonicalize(&ws).unwrap()));
     }
 
     #[cfg(unix)]
@@ -845,6 +877,7 @@ mod tests {
         assert_eq!(OpenMode::Reveal.flag(), Some("-R"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn temp_paths_are_unique_and_never_reused() {
         let target = Path::new("/ws/a.txt");
@@ -991,5 +1024,34 @@ mod tests {
     fn open_and_write_are_sensitive() {
         assert!(WriteFile(None).sensitive() && OpenFile.sensitive() && AppendFile.sensitive());
         assert!(!ReadFile(None).sensitive() && !ListFiles(None).sensitive());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    #[test]
+    fn workspace_paths_refuse_windows_tricks() {
+        let tmp = TempDir::new("files-win");
+        let ws = tmp.path().join("ws");
+        for bad in [
+            "a.txt:stream",
+            "CON",
+            "sub\\nul.txt",
+            "x.",
+            "dir \\a.txt",
+            "\\\\server\\share\\x",
+            "C:foo",
+            "C:\\Windows\\win.ini",
+            "\\Windows\\win.ini",
+            "..\\x",
+        ] {
+            assert!(resolve_for_write(&ws, bad).is_err(), "write {bad}");
+            assert!(resolve_existing(&ws, bad).is_err(), "read {bad}");
+        }
+        let ok = resolve_for_write(&ws, "sub\\a.txt").unwrap();
+        assert!(ok.ends_with("sub\\a.txt"));
     }
 }
