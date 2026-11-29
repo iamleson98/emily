@@ -75,7 +75,6 @@ impl VoiceProfile {
 
     /// Save to `path` atomically (temporary file, then rename), readable only by the user.
     pub fn save(&self, path: &Path) -> Result<(), VoiceIdError> {
-        use std::os::unix::fs::OpenOptionsExt;
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent).map_err(VoiceIdError::io(parent))?;
         let mut tmp_name = path.as_os_str().to_owned();
@@ -85,11 +84,16 @@ impl VoiceProfile {
             .map_err(|e| VoiceIdError::Profile(format!("could not write the profile: {e}")))?;
         let write = || -> std::io::Result<()> {
             let _ = std::fs::remove_file(&tmp);
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            // Readable only by the user. On Windows the profile folder (under the user's own
+            // AppData) already has an ACL that keeps other users out, so nothing is needed.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut f = options.open(&tmp)?;
             f.write_all(&json)?;
             f.sync_all()
         };
@@ -256,14 +260,17 @@ mod tests {
 
     #[test]
     fn save_load_delete_roundtrip_with_private_mode() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("sub/voice_profile.json");
         assert_eq!(VoiceProfile::load(&path).expect("none"), None);
         let (p, _) = build_profile(&[unit(0.0), unit(0.1), unit(0.2)]).expect("profile");
         p.save(&path).expect("save");
-        let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert_eq!(VoiceProfile::load(&path).expect("load"), Some(p.clone()));
         // Saving again replaces it, and leaves no temporary file.
         p.save(&path).expect("save again");

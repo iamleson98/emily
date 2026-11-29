@@ -8,6 +8,13 @@ use emily_core::secrets::{self, EXTRA_SECRET_IDS, SecretSource};
 
 use super::{Ctx, KeysCmd};
 
+/// What the system's secret store is called, for messages.
+#[cfg(target_os = "macos")]
+const KEYSTORE_NAME: &str = "macOS Keychain";
+/// What the system's secret store is called, for messages.
+#[cfg(not(target_os = "macos"))]
+const KEYSTORE_NAME: &str = "Windows Credential Manager";
+
 /// One row of `emily keys list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRow {
@@ -79,7 +86,7 @@ fn set(id: &str) -> Result<()> {
     }
     secrets::set(id, &value).with_context(|| format!("could not store the key for `{id}`"))?;
     println!(
-        "Stored the key for `{id}` in the macOS Keychain ({}).",
+        "Stored the key for `{id}` in the {KEYSTORE_NAME} ({}).",
         secrets::mask(value.trim())
     );
     if !known_keys(None).iter().any(|r| r.id == id) {

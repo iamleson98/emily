@@ -64,7 +64,7 @@ pub enum Command {
     Setup,
     /// Check that everything works; exits with status 1 if anything fails.
     Doctor,
-    /// Manage API keys in the macOS Keychain.
+    /// Manage API keys in the system keychain (macOS Keychain, Windows Credential Manager).
     Keys {
         /// Subcommand.
         #[command(subcommand)]
@@ -108,11 +108,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: WakeCmd,
     },
-    /// Copy Emily.app to Applications and start it at every login.
+    /// Install Emily (macOS: Emily.app to Applications; Windows: emily.exe to your programs folder)
+    /// and start it at every login.
     Install(InstallArgs),
-    /// Start Emily automatically at login (LaunchAgent).
+    /// Start Emily automatically at login (macOS LaunchAgent; Windows Run registry value).
     InstallLoginItem,
-    /// Remove the login LaunchAgent.
+    /// Remove the login item.
     UninstallLoginItem,
     /// Write the app icon as an `.iconset` folder (used by `scripts/bundle.sh`).
     #[command(hide = true)]
@@ -126,7 +127,7 @@ pub enum Command {
 #[derive(Debug, Clone, Default, Args)]
 pub struct InstallArgs {
     /// The app bundle to install (default: the bundle this binary runs from, else
-    /// `dist/Emily.app`).
+    /// `dist/Emily.app`). On Windows: the `emily.exe` to install (default: this one).
     #[arg(long, value_name = "PATH")]
     pub bundle: Option<PathBuf>,
 }

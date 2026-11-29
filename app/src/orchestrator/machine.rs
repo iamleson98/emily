@@ -1902,7 +1902,7 @@ mod tests {
     #[test]
     fn microphone_notice_names_the_system_settings_path() {
         assert!(mic_permission().starts_with("I can't hear the microphone."));
-        assert!(mic_permission().contains("System Settings, Privacy and Security, Microphone"));
+        assert!(mic_permission().contains(errors::MIC_SETTINGS));
     }
 
     #[test]

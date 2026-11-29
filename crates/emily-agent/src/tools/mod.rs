@@ -25,6 +25,8 @@ pub mod fetch_url;
 pub mod file_ops;
 pub mod files;
 pub mod get_time;
+/// AppleScript-based tools: macOS only. Windows does not offer them (yet).
+#[cfg(target_os = "macos")]
 pub mod mac;
 pub mod memory;
 mod page_text;
@@ -431,6 +433,7 @@ impl ToolRegistry {
         if cfg.tools.system_status {
             reg.register(Arc::new(system_status::SystemStatus));
         }
+        #[cfg(target_os = "macos")]
         if cfg.tools.mac_apps {
             for tool in mac::mac_tools() {
                 reg.register(tool);

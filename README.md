@@ -30,6 +30,41 @@ Then open **Emily** from Applications (or log out and in). A dot appears in the 
 > for your password: choose **Always Allow**. Emily is signed with a stable identity, so this
 > doesn't come back after updates.
 
+## Windows
+
+Emily also runs on Windows 10 and 11 (64-bit). It is the same app: the "Hey Emily" wake word,
+the hotkey, local speech recognition and voice, memory, and the tools that work on any computer
+(web, weather, files, timers, system status). The tools that control Mac apps (calendar,
+reminders, messages, music, volume and so on) are macOS only for now.
+
+Build and install:
+
+```powershell
+cargo build --release -p emily
+.\target\release\emily.exe install     # copies emily.exe to %LOCALAPPDATA%\Programs\Emily, starts it at login
+emily keys set deepseek                # paste your API key (stored in Windows Credential Manager)
+emily models download                  # speech, voice and wake-word models (~950 MB, once)
+```
+
+You need Rust (MSVC toolchain), the Visual Studio C++ build tools, CMake and LLVM (for
+`bindgen`). Then look for the Emily icon in the notification area (click the `^` if it is
+hidden).
+
+What is different on Windows:
+
+- Speech recognition runs on the CPU (no Metal).
+- Files: your settings are in `%APPDATA%\emily\config.toml`, data and models in
+  `%APPDATA%\emily`, logs in `%LOCALAPPDATA%\emily\logs`. `EMILY_DATA_DIR` and `EMILY_CONFIG`
+  still work.
+- The system voice is Windows SAPI (the voices in Settings > Time & language > Speech).
+  Kokoro, the default voice, works the same as on a Mac.
+- Notifications are tray balloons, shown as toasts by Windows.
+- "Start at Login" writes the `Emily` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+  and can be switched off in Settings > Apps > Startup.
+- Echo cancellation while Emily talks is macOS only; on Windows she uses the software echo
+  check, so a headset works best.
+- Windows asks for microphone access the first time (Settings > Privacy & security > Microphone).
+
 ## Talking to Emily
 
 | To… | Do this |

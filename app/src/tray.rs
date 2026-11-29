@@ -8,7 +8,6 @@
 //! What the menu shows is decided by [`TrayModel`], a plain struct fed with [`UiEvent`]s, so the
 //! status line, the icon and the checkmarks are unit-tested without a menu bar.
 
-use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,6 +20,7 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+#[cfg(target_os = "macos")]
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tray_icon::menu::{
     CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
@@ -31,6 +31,7 @@ use crate::cli::{Ctx, RunArgs, config_cmd, login_item};
 use crate::icon::{Frame, ICON_SIZE, IconKind, LevelFollower, kind_for, render_frame};
 use crate::orchestrator::{Input, InputSender, Orchestrator, input_channel, spawn_signal_handler};
 use crate::overlay::Overlay;
+use crate::platform;
 use crate::runtime::{Needs, Runtime, memory_dir};
 use crate::ui::{UiEvent, UiSink, WakeStatus, truncate_chars};
 
@@ -640,17 +641,10 @@ impl TrayView {
     }
 }
 
-/// Open a file or folder with its default application, without waiting.
-fn open_detached(args: &[&std::ffi::OsStr]) {
-    if let Err(e) = Command::new("open").args(args).spawn() {
-        tracing::warn!("could not run `open`: {e}");
-    }
-}
-
 fn open_workspace(cfg: &Config) {
     let dir = cfg.workspace_dir();
     match std::fs::create_dir_all(&dir) {
-        Ok(()) => open_detached(&[dir.as_os_str()]),
+        Ok(()) => platform::open_detached(&dir, false),
         Err(e) => tracing::warn!("could not create {}: {e}", dir.display()),
     }
 }
@@ -658,7 +652,7 @@ fn open_workspace(cfg: &Config) {
 fn open_memory_folder() {
     match memory_dir() {
         Ok(dir) => match std::fs::create_dir_all(&dir) {
-            Ok(()) => open_detached(&[dir.as_os_str()]),
+            Ok(()) => platform::open_detached(&dir, false),
             Err(e) => tracing::warn!("could not create {}: {e}", dir.display()),
         },
         Err(e) => tracing::warn!("{e:#}"),
@@ -667,7 +661,7 @@ fn open_memory_folder() {
 
 fn edit_config(path: &std::path::Path) {
     match config_cmd::ensure_exists(path) {
-        Ok(()) => open_detached(&[std::ffi::OsStr::new("-t"), path.as_os_str()]),
+        Ok(()) => platform::open_detached(path, true),
         Err(e) => tracing::warn!("{e:#}"),
     }
 }
@@ -682,7 +676,10 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
         tracing::warn!("{w}");
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut event_loop = EventLoopBuilder::<TrayEvent>::with_user_event().build();
+    // A menu-bar app: no Dock icon (macOS only; Windows has just the tray icon).
+    #[cfg(target_os = "macos")]
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
     let proxy = event_loop.create_proxy();
 

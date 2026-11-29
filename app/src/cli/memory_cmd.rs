@@ -1,7 +1,5 @@
 //! `emily memory`: inspect and edit long-term memory from the terminal.
 
-use std::process::Command;
-
 use anyhow::{Context, Result, bail};
 use emily_memory::tidy::{self, LlmStep, TidyOptions, TidyReport};
 use emily_memory::{ConversationLog, Memory, MemoryStore};
@@ -62,14 +60,7 @@ fn open(dir: &std::path::Path) -> Result<MemoryStore> {
 
 fn open_dir(dir: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
-    let status = Command::new("open")
-        .arg(dir)
-        .status()
-        .context("could not run `open`")?;
-    if !status.success() {
-        bail!("`open` exited with {status}");
-    }
-    Ok(())
+    crate::platform::open_and_check(dir, false)
 }
 
 fn list(memories: &[Memory]) {

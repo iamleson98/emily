@@ -10,8 +10,8 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use emily_core::legacy;
 
-use super::InstallArgs;
-use super::login_item::{self, BUNDLE_NAME, LEGACY_BUNDLE_EXE, LEGACY_BUNDLE_NAME};
+use crate::cli::InstallArgs;
+use crate::cli::login_item::{self, BUNDLE_NAME, LEGACY_BUNDLE_EXE, LEGACY_BUNDLE_NAME};
 use crate::instance::{self, STOP_TIMEOUT};
 
 /// Where the bundle is looked for when `--bundle` is not given: the bundle this binary runs

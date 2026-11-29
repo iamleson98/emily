@@ -329,11 +329,19 @@ pub(crate) fn format_sample(s: &Sample) -> String {
     out
 }
 
+/// What the tool calls the user's machine in its text.
+#[cfg(target_os = "macos")]
+const MACHINE: &str = "Mac";
+/// What the tool calls the user's machine in its text.
+#[cfg(not(target_os = "macos"))]
+const MACHINE: &str = "computer";
+
 // ---------------------------------------------------------------------------------------------
 // Collection
 // ---------------------------------------------------------------------------------------------
 
 /// Run a system tool with a short deadline and return its stdout.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 async fn run_quick(program: &str, args: &[&str]) -> Option<String> {
     let child = tokio::process::Command::new(program)
         .args(args)
@@ -416,6 +424,9 @@ fn sample_with_sysinfo() -> Sample {
 
 async fn collect() -> Result<Sample, AgentError> {
     let sampling = tokio::task::spawn_blocking(sample_with_sysinfo);
+    // Battery, memory pressure and thermal state come from macOS tools; elsewhere only the
+    // `sysinfo` numbers are reported.
+    #[cfg(target_os = "macos")]
     let (sample, batt, pressure, therm) = tokio::join!(
         sampling,
         run_quick("/usr/bin/pmset", &["-g", "batt"]),
@@ -425,6 +436,9 @@ async fn collect() -> Result<Sample, AgentError> {
         ),
         run_quick("/usr/bin/pmset", &["-g", "therm"]),
     );
+    #[cfg(not(target_os = "macos"))]
+    let (sample, batt, pressure, therm): (_, Option<String>, Option<String>, Option<String>) =
+        (sampling.await, None, None, None);
     let mut sample =
         sample.map_err(|e| AgentError::tool(format!("could not read system status: {e}")))?;
     sample.battery = batt.as_deref().and_then(parse_battery);
@@ -438,12 +452,13 @@ impl Tool for SystemStatus {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "system_status".into(),
-            description: "Read-only snapshot of this Mac: CPU usage and load, memory and memory \
-                          pressure, swap, free disk space, battery level and charging state, \
-                          uptime, thermal state, and the top processes by CPU and by memory. Use \
-                          it for any question about how the computer is doing (slow, hot, \
-                          battery, storage, what is using resources). Takes about a second."
-                .into(),
+            description: format!(
+                "Read-only snapshot of this {MACHINE}: CPU usage and load, memory and memory \
+                 pressure, swap, free disk space, battery level and charging state, \
+                 uptime, thermal state, and the top processes by CPU and by memory. Use \
+                 it for any question about how the computer is doing (slow, hot, \
+                 battery, storage, what is using resources). Takes about a second."
+            ),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -453,7 +468,7 @@ impl Tool for SystemStatus {
     }
 
     fn spoken_hint(&self, _input: &Value) -> Option<String> {
-        Some("Checking your Mac.".into())
+        Some(format!("Checking your {MACHINE}."))
     }
 
     async fn call(&self, _input: Value, ctx: &ToolContext) -> Result<String, AgentError> {

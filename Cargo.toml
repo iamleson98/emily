@@ -64,7 +64,8 @@ rubato = "5.1.0"
 earshot = "1.2.2"
 hound = "3.5.1"
 sha2 = "0.10.9"
-whisper-rs = { version = "0.16.0", features = ["metal"] }
+# GPU backends are chosen per platform in emily-stt (Metal on macOS, CPU elsewhere).
+whisper-rs = { version = "0.16.0" }
 sherpa-rs = { version = "0.6.8", default-features = false, features = ["tts", "download-binaries", "static"] }
 
 # app shell

@@ -2861,24 +2861,75 @@ async fn run_turn_job(ctx: TurnCtx) {
     );
 }
 
-/// Wait for either `SIGINT` or `SIGTERM` and ask the orchestrator to shut down. A second signal
-/// exits the process immediately, so a stuck shutdown can always be escaped.
+/// The signals that ask Emily to quit: `SIGINT` and `SIGTERM` on macOS; Ctrl+C, Ctrl+Break,
+/// closing the console and shutting Windows down on Windows.
+#[cfg(unix)]
+struct QuitSignals {
+    int: tokio::signal::unix::Signal,
+    term: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl QuitSignals {
+    fn install() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            int: signal(SignalKind::interrupt())?,
+            term: signal(SignalKind::terminate())?,
+        })
+    }
+
+    /// Wait for the next signal.
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.int.recv() => {}
+            _ = self.term.recv() => {}
+        }
+    }
+}
+
+#[cfg(windows)]
+struct QuitSignals {
+    ctrl_c: tokio::signal::windows::CtrlC,
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    ctrl_close: tokio::signal::windows::CtrlClose,
+    ctrl_shutdown: tokio::signal::windows::CtrlShutdown,
+}
+
+#[cfg(windows)]
+impl QuitSignals {
+    fn install() -> std::io::Result<Self> {
+        use tokio::signal::windows;
+        Ok(Self {
+            ctrl_c: windows::ctrl_c()?,
+            ctrl_break: windows::ctrl_break()?,
+            ctrl_close: windows::ctrl_close()?,
+            ctrl_shutdown: windows::ctrl_shutdown()?,
+        })
+    }
+
+    /// Wait for the next signal.
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.ctrl_c.recv() => {}
+            _ = self.ctrl_break.recv() => {}
+            _ = self.ctrl_close.recv() => {}
+            _ = self.ctrl_shutdown.recv() => {}
+        }
+    }
+}
+
+/// Wait for a quit signal (see [`QuitSignals`]) and ask the orchestrator to shut down. A second
+/// signal exits the process immediately, so a stuck shutdown can always be escaped.
 pub fn spawn_signal_handler(inputs: InputSender) -> JoinHandle<()> {
     tokio::spawn(async move {
-        use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut int), Ok(mut term)) = (
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::terminate()),
-        ) else {
+        let Ok(mut signals) = QuitSignals::install() else {
             tracing::warn!("could not install signal handlers");
             return;
         };
         let mut first = true;
         loop {
-            tokio::select! {
-                _ = int.recv() => {}
-                _ = term.recv() => {}
-            }
+            signals.recv().await;
             if first {
                 first = false;
                 tracing::info!("signal received; shutting down");

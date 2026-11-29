@@ -60,6 +60,12 @@ pub fn claim(path: &Path) -> Result<Claim> {
             if let Err(e) = write {
                 tracing::warn!("could not record the process id in {}: {e}", path.display());
             }
+            // Windows locks are mandatory: nobody else can read the locked file, so the pid is
+            // also written next to it.
+            #[cfg(windows)]
+            if let Err(e) = std::fs::write(pid_file(path), format!("{}\n", std::process::id())) {
+                tracing::warn!("could not record the process id next to the lock: {e}");
+            }
             Ok(Claim::Acquired(Instance { _file: file }))
         }
         Err(TryLockError::WouldBlock) => Ok(Claim::AlreadyRunning),
@@ -162,9 +168,20 @@ pub fn plan_upgrade(
 pub const OLD_STILL_RUNNING: &str =
     "An older Emily is still running; quit it or run `emily install` to finish the upgrade.";
 
+/// Where the pid of the holder of the lock at `path` is read from: the lock file itself, except
+/// on Windows, where a held lock file cannot be read (see [`claim`]) and a file next to it
+/// holds the pid.
+fn pid_file(path: &Path) -> std::path::PathBuf {
+    if cfg!(windows) {
+        path.with_extension("pid")
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// The process id the lock holder recorded, if the file holds a plausible one.
 pub fn read_pid(path: &Path) -> Option<u32> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = std::fs::read_to_string(pid_file(path)).ok()?;
     let pid: u32 = text.trim().parse().ok()?;
     // 0 and 1 are never Emily (and `kill 0` would signal a whole process group).
     (pid > 1).then_some(pid)
@@ -239,6 +256,7 @@ pub fn is_held(path: &Path) -> Result<bool> {
 
 /// Send SIGTERM to `pid` with `/bin/kill` (Emily shuts down gracefully on it, saving memories,
 /// and exits with status 0).
+#[cfg(unix)]
 pub fn sigterm(pid: u32) -> Result<()> {
     let output = std::process::Command::new("/bin/kill")
         .args(["-TERM", &pid.to_string()])
@@ -248,6 +266,42 @@ pub fn sigterm(pid: u32) -> Result<()> {
         bail!(
             "/bin/kill failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Ask `pid` to quit with `taskkill.exe` (found through `SystemRoot`, never through `PATH`).
+/// Without `/F` it sends a close request, which a program without windows ignores; then the
+/// process is ended with `/F`, the nearest thing Windows has to SIGTERM across processes.
+#[cfg(windows)]
+pub fn sigterm(pid: u32) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW: no console window flashes up.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let taskkill = std::path::PathBuf::from(root)
+        .join("System32")
+        .join("taskkill.exe");
+    let run = |force: bool| -> Result<std::process::Output> {
+        let mut cmd = std::process::Command::new(&taskkill);
+        cmd.arg("/PID").arg(pid.to_string());
+        if force {
+            cmd.arg("/F");
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .with_context(|| format!("could not run {}", taskkill.display()))
+    };
+    let polite = run(false)?;
+    if polite.status.success() {
+        return Ok(());
+    }
+    let forced = run(true)?;
+    if !forced.status.success() {
+        bail!(
+            "taskkill failed: {}",
+            String::from_utf8_lossy(&forced.stderr).trim()
         );
     }
     Ok(())
@@ -407,7 +461,7 @@ mod tests {
                 drop(guard);
             });
             ready_rx.recv().expect("running");
-            std::fs::write(path, pid).expect("record a foreign pid");
+            std::fs::write(pid_file(path), pid).expect("record a foreign pid");
             Self { release, thread }
         }
 

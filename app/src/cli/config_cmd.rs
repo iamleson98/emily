@@ -57,7 +57,7 @@ pub fn ensure_exists(path: &Path) -> Result<()> {
 /// How to open a file for editing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorCommand {
-    /// Run `sh -c '<editor> "$1"'` so that editors with arguments (`code -w`) work.
+    /// Run the editor setting (`code -w`, `vim`) with the path added.
     Shell(String),
     /// macOS `open -t` (TextEdit or the default text editor).
     OpenText,
@@ -75,24 +75,55 @@ pub fn pick_editor(visual: Option<&str>, editor: Option<&str>) -> EditorCommand 
         })
 }
 
+/// `$EDITOR path` through `sh -c`, so that editors with arguments (`code -w`) work. The path is
+/// the script's `$1`, never spliced into it.
+#[cfg(not(windows))]
+fn shell_editor(editor: &str, path: &Path) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("emily-edit")
+        .arg(path);
+    cmd
+}
+
+/// `$EDITOR path` on Windows, without a shell: the editor setting is split at spaces (so
+/// `code -w` works, but a program path with spaces does not) and the path is the last argument.
+#[cfg(windows)]
+fn shell_editor(editor: &str, path: &Path) -> Command {
+    let mut words = editor.split_whitespace();
+    let mut cmd = Command::new(words.next().unwrap_or("notepad.exe"));
+    cmd.args(words).arg(path);
+    cmd
+}
+
+/// The system's text editor: TextEdit through `open -t`, or Notepad.
+#[cfg(not(windows))]
+fn text_editor(path: &Path) -> Command {
+    let mut cmd = Command::new("open");
+    cmd.arg("-t").arg(path);
+    cmd
+}
+
+/// The system's text editor on Windows: Notepad.
+#[cfg(windows)]
+fn text_editor(path: &Path) -> Command {
+    let mut cmd = Command::new("notepad.exe");
+    cmd.arg(path);
+    cmd
+}
+
 /// Open `path` in the user's editor and wait for terminal editors to exit.
 pub fn open_in_editor(path: &Path) -> Result<()> {
     let visual = std::env::var("VISUAL").ok();
     let editor = std::env::var("EDITOR").ok();
-    let status = match pick_editor(visual.as_deref(), editor.as_deref()) {
-        EditorCommand::Shell(editor) => Command::new("sh")
-            .arg("-c")
-            .arg(format!("{editor} \"$1\""))
-            .arg("emily-edit")
-            .arg(path)
-            .status()
-            .with_context(|| format!("could not start editor `{editor}`"))?,
-        EditorCommand::OpenText => Command::new("open")
-            .arg("-t")
-            .arg(path)
-            .status()
-            .context("could not run `open -t`")?,
+    let mut cmd = match pick_editor(visual.as_deref(), editor.as_deref()) {
+        EditorCommand::Shell(editor) => shell_editor(&editor, path),
+        EditorCommand::OpenText => text_editor(path),
     };
+    let status = cmd
+        .status()
+        .with_context(|| format!("could not start the editor for {}", path.display()))?;
     if !status.success() {
         bail!("the editor exited with {status}");
     }

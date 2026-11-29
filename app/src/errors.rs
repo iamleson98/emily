@@ -73,7 +73,9 @@ pub fn say(msg: Msg<'_>) -> String {
         Msg::Welcome => "You're welcome.".into(),
         Msg::DidntCatch => "Sorry, I didn't catch that. Could you say it again?".into(),
         Msg::StillWorking => "Still working on it.".into(),
-        Msg::MicPermission => "I can't hear the microphone. Please allow Emily in System Settings, Privacy and Security, Microphone.".into(),
+        Msg::MicPermission => {
+            format!("I can't hear the microphone. Please allow Emily in {MIC_SETTINGS}.")
+        }
         Msg::NoMicrophone => "I can't find a microphone.".into(),
         Msg::MicTrouble => "Sorry, I couldn't use the microphone.".into(),
         Msg::SttFailure => "Sorry, speech recognition failed.".into(),
@@ -121,9 +123,21 @@ pub fn provider_name(id: &str) -> String {
     }
 }
 
+/// Where the user allows microphone access, in the words of the system.
+#[cfg(target_os = "macos")]
+pub const MIC_SETTINGS: &str = "System Settings, Privacy and Security, Microphone";
+/// Where the user allows microphone access, in the words of the system.
+#[cfg(not(target_os = "macos"))]
+pub const MIC_SETTINGS: &str = "Settings, Privacy and security, Microphone";
+
 /// The tray status line for a denied microphone (the tray is English only).
+#[cfg(target_os = "macos")]
 pub const MIC_PERMISSION_STATUS: &str =
     "Microphone access denied: allow Emily in System Settings, Privacy and Security, Microphone.";
+/// The tray status line for a denied microphone (the tray is English only).
+#[cfg(not(target_os = "macos"))]
+pub const MIC_PERMISSION_STATUS: &str =
+    "Microphone access denied: allow Emily in Settings, Privacy and security, Microphone.";
 
 /// Spoken (or printed) message for a failed model call. `fallback_provider` names the provider
 /// when the error itself does not (network and protocol errors).
@@ -465,7 +479,7 @@ mod tests {
 
     #[test]
     fn microphone_errors() {
-        assert!(spoken_audio_error(&AudioError::PermissionDenied).contains("System Settings"));
+        assert!(spoken_audio_error(&AudioError::PermissionDenied).contains(MIC_SETTINGS));
         assert_eq!(
             spoken_audio_error(&AudioError::PermissionDenied),
             mic_permission()

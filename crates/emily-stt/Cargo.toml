@@ -1,6 +1,6 @@
 [package]
 name = "emily-stt"
-description = "Local speech-to-text (whisper.cpp, Metal)"
+description = "Local speech-to-text (whisper.cpp; Metal on macOS, CPU on Windows)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,10 @@ tokio.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 regex.workspace = true
+
+# Metal GPU only on macOS; Windows runs whisper.cpp on the CPU.
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { workspace = true, features = ["metal"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "rt", "macros"] }
