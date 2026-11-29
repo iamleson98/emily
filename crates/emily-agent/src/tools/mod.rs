@@ -710,61 +710,88 @@ mod tests {
     #[test]
     fn builtins_follow_config() {
         let default = builtin_names(&Config::default());
-        assert_eq!(
-            default,
-            [
-                "get_time",
-                "weather",
-                "calculate",
-                "convert_units",
-                "exchange_rate",
-                "stock_quote",
-                "fetch_url",
-                "web_search",
-                "read_file",
-                "list_files",
-                "open_file",
-                "search_files",
-                "find_files",
-                "edit_file",
-                "make_folder",
-                "delete_file",
-                "move_file",
-                "undo_change",
-                "set_project",
-                "deep_work",
-                "task_status",
-                "cancel_task",
-                "ask_expert",
-                "system_status",
-                "reminders_list",
-                "reminders",
-                "calendar_events",
-                "calendar_add",
-                "notes_search",
-                "notes_read",
-                "notes_create",
-                "contacts_find",
-                "mail_draft",
-                "send_message",
-                "messages_read",
-                "media",
-                "volume",
-                "apps",
-                "appearance",
-                "clipboard_read",
-                "clipboard_write",
-                "shortcuts_list",
-                "shortcuts_run",
-                "screen_context",
-                "screen_read",
-                "open_url",
-                "screen_power",
-                "ui_look",
-                "ui_act",
-                "run_command"
-            ]
-        );
+        let mut expected: Vec<&str> = vec![
+            "get_time",
+            "weather",
+            "calculate",
+            "convert_units",
+            "exchange_rate",
+            "stock_quote",
+            "fetch_url",
+            "web_search",
+            "read_file",
+            "list_files",
+            "open_file",
+            "search_files",
+            "find_files",
+            "edit_file",
+            "make_folder",
+            "delete_file",
+            "move_file",
+            "undo_change",
+            "set_project",
+            "deep_work",
+            "task_status",
+            "cancel_task",
+            "ask_expert",
+            "system_status",
+        ];
+        // The app tools of this system.
+        #[cfg(target_os = "macos")]
+        expected.extend([
+            "reminders_list",
+            "reminders",
+            "calendar_events",
+            "calendar_add",
+            "notes_search",
+            "notes_read",
+            "notes_create",
+            "contacts_find",
+            "mail_draft",
+            "send_message",
+            "messages_read",
+            "media",
+            "volume",
+            "apps",
+            "appearance",
+            "clipboard_read",
+            "clipboard_write",
+            "shortcuts_list",
+            "shortcuts_run",
+            "screen_context",
+            "screen_read",
+            "open_url",
+            "screen_power",
+            "ui_look",
+            "ui_act",
+        ]);
+        // No iMessage and no Shortcuts on Windows; the Microsoft account tools come last.
+        #[cfg(windows)]
+        expected.extend([
+            "media",
+            "volume",
+            "apps",
+            "appearance",
+            "clipboard_read",
+            "clipboard_write",
+            "screen_context",
+            "screen_read",
+            "open_url",
+            "screen_power",
+            "ui_look",
+            "ui_act",
+            "reminders_list",
+            "reminders",
+            "calendar_events",
+            "calendar_add",
+            "notes_search",
+            "notes_read",
+            "notes_create",
+            "contacts_find",
+            "mail_draft",
+        ]);
+        expected.push("run_command");
+        assert_eq!(default, expected);
 
         let mut cfg = Config::default();
         cfg.tools.weather = false;
@@ -884,7 +911,8 @@ mod tests {
         let tmp = crate::testutil::TempDir::new("builtins");
         let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
         let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
-        assert_eq!(reg.len(), 54);
+        // Windows has no iMessage and no Shortcuts tools (4 fewer).
+        assert_eq!(reg.len(), if cfg!(windows) { 50 } else { 54 });
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(

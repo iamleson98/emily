@@ -312,16 +312,26 @@ mod tests {
 
     #[test]
     fn config_for_multi_lang_lists_lexicons() {
+        // Paths are joined the way the system joins them (`\` on Windows), so the expected
+        // values are built the same way.
+        let at = |dir: &str, name: &str| Path::new(dir).join(name).to_string_lossy().into_owned();
         let info = models::find("kokoro-multi-lang").expect("m");
         let cfg = sherpa_config(info, Path::new("/m/k"), "af_heart", 3).expect("cfg");
-        assert_eq!(cfg.dict_dir, "/m/k/dict");
-        assert_eq!(cfg.lexicon, "/m/k/lexicon-us-en.txt,/m/k/lexicon-zh.txt");
+        assert_eq!(cfg.dict_dir, at("/m/k", "dict"));
+        assert_eq!(
+            cfg.lexicon,
+            format!(
+                "{},{}",
+                at("/m/k", "lexicon-us-en.txt"),
+                at("/m/k", "lexicon-zh.txt")
+            )
+        );
         assert_eq!(cfg.onnx_config.num_threads, 3);
-        assert!(cfg.model.ends_with("/m/k/model.onnx"));
+        assert!(cfg.model.ends_with(&at("/m/k", "model.onnx")));
         let q = models::find("kokoro-int8-multi-lang").expect("int8");
         let qcfg = sherpa_config(q, Path::new("/m/q"), "af_heart", 1).expect("cfg");
-        assert_eq!(qcfg.model, "/m/q/model.int8.onnx");
-        assert_eq!(qcfg.dict_dir, "/m/q/dict");
+        assert_eq!(qcfg.model, at("/m/q", "model.int8.onnx"));
+        assert_eq!(qcfg.dict_dir, at("/m/q", "dict"));
         assert!(sherpa_config(info, Path::new("/m,k"), "af_heart", 1).is_err());
         let en = models::find("kokoro-en").expect("m");
         let cfg = sherpa_config(en, Path::new("/m/k"), "af_bella", 0).expect("cfg");

@@ -1642,7 +1642,9 @@ mod tests {
         for bad in [
             "C:\\Windows",
             "C:\\",
-            "..\\..",
+            // Climbs to the drive root. (A plain `..\\..` can stay inside the home folder,
+            // because the temp folder of the test sits under it.)
+            "..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..\\..",
             "C:\\definitely-not-here-xyz",
         ] {
             let res = tool

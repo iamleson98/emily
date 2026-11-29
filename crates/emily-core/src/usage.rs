@@ -96,9 +96,12 @@ pub fn append(path: &Path, rec: &UsageRecord, max_bytes: u64) -> std::io::Result
     }
     // Best effort: if the lock cannot be had, still append (a single O_APPEND write is atomic
     // enough); only the trim is skipped.
+    // Opened for writing, not append-only: on Windows, locking needs read or write access, and
+    // an append-only handle has neither, so the lock (and so the trim) would never happen.
     let lock = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .write(true)
         .open(path.with_extension("jsonl.lock"))
         .ok();
     let locked = lock.as_ref().is_some_and(|f| f.lock().is_ok());

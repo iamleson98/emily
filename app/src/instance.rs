@@ -404,10 +404,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("emily.lock");
         for text in ["", "abc", "0", "1", "-5", "12 34", "99999999999999999999"] {
-            std::fs::write(&path, text).expect("write");
+            std::fs::write(pid_file(&path), text).expect("write");
             assert_eq!(read_pid(&path), None, "{text:?}");
         }
-        std::fs::write(&path, " 4242\n").expect("write");
+        std::fs::write(pid_file(&path), " 4242\n").expect("write");
         assert_eq!(read_pid(&path), Some(4242));
     }
 
@@ -527,7 +527,8 @@ mod tests {
         let err = stop_holder(&path, Duration::from_millis(100), never).expect_err("self");
         assert!(err.to_string().contains("refusing"), "{err:#}");
 
-        std::fs::write(&path, "").expect("an old version recorded nothing");
+        // (On Windows the pid lives in the file next to the lock, which is what `read_pid` reads.)
+        std::fs::write(pid_file(&path), "").expect("an old version recorded nothing");
         let err = stop_holder(&path, Duration::from_millis(100), never).expect_err("no pid");
         assert!(err.to_string().contains("menu bar"), "{err:#}");
         fake.finish();

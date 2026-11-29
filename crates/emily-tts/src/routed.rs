@@ -818,12 +818,17 @@ garbage line without locale
 
     #[test]
     fn unavailable_routed_backend_falls_back_to_the_default() {
-        // zh routes to Kokoro, whose model is absent: synthesis falls back to `say`.
+        // zh routes to Kokoro, whose model is absent: synthesis falls back to the system voice.
         let mut cfg = system_cfg();
         cfg.voice = String::new();
         let r = router(&cfg, all_voices);
+        // The call only succeeds if the fallback ran (a missing model is an error otherwise).
         let speech = r.synthesize("今天天气怎么样？").unwrap();
-        assert!(!speech.samples.is_empty());
+        // The Windows voices on a plain PC (often English only) speak Chinese text as silence,
+        // which is trimmed away, so only the Mac voices are checked for sound.
+        if cfg!(target_os = "macos") {
+            assert!(!speech.samples.is_empty());
+        }
     }
 
     #[test]

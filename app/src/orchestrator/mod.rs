@@ -4666,16 +4666,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_tool_gets_a_reassurance_after_the_quiet_time_and_then_one_per_interval() {
-        let r = reassuring(60, 150);
+        // Windows timers tick about every 15 ms, so the interval is long enough that a late
+        // wake-up cannot make the second reassurance look early (or the first look late).
+        let r = reassuring(60, 400);
         *lock(&r.running) = Some(("deep_work".into(), Instant::now()));
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(r.spoken(), 0, "still inside the quiet time");
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(r.spoken(), 1, "first reassurance");
         // The FakeOut audio is not "playing" (no lead), so only the interval holds it back.
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(r.spoken(), 1, "not again before the interval");
         tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(r.spoken(), 1, "not again before the interval");
+        tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(r.spoken(), 2, "and again after it");
         r.finish().await;
     }
