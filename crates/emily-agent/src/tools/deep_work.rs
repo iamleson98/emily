@@ -468,7 +468,10 @@ impl Tool for DeepWork {
         // Its file tools reach the whole workspace: never start in the home folder itself or a
         // protected place.
         if let Some(env) = super::file_ops::FileEnv::from_env() {
-            super::file_ops::validate_workspace(&ctx.workspace.canonicalize()?, &env)?;
+            super::file_ops::validate_workspace(
+                &super::platform_paths::canonicalize(&ctx.workspace)?,
+                &env,
+            )?;
         }
         let handle = self.jobs.start(&title).map_err(AgentError::tool)?;
         tracing::info!(%title, budget_secs = budget.as_secs(), "deep_work started in the background");

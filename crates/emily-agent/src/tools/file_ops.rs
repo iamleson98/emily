@@ -31,7 +31,7 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
 use super::files::{MAX_READ_BYTES, MAX_WRITE_BYTES, write_atomic};
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use super::mac::osa;
 use super::platform_paths::{
     self, WINDOWS, canonicalize, check_user_path_text, is_link_like, is_workspace_relative,
@@ -483,9 +483,7 @@ fn count_items(dir: &Path) -> (usize, bool) {
             if n >= COUNT_CAP {
                 return (n, true);
             }
-            let is_real_dir = e
-                .metadata()
-                .is_ok_and(|m| m.is_dir() && !is_link_like(&m));
+            let is_real_dir = e.metadata().is_ok_and(|m| m.is_dir() && !is_link_like(&m));
             if is_real_dir {
                 stack.push(e.path());
             }
@@ -731,7 +729,7 @@ impl EditJob {
 }
 
 /// Constant JXA script: argv[0] is the absolute path to move to the Trash.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub(crate) const TRASH_SCRIPT: &str = r#"function run(argv) {
   ObjC.import('Foundation');
   var url = $.NSURL.fileURLWithPath(argv[0]);
@@ -742,7 +740,7 @@ pub(crate) const TRASH_SCRIPT: &str = r#"function run(argv) {
 }"#;
 
 /// macOS: the JXA script above (`NSFileManager`), unchanged.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 async fn move_to_trash(path: &Path) -> Result<(), AgentError> {
     let arg = path.to_string_lossy();
     osa::run(
@@ -756,9 +754,9 @@ async fn move_to_trash(path: &Path) -> Result<(), AgentError> {
     .map_err(|e| err(format!("could not move it to the Trash: {e}")))
 }
 
-/// Windows: the Recycle Bin, through the `trash` crate (the path is one argument to its API;
-/// no shell is involved).
-#[cfg(windows)]
+/// Windows (Recycle Bin) and other systems (the freedesktop Trash), through the `trash` crate
+/// (the path is one argument to its API; no shell is involved).
+#[cfg(not(target_os = "macos"))]
 async fn move_to_trash(path: &Path) -> Result<(), AgentError> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || trash::delete(&path))
@@ -1721,6 +1719,7 @@ mod tests {
         assert!(list.call(json!({}), &c).await.unwrap().contains("in.txt"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn trash_script_compiles() {
         let dir = TempDir::new("osacompile-trash");

@@ -30,6 +30,8 @@ rusqlite.workspace = true
 # Windows: real paths without the verbatim prefix, and the Recycle Bin.
 [target.'cfg(windows)'.dependencies]
 dunce.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 trash.workspace = true
 
 [lints]

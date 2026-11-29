@@ -271,7 +271,10 @@ mod tests {
     use super::*;
 
     fn bad(s: &str) {
-        assert!(check_user_path_text(s, true).is_err(), "should refuse {s:?}");
+        assert!(
+            check_user_path_text(s, true).is_err(),
+            "should refuse {s:?}"
+        );
     }
 
     fn good(s: &str) {
@@ -280,7 +283,14 @@ mod tests {
 
     #[test]
     fn nothing_changes_off_windows() {
-        for s in ["a.txt:stream", "CON", "nul.txt", "\\\\server\\x", "C:foo", "x."] {
+        for s in [
+            "a.txt:stream",
+            "CON",
+            "nul.txt",
+            "\\\\server\\x",
+            "C:foo",
+            "x.",
+        ] {
             assert!(check_user_path_text(s, false).is_ok(), "{s}");
         }
         assert!(is_workspace_relative_rules("C:foo", false));
@@ -393,10 +403,7 @@ mod tests {
             Some(PathBuf::from("AppData/x"))
         );
         assert_eq!(strip_prefix_rules(Path::new("/h/Users"), home, true), None);
-        assert_eq!(
-            strip_prefix_rules(home, home, true),
-            Some(PathBuf::new())
-        );
+        assert_eq!(strip_prefix_rules(home, home, true), Some(PathBuf::new()));
         assert_eq!(
             strip_prefix_rules(Path::new("/h/Users/Me/a"), home, false),
             Some(PathBuf::from("a"))

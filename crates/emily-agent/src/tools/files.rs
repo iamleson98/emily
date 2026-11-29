@@ -617,9 +617,10 @@ impl Tool for OpenFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "open_file".into(),
-            description: "Open a workspace file or folder with its default app on the user's computer \
+            description:
+                "Open a workspace file or folder with its default app on the user's computer \
                           (e.g. show a document or reveal a folder)."
-                .into(),
+                    .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -636,13 +637,11 @@ impl Tool for OpenFile {
         let full = resolve_existing(&ctx.workspace, rel)?;
         let mode = open_mode(&full, full.is_dir());
         let (mut command, program) = open_command(mode, &full);
-        let status = tokio::time::timeout(
-            Duration::from_secs(10),
-            command.kill_on_drop(true).status(),
-        )
-        .await
-        .map_err(|_| AgentError::tool("opening the file timed out"))?
-        .map_err(|e| AgentError::tool(format!("could not run `{program}`: {e}")))?;
+        let status =
+            tokio::time::timeout(Duration::from_secs(10), command.kill_on_drop(true).status())
+                .await
+                .map_err(|_| AgentError::tool("opening the file timed out"))?
+                .map_err(|e| AgentError::tool(format!("could not run `{program}`: {e}")))?;
         // `explorer.exe` often exits with 1 although it did its job, so on Windows only a
         // failure to start counts.
         if status.success() || WINDOWS {
@@ -656,7 +655,9 @@ impl Tool for OpenFile {
                 ),
             })
         } else {
-            Err(AgentError::tool(format!("`{program}` failed with {status}")))
+            Err(AgentError::tool(format!(
+                "`{program}` failed with {status}"
+            )))
         }
     }
 }
