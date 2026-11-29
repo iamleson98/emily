@@ -16,6 +16,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_TARGET_DIR: C:\emily-target
+  # Test folders outside %TEMP% (which is under ~\AppData, a place Emily's file tools refuse).
+  EMILY_TEST_TMP: C:\emily-test-tmp
   RUST_BACKTRACE: "1"
 
 jobs:
@@ -32,7 +34,7 @@ jobs:
       # layout no longer creates; without it the build script fails. See scripts/build-windows.ps1.
       - name: Prepare the target folders
         shell: pwsh
-        run: New-Item -ItemType Directory -Force C:\emily-target\debug\deps, C:\emily-target\debug\examples | Out-Null
+        run: New-Item -ItemType Directory -Force C:\emily-target\debug\deps, C:\emily-target\debug\examples, C:\emily-test-tmp | Out-Null
       - name: Check (all errors at once)
         run: cargo check --workspace --all-targets --keep-going
       - name: Test

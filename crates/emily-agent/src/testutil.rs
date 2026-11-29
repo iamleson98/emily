@@ -18,7 +18,14 @@ impl TempDir {
     pub(crate) fn new(tag: &str) -> Self {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        // `EMILY_TEST_TMP` overrides the base: on Windows the system temp folder is inside
+        // `~\AppData`, a protected place, so tests whose tools check the real home folder rules
+        // (deep_work, task) need a base outside it. CI sets it.
+        let base = std::env::var_os("EMILY_TEST_TMP")
+            .filter(|b| !b.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!(
             "emily-agent-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
