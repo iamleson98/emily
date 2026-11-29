@@ -1115,7 +1115,7 @@ mod tests {
         assert!(write.sensitive_for(&at("report.md")));
         written.record(
             "report.md",
-            Some(ws.join("report.md").canonicalize().unwrap()),
+            Some(super::super::platform_paths::canonicalize(&ws.join("report.md")).unwrap()),
         );
         assert!(!write.sensitive_for(&at("report.md")));
         assert!(!append.sensitive_for(&at("./report.md")));
