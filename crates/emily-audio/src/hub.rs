@@ -582,7 +582,10 @@ impl MicHub {
         #[cfg(target_os = "macos")]
         let duplex: Option<Arc<dyn InputSource>> =
             Some(Arc::new(crate::vpio::VpioSource::new(link.clone())));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        let duplex: Option<Arc<dyn InputSource>> =
+            Some(Arc::new(crate::wasapi_aec::WasapiSource::new(link.clone())));
+        #[cfg(not(any(target_os = "macos", windows)))]
         let duplex: Option<Arc<dyn InputSource>> = None;
         Self::with_sources(
             Arc::new(CpalSource),
@@ -633,8 +636,8 @@ impl MicHub {
         self.inner.link.clone()
     }
 
-    /// Use the echo-cancelling microphone (macOS voice-processing unit, which also plays
-    /// Emily's voice) instead of the plain one, or go back. Meant for the duration of a
+    /// Use the echo-cancelling microphone (the macOS voice-processing unit, or Windows
+    /// communications-mode streams; either also plays Emily's voice) instead of the plain one, or go back. Meant for the duration of a
     /// conversation: while it is on, other apps' audio is ducked slightly.
     ///
     /// If the stream is open it is swapped right away (this blocks while the new one opens);
