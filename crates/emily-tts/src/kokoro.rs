@@ -14,6 +14,37 @@ use crate::{Speech, TextToSpeech};
 const KOKORO_SAMPLE_RATE: u32 = 24_000;
 /// Cap on automatically chosen ONNX threads.
 const MAX_AUTO_THREADS: usize = 6;
+
+/// ONNX threads when the config says 0 (auto). On Apple Silicon: the number of performance
+/// cores, because threads on the efficiency cores slow every step down (M2 Pro, full model,
+/// 6 s of speech: 6 threads 1.14 s, 8 threads 1.27 s). Elsewhere: the logical CPUs. Both capped.
+fn auto_threads() -> usize {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let n = performance_cores().unwrap_or(logical);
+    n.clamp(1, MAX_AUTO_THREADS)
+}
+
+/// macOS: `hw.perflevel0.physicalcpu` (the fast cores; absent on Intel Macs).
+#[cfg(target_os = "macos")]
+fn performance_cores() -> Option<usize> {
+    let out = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.perflevel0.physicalcpu"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    parse_core_count(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn performance_cores() -> Option<usize> {
+    None
+}
+
+/// A positive core count from `sysctl -n` output.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_core_count(text: &str) -> Option<usize> {
+    text.trim().parse::<usize>().ok().filter(|&n| n > 0)
+}
 /// Voices missing from a model, mapped to the closest one it has.
 const VOICE_FALLBACKS: &[(&str, &str)] = &[("af_heart", "af_bella")];
 
@@ -157,9 +188,7 @@ fn sherpa_config(
     threads: u32,
 ) -> Result<KokoroTtsConfig, TtsError> {
     let num_threads = if threads == 0 {
-        std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .min(MAX_AUTO_THREADS)
+        auto_threads()
     } else {
         threads as usize
     };
@@ -309,5 +338,13 @@ mod tests {
         let speech = tts.synthesize("Hello from Emily.").expect("speech");
         assert!(speech.samples.len() > 8_000);
         assert!(speech.sample_rate >= 16_000);
+    }
+
+    #[test]
+    fn core_counts_parse_and_auto_threads_stay_in_range() {
+        assert_eq!(parse_core_count("6\n"), Some(6));
+        assert_eq!(parse_core_count("0"), None);
+        assert_eq!(parse_core_count(""), None);
+        assert!((1..=MAX_AUTO_THREADS).contains(&auto_threads()));
     }
 }

@@ -749,13 +749,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let check = check_tts(&Config::default(), dir.path());
         assert_eq!(check.status, Status::Fail);
-        assert!(check.detail.contains("model.onnx"), "{}", check.detail);
-        assert!(
-            check
-                .hint
-                .expect("hint")
-                .contains("emily models download kokoro-multi-lang")
+        // model.onnx, or model.int8.onnx where the int8 model is the default (x86-64).
+        assert!(check.detail.contains(".onnx"), "{}", check.detail);
+        let want = format!(
+            "emily models download {}",
+            emily_core::config::default_kokoro_model()
         );
+        assert!(check.hint.expect("hint").contains(&want));
     }
 
     #[test]

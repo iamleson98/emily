@@ -323,7 +323,11 @@ mod tests {
         let mut cfg = Config::default();
         assert_eq!(
             default_ids(&cfg),
-            vec!["large-v3-turbo-q5_0", "kokoro-multi-lang", "kws-en"]
+            vec![
+                "large-v3-turbo-q5_0",
+                emily_core::config::default_kokoro_model(),
+                "kws-en"
+            ]
         );
         cfg.tts.backend = TtsBackend::System;
         assert_eq!(default_ids(&cfg), vec!["large-v3-turbo-q5_0", "kws-en"]);

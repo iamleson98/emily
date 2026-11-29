@@ -35,6 +35,7 @@ X4. [A] `emily ask` without --speak must not load STT/TTS (currently ~6 s startu
 X5. [A] Friendly spoken/printed errors for HTTP 402 (insufficient balance), 429 (rate limited), 5xx (provider down), timeouts ("I can't reach DeepSeek right now").
 X6. [C] Weather tool took 1.8 s: cache geocoding results in memory (and the home location), keep one shared reqwest client so connections are pooled.
 X7. [D] Kokoro peaks ~1.5 GB RSS: try the int8 multi-lang bundle and ONNX session options (threads, arena) to cut memory; measure.
+    Measured 2026-11-29 on an M2 Pro (6 s of speech): full model 1.14 s at 6 threads, 1.27 s at 8, 1.32 s at 4; int8 4.1-4.7 s at any thread count (no fast int8 path on ARM), about 30% less memory; CoreML slower to load and less steady. Done: full model on ARM64, int8 on x86-64 (`default_kokoro_model`), threads = performance cores on Apple Silicon.
 
 ## Wave 2 (after review fixes land)
 

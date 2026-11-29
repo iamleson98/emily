@@ -463,7 +463,8 @@ pub struct TtsConfig {
     pub voice: String,
     /// Speaking rate multiplier, 0.5–2.0.
     pub speed: f32,
-    /// Kokoro model id from the catalog (see `emily models list`).
+    /// Kokoro model id from the catalog (see `emily models list`). The default depends on the
+    /// processor: see [`default_kokoro_model`].
     pub kokoro_model: String,
     /// OpenAI TTS model, used when backend = "openai".
     pub openai_model: String,
@@ -473,13 +474,29 @@ pub struct TtsConfig {
     pub voices: BTreeMap<String, String>,
 }
 
+/// The Kokoro model that runs best on this processor (measured, see docs/REVIEW-1.md X7):
+///
+/// - **x86-64** (most Windows PCs, Intel Macs): the int8 model. ONNX Runtime has fast 8-bit
+///   kernels there (AVX2/VNNI), so it is smaller (about 0.8 GB instead of 1.4 GB while loaded)
+///   and usually faster.
+/// - **ARM64** (Apple Silicon, ARM Windows): the full model. ONNX Runtime has no fast path for
+///   the int8 model's integer convolutions on ARM: on an M2 Pro it took 3.3x as long per
+///   sentence (4.4 s instead of 1.3 s for 6 s of speech), for about 30% less memory.
+pub fn default_kokoro_model() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "kokoro-int8-multi-lang"
+    } else {
+        "kokoro-multi-lang"
+    }
+}
+
 impl Default for TtsConfig {
     fn default() -> Self {
         Self {
             backend: TtsBackend::Kokoro,
             voice: "af_heart".into(),
             speed: 1.0,
-            kokoro_model: "kokoro-multi-lang".into(),
+            kokoro_model: default_kokoro_model().into(),
             openai_model: "gpt-4o-mini-tts".into(),
             voices: BTreeMap::from([
                 ("ja".to_string(), "system:Kyoko".to_string()),
