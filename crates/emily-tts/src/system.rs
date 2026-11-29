@@ -270,7 +270,6 @@ impl SystemTts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
     use std::io::Cursor;
 
     fn wav_bytes(
@@ -331,7 +330,7 @@ mod tests {
         assert_eq!(strs[dd + 1], "-v rm -rf; $(echo hi) \"q\"");
         assert_eq!(dd + 2, strs.len());
         let no_voice = SystemTts::new(Some("  ".into()), 1.0).args(std::path::Path::new("o"), "hi");
-        assert_ne!(no_voice[0], OsString::from("-v"));
+        assert_ne!(no_voice[0], std::ffi::OsString::from("-v"));
     }
 
     #[test]

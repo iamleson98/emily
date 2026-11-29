@@ -499,11 +499,16 @@ impl TrayView {
         let kind = IconKind::Idle;
         let first = icon_for(&Frame::still(kind))?;
         let builder = TrayIconBuilder::new();
+        // Template icons (macOS only) follow the menu bar's light/dark look; Windows draws the
+        // icon as it is.
+        #[cfg(target_os = "macos")]
         let builder = if kind.is_template() {
             builder.with_icon_templated(first)
         } else {
             builder.with_icon(first)
         };
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_icon(first);
         let tray = builder
             .with_menu(Box::new(menu))
             // A click on the icon talks; the menu is a right-click away.
@@ -571,11 +576,14 @@ impl TrayView {
     fn draw_icon(&self, frame: &Frame) {
         match icon_for(frame) {
             Ok(icon) => {
+                #[cfg(target_os = "macos")]
                 let result = if frame.kind.is_template() {
                     self.tray.set_icon_templated(Some(icon))
                 } else {
                     self.tray.set_icon(Some(icon))
                 };
+                #[cfg(not(target_os = "macos"))]
+                let result = self.tray.set_icon(Some(icon));
                 if let Err(e) = result {
                     tracing::warn!("could not update the tray icon: {e}");
                 }

@@ -19,7 +19,9 @@ pub(crate) struct Role {
     pub mac: &'static str,
     /// What the model reads: the same word on both systems.
     pub label: &'static str,
-    /// Listed by `ui_look` and a possible target of `ui_act`.
+    /// Listed by `ui_look` and a possible target of `ui_act` (read by the tests; the scripts
+    /// carry the same list).
+    #[allow(dead_code)]
     pub actionable: bool,
     /// Text can be typed into it.
     pub text_input: bool,
