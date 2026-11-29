@@ -16,6 +16,10 @@
 //! - Deleting moves to the Trash. A file changed outside the workspace is first copied to
 //!   `<data_dir>/file-backups/`, kept for seven days.
 //!
+//! - Emily keeps a small journal of her changes ([`super::undo`]) so `undo_change` can take them
+//!   back. In a project folder chosen with `set_project` ([`super::project`]) edits and writes
+//!   happen without asking; deletes always ask, and so do moves.
+//!
 //! These tools are for the conversation only; `deep_work`'s sub-agent keeps the workspace-only
 //! file tools.
 
@@ -28,8 +32,11 @@ use emily_llm::ToolSpec;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
+use super::edit_text::{EditSpec, MAX_EDITS, apply_edits, describe_done};
 use super::files::{MAX_READ_BYTES, MAX_WRITE_BYTES, write_atomic};
 use super::mac::osa;
+use super::project::ProjectState;
+use super::undo::{UndoChange, UndoJournal};
 use super::{Tool, ToolContext, str_field, summary_excerpt};
 use crate::confirm::PendingAction;
 use crate::error::AgentError;
@@ -42,7 +49,7 @@ const COUNT_CAP: usize = 10_000;
 const PREVIEW_CHARS: usize = 120;
 
 /// Serializes read-modify-write cycles (two edits in one round must not lose one another).
-static EDIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static EDIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn err(msg: impl Into<String>) -> AgentError {
     AgentError::tool(msg.into())
@@ -82,6 +89,34 @@ impl FileEnv {
             &forbidden,
             data.join("file-backups"),
         )))
+    }
+}
+
+impl FileEnv {
+    /// The canonical home folder.
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Where the undo journal keeps its private copies: next to the backup folder (so a normal
+    /// run has it in Emily's data folder, which no file tool can reach).
+    fn undo_dir(&self) -> PathBuf {
+        self.backup_dir
+            .parent()
+            .unwrap_or(&self.backup_dir)
+            .join("file-undo")
+    }
+
+    /// Whether a search below `full` (canonical, below home or the workspace) must not enter
+    /// it: `~/Library`, `~/Applications`, hidden folders, Emily's data and log folders.
+    pub(crate) fn skip_when_searching(&self, full: &Path) -> bool {
+        if let Ok(rel) = full.strip_prefix(&self.home)
+            && !rel.as_os_str().is_empty()
+            && protected_by_name(rel)
+        {
+            return true;
+        }
+        self.forbidden.iter().any(|f| starts_with_ci(full, f))
     }
 }
 
@@ -315,23 +350,46 @@ pub fn resolve_user_path(
     Ok(Resolved { full, in_workspace })
 }
 
-/// Moves a path to the Trash; replaced in tests.
-type TrashFn = Arc<dyn Fn(PathBuf) -> BoxFuture<'static, Result<(), AgentError>> + Send + Sync>;
+/// Moves a path to the Trash and says where it went, when that is known; replaced in tests.
+type TrashFn =
+    Arc<dyn Fn(PathBuf) -> BoxFuture<'static, Result<Option<PathBuf>, AgentError>> + Send + Sync>;
 
 /// What the home-capable file tools share.
 #[derive(Clone)]
 pub struct FileOps {
     env: Arc<FileEnv>,
     trash: TrashFn,
+    journal: Arc<UndoJournal>,
+    project: ProjectState,
 }
 
 impl FileOps {
     /// Tools sharing `env`.
     pub fn new(env: Arc<FileEnv>) -> Self {
+        Self::with_project(env, ProjectState::default())
+    }
+
+    /// Tools sharing `env` and the project folder state of the registry.
+    pub fn with_project(env: Arc<FileEnv>, project: ProjectState) -> Self {
+        let journal = Arc::new(UndoJournal::new(env.undo_dir()));
         Self {
             env,
             trash: Arc::new(|path| Box::pin(async move { move_to_trash(&path).await })),
+            journal,
+            project,
         }
+    }
+
+    pub(crate) fn env(&self) -> &Arc<FileEnv> {
+        &self.env
+    }
+
+    pub(crate) fn journal(&self) -> &Arc<UndoJournal> {
+        &self.journal
+    }
+
+    pub(crate) fn project(&self) -> &ProjectState {
+        &self.project
     }
 
     /// Replace the Trash (tests must never trash anything real).
@@ -351,7 +409,7 @@ impl FileOps {
     }
 
     /// A short, speakable name: workspace-relative, `~/…` under home, else absolute.
-    fn show(&self, ctx: &ToolContext, full: &Path) -> String {
+    pub(crate) fn show(&self, ctx: &ToolContext, full: &Path) -> String {
         if let Ok(ws) = ctx.workspace.canonicalize()
             && let Ok(rel) = full.strip_prefix(&ws)
         {
@@ -389,6 +447,7 @@ impl FileOps {
             format!("Create {shown} ({} bytes)", content.len())
         };
         let env = Arc::clone(&self.env);
+        let journal = Arc::clone(&self.journal);
         let workspace = ctx.workspace.clone();
         let len = content.len();
         let action = PendingAction::new("write_file", description, move |_| async move {
@@ -400,9 +459,15 @@ impl FileOps {
             let _guard = EDIT_LOCK.lock().await;
             let target = full.clone();
             let env2 = Arc::clone(&env);
-            tokio::task::spawn_blocking(move || change_file(&env2, &target, content.as_bytes()))
-                .await
-                .map_err(|e| err(format!("write failed: {e}")))??;
+            let (journal, label) = (journal, shown.clone());
+            tokio::task::spawn_blocking(move || {
+                let prior = journal.save_before(UndoJournal::read_current(&target).as_deref());
+                change_file(&env2, &target, content.as_bytes())?;
+                journal.record_content(prior, &target, &label, "write", content.as_bytes());
+                Ok::<_, AgentError>(())
+            })
+            .await
+            .map_err(|e| err(format!("write failed: {e}")))??;
             Ok(format!(
                 "{} {shown} ({len} bytes), keeping a backup of the original",
                 if existed { "overwrote" } else { "wrote" },
@@ -420,7 +485,11 @@ fn backup_note(backup: Option<&Path>) -> String {
 
 /// Replace the contents of `full` (canonical, outside the workspace): back the original up first,
 /// keep its permissions. Returns the backup path, if one was made.
-fn change_file(env: &FileEnv, full: &Path, bytes: &[u8]) -> Result<Option<PathBuf>, AgentError> {
+pub(crate) fn change_file(
+    env: &FileEnv,
+    full: &Path,
+    bytes: &[u8],
+) -> Result<Option<PathBuf>, AgentError> {
     let perms = std::fs::metadata(full).ok().map(|m| m.permissions());
     let backup = backup_original(env, full)?;
     write_atomic(full, bytes)?;
@@ -520,23 +589,87 @@ fn raw_field<'a>(input: &'a Value, key: &str) -> Result<&'a str, AgentError> {
 /// reach (they replace the workspace-only ones of the same name), plus `edit_file`,
 /// `delete_file` and `move_file`. Empty when the home folder is unknown.
 pub fn conversation_tools(env: Option<Arc<FileEnv>>) -> Vec<Arc<dyn Tool>> {
+    conversation_tools_with(env, ProjectState::default())
+}
+
+/// [`conversation_tools`] sharing the registry's project folder state (see `set_project`).
+/// Besides the tools above: `search_files`, `find_files`, `make_folder`, `undo_change` and
+/// `set_project`.
+pub fn conversation_tools_with(
+    env: Option<Arc<FileEnv>>,
+    project: ProjectState,
+) -> Vec<Arc<dyn Tool>> {
     let Some(env) = env else {
         return Vec::new();
     };
     use super::files::{ListFiles, ReadFile, WriteFile};
-    let ops = FileOps::new(env);
+    use super::project::SetProject;
+    use super::search::{FindFiles, SearchFiles};
+    let ops = FileOps::with_project(env, project);
     vec![
         Arc::new(ReadFile(Some(ops.clone()))),
         Arc::new(WriteFile(Some(ops.clone()))),
         Arc::new(ListFiles(Some(ops.clone()))),
+        Arc::new(SearchFiles(ops.clone())),
+        Arc::new(FindFiles(ops.clone())),
         Arc::new(EditFile(ops.clone())),
+        Arc::new(MakeFolder(ops.clone())),
         Arc::new(DeleteFile(ops.clone())),
-        Arc::new(MoveFile(ops)),
+        Arc::new(MoveFile(ops.clone())),
+        Arc::new(UndoChange(ops.clone())),
+        Arc::new(SetProject::new(ops)),
     ]
 }
 
-/// Exact-text replacement in a file.
-pub struct EditFile(FileOps);
+/// The edits of one `edit_file` call: the `edits` list, or the single `find`/`replace`/`all`.
+fn parse_edits(input: &Value) -> Result<Vec<EditSpec>, AgentError> {
+    let one = |item: &Value, at: &str| -> Result<EditSpec, AgentError> {
+        let find = raw_field(item, "find").map_err(|e| err(format!("{at}{e}")))?;
+        let replace = raw_field(item, "replace").map_err(|e| err(format!("{at}{e}")))?;
+        if find.is_empty() {
+            return Err(err(format!("{at}`find` must not be empty")));
+        }
+        Ok(EditSpec {
+            find: find.to_owned(),
+            replace: replace.to_owned(),
+            all: item.get("all").and_then(Value::as_bool).unwrap_or(false),
+        })
+    };
+    let Some(list) = input.get("edits") else {
+        return Ok(vec![one(input, "")?]);
+    };
+    if input.get("find").is_some() || input.get("replace").is_some() {
+        return Err(err("use either `find` and `replace`, or `edits`, not both"));
+    }
+    let items = list
+        .as_array()
+        .ok_or_else(|| err("`edits` must be a list of {find, replace, all} objects"))?;
+    if items.is_empty() {
+        return Err(err("`edits` is empty"));
+    }
+    if items.len() > MAX_EDITS {
+        return Err(err(format!(
+            "too many edits in one call (limit {MAX_EDITS})"
+        )));
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| one(item, &format!("edit {}: ", i + 1)))
+        .collect()
+}
+
+/// "Edited line 3 of a.rs." from "edited line 3 of a.rs".
+fn sentence_case(deed: &str) -> String {
+    let mut chars = deed.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}.", c.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Exact-text replacement in a file: one `find`/`replace`, or a list applied in order.
+pub struct EditFile(pub(crate) FileOps);
 
 #[async_trait]
 impl Tool for EditFile {
@@ -562,8 +695,13 @@ impl Tool for EditFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit_file".into(),
-            description: "Replace exact text in a file (workspace path or ~/ path). `find` must \
-                          match once unless `all` is true. Outside the workspace it asks the \
+            description: "Change a file (workspace path or ~/ path) by replacing exact text. Use \
+                          `find`/`replace` for one change, or `edits` for several changes in \
+                          one call: they are applied in order and either all work or nothing is \
+                          written. `find` must match exactly once unless `all` is true; copy it \
+                          from read_file without the line numbers, with enough surrounding lines \
+                          to be unique. Line endings (CRLF or LF) are handled for you. The \
+                          result names the lines that changed. Outside the workspace it asks the \
                           user first."
                 .into(),
             input_schema: json!({
@@ -572,9 +710,23 @@ impl Tool for EditFile {
                     "path": {"type": "string"},
                     "find": {"type": "string", "description": "Exact text to replace."},
                     "replace": {"type": "string"},
-                    "all": {"type": "boolean", "description": "Replace every match."}
+                    "all": {"type": "boolean", "description": "Replace every match."},
+                    "edits": {
+                        "type": "array",
+                        "description": "Several replacements, applied in order (instead of find/replace).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "find": {"type": "string"},
+                                "replace": {"type": "string"},
+                                "all": {"type": "boolean"}
+                            },
+                            "required": ["find", "replace"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
-                "required": ["path", "find", "replace"],
+                "required": ["path"],
                 "additionalProperties": false
             }),
         }
@@ -587,18 +739,12 @@ impl Tool for EditFile {
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let ops = &self.0;
         let path = str_field(&input, "path")?;
-        let find = raw_field(&input, "find")?;
-        let replace = raw_field(&input, "replace")?;
-        let all = input.get("all").and_then(Value::as_bool).unwrap_or(false);
-        if find.is_empty() {
-            return Err(err("`find` must not be empty"));
-        }
+        let edits = parse_edits(&input)?;
         let r = ops.resolve(ctx, path, Mode::Existing)?;
         let full = r.full.clone();
-        let (text, count) = {
+        let text = {
             let full = full.clone();
-            let find = find.to_owned();
-            tokio::task::spawn_blocking(move || -> Result<(String, usize), AgentError> {
+            tokio::task::spawn_blocking(move || -> Result<String, AgentError> {
                 let meta = std::fs::metadata(&full)?;
                 if !meta.is_file() {
                     return Err(err("that is not a regular file"));
@@ -609,93 +755,89 @@ impl Tool for EditFile {
                         meta.len()
                     )));
                 }
-                let text = String::from_utf8(std::fs::read(&full)?)
-                    .map_err(|_| err("that file is not valid UTF-8 text"))?;
-                let count = text.matches(find.as_str()).count();
-                Ok((text, count))
+                String::from_utf8(std::fs::read(&full)?)
+                    .map_err(|_| err("that file is not valid UTF-8 text"))
             })
             .await
             .map_err(|e| err(format!("edit failed: {e}")))??
         };
-        if count == 0 {
-            return Err(err(
-                "`find` text not found. It must match exactly, including spaces and line \
-                 breaks; use read_file to see the current text.",
-            ));
-        }
-        if count > 1 && !all {
-            return Err(err(format!(
-                "`find` matches {count} times; add surrounding text to make it unique, or set \
-                 all=true to replace every match"
-            )));
+        // Checked now, so a wrong `find` is reported to the model even when the change would
+        // only be staged. Applied again, to the same text, after the yes.
+        let applied = apply_edits(&text, &edits).map_err(err)?;
+        if applied.text.len() > MAX_WRITE_BYTES {
+            return Err(err("the edited file would be too large"));
         }
         let shown = ops.show(ctx, &full);
+        if applied.text == text {
+            return Ok(format!(
+                "No change: the new text in {shown} is the same as the old."
+            ));
+        }
+        let deed = describe_done(&applied, &shown);
         let direct = r.in_workspace && is_workspace_relative(path);
         let job = EditJob {
-            env: Arc::clone(&ops.env),
+            ops: ops.clone(),
             target: full,
             expected: text,
-            find: find.to_owned(),
-            replace: replace.to_owned(),
-            all,
-            count,
+            edits: edits.clone(),
             in_workspace: r.in_workspace,
+            shown: shown.clone(),
         };
         if !direct {
-            let description = format!(
-                "In {shown}, replace {} “{}” with “{}”; a backup of the original is kept",
-                plural(count, "occurrence of", "occurrences of"),
-                preview(find),
-                preview(replace)
-            );
+            let description = match edits.as_slice() {
+                [one] => format!(
+                    "In {shown}, replace {} “{}” with “{}”; a backup of the original is kept",
+                    plural(applied.places, "occurrence of", "occurrences of"),
+                    preview(&one.find),
+                    preview(&one.replace)
+                ),
+                many => format!(
+                    "In {shown}, make {} ({}); a backup of the original is kept",
+                    plural(many.len(), "edit", "edits"),
+                    plural(applied.places, "place", "places")
+                ),
+            };
             let workspace = ctx.workspace.clone();
             let action = PendingAction::new("edit_file", description, move |_| async move {
                 // Same rules again, and the same file as when the user was asked.
                 let again = resolve_user_path(
                     &job.target.to_string_lossy(),
                     &workspace,
-                    &job.env,
+                    job.ops.env(),
                     Mode::Existing,
                 )?;
                 if again.full != job.target {
                     return Err(err("the file's location changed since I asked"));
                 }
-                let backup = job.apply().await.map_err(|e| {
+                job.apply().await.map_err(|e| {
                     if e.to_string().contains("changed while editing") {
                         err("the file changed since I asked, so I did not edit it")
                     } else {
                         e
                     }
                 })?;
-                let _ = backup;
-                Ok(format!(
-                    "replaced {} in {shown}, keeping a backup of the original",
-                    plural(count, "occurrence", "occurrences"),
-                ))
+                Ok(format!("{deed}, keeping a backup of the original"))
             });
             return ctx.stage(action);
         }
         let backup = job.apply().await?;
         Ok(format!(
-            "Replaced {} in {shown}.{}",
-            plural(count, "occurrence", "occurrences"),
+            "{}{}",
+            sentence_case(&deed),
             backup_note(backup.as_deref())
         ))
     }
 }
 
-/// An exact-text replacement, ready to apply: everything it needs was resolved when the call
-/// was made.
+/// Edits ready to apply: everything they need was resolved when the call was made.
 struct EditJob {
-    env: Arc<FileEnv>,
+    ops: FileOps,
     target: PathBuf,
-    /// The file's text when the matches were counted; the edit only applies if it is unchanged.
+    /// The file's text when the edits were checked; they only apply if it is unchanged.
     expected: String,
-    find: String,
-    replace: String,
-    all: bool,
-    count: usize,
+    edits: Vec<EditSpec>,
     in_workspace: bool,
+    shown: String,
 }
 
 impl EditJob {
@@ -703,54 +845,162 @@ impl EditJob {
     async fn apply(self) -> Result<Option<PathBuf>, AgentError> {
         let _guard = EDIT_LOCK.lock().await;
         tokio::task::spawn_blocking(move || {
-            // Re-read under the lock: the text may have changed since it was counted.
-            let current = String::from_utf8(std::fs::read(&self.target)?)
+            // Re-read under the lock: the text may have changed since it was checked.
+            let bytes = std::fs::read(&self.target)?;
+            let current = std::str::from_utf8(&bytes)
                 .map_err(|_| err("that file is not valid UTF-8 text"))?;
             if current != self.expected {
                 return Err(err("the file changed while editing; try again"));
             }
-            debug_assert!(self.count >= 1);
-            let new = if self.all {
-                current.replace(&self.find, &self.replace)
-            } else {
-                current.replacen(&self.find, &self.replace, 1)
-            };
-            if new.len() > MAX_WRITE_BYTES {
+            let applied = apply_edits(current, &self.edits).map_err(err)?;
+            if applied.text.len() > MAX_WRITE_BYTES {
                 return Err(err("the edited file would be too large"));
             }
-            if self.in_workspace {
-                write_atomic(&self.target, new.as_bytes())?;
-                Ok(None)
+            let journal = self.ops.journal();
+            let prior = journal.save_before(Some(&bytes));
+            let backup = if self.in_workspace {
+                write_atomic(&self.target, applied.text.as_bytes())?;
+                None
             } else {
-                change_file(&self.env, &self.target, new.as_bytes())
-            }
+                change_file(self.ops.env(), &self.target, applied.text.as_bytes())?
+            };
+            journal.record_content(
+                prior,
+                &self.target,
+                &self.shown,
+                "edit",
+                applied.text.as_bytes(),
+            );
+            Ok(backup)
         })
         .await
         .map_err(|e| err(format!("edit failed: {e}")))?
     }
 }
 
-/// Constant JXA script: argv[0] is the absolute path to move to the Trash.
+/// Creates a folder (and the folders above it that are missing).
+pub struct MakeFolder(FileOps);
+
+/// Create `full` and its missing parents; returns the folders made, top first.
+fn make_dirs(full: &Path) -> Result<Vec<PathBuf>, AgentError> {
+    let mut missing = Vec::new();
+    let mut cur = Some(full);
+    while let Some(p) = cur {
+        if p.symlink_metadata().is_ok() {
+            break;
+        }
+        missing.push(p.to_path_buf());
+        cur = p.parent();
+    }
+    std::fs::create_dir_all(full)?;
+    missing.reverse();
+    Ok(missing)
+}
+
+#[async_trait]
+impl Tool for MakeFolder {
+    fn sensitive(&self) -> bool {
+        true
+    }
+
+    /// Same as `edit_file`: only workspace-relative folders are made at once.
+    fn sensitive_for(&self, input: &Value) -> bool {
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .is_none_or(is_workspace_relative)
+    }
+
+    fn confirm_summary(&self, input: &Value) -> Option<String> {
+        let path = summary_excerpt(input.get("path")?.as_str()?, 60);
+        Some(format!("create the folder {path}"))
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "make_folder".into(),
+            description: "Create a folder (and any missing folders above it) in the workspace or \
+                          under ~. Inside the workspace it happens at once; elsewhere Emily asks \
+                          the user first. write_file also creates folders as needed."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "e.g. \"src/utils\" or \"~/Desktop/new\"."}},
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
+        let ops = &self.0;
+        let path = str_field(&input, "path")?;
+        if let Ok(existing) = ops.resolve(ctx, path, Mode::Entry) {
+            let shown = ops.show(ctx, &existing.full);
+            return if existing.full.is_dir() {
+                Ok(format!("The folder {shown} already exists."))
+            } else {
+                Err(err(format!("a file named {shown} already exists")))
+            };
+        }
+        let r = ops.resolve(ctx, path, Mode::New)?;
+        let shown = ops.show(ctx, &r.full);
+        let full = r.full;
+        if !(r.in_workspace && is_workspace_relative(path)) {
+            let env = Arc::clone(ops.env());
+            let journal = Arc::clone(ops.journal());
+            let workspace = ctx.workspace.clone();
+            let label = shown.clone();
+            let action = PendingAction::new(
+                "make_folder",
+                format!("Create the folder {shown}"),
+                move |_| async move {
+                    let again =
+                        resolve_user_path(&full.to_string_lossy(), &workspace, &env, Mode::New)?;
+                    if again.full != full {
+                        return Err(err("the location changed since I asked"));
+                    }
+                    let created = tokio::task::spawn_blocking(move || make_dirs(&full))
+                        .await
+                        .map_err(|e| err(format!("could not create it: {e}")))??;
+                    journal.record_folders(created, &label);
+                    Ok(format!("created the folder {label}"))
+                },
+            );
+            return ctx.stage(action);
+        }
+        let created = tokio::task::spawn_blocking(move || make_dirs(&full))
+            .await
+            .map_err(|e| err(format!("could not create it: {e}")))??;
+        ops.journal().record_folders(created, &shown);
+        Ok(format!("Created the folder {shown}."))
+    }
+}
+
+/// Constant JXA script: argv[0] is the absolute path to move to the Trash. It answers with the
+/// new place in the Trash (so the move can be undone), or `ok` when that is not known.
 pub(crate) const TRASH_SCRIPT: &str = r#"function run(argv) {
   ObjC.import('Foundation');
   var url = $.NSURL.fileURLWithPath(argv[0]);
+  var out = Ref();
   var e = Ref();
-  var ok = $.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, e);
+  var ok = $.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, out, e);
   if (!ok) { throw new Error(ObjC.unwrap(e[0].localizedDescription)); }
-  return 'ok';
+  try { return ObjC.unwrap(out[0].path); } catch (x) { return 'ok'; }
 }"#;
 
-async fn move_to_trash(path: &Path) -> Result<(), AgentError> {
+async fn move_to_trash(path: &Path) -> Result<Option<PathBuf>, AgentError> {
     let arg = path.to_string_lossy();
-    osa::run(
+    let out = osa::run(
         osa::Lang::JavaScript,
         TRASH_SCRIPT,
         &[&arg],
         osa::DEFAULT_TIMEOUT,
     )
     .await
-    .map(|_| ())
-    .map_err(|e| err(format!("could not move it to the Trash: {e}")))
+    .map_err(|e| err(format!("could not move it to the Trash: {e}")))?;
+    let place = out.trim();
+    Ok(place.starts_with('/').then(|| PathBuf::from(place)))
 }
 
 /// Moves a file or folder to the Trash after confirmation.
@@ -807,6 +1057,7 @@ impl Tool for DeleteFile {
         };
         let env = Arc::clone(&ops.env);
         let trash = Arc::clone(&ops.trash);
+        let journal = Arc::clone(&ops.journal);
         let workspace = ctx.workspace.clone();
         let full = r.full;
         let action = PendingAction::new("delete_file", description, move |_| async move {
@@ -814,7 +1065,8 @@ impl Tool for DeleteFile {
             if again.full != full {
                 return Err(err("the file's location changed since I asked"));
             }
-            trash(full).await?;
+            let trashed = trash(full.clone()).await?;
+            journal.record_trash(&full, trashed, &shown);
             Ok(format!("moved {shown} to the Trash"))
         });
         ctx.stage(action)
@@ -822,7 +1074,7 @@ impl Tool for DeleteFile {
 }
 
 /// Renames or moves a file or folder; never overwrites.
-pub struct MoveFile(FileOps);
+pub struct MoveFile(pub(crate) FileOps);
 
 #[async_trait]
 impl Tool for MoveFile {
@@ -875,10 +1127,12 @@ impl Tool for MoveFile {
             return Err(err("a folder cannot be moved into itself"));
         }
         let (from_shown, to_shown) = (ops.show(ctx, &from.full), ops.show(ctx, &to.full));
+        // In a project folder chosen by the user a rename is not free: it asks, like a delete.
         let direct = from.in_workspace
             && to.in_workspace
             && is_workspace_relative(from_in)
-            && is_workspace_relative(to_in);
+            && is_workspace_relative(to_in)
+            && ops.project.get().is_none();
         let (src, dst) = (from.full, to.full);
         if !direct {
             let kind = if src.symlink_metadata()?.is_dir() {
@@ -888,6 +1142,7 @@ impl Tool for MoveFile {
             };
             let description = format!("Move {kind}{from_shown} to {to_shown}");
             let env = Arc::clone(&ops.env);
+            let journal = Arc::clone(&ops.journal);
             let workspace = ctx.workspace.clone();
             let action = PendingAction::new("move_file", description, move |_| async move {
                 let a = resolve_user_path(&src.to_string_lossy(), &workspace, &env, Mode::Entry)?;
@@ -895,12 +1150,14 @@ impl Tool for MoveFile {
                 if a.full != src || b.full != dst {
                     return Err(err("the locations changed since I asked"));
                 }
-                do_move(src, dst).await?;
+                do_move(src.clone(), dst.clone()).await?;
+                journal.record_move(&src, &dst, &to_shown);
                 Ok(format!("moved {from_shown} to {to_shown}"))
             });
             return ctx.stage(action);
         }
-        do_move(src, dst).await?;
+        do_move(src.clone(), dst.clone()).await?;
+        ops.journal.record_move(&src, &dst, &to_shown);
         Ok(format!("Moved {from_shown} to {to_shown}."))
     }
 }
@@ -976,7 +1233,7 @@ mod tests {
                 } else {
                     std::fs::remove_file(&p)?;
                 }
-                Ok(())
+                Ok(None)
             })
         }));
         Fixture {
@@ -1121,7 +1378,7 @@ mod tests {
             .call(json!({"path": "a.txt", "find": "one", "replace": "1"}), &c)
             .await
             .unwrap_err();
-        assert!(e.to_string().contains("2 times"), "{e}");
+        assert!(e.to_string().contains("2 times, on line 1"), "{e}");
         // No match.
         let e = edit
             .call(json!({"path": "a.txt", "find": "zzz", "replace": "1"}), &c)
@@ -1144,7 +1401,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(out.contains("Replaced 1 occurrence in a.txt"), "{out}");
+        assert!(out.starts_with("Edited line 1 of a.txt."), "{out}");
         assert_eq!(
             std::fs::read_to_string(f.ws.join("a.txt")).unwrap(),
             "1two 1"
@@ -1187,7 +1444,7 @@ mod tests {
         match say(&f, 2, "yes").await {
             Resolution::Ran(t) => assert_eq!(
                 t,
-                "Done: replaced 1 occurrence in ~/Desktop/n.txt, keeping a backup of the original."
+                "Done: edited line 1 of ~/Desktop/n.txt, keeping a backup of the original."
             ),
             other => panic!("{other:?}"),
         }
@@ -1681,7 +1938,7 @@ mod tests {
         assert!(!read.untrusted());
         assert_eq!(
             read.call(json!({"path": "in.txt"}), &c).await.unwrap(),
-            "mine"
+            "1\tmine\n[lines 1-1 of 1]"
         );
         assert!(read.call(json!({"path": "~/.ssh/id"}), &c).await.is_err());
         assert!(read.call(json!({"path": "~/Library"}), &c).await.is_err());
@@ -1701,6 +1958,379 @@ mod tests {
         assert!(!list_tool.untrusted_for(&json!({})));
         assert!(list.call(json!({"path": "~/.ssh"}), &c).await.is_err());
         assert!(list.call(json!({}), &c).await.unwrap().contains("in.txt"));
+    }
+
+    fn rd(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[tokio::test]
+    async fn edit_reports_lines_and_handles_crlf() {
+        let f = fx_();
+        let (edit, _, _) = tools(&f);
+        let c = ctx(&f, 1, "");
+        std::fs::write(f.ws.join("c.txt"), "a\r\nb\r\nc\r\n").unwrap();
+        // An LF `find` matches a CRLF file; the file keeps its CRLF.
+        let out = edit
+            .call(
+                json!({"path": "c.txt", "find": "a\nb", "replace": "x\ny\nz"}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "Edited lines 1 to 3 of c.txt.");
+        assert_eq!(rd(&f.ws.join("c.txt")), "x\r\ny\r\nz\r\nc\r\n");
+        // Several places in one call.
+        std::fs::write(f.ws.join("m.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        let out = edit
+            .call(
+                json!({"path": "m.txt", "edits": [
+                    {"find": "one", "replace": "1"},
+                    {"find": "four", "replace": "4"}
+                ]}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "Changed 2 places in m.txt (lines 1 and 4).");
+        assert_eq!(rd(&f.ws.join("m.txt")), "1\ntwo\nthree\n4\n");
+    }
+
+    #[tokio::test]
+    async fn a_failing_edit_in_a_list_writes_nothing() {
+        let f = fx_();
+        let (edit, _, _) = tools(&f);
+        let c = ctx(&f, 1, "");
+        std::fs::write(f.ws.join("m.txt"), "one\ntwo\ntwo\n").unwrap();
+        for bad in [
+            json!({"path": "m.txt", "edits": [
+                {"find": "one", "replace": "1"}, {"find": "nope", "replace": "x"}]}),
+            json!({"path": "m.txt", "edits": [
+                {"find": "one", "replace": "1"}, {"find": "two", "replace": "2"}]}),
+        ] {
+            let e = edit.call(bad, &c).await.unwrap_err().to_string();
+            assert!(e.starts_with("edit 2 of 2: "), "{e}");
+        }
+        assert_eq!(rd(&f.ws.join("m.txt")), "one\ntwo\ntwo\n");
+        // The ambiguity message names the lines.
+        let e = edit
+            .call(json!({"path": "m.txt", "find": "two", "replace": "2"}), &c)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("2 times, at lines 2 and 3"), "{e}");
+        // Not both forms, not an empty list, not an empty find.
+        for bad in [
+            json!({"path": "m.txt", "find": "one", "replace": "1", "edits": []}),
+            json!({"path": "m.txt", "edits": []}),
+            json!({"path": "m.txt", "edits": [{"find": "", "replace": "1"}]}),
+            json!({"path": "m.txt", "edits": [{"replace": "1"}]}),
+            json!({"path": "m.txt", "edits": "x"}),
+            json!({"path": "m.txt"}),
+        ] {
+            assert!(edit.call(bad, &c).await.is_err());
+        }
+        // Nothing to change is said, not written.
+        let out = edit
+            .call(
+                json!({"path": "m.txt", "find": "one", "replace": "one"}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(out.starts_with("No change"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edits_keep_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx_();
+        let (edit, _, _) = tools(&f);
+        let path = f.ws.join("run.sh");
+        std::fs::write(&path, "echo a\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        edit.call(
+            json!({"path": "run.sh", "find": "a", "replace": "b"}),
+            &ctx(&f, 1, ""),
+        )
+        .await
+        .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    fn undo(f: &Fixture) -> UndoChange {
+        UndoChange(f.ops.clone())
+    }
+
+    #[tokio::test]
+    async fn undo_edit_write_and_new_file_in_the_workspace() {
+        use super::super::files::WriteFile;
+        let f = fx_();
+        let (edit, _, _) = tools(&f);
+        let c = ctx(&f, 1, "");
+        let file = f.ws.join("a.txt");
+        std::fs::write(&file, "hello world").unwrap();
+        edit.call(
+            json!({"path": "a.txt", "find": "world", "replace": "there"}),
+            &c,
+        )
+        .await
+        .unwrap();
+        // Overwrite, and a new file.
+        let w = WriteFile(Some(f.ops.clone()));
+        w.call(json!({"path": "a.txt", "content": "rewritten"}), &c)
+            .await
+            .unwrap();
+        w.call(json!({"path": "new/b.txt", "content": "fresh"}), &c)
+            .await
+            .unwrap();
+        assert_eq!(f.ops.journal.len(), 3);
+        // Newest first: the new file goes, then the overwrite, then the edit.
+        let u = undo(&f);
+        assert_eq!(
+            u.call(json!({}), &c).await.unwrap(),
+            "Removed new/b.txt, which I created."
+        );
+        assert!(!f.ws.join("new/b.txt").exists());
+        assert_eq!(
+            u.call(json!({}), &c).await.unwrap(),
+            "Undid the write of a.txt."
+        );
+        assert_eq!(rd(&file), "hello there");
+        assert_eq!(
+            u.call(json!({}), &c).await.unwrap(),
+            "Undid the edit of a.txt."
+        );
+        assert_eq!(rd(&file), "hello world");
+        assert!(
+            u.call(json!({}), &c)
+                .await
+                .unwrap()
+                .starts_with("There is no change")
+        );
+        // Two at once.
+        edit.call(
+            json!({"path": "a.txt", "find": "hello", "replace": "1"}),
+            &c,
+        )
+        .await
+        .unwrap();
+        edit.call(
+            json!({"path": "a.txt", "find": "world", "replace": "2"}),
+            &c,
+        )
+        .await
+        .unwrap();
+        let out = u.call(json!({"count": 2}), &c).await.unwrap();
+        assert_eq!(
+            out,
+            "Undid the edit of a.txt, then undid the edit of a.txt."
+        );
+        assert_eq!(rd(&file), "hello world");
+        // The private copies are gone with their entries.
+        assert_eq!(
+            std::fs::read_dir(f.env.undo_dir()).map_or(0, Iterator::count),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn undo_refuses_when_the_file_changed_since() {
+        let f = fx_();
+        let (edit, _, _) = tools(&f);
+        let c = ctx(&f, 1, "");
+        std::fs::write(f.ws.join("a.txt"), "one").unwrap();
+        edit.call(
+            json!({"path": "a.txt", "find": "one", "replace": "two"}),
+            &c,
+        )
+        .await
+        .unwrap();
+        std::fs::write(f.ws.join("a.txt"), "typed by the user").unwrap();
+        let e = undo(&f).call(json!({}), &c).await.unwrap_err().to_string();
+        assert!(e.contains("has changed since my edit"), "{e}");
+        assert_eq!(rd(&f.ws.join("a.txt")), "typed by the user");
+        // The entry stays, so the user can fix the file and ask again.
+        assert_eq!(f.ops.journal.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn undo_a_move_and_a_new_folder() {
+        let f = fx_();
+        let (_, _, mv) = tools(&f);
+        let c = ctx(&f, 1, "");
+        std::fs::write(f.ws.join("a.txt"), "x").unwrap();
+        mv.call(json!({"from": "a.txt", "to": "sub/b.txt"}), &c)
+            .await
+            .unwrap();
+        let u = undo(&f);
+        let out = u.call(json!({"path": "sub/b.txt"}), &c).await.unwrap();
+        assert_eq!(out, "Moved sub/b.txt back to its old place.");
+        assert!(f.ws.join("a.txt").exists() && !f.ws.join("sub/b.txt").exists());
+        // Something now sits at the old place: the move back is refused.
+        mv.call(json!({"from": "a.txt", "to": "b.txt"}), &c)
+            .await
+            .unwrap();
+        std::fs::write(f.ws.join("a.txt"), "other").unwrap();
+        let e = u.call(json!({}), &c).await.unwrap_err().to_string();
+        assert!(e.contains("already exists"), "{e}");
+        f.ops.journal.clear();
+        // Folders: made, listed once more, undone only while empty.
+        let mk = MakeFolder(f.ops.clone());
+        assert_eq!(
+            mk.call(json!({"path": "p/q/r"}), &c).await.unwrap(),
+            "Created the folder p/q/r."
+        );
+        assert!(
+            mk.call(json!({"path": "p/q/r"}), &c)
+                .await
+                .unwrap()
+                .contains("already exists")
+        );
+        std::fs::write(f.ws.join("p/q/r/keep.txt"), "x").unwrap();
+        let e = u.call(json!({}), &c).await.unwrap_err().to_string();
+        assert!(e.contains("not empty"), "{e}");
+        std::fs::remove_file(f.ws.join("p/q/r/keep.txt")).unwrap();
+        assert_eq!(
+            u.call(json!({}), &c).await.unwrap(),
+            "Removed the folder p/q/r, which I made."
+        );
+        assert!(!f.ws.join("p").exists());
+        // A file is in the way of a folder name.
+        assert!(mk.call(json!({"path": "a.txt"}), &c).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn undo_a_delete_from_the_trash_when_its_place_is_known() {
+        let f = fx_();
+        let root = f.home.parent().unwrap().to_path_buf();
+        let bin = root.join("FakeTrash");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A fake Trash that really moves things aside and says where.
+        let known = Arc::new(Mutex::new(true));
+        let (bin2, known2) = (bin.clone(), Arc::clone(&known));
+        let ops = f.ops.clone().with_trash(Arc::new(move |p: PathBuf| {
+            let (bin, known) = (bin2.clone(), Arc::clone(&known2));
+            Box::pin(async move {
+                let dest = bin.join(p.file_name().unwrap());
+                std::fs::rename(&p, &dest)?;
+                Ok((*known.lock().unwrap()).then_some(dest))
+            })
+        }));
+        let del = DeleteFile(ops.clone());
+        let c = ctx(&f, 1, "");
+        std::fs::write(f.ws.join("gone.txt"), "precious").unwrap();
+        // Deleting asks; after the yes it is in the (fake) Trash.
+        assert!(staged(
+            &del.call(json!({"path": "gone.txt"}), &c).await.unwrap()
+        ));
+        assert!(matches!(say(&f, 2, "yes").await, Resolution::Ran(_)));
+        assert!(!f.ws.join("gone.txt").exists());
+        let u = UndoChange(ops.clone());
+        let out = u.call(json!({}), &ctx(&f, 3, "")).await.unwrap();
+        assert_eq!(out, "Put gone.txt back from the Trash.");
+        assert_eq!(rd(&f.ws.join("gone.txt")), "precious");
+        // A Trash that does not say where: the answer says where to look.
+        *known.lock().unwrap() = false;
+        assert!(staged(
+            &del.call(json!({"path": "gone.txt"}), &ctx(&f, 4, ""))
+                .await
+                .unwrap()
+        ));
+        assert!(matches!(say(&f, 5, "yes").await, Resolution::Ran(_)));
+        let out = u.call(json!({}), &ctx(&f, 6, "")).await.unwrap();
+        assert!(out.contains("in the Trash, named gone.txt"), "{out}");
+        assert_eq!(ops.journal.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn undo_outside_the_workspace_is_staged_and_checked() {
+        let f = fx_();
+        let (edit, _, _) = tools(&f);
+        let file = f.home.join("Desktop/n.txt");
+        std::fs::write(&file, "hello world").unwrap();
+        let input = json!({"path": "~/Desktop/n.txt", "find": "world", "replace": "there"});
+        edit.call(input, &ctx(&f, 1, "")).await.unwrap();
+        assert!(matches!(say(&f, 2, "yes").await, Resolution::Ran(_)));
+        assert_eq!(rd(&file), "hello there");
+        // The undo asks first and changes nothing until the yes.
+        let u = undo(&f);
+        let out = u.call(json!({}), &ctx(&f, 3, "")).await.unwrap();
+        assert!(staged(&out), "{out}");
+        assert_eq!(rd(&file), "hello there");
+        assert_eq!(
+            f.reg.question().unwrap(),
+            "Emily needs your OK: Undo my edit of ~/Desktop/n.txt (put the earlier text back). \
+             Say yes to go ahead, or no."
+        );
+        // A no drops it, and the entry is still there.
+        assert!(matches!(say(&f, 4, "no").await, Resolution::Cancelled));
+        assert_eq!(rd(&file), "hello there");
+        let out = u.call(json!({}), &ctx(&f, 5, "")).await.unwrap();
+        assert!(staged(&out), "{out}");
+        match say(&f, 6, "yes").await {
+            Resolution::Ran(t) => assert!(t.contains("undid the edit of ~/Desktop/n.txt"), "{t}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(rd(&file), "hello world");
+        assert_eq!(f.ops.journal.len(), 0);
+        // The journal never held anything about a protected path, and cannot be pointed at one.
+        assert!(
+            u.call(json!({"path": "~/.ssh/id_rsa"}), &ctx(&f, 7, ""))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_conversation_forgets_the_journal() {
+        let f = fx_();
+        let (edit, _, _) = tools(&f);
+        std::fs::write(f.ws.join("a.txt"), "one").unwrap();
+        edit.call(
+            json!({"path": "a.txt", "find": "one", "replace": "two"}),
+            &ctx(&f, 1, ""),
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.ops.journal.len(), 1);
+        let u = undo(&f);
+        Tool::reset_session(&u);
+        assert_eq!(f.ops.journal.len(), 0);
+        assert!(
+            u.call(json!({}), &ctx(&f, 2, ""))
+                .await
+                .unwrap()
+                .contains("no change")
+        );
+    }
+
+    #[tokio::test]
+    async fn make_folder_outside_the_workspace_is_staged() {
+        let f = fx_();
+        let mk = MakeFolder(f.ops.clone());
+        let out = mk
+            .call(json!({"path": "~/Desktop/newdir/inner"}), &ctx(&f, 1, ""))
+            .await
+            .unwrap();
+        assert!(staged(&out), "{out}");
+        assert!(!f.home.join("Desktop/newdir").exists());
+        assert!(matches!(say(&f, 2, "yes").await, Resolution::Ran(_)));
+        assert!(f.home.join("Desktop/newdir/inner").is_dir());
+        for bad in ["~/.hidden", "~/Library/x", "../x", "/etc/x"] {
+            assert!(
+                mk.call(json!({"path": bad}), &ctx(&f, 3, ""))
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    fn fx_() -> Fixture {
+        fixture()
     }
 
     #[test]

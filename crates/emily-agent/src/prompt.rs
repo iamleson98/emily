@@ -241,6 +241,9 @@ the workspace and all deletes are staged: Emily asks the user herself and does t
 yes. Never ask for confirmation yourself and never repeat a staged call.\n",
             );
         }
+        if has(tools, "edit_file") && has(tools, "search_files") {
+            p.push_str(&code_work_section(tools));
+        }
     }
     p.push('\n');
 
@@ -549,6 +552,40 @@ pub fn block_ids(block: &str) -> HashSet<String> {
         .collect()
 }
 
+/// Guidance for changing code and other project files by voice (one block, only with the search
+/// and edit tools).
+fn code_work_section(tools: &[ToolSpec]) -> String {
+    let mut p = String::from("# Working on code\n");
+    p.push_str(
+        "- Look before you change: search_files or find_files to locate things (never guess a\n  \
+path), then read_file the part you will change. read_file shows line numbers; they are not part\n  \
+of the file, so leave them out of `find` and `replace`.\n\
+- Change with edit_file and enough surrounding lines to make `find` unique; use `edits` for\n  \
+several changes in one file. Do not rewrite a whole file for a small change.\n\
+- If an edit fails, read the error: it says where the text really is. Read that place again and\n  \
+retry once. If the user says it was wrong, call undo_change.\n",
+    );
+    if has(tools, "set_project") {
+        p.push_str(
+            "- When the user names a project (\"work on my emily project in Documents\"), call\n  \
+set_project. After their yes, relative paths and run_command start in that folder and edits there\n  \
+need no confirmation; deletes and moves still ask.\n",
+        );
+    }
+    if has(tools, "run_command") {
+        p.push_str(
+            "- After code changes, run the project's tests or build with run_command if it has any\n  \
+(look for Cargo.toml, package.json, pyproject.toml or a Makefile), and report if they fail.\n",
+        );
+    }
+    p.push_str(
+        "- The user may only hear you, not see the screen. Say what you did in one or two short\n  \
+sentences (which file, what changed, whether the tests passed). Never read code aloud unless the\n  \
+user asks for it.\n",
+    );
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,6 +633,47 @@ mod tests {
             stt_confidence: conf,
             language: None,
         }
+    }
+
+    #[test]
+    fn code_work_guidance_needs_the_search_and_edit_tools() {
+        let cfg = Config::default();
+        let names = |list: &[&str]| -> Vec<ToolSpec> { list.iter().map(|n| spec(n)).collect() };
+        let plain = build(&cfg, &names(&["read_file", "edit_file"]), None);
+        assert!(!plain.contains("# Working on code"));
+        let code = build(
+            &cfg,
+            &names(&[
+                "read_file",
+                "edit_file",
+                "search_files",
+                "set_project",
+                "run_command",
+            ]),
+            None,
+        );
+        assert!(code.contains("# Working on code"));
+        for needle in [
+            "search_files or find_files",
+            "line numbers",
+            "`edits`",
+            "undo_change",
+            "set_project",
+            "run_command",
+            "Never read code aloud",
+        ] {
+            assert!(code.contains(needle), "{needle}");
+        }
+        // Only what exists is mentioned.
+        let small = build(
+            &cfg,
+            &names(&["read_file", "edit_file", "search_files"]),
+            None,
+        );
+        assert!(
+            small.contains("# Working on code") && !small.contains("When the user names a project")
+        );
+        assert!(!small.contains("tests or build with run_command"));
     }
 
     #[test]

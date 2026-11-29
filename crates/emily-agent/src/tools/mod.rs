@@ -20,6 +20,7 @@ pub mod calculate;
 pub mod coding_agent;
 pub mod command_policy;
 pub mod deep_work;
+pub mod edit_text;
 pub mod exchange_rate;
 pub mod fetch_url;
 pub mod file_ops;
@@ -28,12 +29,15 @@ pub mod get_time;
 pub mod mac;
 pub mod memory;
 mod page_text;
+pub mod project;
 pub mod recall;
 pub mod run_command;
+pub mod search;
 pub mod stock;
 pub mod system_status;
 pub mod task;
 pub mod timers;
+pub mod undo;
 pub mod weather;
 pub mod web_search;
 
@@ -258,6 +262,8 @@ pub(crate) fn truncate_with_note(text: String, max_chars: usize) -> String {
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: Vec<(String, Arc<dyn Tool>)>,
+    /// The project folder chosen with `set_project` (shared with that tool).
+    project: project::ProjectState,
 }
 
 impl ToolRegistry {
@@ -283,6 +289,13 @@ impl ToolRegistry {
     /// Specs of all registered tools.
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools.iter().map(|(_, t)| t.spec()).collect()
+    }
+
+    /// The folder the file tools and `run_command` should use instead of the configured
+    /// workspace, when the user chose a project with `set_project`. The agent puts it in the
+    /// [`ToolContext`] of every turn.
+    pub fn workspace_override(&self) -> Option<std::path::PathBuf> {
+        self.project.get()
     }
 
     /// Look a tool up by name.
@@ -393,7 +406,10 @@ impl ToolRegistry {
             // The conversation's versions of the file tools reach the home folder (asking before
             // any change) and add edit_file, delete_file and move_file; `deep_work`'s sub-agent
             // keeps the workspace-only ones above. Same-name tools replace the ones registered.
-            for tool in file_ops::conversation_tools(file_ops::FileEnv::from_env()) {
+            for tool in file_ops::conversation_tools_with(
+                file_ops::FileEnv::from_env(),
+                reg.project.clone(),
+            ) {
                 if deep.is_some() && tool.spec().name == "write_file" {
                     continue;
                 }
@@ -685,9 +701,14 @@ mod tests {
                 "read_file",
                 "list_files",
                 "open_file",
+                "search_files",
+                "find_files",
                 "edit_file",
+                "make_folder",
                 "delete_file",
                 "move_file",
+                "undo_change",
+                "set_project",
                 "deep_work",
                 "task_status",
                 "cancel_task",
@@ -840,7 +861,7 @@ mod tests {
         let tmp = crate::testutil::TempDir::new("builtins");
         let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
         let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
-        assert_eq!(reg.len(), 49);
+        assert_eq!(reg.len(), 54);
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(

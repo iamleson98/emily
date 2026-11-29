@@ -24,6 +24,8 @@ thiserror.workspace = true
 tracing.workspace = true
 urlencoding.workspace = true
 regex.workspace = true
+ignore.workspace = true
+globset.workspace = true
 sysinfo.workspace = true
 rusqlite.workspace = true
 

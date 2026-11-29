@@ -1128,7 +1128,11 @@ impl Agent {
         self.last_activity = Some(Instant::now());
 
         let ctx = ToolContext {
-            workspace: self.cfg.workspace_dir(),
+            // The project folder the user chose by voice (`set_project`), else the configured one.
+            workspace: self
+                .tools
+                .workspace_override()
+                .unwrap_or_else(|| self.cfg.workspace_dir()),
             http: self.http.clone(),
             config: Arc::clone(&self.cfg),
             cancel,

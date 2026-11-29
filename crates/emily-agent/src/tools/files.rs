@@ -2,6 +2,9 @@
 //!
 //! All paths are relative to the workspace folder. Absolute paths, `..` components and symlinks
 //! that lead outside the workspace are rejected.
+//!
+//! `read_file` shows numbered lines (like `cat -n`) so the model can point at places and edit
+//! them with `edit_file`; `offset` (characters) still works for old callers.
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -14,6 +17,7 @@ use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 
 use super::file_ops::{FileOps, Mode, is_workspace_relative};
+use super::undo::UndoJournal;
 use super::{Tool, ToolContext, opt_str_field, str_field, summary_excerpt};
 use crate::error::AgentError;
 
@@ -24,6 +28,8 @@ pub const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// Characters of a file returned per `read_file` call (kept below the tool-result cap).
 const READ_WINDOW_CHARS: usize = 7000;
 const LIST_LIMIT: usize = 200;
+/// Characters of one line `read_file` shows (minified files have huge lines).
+const READ_LINE_CHARS: usize = 500;
 
 /// The workspace file tools. `append_file` is only meant for the `deep_work` sub-agent (the fast
 /// registry leaves it out).
@@ -161,14 +167,18 @@ impl Tool for ReadFile {
     fn spec(&self) -> ToolSpec {
         let (description, path_help) = if self.0.is_some() {
             (
-                "Read a text file (max 1 MB) from the workspace or under ~. Long files are \
-                 returned in windows; pass `offset` to continue.",
+                "Read a text file (max 1 MB) from the workspace or under ~. Lines come with \
+                 line numbers and a tab (the numbers are not part of the file). Long files are \
+                 returned in parts: the end of the answer says how many lines there are and \
+                 which `start_line` to use for the next part.",
                 "Workspace-relative or ~/ path, e.g. \"notes/todo.md\", \"~/Desktop/a.txt\".",
             )
         } else {
             (
-                "Read a text file from the workspace folder (max 1 MB). Long files are \
-                 returned in windows; pass `offset` to continue.",
+                "Read a text file from the workspace folder (max 1 MB). Lines come with line \
+                 numbers and a tab (the numbers are not part of the file). Long files are \
+                 returned in parts: the end of the answer says how many lines there are and \
+                 which `start_line` to use for the next part.",
                 "Path relative to the workspace, e.g. \"notes/todo.md\".",
             )
         };
@@ -179,7 +189,9 @@ impl Tool for ReadFile {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": path_help},
-                    "offset": {"type": "integer", "minimum": 0, "description": "Character offset to start from (default 0)."}
+                    "start_line": {"type": "integer", "minimum": 1, "description": "First line to show (default 1)."},
+                    "line_count": {"type": "integer", "minimum": 1, "description": "How many lines to show at most (default: as many as fit)."},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Old style: character offset to start from, without line numbers. Prefer start_line."}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -189,7 +201,9 @@ impl Tool for ReadFile {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let rel = str_field(&input, "path")?;
-        let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let number = |key: &str| input.get(key).and_then(Value::as_u64).map(|n| n as usize);
+        let (start_line, line_count, offset) =
+            (number("start_line"), number("line_count"), number("offset"));
         let full = match &self.0 {
             None => resolve_existing(&ctx.workspace, rel)?,
             Some(ops) => ops.resolve(ctx, rel, Mode::Existing)?.full,
@@ -197,8 +211,68 @@ impl Tool for ReadFile {
         let text = tokio::task::spawn_blocking(move || read_text(&full))
             .await
             .map_err(|e| AgentError::tool(format!("read failed: {e}")))??;
-        Ok(window(&text, offset))
+        Ok(match offset {
+            Some(offset) if start_line.is_none() && line_count.is_none() => window(&text, offset),
+            _ => numbered(&text, start_line.unwrap_or(1).max(1), line_count),
+        })
     }
+}
+
+/// `text` as numbered lines, like `cat -n`, from line `start` (1-based), at most `count` lines
+/// and about [`READ_WINDOW_CHARS`] characters. The last line says how many lines the file has and
+/// where to continue. CRLF endings are not shown (the footer says so).
+pub(crate) fn numbered(text: &str, start: usize, count: Option<usize>) -> String {
+    if text.is_empty() {
+        return "(empty file)".into();
+    }
+    let crlf = text.contains("\r\n");
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let total = lines.len();
+    if start > total {
+        return format!("(start_line {start} is past the end; the file has {total} lines)");
+    }
+    let width = total.to_string().len();
+    let mut out = String::new();
+    let mut chars = 0;
+    let mut shown = 0;
+    for (i, line) in lines
+        .iter()
+        .enumerate()
+        .skip(start - 1)
+        .take(count.unwrap_or(usize::MAX))
+    {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let line = if line.chars().count() > READ_LINE_CHARS {
+            let head: String = line.chars().take(READ_LINE_CHARS).collect();
+            format!("{head} …[line cut after {READ_LINE_CHARS} characters]")
+        } else {
+            line.to_owned()
+        };
+        let row = format!("{:>width$}\t{line}\n", i + 1);
+        let row_chars = row.chars().count();
+        if shown > 0 && chars + row_chars > READ_WINDOW_CHARS {
+            break;
+        }
+        out.push_str(&row);
+        chars += row_chars;
+        shown += 1;
+    }
+    let end = start - 1 + shown;
+    out.push_str(&format!("[lines {start}-{end} of {total}"));
+    if end < total {
+        out.push_str(&format!(
+            "; call read_file again with start_line={} for the next part",
+            end + 1
+        ));
+    }
+    out.push(']');
+    if crlf {
+        out.push_str(" (the file uses Windows line endings, CRLF; they are not shown)");
+    }
+    out
 }
 
 fn read_text(full: &Path) -> Result<String, AgentError> {
@@ -330,13 +404,21 @@ impl Tool for WriteFile {
                 r.full
             }
         };
+        let journal = self.0.as_ref().map(|ops| Arc::clone(ops.journal()));
         tokio::task::spawn_blocking(move || {
             let existed = target.exists();
+            let shown = display_rel(&workspace, &target);
+            // The earlier text is kept so `undo_change` can put it back.
+            let prior = journal
+                .as_ref()
+                .map(|j| j.save_before(UndoJournal::read_current(&target).as_deref()));
             write_atomic(&target, content.as_bytes())?;
+            if let (Some(j), Some(prior)) = (&journal, prior) {
+                j.record_content(prior, &target, &shown, "write", content.as_bytes());
+            }
             Ok::<_, AgentError>(format!(
-                "{} {} ({} bytes)",
+                "{} {shown} ({} bytes)",
                 if existed { "Overwrote" } else { "Wrote" },
-                display_rel(&workspace, &target),
                 content.len()
             ))
         })
@@ -427,6 +509,9 @@ pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), AgentError
         std::fs::create_dir_all(parent)?;
     }
     let tmp = temp_path(target);
+    // A file that is replaced keeps its permissions (a script stays executable).
+    #[cfg(unix)]
+    let perms = std::fs::metadata(target).ok().map(|m| m.permissions());
     // `create_new` never reuses or follows anything already at the temp path.
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -434,6 +519,10 @@ pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), AgentError
         .open(&tmp)
         .and_then(|mut f| {
             f.write_all(bytes)?;
+            #[cfg(unix)]
+            if let Some(p) = perms {
+                f.set_permissions(p)?;
+            }
             f.sync_all()
         });
     written
@@ -735,7 +824,7 @@ mod tests {
                 .call(json!({"path": "docs/hello.md"}), &c)
                 .await
                 .unwrap(),
-            "v2"
+            "1\tv2\n[lines 1-1 of 1]"
         );
         let listing = ListFiles(None).call(json!({}), &c).await.unwrap();
         assert_eq!(listing, "docs/");
@@ -791,6 +880,117 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("too large"));
+    }
+
+    #[test]
+    fn numbered_lines_continue_where_they_stopped() {
+        let text: String = (1..=1000).map(|i| format!("line {i}\n")).collect();
+        let first = numbered(&text, 1, None);
+        assert!(first.starts_with("   1\tline 1\n   2\tline 2\n"), "{first}");
+        assert!(first.chars().count() <= READ_WINDOW_CHARS + 200);
+        // Following the hint reads the next line, until the last part, which has no hint.
+        let mut next = 1;
+        let mut parts = 0;
+        loop {
+            let part = numbered(&text, next, None);
+            assert!(
+                part.starts_with(&format!("{next:>4}\tline {next}\n")),
+                "{part}"
+            );
+            let footer = part.lines().last().unwrap();
+            let last: usize = footer
+                .trim_start_matches("[lines ")
+                .split('-')
+                .nth(1)
+                .and_then(|r| r.split(' ').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap();
+            parts += 1;
+            if footer.contains("start_line=") {
+                assert!(
+                    footer.contains(&format!("start_line={}", last + 1)),
+                    "{footer}"
+                );
+                next = last + 1;
+            } else {
+                assert!(footer.ends_with("of 1000]"), "{footer}");
+                assert_eq!(last, 1000);
+                break;
+            }
+        }
+        assert!(parts > 1);
+        // A window by lines.
+        assert_eq!(
+            numbered(&text, 10, Some(3)),
+            "  10\tline 10\n  11\tline 11\n  12\tline 12\n[lines 10-12 of 1000; call read_file again with start_line=13 for the next part]"
+        );
+        assert!(numbered(&text, 1001, None).contains("the file has 1000 lines"));
+        assert_eq!(numbered("", 1, None), "(empty file)");
+        // No final line break, a single line, only a line break.
+        assert_eq!(numbered("a\nb", 1, None), "1\ta\n2\tb\n[lines 1-2 of 2]");
+        assert_eq!(numbered("\n", 1, None), "1\t\n[lines 1-1 of 1]");
+    }
+
+    #[test]
+    fn numbered_hides_crlf_and_cuts_huge_lines() {
+        let out = numbered("a\r\nb\r\n", 1, None);
+        assert_eq!(
+            out,
+            "1\ta\n2\tb\n[lines 1-2 of 2] (the file uses Windows line endings, CRLF; they are not shown)"
+        );
+        let long = format!("{}\nshort\n", "x".repeat(2000));
+        let out = numbered(&long, 1, None);
+        assert!(out.contains("line cut after 500 characters"), "{out}");
+        assert!(out.len() < 800);
+    }
+
+    #[tokio::test]
+    async fn read_file_takes_start_line_line_count_and_the_old_offset() {
+        let tmp = TempDir::new("readlines");
+        let ws = tmp.path().join("ws");
+        let c = ctx(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("f.txt"), "alpha\nbeta\ngamma\ndelta\n").unwrap();
+        let read = ReadFile(None);
+        let out = read
+            .call(
+                json!({"path": "f.txt", "start_line": 2, "line_count": 2}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            "2\tbeta\n3\tgamma\n[lines 2-3 of 4; call read_file again with start_line=4 for the next part]"
+        );
+        // Old callers: characters, without numbers.
+        let out = read
+            .call(json!({"path": "f.txt", "offset": 6}), &c)
+            .await
+            .unwrap();
+        assert_eq!(out, "beta\ngamma\ndelta\n");
+        assert!(
+            read.call(json!({"path": "f.txt", "start_line": 99}), &c)
+                .await
+                .unwrap()
+                .contains("past the end")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("perms");
+        let f = tmp.path().join("run.sh");
+        std::fs::write(&f, "a").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o750)).unwrap();
+        write_atomic(&f, b"b").unwrap();
+        assert_eq!(
+            std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(std::fs::read(&f).unwrap(), b"b");
     }
 
     #[test]
