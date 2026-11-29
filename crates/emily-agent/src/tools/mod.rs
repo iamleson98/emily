@@ -30,6 +30,15 @@ pub mod get_time;
 /// AppleScript-based tools: macOS only. Windows does not offer them (yet).
 #[cfg(target_os = "macos")]
 pub mod mac;
+/// The plain-Rust parts of the Windows UI Automation tools (`win/ui`), compiled for tests on
+/// other systems so most of their tests run everywhere.
+#[cfg(all(test, not(windows)))]
+#[path = "win/ui"]
+mod win_ui_host {
+    pub mod engine;
+    pub mod policy;
+    pub mod scripts;
+}
 pub mod memory;
 mod page_text;
 pub(crate) mod platform_paths;
