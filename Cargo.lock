@@ -1527,6 +1527,8 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "unicode-normalization",
+ "windows-registry",
+ "windows-sys 0.61.2",
  "wry",
 ]
 

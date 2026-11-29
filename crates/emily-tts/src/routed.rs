@@ -62,6 +62,7 @@ pub(crate) struct InstalledVoice {
 
 /// Parse `say -v '?'` output: `Name<spaces>locale<spaces># sample text`. Names may contain
 /// spaces and parentheses (`Eddy (Japanese (Japan))`), so the locale is the last token before `#`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_say_voices(output: &str) -> Vec<InstalledVoice> {
     output
         .lines()
@@ -82,11 +83,57 @@ pub(crate) fn parse_say_voices(output: &str) -> Vec<InstalledVoice> {
         .collect()
 }
 
+/// Parse the Windows voice listing: one `Name<TAB>en-US` line per voice. The culture is turned
+/// into the `en_US` form of [`InstalledVoice::locale`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_windows_voices(output: &str) -> Vec<InstalledVoice> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (name, culture) = line.trim_end().split_once('\t')?;
+            let (name, culture) = (name.trim(), culture.trim());
+            (!name.is_empty() && !culture.is_empty()).then(|| InstalledVoice {
+                name: name.to_owned(),
+                locale: culture.replace('-', "_"),
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
 fn installed_say_voices() -> Vec<InstalledVoice> {
     match Command::new("say").args(["-v", "?"]).output() {
         Ok(out) if out.status.success() => parse_say_voices(&String::from_utf8_lossy(&out.stdout)),
         _ => Vec::new(),
     }
+}
+
+/// The voices SAPI has installed, from a fixed PowerShell script (no quotes in it).
+#[cfg(windows)]
+fn installed_say_voices() -> Vec<InstalledVoice> {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW: no console window flashes up.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const LIST_SCRIPT: &str = "Add-Type -AssemblyName System.Speech; \
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+$s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { $_.VoiceInfo.Name + [char]9 + $_.VoiceInfo.Culture.Name }";
+    match Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", LIST_SCRIPT])
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            parse_windows_voices(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// No system voices elsewhere.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn installed_say_voices() -> Vec<InstalledVoice> {
+    Vec::new()
 }
 
 /// The locale prefix of voices that can speak `lang`.
@@ -603,6 +650,16 @@ Samantha            en_US    # Hello! My name is Samantha.
 Tingting            zh_CN    # 你好！我叫婷婷。
 garbage line without locale
 ";
+
+    #[test]
+    fn parses_windows_listing() {
+        let v = parse_windows_voices(
+            "Microsoft David Desktop\ten-US\r\nMicrosoft Zira Desktop\ten-US\r\nbad line\r\n",
+        );
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0], voice("Microsoft David Desktop", "en_US"));
+        assert!(parse_windows_voices("").is_empty());
+    }
 
     #[test]
     fn parses_say_listing() {

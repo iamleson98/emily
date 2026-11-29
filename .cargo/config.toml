@@ -1,0 +1,5 @@
+# Windows: link the C runtime statically. The prebuilt sherpa-onnx static libraries are built
+# with /MT, so everything else (including whisper.cpp built by cmake) must match, and the exe
+# then runs without the Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

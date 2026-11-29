@@ -1,6 +1,6 @@
 [package]
 name = "emily"
-description = "Voice-first local AI agent for macOS"
+description = "Voice-first local AI agent for macOS and Windows"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -40,6 +40,11 @@ global-hotkey.workspace = true
 rpassword.workspace = true
 toml_edit.workspace = true
 indicatif.workspace = true
+
+# Windows: the "start at login" registry value, and closing the console window of the tray app.
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [features]
 default = ["embeddings"]

@@ -4,30 +4,65 @@ use std::path::{Path, PathBuf};
 
 use crate::error::CoreError;
 
+/// The user's home folder: `$HOME` on macOS, `%USERPROFILE%` on Windows.
 fn home() -> Result<PathBuf, CoreError> {
-    std::env::var_os("HOME")
+    #[cfg(windows)]
+    let var = "USERPROFILE";
+    #[cfg(not(windows))]
+    let var = "HOME";
+    std::env::var_os(var)
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .ok_or(CoreError::NoHome)
 }
 
-/// `~/.config/emily/config.toml`, or `$EMILY_CONFIG` if set.
+/// A folder from a Windows environment variable such as `%APPDATA%`, falling back to the same
+/// place under the home folder when the variable is missing.
+#[cfg(windows)]
+fn windows_dir(var: &str, fallback: &[&str]) -> Result<PathBuf, CoreError> {
+    if let Some(p) = std::env::var_os(var).filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
+    let mut p = home()?;
+    p.extend(fallback);
+    Ok(p)
+}
+
+/// `~/.config/emily/config.toml` (Windows: `%APPDATA%\emily\config.toml`), or `$EMILY_CONFIG`
+/// if set.
 pub fn config_file() -> Result<PathBuf, CoreError> {
     if let Some(p) = std::env::var_os("EMILY_CONFIG").filter(|p| !p.is_empty()) {
         return Ok(PathBuf::from(p));
     }
-    Ok(home()?.join(".config").join("emily").join("config.toml"))
+    #[cfg(windows)]
+    {
+        Ok(windows_dir("APPDATA", &["AppData", "Roaming"])?
+            .join("emily")
+            .join("config.toml"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(home()?.join(".config").join("emily").join("config.toml"))
+    }
 }
 
-/// `~/Library/Application Support/emily`, or `$EMILY_DATA_DIR` if set.
+/// `~/Library/Application Support/emily` (Windows: `%APPDATA%\emily`), or `$EMILY_DATA_DIR`
+/// if set.
 pub fn data_dir() -> Result<PathBuf, CoreError> {
     if let Some(p) = std::env::var_os("EMILY_DATA_DIR").filter(|p| !p.is_empty()) {
         return Ok(PathBuf::from(p));
     }
-    Ok(home()?
-        .join("Library")
-        .join("Application Support")
-        .join("emily"))
+    #[cfg(windows)]
+    {
+        Ok(windows_dir("APPDATA", &["AppData", "Roaming"])?.join("emily"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(home()?
+            .join("Library")
+            .join("Application Support")
+            .join("emily"))
+    }
 }
 
 /// Directory holding downloaded models.
@@ -35,9 +70,18 @@ pub fn models_dir() -> Result<PathBuf, CoreError> {
     Ok(data_dir()?.join("models"))
 }
 
-/// `~/Library/Logs/emily`.
+/// `~/Library/Logs/emily` (Windows: `%LOCALAPPDATA%\emily\logs`).
 pub fn log_dir() -> Result<PathBuf, CoreError> {
-    Ok(home()?.join("Library").join("Logs").join("emily"))
+    #[cfg(windows)]
+    {
+        Ok(windows_dir("LOCALAPPDATA", &["AppData", "Local"])?
+            .join("emily")
+            .join("logs"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(home()?.join("Library").join("Logs").join("emily"))
+    }
 }
 
 /// Create a directory (and parents) if missing, returning it.
@@ -54,7 +98,10 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" {
         return home().unwrap_or_else(|_| PathBuf::from(path));
     }
-    if let Some(rest) = path.strip_prefix("~/")
+    let rest = path.strip_prefix("~/");
+    #[cfg(windows)]
+    let rest = rest.or_else(|| path.strip_prefix("~\\"));
+    if let Some(rest) = rest
         && let Ok(h) = home()
     {
         return h.join(rest);

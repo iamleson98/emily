@@ -252,6 +252,17 @@ fn migrate_log_files(dir: &Path) -> Vec<Outcome> {
 /// Migrate the real folders (`~/.config`, `~/Library/...`) once, early at startup and before the
 /// configuration is read. Returns what happened, for the caller to log once logging is up.
 pub fn migrate_all() -> Vec<Outcome> {
+    // The old name only ever shipped on macOS, so there is nothing to migrate elsewhere.
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+    #[cfg(target_os = "macos")]
+    migrate_all_macos()
+}
+
+#[cfg(target_os = "macos")]
+fn migrate_all_macos() -> Vec<Outcome> {
     let Some(home) = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)

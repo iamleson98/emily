@@ -18,6 +18,7 @@ mod mode_store;
 mod orchestrator;
 mod overlay;
 mod phrases;
+mod platform;
 mod runtime;
 mod speak;
 #[cfg(test)]
@@ -115,6 +116,10 @@ fn execute(command: Command, ctx: Ctx) -> Result<ExitCode> {
                     return Ok(ExitCode::SUCCESS);
                 }
             };
+            if !args.no_tray {
+                #[cfg(windows)]
+                platform::hide_own_console();
+            }
             // The tao event loop must own the main thread; it exits the process itself.
             tray::run(build_runtime()?, ctx, args)?;
         }

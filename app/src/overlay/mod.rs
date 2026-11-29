@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoopWindowTarget;
+#[cfg(target_os = "macos")]
 use tao::platform::macos::WindowBuilderExtMacOS;
 use tao::window::{Window, WindowBuilder};
 use wry::{NewWindowResponse, WebView, WebViewBuilder};
@@ -272,7 +273,6 @@ impl Overlay {
             .with_title("Emily")
             .with_decorations(false)
             .with_transparent(true)
-            .with_has_shadow(false)
             .with_resizable(false)
             .with_always_on_top(true)
             .with_visible_on_all_workspaces(true)
@@ -280,7 +280,11 @@ impl Overlay {
             .with_focused(false)
             .with_visible(false)
             .with_inner_size(LogicalSize::new(WINDOW.0, WINDOW.1))
-            .with_position(LogicalPosition::new(x, y))
+            .with_position(LogicalPosition::new(x, y));
+        // No drop shadow around the transparent window (a macOS-only window option).
+        #[cfg(target_os = "macos")]
+        let window = window.with_has_shadow(false);
+        let window = window
             .build(target)
             .context("could not create the overlay window")?;
         window

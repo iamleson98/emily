@@ -113,6 +113,19 @@ fn emit(check: Check, all: &mut Vec<Check>) {
     all.push(check);
 }
 
+/// Where to allow the microphone, in the words of the system.
+#[cfg(target_os = "macos")]
+const SETTINGS_MIC: &str = "System Settings > Privacy & Security > Microphone";
+/// Where to choose the sound output, in the words of the system.
+#[cfg(target_os = "macos")]
+const SETTINGS_SOUND: &str = "System Settings > Sound > Output";
+/// Where to allow the microphone, in the words of the system.
+#[cfg(not(target_os = "macos"))]
+const SETTINGS_MIC: &str = "Settings > Privacy & security > Microphone";
+/// Where to choose the sound output, in the words of the system.
+#[cfg(not(target_os = "macos"))]
+const SETTINGS_SOUND: &str = "Settings > System > Sound > Output";
+
 /// Run every check, printing as it goes. Returns `true` when nothing failed.
 pub async fn run(ctx: &Ctx) -> Result<bool> {
     let mut all = Vec::new();
@@ -163,6 +176,7 @@ pub async fn run(ctx: &Ctx) -> Result<bool> {
             &mut all,
         ),
     }
+    #[cfg(target_os = "macos")]
     emit(check_say(), &mut all);
     emit(check_search_key(&cfg), &mut all);
     emit(check_finnhub(), &mut all);
@@ -390,17 +404,7 @@ pub fn check_tts(cfg: &Config, models_dir: &Path) -> Check {
                 )
             }
         }
-        TtsBackend::System => {
-            if Path::new("/usr/bin/say").exists() {
-                Check::pass(name, "macOS system voice (`say`)")
-            } else {
-                Check::fail(
-                    name,
-                    "/usr/bin/say not found",
-                    "use tts.backend = \"kokoro\"",
-                )
-            }
-        }
+        TtsBackend::System => system_voice_check(name),
         TtsBackend::Openai => match secrets::source("openai", None) {
             SecretSource::Missing => Check::fail(
                 name,
@@ -469,12 +473,14 @@ async fn check_microphone(cfg: &Config) -> Check {
         Ok(Ok(_)) => Check::fail(
             name,
             "the microphone delivers only silence",
-            "allow microphone access for your terminal or Emily in System Settings > Privacy & Security > Microphone, then run again",
+            format!(
+                "allow microphone access for your terminal or Emily in {SETTINGS_MIC}, then run again"
+            ),
         ),
         Ok(Err(e)) => Check::fail(
             name,
             e.to_string(),
-            "System Settings > Privacy & Security > Microphone, or choose `audio.input_device`",
+            format!("{SETTINGS_MIC}, or choose `audio.input_device`"),
         ),
         Err(e) => Check::fail(
             name,
@@ -498,7 +504,7 @@ async fn check_output(cfg: &Config) -> Check {
         Err(e) => Check::fail(
             name,
             format!("{e:#}"),
-            "check System Settings > Sound > Output, or `audio.output_device`",
+            format!("check {SETTINGS_SOUND}, or `audio.output_device`"),
         ),
     }
 }
@@ -556,6 +562,42 @@ pub fn check_dir_writable(name: &str, dir: &Path) -> Check {
     }
 }
 
+/// The system voice: `say` on macOS, SAPI through PowerShell on Windows.
+#[cfg(target_os = "macos")]
+fn system_voice_check(name: &str) -> Check {
+    if Path::new("/usr/bin/say").exists() {
+        Check::pass(name, "macOS system voice (`say`)")
+    } else {
+        Check::fail(
+            name,
+            "/usr/bin/say not found",
+            "use tts.backend = \"kokoro\"",
+        )
+    }
+}
+
+/// The system voice on Windows speaks through PowerShell and `System.Speech`.
+#[cfg(windows)]
+fn system_voice_check(name: &str) -> Check {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let powershell = Path::new(&root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if powershell.is_file() {
+        Check::pass(name, "Windows system voice (SAPI through PowerShell)")
+    } else {
+        Check::fail(
+            name,
+            format!("{} not found", powershell.display()),
+            "use tts.backend = \"kokoro\"",
+        )
+    }
+}
+
+/// `say` is a macOS command; Windows has no counterpart to check.
+#[cfg(target_os = "macos")]
 fn check_say() -> Check {
     if Path::new("/usr/bin/say").exists() {
         Check::pass("`say` command", "available (system voice and fallback)")
