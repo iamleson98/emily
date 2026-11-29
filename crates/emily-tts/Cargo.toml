@@ -23,5 +23,9 @@ tempfile = "3"
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "rt", "macros"] }
 
+# Static sherpa-onnx everywhere except Windows (see the workspace Cargo.toml).
+[target.'cfg(not(windows))'.dependencies]
+sherpa-rs = { workspace = true, features = ["static"] }
+
 [lints]
 workspace = true

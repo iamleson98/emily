@@ -1,5 +1,3 @@
-# Windows: link the C runtime statically. The prebuilt sherpa-onnx static libraries are built
-# with /MT, so everything else (including whisper.cpp built by cmake) must match, and the exe
-# then runs without the Visual C++ redistributable.
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+# Windows uses the default dynamic C runtime (/MD): the prebuilt shared sherpa-onnx DLLs and
+# whisper.cpp built by cmake both expect it. The exe then needs the Visual C++ runtime
+# (vcruntime140.dll), which Windows 10/11 machines almost always have.

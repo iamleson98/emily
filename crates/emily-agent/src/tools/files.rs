@@ -573,6 +573,8 @@ pub(crate) enum OpenMode {
 }
 
 impl OpenMode {
+    // Only the macOS `open` command takes these flags.
+    #[cfg_attr(windows, allow(dead_code))]
     fn flag(self) -> Option<&'static str> {
         match self {
             Self::Open => None,

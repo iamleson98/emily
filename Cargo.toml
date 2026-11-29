@@ -67,7 +67,9 @@ hound = "3.5.1"
 sha2 = "0.10.9"
 # GPU backends are chosen per platform in emily-stt (Metal on macOS, CPU elsewhere).
 whisper-rs = { version = "0.16.0" }
-sherpa-rs = { version = "0.6.8", default-features = false, features = ["tts", "download-binaries", "static"] }
+# `static` is added per platform in the member crates: the prebuilt Windows static archive has
+# no TTS, so Windows links the shared sherpa-onnx (DLLs next to emily.exe).
+sherpa-rs = { version = "0.6.8", default-features = false, features = ["tts", "download-binaries"] }
 
 # app shell
 keyring = "4.2.0"

@@ -1,8 +1,10 @@
 //! `emily install` on Windows: copy `emily.exe` to `%LOCALAPPDATA%\Programs\Emily`, make it start
 //! at login and start it now.
 //!
-//! Emily has no files next to the executable (the icon is drawn in code and the models live in
-//! the data folder), so installing is copying one file. Nothing needs administrator rights.
+//! Next to the executable live only the shared speech libraries (sherpa-onnx and ONNX Runtime
+//! DLLs, which the build puts beside `emily.exe`); the icon is drawn in code and the models live
+//! in the data folder. Installing copies the exe and those DLLs. Nothing needs administrator
+//! rights.
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,33 @@ fn copy_exe(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The DLLs beside `exe` (the shared speech libraries), by file name.
+fn libraries_beside(exe: &Path) -> Vec<PathBuf> {
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dlls: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
+        .collect();
+    dlls.sort();
+    dlls
+}
+
+/// Copy the DLLs beside `source` into `dir` (replacing older copies).
+fn copy_libraries(source: &Path, dir: &Path) -> Result<usize> {
+    let dlls = libraries_beside(source);
+    for dll in &dlls {
+        if let Some(name) = dll.file_name() {
+            copy_exe(dll, &dir.join(name))?;
+        }
+    }
+    Ok(dlls.len())
+}
+
 /// Run `emily install`. `--bundle` names the `emily.exe` to install (default: this one).
 pub fn run(args: InstallArgs) -> Result<()> {
     let current = std::env::current_exe().context("could not determine the current executable")?;
@@ -68,7 +97,8 @@ pub fn run(args: InstallArgs) -> Result<()> {
         println!("{} is already installed.", dest.display());
     } else {
         copy_exe(&source, &dest)?;
-        println!("Installed {}", dest.display());
+        let n = copy_libraries(&source, &dir)?;
+        println!("Installed {} (and {n} speech libraries)", dest.display());
     }
 
     match login_item::install_for(&dest) {
@@ -110,6 +140,23 @@ mod tests {
             destination(Path::new(r"C:\Users\me\AppData\Local\Programs\Emily")),
             PathBuf::from(r"C:\Users\me\AppData\Local\Programs\Emily\emily.exe")
         );
+    }
+
+    #[test]
+    fn the_speech_libraries_are_copied_with_the_exe() {
+        let src = std::env::temp_dir().join(format!("emily-inst-src-{}", std::process::id()));
+        let dst = std::env::temp_dir().join(format!("emily-inst-dst-{}", std::process::id()));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("emily.exe"), b"exe").unwrap();
+        std::fs::write(src.join("onnxruntime.dll"), b"a").unwrap();
+        std::fs::write(src.join("sherpa-onnx-c-api.DLL"), b"b").unwrap();
+        std::fs::write(src.join("notes.txt"), b"c").unwrap();
+        assert_eq!(copy_libraries(&src.join("emily.exe"), &dst).unwrap(), 2);
+        assert!(dst.join("onnxruntime.dll").is_file());
+        assert!(dst.join("sherpa-onnx-c-api.DLL").is_file());
+        assert!(!dst.join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
     }
 
     #[test]

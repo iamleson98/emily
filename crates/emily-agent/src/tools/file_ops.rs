@@ -331,6 +331,7 @@ impl FileOps {
 
     /// Replace the Trash (tests must never trash anything real).
     #[cfg(test)]
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     fn with_trash(mut self, trash: TrashFn) -> Self {
         self.trash = trash;
         self
