@@ -255,7 +255,14 @@ pub(crate) fn windows_open_command(
 ) -> (&'static str, WinArg) {
     use super::files::OpenMode;
     match mode {
-        OpenMode::Open => ("explorer.exe", WinArg::Plain(path.as_os_str().to_owned())),
+        // Quoted as one raw argument: explorer splits an unquoted argument at commas
+        // (`a,b.pdf`), and a path cannot contain `"` on Windows.
+        OpenMode::Open => {
+            let mut arg = std::ffi::OsString::from("\"");
+            arg.push(path.as_os_str());
+            arg.push("\"");
+            ("explorer.exe", WinArg::Raw(arg))
+        }
         OpenMode::Text => ("notepad.exe", WinArg::Plain(path.as_os_str().to_owned())),
         OpenMode::Reveal => {
             let mut arg = std::ffi::OsString::from("/select,\"");
@@ -416,7 +423,7 @@ mod tests {
         let p = Path::new("C:\\Users\\me\\My Docs\\a.pdf");
         let (prog, arg) = windows_open_command(OpenMode::Open, p);
         assert_eq!(prog, "explorer.exe");
-        assert_eq!(arg, WinArg::Plain(p.as_os_str().to_owned()));
+        assert_eq!(arg, WinArg::Raw("\"C:\\Users\\me\\My Docs\\a.pdf\"".into()));
         let (prog, _) = windows_open_command(OpenMode::Text, p);
         assert_eq!(prog, "notepad.exe");
         let (prog, arg) = windows_open_command(OpenMode::Reveal, p);
