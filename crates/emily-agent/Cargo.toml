@@ -27,6 +27,11 @@ regex.workspace = true
 sysinfo.workspace = true
 rusqlite.workspace = true
 
+# Windows: real paths without the verbatim prefix, and the Recycle Bin.
+[target.'cfg(windows)'.dependencies]
+dunce.workspace = true
+trash.workspace = true
+
 [lints]
 workspace = true
 

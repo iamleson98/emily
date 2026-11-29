@@ -8,12 +8,14 @@
 //!   the call only records what would happen in the agent's confirmation registry
 //!   ([`crate::confirm`]); the agent asks the user itself and makes the change after their
 //!   clear spoken or typed yes. Several staged changes of one turn are confirmed together.
-//! - Never touched: anything outside the home folder, `~/Library`, `~/Applications`, any path
-//!   with a component starting with `.` (this protects `~/.ssh` and Emily's own config), and
-//!   Emily's data and log folders. Paths are canonicalized (symlinks followed) before the check.
+//! - Never touched: anything outside the home folder, `~/Library`, `~/Applications` (on Windows:
+//!   `~\AppData`), any path with a component starting with `.` (this protects `~/.ssh` and
+//!   Emily's own config), and Emily's data and log folders. Paths are canonicalized (symlinks and
+//!   NTFS junctions followed) before the check. On Windows the checks ignore letter case and
+//!   Windows path tricks are refused; see [`super::platform_paths`].
 //!   The checks apply to workspace paths too, and the file tools refuse to work at all when the
 //!   workspace is the home folder itself or contains such a place ([`validate_workspace`]).
-//! - Deleting moves to the Trash. A file changed outside the workspace is first copied to
+//! - Deleting moves to the Trash (Windows: the Recycle Bin). A file changed outside the workspace is first copied to
 //!   `<data_dir>/file-backups/`, kept for seven days.
 //!
 //! These tools are for the conversation only; `deep_work`'s sub-agent keeps the workspace-only
@@ -29,7 +31,12 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
 use super::files::{MAX_READ_BYTES, MAX_WRITE_BYTES, write_atomic};
+#[cfg(not(windows))]
 use super::mac::osa;
+use super::platform_paths::{
+    self, WINDOWS, canonicalize, check_user_path_text, is_link_like, is_workspace_relative,
+    normalize_separators, path_starts_with, protected_by_name, strip_base,
+};
 use super::{Tool, ToolContext, str_field, summary_excerpt};
 use crate::confirm::PendingAction;
 use crate::error::AgentError;
@@ -68,17 +75,17 @@ impl FileEnv {
         }
     }
 
-    /// The real environment: `$HOME`, Emily's data and log folders; `None` when they cannot be
+    /// The real environment: the home folder (`$HOME`, on Windows `USERPROFILE`), Emily's data and log folders; `None` when they cannot be
     /// determined (the file tools then stay workspace-only).
     pub fn from_env() -> Option<Arc<Self>> {
-        let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+        let home = platform_paths::home_dir()?;
         let data = emily_core::paths::data_dir().ok()?;
         let mut forbidden = vec![data.clone()];
         if let Ok(logs) = emily_core::paths::log_dir() {
             forbidden.push(logs);
         }
         Some(Arc::new(Self::new(
-            Path::new(&home),
+            &home,
             &forbidden,
             data.join("file-backups"),
         )))
@@ -91,7 +98,7 @@ fn canonical_lenient(p: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut cur = p;
     loop {
-        if let Ok(c) = cur.canonicalize() {
+        if let Ok(c) = canonicalize(cur) {
             return rest.iter().rev().fold(c, |acc, n| acc.join(n));
         }
         match (cur.parent(), cur.file_name()) {
@@ -126,12 +133,6 @@ pub struct Resolved {
     pub in_workspace: bool,
 }
 
-/// Whether `input` names a place relative to the workspace (no `~`, not absolute).
-pub(crate) fn is_workspace_relative(input: &str) -> bool {
-    let p = input.trim();
-    !(p.starts_with('~') || p.starts_with('/'))
-}
-
 /// Lexical clean-up: drops `.`; refuses `..`.
 fn lexical(s: &str) -> Result<PathBuf, AgentError> {
     let mut out = PathBuf::new();
@@ -163,7 +164,7 @@ fn canonical_new(lex: &Path) -> Result<PathBuf, AgentError> {
     let mut ancestor = lex.parent();
     while let Some(a) = ancestor {
         if a.symlink_metadata().is_ok() {
-            let real = a.canonicalize().map_err(|_| off_limits())?;
+            let real = canonicalize(a).map_err(|_| off_limits())?;
             return Ok(real.join(lex.strip_prefix(a).unwrap_or(lex)));
         }
         ancestor = a.parent();
@@ -183,14 +184,16 @@ pub fn validate_workspace(ws: &Path, env: &FileEnv) -> Result<(), AgentError> {
             ws.display()
         ))
     };
-    match ws.strip_prefix(&env.home) {
-        Ok(rel) if rel.as_os_str().is_empty() => return Err(bad("is your whole home folder")),
-        Ok(rel) if protected_by_name(rel) => return Err(bad("is a protected place")),
-        Ok(_) => {}
-        Err(_) if env.home.starts_with(ws) => {
+    match strip_base(ws, &env.home) {
+        Some(rel) if rel.as_os_str().is_empty() => return Err(bad("is your whole home folder")),
+        Some(rel) if protected_by_name(&rel, WINDOWS) => {
+            return Err(bad("is a protected place"));
+        }
+        Some(_) => {}
+        None if path_starts_with(&env.home, ws) => {
             return Err(bad("contains your whole home folder"));
         }
-        Err(_) => {}
+        None => {}
     }
     if env
         .forbidden
@@ -207,18 +210,6 @@ pub fn validate_workspace_path(ws: &Path, env: &FileEnv) -> Result<(), AgentErro
     validate_workspace(&canonical_lenient(ws), env)
 }
 
-/// Whether the home-relative `rel` is in `~/Library`, `~/Applications` or has a dot component.
-fn protected_by_name(rel: &Path) -> bool {
-    let first_is_protected = rel.components().next().is_some_and(|first| {
-        let first = first.as_os_str().to_string_lossy().to_lowercase();
-        first == "library" || first == "applications"
-    });
-    first_is_protected
-        || rel
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-}
-
 /// Resolve what the user (or model) calls a path: `~/Desktop/a.txt`, an absolute path under
 /// home, or a path relative to the workspace. Relative paths behave as in the workspace-only
 /// tools (they may not leave the workspace); the others may be anywhere under home. The
@@ -233,10 +224,14 @@ pub fn resolve_user_path(
     if s.is_empty() {
         return Err(err("path is empty"));
     }
-    std::fs::create_dir_all(workspace)?;
-    let ws = workspace.canonicalize()?;
-    validate_workspace(&ws, env)?;
+    // Windows path tricks are refused on the raw text; then `\` and `/` mean the same.
+    check_user_path_text(s, WINDOWS).map_err(err)?;
+    let normalized = normalize_separators(s, WINDOWS);
     let relative = is_workspace_relative(s);
+    let s = normalized.as_ref();
+    std::fs::create_dir_all(workspace)?;
+    let ws = canonicalize(workspace)?;
+    validate_workspace(&ws, env)?;
     let lex = if s == "~" || s.starts_with("~/") {
         env.home
             .join(lexical(s.trim_start_matches('~').trim_start_matches('/'))?)
@@ -251,7 +246,7 @@ pub fn resolve_user_path(
         return Err(err("path is empty"));
     }
     let full = match mode {
-        Mode::Existing => lex.canonicalize().map_err(|e| {
+        Mode::Existing => canonicalize(&lex).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 err("no such file or folder")
             } else {
@@ -264,11 +259,11 @@ pub fn resolve_user_path(
                 return Err(err("no such file or folder"));
             }
             let parent = lex.parent().ok_or_else(off_limits)?;
-            parent.canonicalize().map_err(|_| off_limits())?.join(name)
+            canonicalize(parent).map_err(|_| off_limits())?.join(name)
         }
         Mode::Write => {
             if lex.symlink_metadata().is_ok() {
-                let real = lex.canonicalize().map_err(|_| off_limits())?;
+                let real = canonicalize(&lex).map_err(|_| off_limits())?;
                 if real.is_dir() {
                     return Err(err("that path is a folder, not a file"));
                 }
@@ -284,7 +279,7 @@ pub fn resolve_user_path(
             canonical_new(&lex)?
         }
     };
-    let in_workspace = full.starts_with(&ws);
+    let in_workspace = path_starts_with(&full, &ws);
     if in_workspace {
         if mode != Mode::Existing && full == ws {
             return Err(err("the workspace folder itself cannot be changed"));
@@ -292,18 +287,18 @@ pub fn resolve_user_path(
     } else if relative {
         return Err(err("that path leaves the workspace"));
     }
-    match full.strip_prefix(&env.home) {
-        Ok(rel) => {
+    match strip_base(&full, &env.home) {
+        Some(rel) => {
             if rel.as_os_str().is_empty() && mode != Mode::Existing {
                 return Err(off_limits());
             }
-            if protected_by_name(rel) {
+            if protected_by_name(&rel, WINDOWS) {
                 return Err(off_limits());
             }
         }
         // A workspace outside the home folder holds nothing of the home folder's.
-        Err(_) if in_workspace => {}
-        Err(_) => return Err(err("that path is outside your home folder")),
+        None if in_workspace => {}
+        None => return Err(err("that path is outside your home folder")),
     }
     for f in &env.forbidden {
         // A change to a folder that contains a forbidden one (it would take it along) is refused
@@ -315,7 +310,7 @@ pub fn resolve_user_path(
     Ok(Resolved { full, in_workspace })
 }
 
-/// Moves a path to the Trash; replaced in tests.
+/// Moves a path to the Trash (Windows: Recycle Bin); replaced in tests.
 type TrashFn = Arc<dyn Fn(PathBuf) -> BoxFuture<'static, Result<(), AgentError>> + Send + Sync>;
 
 /// What the home-capable file tools share.
@@ -350,17 +345,18 @@ impl FileOps {
         resolve_user_path(input, &ctx.workspace, &self.env, mode)
     }
 
-    /// A short, speakable name: workspace-relative, `~/…` under home, else absolute.
+    /// A short, speakable name: workspace-relative, `~/…` under home, else absolute. Always with
+    /// `/` between the parts, also on Windows.
     fn show(&self, ctx: &ToolContext, full: &Path) -> String {
-        if let Ok(ws) = ctx.workspace.canonicalize()
-            && let Ok(rel) = full.strip_prefix(&ws)
+        if let Ok(ws) = canonicalize(&ctx.workspace)
+            && let Some(rel) = strip_base(full, &ws)
         {
-            return rel.to_string_lossy().into_owned();
+            return platform_paths::display(&rel);
         }
-        match full.strip_prefix(&self.env.home) {
-            Ok(rel) if rel.as_os_str().is_empty() => "~".into(),
-            Ok(rel) => format!("~/{}", rel.to_string_lossy()),
-            Err(_) => full.to_string_lossy().into_owned(),
+        match strip_base(full, &self.env.home) {
+            Some(rel) if rel.as_os_str().is_empty() => "~".into(),
+            Some(rel) => format!("~/{}", platform_paths::display(&rel)),
+            None => platform_paths::display(full),
         }
     }
 
@@ -473,7 +469,8 @@ pub(crate) fn prune_backups(dir: &Path, max_age: Duration) {
     }
 }
 
-/// Items (files and folders, links not followed) below `dir`, counting at most [`COUNT_CAP`].
+/// Items (files and folders, links and junctions not followed) below `dir`, counting at most
+/// [`COUNT_CAP`].
 fn count_items(dir: &Path) -> (usize, bool) {
     let mut stack = vec![dir.to_path_buf()];
     let mut n = 0;
@@ -486,7 +483,10 @@ fn count_items(dir: &Path) -> (usize, bool) {
             if n >= COUNT_CAP {
                 return (n, true);
             }
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
+            let is_real_dir = e
+                .metadata()
+                .is_ok_and(|m| m.is_dir() && !is_link_like(&m));
+            if is_real_dir {
                 stack.push(e.path());
             }
         }
@@ -731,6 +731,7 @@ impl EditJob {
 }
 
 /// Constant JXA script: argv[0] is the absolute path to move to the Trash.
+#[cfg(not(windows))]
 pub(crate) const TRASH_SCRIPT: &str = r#"function run(argv) {
   ObjC.import('Foundation');
   var url = $.NSURL.fileURLWithPath(argv[0]);
@@ -740,6 +741,8 @@ pub(crate) const TRASH_SCRIPT: &str = r#"function run(argv) {
   return 'ok';
 }"#;
 
+/// macOS: the JXA script above (`NSFileManager`), unchanged.
+#[cfg(not(windows))]
 async fn move_to_trash(path: &Path) -> Result<(), AgentError> {
     let arg = path.to_string_lossy();
     osa::run(
@@ -751,6 +754,17 @@ async fn move_to_trash(path: &Path) -> Result<(), AgentError> {
     .await
     .map(|_| ())
     .map_err(|e| err(format!("could not move it to the Trash: {e}")))
+}
+
+/// Windows: the Recycle Bin, through the `trash` crate (the path is one argument to its API;
+/// no shell is involved).
+#[cfg(windows)]
+async fn move_to_trash(path: &Path) -> Result<(), AgentError> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || trash::delete(&path))
+        .await
+        .map_err(|e| err(format!("delete failed: {e}")))?
+        .map_err(|e| err(format!("could not move it to the Recycle Bin: {e}")))
 }
 
 /// Moves a file or folder to the Trash after confirmation.
@@ -771,10 +785,11 @@ impl Tool for DeleteFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "delete_file".into(),
-            description: "Move a file or folder (workspace path or ~/ path) to the Trash. The \
-                          deletion is staged: Emily asks the user herself and does it after \
-                          their yes."
-                .into(),
+            description: format!(
+                "Move a file or folder (workspace path or ~/ path) to the {}. The deletion is \
+                 staged: Emily asks the user herself and does it after their yes.",
+                platform_paths::trash_name()
+            ),
             input_schema: json!({
                 "type": "object",
                 "properties": {"path": {"type": "string"}},
@@ -789,7 +804,9 @@ impl Tool for DeleteFile {
         let r = ops.resolve(ctx, str_field(&input, "path")?, Mode::Entry)?;
         let meta = r.full.symlink_metadata()?;
         let shown = ops.show(ctx, &r.full);
-        let description = if meta.is_dir() {
+        let bin = platform_paths::trash_name();
+        // A junction is a folder to `is_dir`, but only the link itself is moved.
+        let description = if meta.is_dir() && !is_link_like(&meta) {
             let dir = r.full.clone();
             let (n, capped) = tokio::task::spawn_blocking(move || count_items(&dir))
                 .await
@@ -801,9 +818,9 @@ impl Tool for DeleteFile {
             } else {
                 format!("it holds {}", plural(n, "item", "items"))
             };
-            format!("Move the folder {shown} to the Trash ({items})")
+            format!("Move the folder {shown} to the {bin} ({items})")
         } else {
-            format!("Move {shown} to the Trash")
+            format!("Move {shown} to the {bin}")
         };
         let env = Arc::clone(&ops.env);
         let trash = Arc::clone(&ops.trash);
@@ -815,7 +832,7 @@ impl Tool for DeleteFile {
                 return Err(err("the file's location changed since I asked"));
             }
             trash(full).await?;
-            Ok(format!("moved {shown} to the Trash"))
+            Ok(format!("moved {shown} to the {bin}"))
         });
         ctx.stage(action)
     }
@@ -871,7 +888,7 @@ impl Tool for MoveFile {
         let (from_in, to_in) = (str_field(&input, "from")?, str_field(&input, "to")?);
         let from = ops.resolve(ctx, from_in, Mode::Entry)?;
         let to = ops.resolve(ctx, to_in, Mode::New)?;
-        if to.full.starts_with(&from.full) {
+        if path_starts_with(&to.full, &from.full) {
             return Err(err("a folder cannot be moved into itself"));
         }
         let (from_shown, to_shown) = (ops.show(ctx, &from.full), ops.show(ctx, &to.full));
@@ -920,7 +937,8 @@ async fn do_move(src: PathBuf, dst: PathBuf) -> Result<(), AgentError> {
     .map_err(|e| err(format!("move failed: {e}")))?
 }
 
-#[cfg(test)]
+/// The macOS fixture: a fake home with `Library`, symlinks. (Windows has its own tests below.)
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::confirm::{ConfirmRegistry, Resolution};
@@ -1740,5 +1758,120 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         move_to_trash(&file).await.unwrap();
         assert!(!file.exists());
+    }
+}
+
+/// Windows rules on real folders (the pure rules are also tested on every platform in
+/// `platform_paths`). Uses temp folders only: never the real home, Recycle Bin or AppData.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    struct Fx {
+        _tmp: TempDir,
+        home: PathBuf,
+        ws: PathBuf,
+        env: FileEnv,
+    }
+
+    fn fx() -> Fx {
+        let tmp = TempDir::new("fileops-win");
+        let root = canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let ws = home.join("Documents").join("Javis");
+        let data = home.join("AppData").join("Roaming").join("emily");
+        for d in [&ws, &data, &home.join("Desktop"), &home.join(".ssh")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let env = FileEnv::new(&home, std::slice::from_ref(&data), root.join("backups"));
+        Fx {
+            _tmp: tmp,
+            home,
+            ws,
+            env,
+        }
+    }
+
+    fn res(f: &Fx, p: &str, mode: Mode) -> Result<Resolved, AgentError> {
+        resolve_user_path(p, &f.ws, &f.env, mode)
+    }
+
+    #[test]
+    fn path_tricks_are_refused() {
+        let f = fx();
+        for bad in [
+            "a.txt:stream",
+            "~/Desktop/a.txt:stream",
+            "CON",
+            "nul.txt",
+            "~\\Desktop\\nul",
+            "\\\\server\\share\\x",
+            "\\\\?\\C:\\x",
+            "C:foo",
+            "x.",
+            "~/Desktop/x.",
+        ] {
+            for mode in [Mode::Existing, Mode::Write, Mode::New, Mode::Entry] {
+                assert!(res(&f, bad, mode).is_err(), "{bad} {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn protected_places_in_any_letter_case() {
+        let f = fx();
+        let upper_home = f.home.to_string_lossy().to_uppercase();
+        for bad in [
+            "~/AppData".to_owned(),
+            "~/appdata/x".to_owned(),
+            "~\\APPDATA\\Roaming\\emily\\x".to_owned(),
+            "~/AppData/Local/x".to_owned(),
+            "C:\\Windows\\System32\\drivers\\etc\\hosts".to_owned(),
+            "~/.ssh".to_owned(),
+            "~\\.SSH\\id".to_owned(),
+            format!("{upper_home}\\APPDATA\\x"),
+        ] {
+            assert!(res(&f, &bad, Mode::Existing).is_err(), "{bad}");
+            assert!(res(&f, &bad, Mode::Write).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn both_separators_reach_the_home_folder() {
+        let f = fx();
+        std::fs::write(f.home.join("Desktop").join("a.txt"), "x").unwrap();
+        let a = res(&f, "~/Desktop/a.txt", Mode::Existing).unwrap();
+        let b = res(&f, "~\\Desktop\\a.txt", Mode::Existing).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.full, f.home.join("Desktop").join("a.txt"));
+        assert!(!a.in_workspace);
+        // Written with other letter case: still the same place.
+        let upper = f.home.join("Desktop").join("a.txt");
+        let upper = upper.to_string_lossy().to_uppercase();
+        assert!(res(&f, &upper, Mode::Existing).is_ok());
+        assert!(res(&f, "~", Mode::Write).is_err());
+    }
+
+    #[test]
+    fn junctions_are_followed_and_checked() {
+        let f = fx();
+        std::fs::write(f.home.join(".ssh").join("id"), "key").unwrap();
+        let link = f.home.join("Desktop").join("sneaky");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(f.home.join(".ssh"))
+            .output();
+        // Without the right to make a junction there is nothing to test.
+        if !made.is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        assert!(is_link_like(&link.symlink_metadata().unwrap()));
+        assert!(res(&f, "~/Desktop/sneaky/id", Mode::Existing).is_err());
+        assert!(res(&f, "~/Desktop/sneaky/new", Mode::Write).is_err());
+        // The link itself can be moved or deleted (never what it points to).
+        let r = res(&f, "~/Desktop/sneaky", Mode::Entry).unwrap();
+        assert_eq!(r.full, link);
     }
 }
