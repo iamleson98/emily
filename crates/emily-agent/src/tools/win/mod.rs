@@ -17,6 +17,7 @@ use super::Tool;
 
 pub mod control;
 pub mod graph;
+pub mod ps;
 pub mod ui;
 
 /// Every Windows app tool.
