@@ -29,6 +29,8 @@ pub mod get_time;
 /// AppleScript-based tools: macOS only. Windows does not offer them (yet).
 #[cfg(target_os = "macos")]
 pub mod mac;
+#[cfg(windows)]
+pub mod win;
 pub mod memory;
 mod page_text;
 pub(crate) mod platform_paths;
@@ -437,6 +439,12 @@ impl ToolRegistry {
         #[cfg(target_os = "macos")]
         if cfg.tools.mac_apps {
             for tool in mac::mac_tools() {
+                reg.register(tool);
+            }
+        }
+        #[cfg(windows)]
+        if cfg.tools.mac_apps {
+            for tool in win::windows_tools() {
                 reg.register(tool);
             }
         }
