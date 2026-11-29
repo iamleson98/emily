@@ -15,6 +15,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Same drive as the sherpa-onnx download cache (%LOCALAPPDATA%, on C:): its build script
+  # hard-links the shared DLLs into the target folder, which fails across drives (the checkout
+  # is on D:). A normal PC has both on C:.
+  CARGO_TARGET_DIR: C:\emily-target
+  RUST_BACKTRACE: "1"
 
 jobs:
   windows:
@@ -24,6 +29,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> C:\\emily-target"
       - name: Check (all errors at once)
         run: cargo check --workspace --all-targets --keep-going
       - name: Test
