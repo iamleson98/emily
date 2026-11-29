@@ -29,6 +29,9 @@ mod vad;
 mod voice;
 #[cfg(target_os = "macos")]
 mod vpio;
+#[cfg(windows)]
+mod wasapi_aec;
+mod wasapi_glue;
 mod wav;
 
 pub use barge::{BARGE_IN_SPEECH_MS, BARGE_IN_WARMUP, BargeIn, BargeInWatcher};

@@ -59,6 +59,7 @@ tokenizers = { version = "0.23.2", default-features = false }
 # audio / ML
 cpal = "0.18.2"
 coreaudio-rs = "0.14.2"
+windows = "0.62"
 rodio = "0.23.0"
 rubato = "5.1.0"
 earshot = "1.2.2"
