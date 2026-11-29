@@ -2,7 +2,15 @@
 //! after drop, query latency and bulk passage embedding.
 //!
 //! `cargo run --release -p emily-memory --features embeddings --example minilm_bench`
+//!
+//! macOS only (`vmmap` and the malloc zone API); elsewhere it just says so.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("minilm_bench measures memory with macOS tools (vmmap); it only runs on macOS.");
+}
 
 use std::time::Instant;
 
@@ -11,6 +19,7 @@ use emily_memory::eval::Fixture;
 use emily_memory::minilm::MODEL_ID;
 use emily_memory::minilm::MiniLmEmbedder;
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
 }
@@ -53,6 +62,7 @@ fn pct(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() as f64 * p).ceil() as usize).clamp(1, sorted.len()) - 1]
 }
 
+#[cfg(target_os = "macos")]
 fn main() {
     let models = emily_core::paths::models_dir().unwrap();
     let dir = models.join(MODEL_ID);
