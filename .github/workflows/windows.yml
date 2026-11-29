@@ -1,0 +1,30 @@
+# Windows build and tests. macOS is built and tested locally (macOS CI minutes cost 10x on a
+# private repo), so CI only covers Windows.
+name: windows
+
+on:
+  push:
+    branches: [main, "windows/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check (all errors at once)
+        run: cargo check --workspace --all-targets --keep-going
+      - name: Test
+        run: cargo test --workspace --no-fail-fast
