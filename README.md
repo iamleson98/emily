@@ -33,15 +33,16 @@ Then open **Emily** from Applications (or log out and in). A dot appears in the 
 ## Windows
 
 Emily also runs on Windows 10 and 11 (64-bit). It is the same app: the "Hey Emily" wake word,
-the hotkey, local speech recognition and voice, memory, and the tools that work on any computer
-(web, weather, files, timers, system status). Calendar, contacts, mail drafts, reminders and
-notes work through your Microsoft account (see [Microsoft account on Windows](#microsoft-account-on-windows)).
-Messages (iMessage/SMS) are macOS only.
+the hotkey, local speech recognition and voice, memory, file and code editing, running commands
+(PowerShell), and controlling apps, media, volume and the screen. Calendar, contacts, mail
+drafts, reminders and notes work through your Microsoft account (see
+[Microsoft account on Windows](#microsoft-account-on-windows)). Messages (iMessage/SMS) and
+Apple Shortcuts are macOS only.
 
 Build and install:
 
 ```powershell
-cargo build --release -p emily
+.\scripts\build-windows.ps1             # cargo build --release -p emily, with the folders sherpa needs
 .\target\release\emily.exe install     # copies emily.exe to %LOCALAPPDATA%\Programs\Emily, starts it at login
 emily keys set deepseek                # paste your API key (stored in Windows Credential Manager)
 emily models download                  # speech, voice and wake-word models (~950 MB, once)
@@ -62,8 +63,9 @@ What is different on Windows:
 - Notifications are tray balloons, shown as toasts by Windows.
 - "Start at Login" writes the `Emily` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
   and can be switched off in Settings > Apps > Startup.
-- Echo cancellation while Emily talks is macOS only; on Windows she uses the software echo
-  check, so a headset works best.
+- Echo cancellation uses Windows' own canceller where the PC has one (most Windows 11 laptops);
+  otherwise she uses the software echo check, and a headset works best.
+- The speech libraries are DLLs next to `emily.exe`; `emily install` copies them too.
 - Windows asks for microphone access the first time (Settings > Privacy & security > Microphone).
 
 ## Microsoft account on Windows
