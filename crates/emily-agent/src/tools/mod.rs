@@ -29,9 +29,8 @@ pub mod get_time;
 /// AppleScript-based tools: macOS only. Windows does not offer them (yet).
 #[cfg(target_os = "macos")]
 pub mod mac;
-#[cfg(windows)]
-pub mod win;
 pub mod memory;
+pub mod msgraph;
 mod page_text;
 pub(crate) mod platform_paths;
 pub mod recall;
@@ -42,6 +41,8 @@ pub mod task;
 pub mod timers;
 pub mod weather;
 pub mod web_search;
+#[cfg(windows)]
+pub mod win;
 
 /// Maximum characters of a tool result handed back to the model.
 pub const MAX_TOOL_RESULT_CHARS: usize = 8000;

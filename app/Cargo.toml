@@ -21,6 +21,7 @@ emily-agent.workspace = true
 emily-wake.workspace = true
 emily-voiceid.workspace = true
 tokio.workspace = true
+reqwest.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
 anyhow.workspace = true

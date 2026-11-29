@@ -54,6 +54,7 @@ fn sinks_for(command: &Command) -> Sinks {
         | Command::Setup
         | Command::Doctor => Sinks::FileQuietConsole,
         Command::Keys { .. }
+        | Command::Account { .. }
         | Command::Models { .. }
         | Command::Config { .. }
         | Command::Memory { .. }
@@ -83,6 +84,7 @@ async fn run_async(command: Command, ctx: &Ctx) -> Result<ExitCode> {
         Command::Say(args) => cli::voice_cmd::say(ctx, args).await?,
         Command::Transcribe(args) => cli::voice_cmd::transcribe(ctx, args).await?,
         Command::Setup => cli::setup::run(ctx).await?,
+        Command::Account { cmd } => cli::account_cmd::run(cmd, ctx).await?,
         Command::Models { cmd } => cli::models::run(cmd, ctx).await?,
         Command::Wake { cmd } => cli::wake_cmd::run(cmd, ctx).await?,
         Command::Voice { cmd } => cli::voiceid_cmd::run(cmd, ctx).await?,

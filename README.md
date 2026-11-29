@@ -34,8 +34,9 @@ Then open **Emily** from Applications (or log out and in). A dot appears in the 
 
 Emily also runs on Windows 10 and 11 (64-bit). It is the same app: the "Hey Emily" wake word,
 the hotkey, local speech recognition and voice, memory, and the tools that work on any computer
-(web, weather, files, timers, system status). The tools that control Mac apps (calendar,
-reminders, messages, music, volume and so on) are macOS only for now.
+(web, weather, files, timers, system status). Calendar, contacts, mail drafts, reminders and
+notes work through your Microsoft account (see [Microsoft account on Windows](#microsoft-account-on-windows)).
+Messages (iMessage/SMS) are macOS only.
 
 Build and install:
 
@@ -64,6 +65,53 @@ What is different on Windows:
 - Echo cancellation while Emily talks is macOS only; on Windows she uses the software echo
   check, so a headset works best.
 - Windows asks for microphone access the first time (Settings > Privacy & security > Microphone).
+
+## Microsoft account on Windows
+
+On Windows, Emily uses your Microsoft account (Outlook.com, Hotmail, or a work or school
+Microsoft 365 account) for these tools: calendar (Outlook calendar), contacts, mail drafts
+(saved in your Outlook Drafts folder; Emily never sends email), reminders (Microsoft To Do)
+and notes (OneNote). The questions you ask are the same as on a Mac.
+
+You make your own free app registration once. Emily does not use anyone else's.
+
+1. Open <https://entra.microsoft.com> and sign in with your Microsoft account. (A personal
+   account without a work or school directory: use <https://portal.azure.com> and search for
+   "App registrations".)
+2. Go to **App registrations**, then **New registration**.
+3. Name: `Emily`. Supported account types: **Accounts in any organizational directory and
+   personal Microsoft accounts**. Leave the redirect URI empty. Choose **Register**.
+4. Copy the **Application (client) ID** from the overview page.
+5. Open **Authentication**. Under **Advanced settings**, set **Allow public client flows** to
+   **Yes**, then save. Do not create a secret.
+6. Open **API permissions**, then **Add a permission**, **Microsoft Graph**, **Delegated
+   permissions**, and add: `Calendars.ReadWrite`, `Contacts.Read`, `Mail.ReadWrite`,
+   `Tasks.ReadWrite`, `Notes.ReadWrite`, `User.Read`. (`offline_access` is added for you at
+   sign-in.) `Mail.ReadWrite` is only used to save drafts; Emily never asks for permission to
+   send email.
+7. Put the client ID in your config (`emily config edit`):
+
+   ```toml
+   [microsoft]
+   client_id = "paste-the-application-client-id-here"
+   # tenant = "common"    # personal and work accounts; "consumers" = personal only
+   ```
+
+8. Sign in:
+
+   ```powershell
+   emily account login
+   ```
+
+   Emily prints a web address and a short code. Open the address in your browser yourself, type
+   the code, sign in and choose **Accept**. Emily never sees your password. The sign-in is kept
+   in Windows Credential Manager. No restart is needed.
+
+Other commands: `emily account status` (who is signed in) and `emily account logout` (forget
+the sign-in on this computer). Work or school accounts may need an administrator to allow the
+app; if sign-in says it needs approval, ask your administrator.
+
+Without a client ID or a sign-in, these tools tell you to run `emily account login`.
 
 ## Talking to Emily
 
@@ -177,6 +225,7 @@ emily chat | ask     text mode through the same agent
 emily doctor         check keys, models, microphone, provider latency
 emily setup          interactive first-run wizard
 emily keys …         set / list / remove API keys (Keychain)
+emily account …     Windows: sign in to your Microsoft account (login / status / logout)
 emily models …       list / download models
 emily memory …       list / show / search / forget / tidy (`--dry-run`) memories, or open the folder
 emily wake calibrate teach the wake word your pronunciation (3 takes, ~10 s)
