@@ -21,9 +21,12 @@ Download the file for your computer from the [latest release](https://github.com
 
 **Mac** (macOS 13 or newer): get `Emily-<version>-macos-arm64.dmg` for Apple Silicon (M1 and
 later) or `-x86_64.dmg` for an Intel Mac. Open it and drag **Emily** onto **Applications**.
-The first time, macOS says it cannot check the app (it is not signed yet): right-click
-**Emily** in Applications, choose **Open**, then **Open** again. You only do this once. If
-that is not offered, run `xattr -dr com.apple.quarantine /Applications/Emily.app` in Terminal.
+The first time, macOS says it could not verify the app (it is not signed yet). Click
+**Done** — not "Move to Trash". Then open **System Settings → Privacy & Security**, scroll to
+**Security**, click **Open Anyway** next to "Emily" was blocked, enter your password and click
+**Open**. You do this once per version. Or, in Terminal:
+`xattr -dr com.apple.quarantine /Applications/Emily.app && open /Applications/Emily.app`.
+(On macOS 15 and newer, right-click → Open no longer skips this check.)
 
 **Windows** (10 or 11, 64-bit): run `Emily-<version>-windows-x64-setup.exe`. It installs for
 your user only and asks for no administrator rights. If Windows SmartScreen says "Windows
