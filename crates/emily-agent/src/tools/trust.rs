@@ -33,7 +33,14 @@ impl ToolContext {
         if !self.config.agent.trust || self.confirm.is_none() {
             return Trust::Off;
         }
-        let sources = self.taint.lock().unwrap_or_else(|e| e.into_inner());
+        let sources: Vec<String> = self
+            .taint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|s| !is_own_work(s))
+            .cloned()
+            .collect();
         match sources.as_slice() {
             [] => Trust::On,
             some => Trust::Tainted(taint_reason(some)),
@@ -76,6 +83,17 @@ pub(crate) fn add_reason(text: &str, reason: &str) -> String {
 }
 
 /// A short, speakable reason for asking, from the tools whose output was read this turn.
+/// Tools whose output is the user's own work (their files and their commands' output). In trust
+/// mode they do not make Emily ask: building, then running the tests, then fixing a file is one
+/// normal turn. Content from outside (web pages, mail, messages, the screen, the clipboard) still
+/// does, because a stranger may have written it.
+pub(crate) fn is_own_work(tool: &str) -> bool {
+    matches!(
+        tool,
+        "run_command" | "read_file" | "list_files" | "search_files" | "find_files" | "coding_agent"
+    )
+}
+
 pub(crate) fn taint_reason(sources: &[String]) -> String {
     let first = sources.first().map_or("", String::as_str);
     let what = if first.contains("web") || first.contains("fetch") || first.contains("search") {
@@ -211,5 +229,27 @@ mod tests {
             add_reason("Run: ls ", "I just read a web page"),
             "Run: ls (asking because I just read a web page)"
         );
+    }
+
+    #[test]
+    fn own_work_does_not_count_as_outside_content() {
+        for t in [
+            "run_command",
+            "read_file",
+            "search_files",
+            "find_files",
+            "list_files",
+        ] {
+            assert!(is_own_work(t), "{t}");
+        }
+        for t in [
+            "fetch_url",
+            "web_search",
+            "messages_read",
+            "screen_read",
+            "clipboard_read",
+        ] {
+            assert!(!is_own_work(t), "{t}");
+        }
     }
 }
