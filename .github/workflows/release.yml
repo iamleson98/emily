@@ -35,7 +35,7 @@ jobs:
       matrix:
         include:
           - name: arm64
-            runner: macos-14
+            runner: macos-15
           - name: x86_64
             # Intel runner: whisper.cpp and sherpa-onnx link statically per architecture, so a
             # native build is safer than cross-compiling from arm64.
