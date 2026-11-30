@@ -189,83 +189,63 @@ fn progress_bar(label: &str, total: u64) -> ProgressBar {
     bar
 }
 
-/// Download one catalog entry with a progress bar. Already-complete models are skipped.
-pub async fn download_one(id: &str, dir: &Path) -> Result<()> {
+/// Download one catalog entry, reporting `progress(done, total)` in bytes. Already-complete
+/// models report full progress at once. Returns where the model is. (The terminal and the Setup
+/// window both use this.)
+pub async fn download_with(
+    id: &str,
+    dir: &Path,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<std::path::PathBuf> {
+    let context = || format!("downloading {id}");
     if let Some(info) = emily_stt::models::find(id) {
-        let bar = progress_bar(id, info.size_bytes);
-        let result = emily_stt::models::download(info, dir, |done, total| {
-            bar.set_length(total);
-            bar.set_position(done);
-        })
-        .await;
-        match result {
-            Ok(path) => {
-                bar.finish_with_message(format!("{id} ready"));
-                println!("  {}", path.display());
-                Ok(())
-            }
-            Err(e) => {
-                bar.abandon();
-                Err(e).with_context(|| format!("downloading {id}"))
-            }
-        }
+        emily_stt::models::download(info, dir, &mut progress)
+            .await
+            .with_context(context)
     } else if let Some(info) = emily_tts::models::find(id) {
-        let bar = progress_bar(id, info.size_bytes);
-        let result = emily_tts::models::download(info, dir, |done, total| {
-            bar.set_length(total);
-            bar.set_position(done);
-        })
-        .await;
-        match result {
-            Ok(path) => {
-                bar.finish_with_message(format!("{id} ready"));
-                println!("  {}", path.display());
-                Ok(())
-            }
-            Err(e) => {
-                bar.abandon();
-                Err(e).with_context(|| format!("downloading {id}"))
-            }
-        }
+        emily_tts::models::download(info, dir, &mut progress)
+            .await
+            .with_context(context)
     } else if let Some(info) = emily_wake::models::find(id) {
-        let bar = progress_bar(id, info.size_bytes);
-        let result = emily_wake::models::download(info, dir, |done, total| {
-            bar.set_length(total);
-            bar.set_position(done);
-        })
-        .await;
-        match result {
-            Ok(path) => {
-                bar.finish_with_message(format!("{id} ready"));
-                println!("  {}", path.display());
-                Ok(())
-            }
-            Err(e) => {
-                bar.abandon();
-                Err(e).with_context(|| format!("downloading {id}"))
-            }
-        }
+        emily_wake::models::download(info, dir, &mut progress)
+            .await
+            .with_context(context)
     } else if id == emily_memory::minilm::MODEL_ID {
-        let bar = progress_bar(id, emily_memory::minilm::total_size());
-        let result = emily_memory::minilm::download(dir, |done, total| {
-            bar.set_length(total);
-            bar.set_position(done);
-        })
-        .await;
-        match result {
-            Ok(path) => {
-                bar.finish_with_message(format!("{id} ready"));
-                println!("  {}", path.display());
-                Ok(())
-            }
-            Err(e) => {
-                bar.abandon();
-                Err(e).with_context(|| format!("downloading {id}"))
-            }
-        }
+        emily_memory::minilm::download(dir, &mut progress)
+            .await
+            .with_context(context)
     } else {
         let known: Vec<&str> = catalog().iter().map(|e| e.id).collect();
         bail!("unknown model `{id}`; available: {}", known.join(", "))
+    }
+}
+
+/// The size of a catalog entry in bytes (0 when unknown).
+pub fn size_of(id: &str) -> u64 {
+    catalog()
+        .iter()
+        .find(|e| e.id == id)
+        .map_or(0, |e| e.size_bytes)
+}
+
+/// Download one catalog entry with a progress bar. Already-complete models are skipped.
+pub async fn download_one(id: &str, dir: &Path) -> Result<()> {
+    let bar = progress_bar(id, size_of(id));
+    let result = download_with(id, dir, |done, total| {
+        bar.set_length(total);
+        bar.set_position(done);
+    })
+    .await;
+    match result {
+        Ok(path) => {
+            bar.finish_with_message(format!("{id} ready"));
+            println!("  {}", path.display());
+            Ok(())
+        }
+        Err(e) => {
+            bar.abandon();
+            Err(e)
+        }
     }
 }
 

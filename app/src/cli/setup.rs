@@ -12,7 +12,7 @@ use crate::errors::provider_name;
 
 /// Providers offered by the wizard: id, suggested fast model, suggested smart model.
 /// `xai` and `mistral` have no suggestion; the wizard asks for a model name.
-const PROVIDERS: &[(&str, Option<&str>, Option<&str>)] = &[
+pub const PROVIDERS: &[(&str, Option<&str>, Option<&str>)] = &[
     ("deepseek", Some("deepseek-flash"), Some("deepseek-v4-pro")),
     (
         "anthropic",

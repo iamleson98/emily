@@ -10,6 +10,7 @@ mod calibrate;
 mod cli;
 mod errors;
 mod eval;
+mod gui;
 mod icon;
 mod instance;
 mod listen;

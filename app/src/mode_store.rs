@@ -52,7 +52,7 @@ fn mode_name(mode: AssistantMode) -> &'static str {
 }
 
 /// Make `item` hold `value`, keeping the comment and spacing around the old value.
-fn set_value(item: &mut Item, mut value: Value) {
+pub(crate) fn set_value(item: &mut Item, mut value: Value) {
     if let Some(old) = item.as_value() {
         *value.decor_mut() = old.decor().clone();
     }
@@ -161,7 +161,10 @@ fn write_atomically(target: &Path, text: &str) -> Result<()> {
 /// The file is parsed first (a file that is not valid TOML is reported, never overwritten),
 /// and the result must still be a valid Emily config before it is written. Returns whether the
 /// file changed.
-fn edit_config(path: &Path, apply: impl FnOnce(&mut DocumentMut) -> Result<bool>) -> Result<bool> {
+pub(crate) fn edit_config(
+    path: &Path,
+    apply: impl FnOnce(&mut DocumentMut) -> Result<bool>,
+) -> Result<bool> {
     let target = resolve_target(path)?;
     let existing = read_existing(&target)?;
     let mut doc: DocumentMut = match &existing {

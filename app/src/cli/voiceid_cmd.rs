@@ -177,48 +177,68 @@ impl Studio for Booth {
     }
 
     fn capture(&mut self) -> Result<Take> {
-        let opts = CaptureOptions {
-            device: None,
-            max_duration: MAX_CLIP,
-            end_silence: END_SILENCE,
-            min_speech: Duration::from_millis(300),
-            pause_after: None,
-            // Enrolling: every voice is welcome.
-            voice: None,
-        };
-        let (capture, mut events) = Capture::start_from_hub(&self.hub, opts, None).context(
-            "could not start recording (is microphone access allowed for this terminal?)",
-        )?;
-        println!("\u{25CF} Recording: speak now. I stop when you stop talking.");
-        let started = Instant::now();
-        let mut heard = false;
-        loop {
-            match events.try_recv() {
-                Ok(CaptureEvent::SpeechStarted) => heard = true,
-                Ok(CaptureEvent::SpeechEnded | CaptureEvent::MaxDurationReached) => break,
-                Ok(_) => {}
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                    std::thread::sleep(POLL);
-                }
-            }
-            if (!heard && started.elapsed() > NO_SPEECH_TIMEOUT)
-                || started.elapsed() > MAX_CLIP + Duration::from_secs(5)
-            {
-                break;
-            }
-        }
-        let utterance = capture.finish().context("recording failed")?;
-        if utterance.silent_input {
-            bail!(
-                "the microphone delivered only silence: allow microphone access for your terminal in System Settings, Privacy & Security, Microphone"
-            );
-        }
-        Ok(Take {
-            samples: utterance.samples,
-            speech_ms: utterance.speech_ms,
-        })
+        println!("\n\u{25CF} Recording: speak now. I stop when you stop talking.");
+        record_take(&self.hub, &mut |_| {}, &|| false)
     }
+}
+
+/// Record one enrollment sentence from `hub`: until the speaker stops (or 20 s, or nothing is
+/// said for 12 s). `on_level` gets the microphone level (0..1) while recording; `cancelled` is
+/// polled and ends the recording early (the clip is then thrown away by the caller). Used by
+/// the terminal and by the Setup window.
+pub fn record_take(
+    hub: &MicHub,
+    on_level: &mut dyn FnMut(f32),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Take> {
+    let opts = CaptureOptions {
+        device: None,
+        max_duration: MAX_CLIP,
+        end_silence: END_SILENCE,
+        min_speech: Duration::from_millis(300),
+        pause_after: None,
+        // Enrolling: every voice is welcome.
+        voice: None,
+    };
+    // A second subscription just for the level meter (the hub shares one microphone).
+    let meter = hub.subscribe().ok();
+    let (capture, mut events) = Capture::start_from_hub(hub, opts, None)
+        .context("could not start recording (is microphone access allowed?)")?;
+    let started = Instant::now();
+    let mut heard = false;
+    loop {
+        if let Some(meter) = &meter {
+            for chunk in meter.try_iter() {
+                on_level(crate::gui::level_of(&chunk.samples));
+            }
+        }
+        match events.try_recv() {
+            Ok(CaptureEvent::SpeechStarted) => heard = true,
+            Ok(CaptureEvent::SpeechEnded | CaptureEvent::MaxDurationReached) => break,
+            Ok(_) => {}
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                std::thread::sleep(POLL);
+            }
+        }
+        if cancelled()
+            || (!heard && started.elapsed() > NO_SPEECH_TIMEOUT)
+            || started.elapsed() > MAX_CLIP + Duration::from_secs(5)
+        {
+            break;
+        }
+    }
+    let utterance = capture.finish().context("recording failed")?;
+    if utterance.silent_input {
+        bail!(
+            "the microphone delivered only silence: allow microphone access for Emily (or your terminal) in {}",
+            crate::errors::MIC_SETTINGS
+        );
+    }
+    Ok(Take {
+        samples: utterance.samples,
+        speech_ms: utterance.speech_ms,
+    })
 }
 
 /// Read one line from the terminal (`None` at end of input).

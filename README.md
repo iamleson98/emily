@@ -24,11 +24,48 @@ emily keys set deepseek      # paste your API key (stored in the macOS Keychain)
 emily models download        # speech, voice and wake-word models (~950 MB, once)
 ```
 
-Then open **Emily** from Applications (or log out and in). A dot appears in the menu bar.
+Then open **Emily** from Applications (or log out and in). A dot appears in the menu bar. If the key
+or the models are missing, the **Setup** window opens and does those two steps for you (see
+[Setup and Settings](#setup-and-settings)).
 
 > The first time, macOS asks for microphone access and, when Emily first reads your API key,
 > for your password: choose **Always Allow**. Emily is signed with a stable identity, so this
 > doesn't come back after updates.
+
+## Setup and Settings
+
+You do not need a terminal or a text editor to set Emily up.
+
+**Setup** opens by itself the first time you start Emily (and again whenever the key or a
+download is missing). You can also open it any time from the menu: **Setup...**. It walks you
+through:
+
+1. **Your key.** Paste a DeepSeek key (the **Get a key** button opens their page). Emily checks it
+   with one tiny request and keeps it in the Keychain (Windows: Credential Manager). It never
+   shows the key again.
+2. **Downloads.** One button downloads the speech models (with sizes and progress). If a download
+   fails, press **Try again**. Models you already have are skipped.
+3. **Microphone.** Pick a microphone and watch the level bar while you talk.
+4. **Hey Emily.** Try the wake word. If she does not hear you well, **Train for my voice**.
+5. **Your voice** (optional). Read six sentences so Emily ignores other voices. Skip it and she
+   listens to everyone.
+6. **Microsoft account** (Windows, optional). Type your Application (client) ID and sign in.
+7. **Start at login**, then a few tips.
+
+Every optional step has a **Skip** button. If you close the window, Setup carries on where you
+stopped. **Not now** on the first page stops it from opening by itself.
+
+**Settings** (menu: **Settings...**) has the everyday options in plain words: her name, your home
+town, the workspace folder (with a folder chooser), how she listens and the shortcut, her voice and
+speed, the microphone, "only my voice", which tools she may use (and the terminal mode), the AI
+model for talking and for hard jobs (with a button for each key), start at login, and **Open config
+file**. **Save** writes `config.toml` and applies it at once.
+
+Saving only changes the lines you changed. Your comments, the order of the file and settings that
+the window does not show (MCP servers, token limits, prices) stay exactly as you wrote them. If the
+result would not be a valid config, nothing is written and the window says why.
+
+The terminal `emily setup` still works too.
 
 ## Windows
 

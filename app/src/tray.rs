@@ -18,7 +18,7 @@ use emily_core::config::AssistantMode;
 use emily_core::{AssistantState, Config};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use tao::event::{Event, StartCause};
+use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 #[cfg(target_os = "macos")]
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
@@ -28,6 +28,8 @@ use tray_icon::menu::{
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::cli::{Ctx, RunArgs, config_cmd, login_item};
+use crate::gui::tasks::Backend;
+use crate::gui::{Gui, GuiKind, GuiMsg};
 use crate::icon::{Frame, ICON_SIZE, IconKind, LevelFollower, kind_for, render_frame};
 use crate::orchestrator::{Input, InputSender, Orchestrator, input_channel, spawn_signal_handler};
 use crate::overlay::Overlay;
@@ -47,6 +49,10 @@ enum TrayEvent {
     Icon(TrayIconEvent),
     /// Something (the overlay page) wants the loop to run once.
     Wake,
+    /// The Setup or Settings window (or its background work) wants something done.
+    Gui(GuiMsg),
+    /// Read the config file again and apply it (after the Settings window saved).
+    ReloadConfig,
 }
 
 /// Forwards orchestrator events to the main thread.
@@ -368,6 +374,8 @@ enum MenuAction {
     Talk,
     SetMode(AssistantMode),
     TrainWake,
+    OpenSetup,
+    OpenSettings,
     OpenWorkspace,
     OpenMemory,
     EditConfig,
@@ -380,6 +388,8 @@ struct MenuIds {
     talk: MenuId,
     modes: [MenuId; 3],
     train: MenuId,
+    setup: MenuId,
+    settings: MenuId,
     workspace: MenuId,
     memory: MenuId,
     edit: MenuId,
@@ -393,6 +403,8 @@ impl MenuIds {
         let fixed = [
             (&self.talk, MenuAction::Talk),
             (&self.train, MenuAction::TrainWake),
+            (&self.setup, MenuAction::OpenSetup),
+            (&self.settings, MenuAction::OpenSettings),
             (&self.workspace, MenuAction::OpenWorkspace),
             (&self.memory, MenuAction::OpenMemory),
             (&self.edit, MenuAction::EditConfig),
@@ -464,6 +476,8 @@ impl TrayView {
         .context("could not build the Mode menu")?;
         let last = MenuItem::new("No conversation yet", false, None);
         let train = MenuItem::new("Train Wake Word for My Voice\u{2026}", true, None);
+        let settings = MenuItem::new("Settings\u{2026}", true, None);
+        let setup = MenuItem::new("Setup\u{2026}", true, None);
         let workspace = MenuItem::new("Open Workspace", true, None);
         let memory = MenuItem::new("Open Memory", true, None);
         let edit = MenuItem::new("Edit Config", true, None);
@@ -477,8 +491,8 @@ impl TrayView {
             PredefinedMenuItem::separator(),
         );
         menu.append_items(&[
-            &status, &talk, &mode_menu, &train, &sep1, &last, &sep2, &workspace, &memory, &edit,
-            &reload, &login, &sep3, &quit,
+            &status, &talk, &mode_menu, &train, &sep1, &last, &sep2, &settings, &setup, &workspace,
+            &memory, &edit, &reload, &login, &sep3, &quit,
         ])
         .context("could not build the tray menu")?;
         let ids = MenuIds {
@@ -489,6 +503,8 @@ impl TrayView {
                 mode_items[2].id().clone(),
             ],
             train: train.id().clone(),
+            setup: setup.id().clone(),
+            settings: settings.id().clone(),
             workspace: workspace.id().clone(),
             memory: memory.id().clone(),
             edit: edit.id().clone(),
@@ -799,6 +815,25 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
         )
     };
 
+    let mut gui = {
+        let gui_proxy = Mutex::new(proxy.clone());
+        let send: Arc<dyn Fn(GuiMsg) + Send + Sync> = Arc::new(move |msg| {
+            let proxy = gui_proxy.lock().unwrap_or_else(PoisonError::into_inner);
+            // A saved setting is a reload of the config, like the menu's "Reload Config".
+            let _ = proxy.send_event(match msg {
+                GuiMsg::ConfigSaved => TrayEvent::ReloadConfig,
+                other => TrayEvent::Gui(other),
+            });
+        });
+        let state_dir = emily_core::paths::data_dir().unwrap_or_default();
+        Gui::new(Arc::new(Backend::new(
+            rt.handle().clone(),
+            config_path.clone(),
+            state_dir,
+            send,
+        )))
+    };
+
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _keep_alive = &rt;
@@ -824,7 +859,38 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
                     Ok(v) => view = Some(v),
                     Err(e) => tracing::error!("{e:#}"),
                 }
+                // First run (no key, or models missing): the Setup window opens by itself.
+                gui.backend().check_first_run();
             }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                gui.window_closed(window_id);
+            }
+            Event::UserEvent(TrayEvent::Gui(msg)) => match msg {
+                GuiMsg::Script(kind, script) => gui.eval(kind, &script),
+                GuiMsg::Close(kind) => gui.close(kind),
+                GuiMsg::OpenSetup(step) => {
+                    let backend = Arc::clone(gui.backend());
+                    if let Some(step) = &step {
+                        gui.eval(
+                            GuiKind::Setup,
+                            &crate::gui::protocol::event_script(
+                                "goto",
+                                &serde_json::json!({ "step": step }),
+                            ),
+                        );
+                    }
+                    backend.set_start_at(step);
+                    if let Err(e) = gui.open(target, GuiKind::Setup) {
+                        tracing::error!("{e:#}");
+                    }
+                }
+                // Turned into `TrayEvent::ReloadConfig` before it gets here.
+                GuiMsg::ConfigSaved => {}
+            },
             Event::UserEvent(TrayEvent::Ui(event)) => {
                 match &event {
                     UiEvent::Quit => {
@@ -856,9 +922,13 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
                     });
                 }
             }
-            Event::UserEvent(TrayEvent::Menu(event)) => {
+            Event::UserEvent(event @ (TrayEvent::Menu(_) | TrayEvent::ReloadConfig)) => {
                 let Some(v) = view.as_mut() else { return };
-                match v.ids.action(&event.id) {
+                let action = match &event {
+                    TrayEvent::Menu(menu) => v.ids.action(&menu.id),
+                    _ => Some(MenuAction::ReloadConfig),
+                };
+                match action {
                     Some(MenuAction::Talk) => {
                         inputs.send(if v.model.is_active() {
                             Input::Cancel
@@ -886,6 +956,17 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
                                 "{} is still starting; try again in a moment.",
                                 v.model.name
                             )));
+                        }
+                    }
+                    Some(MenuAction::OpenSetup) => {
+                        gui.backend().set_start_at(None);
+                        if let Err(e) = gui.open(target, GuiKind::Setup) {
+                            v.set_notice(Some(format!("Could not open Setup: {e:#}")));
+                        }
+                    }
+                    Some(MenuAction::OpenSettings) => {
+                        if let Err(e) = gui.open(target, GuiKind::Settings) {
+                            v.set_notice(Some(format!("Could not open Settings: {e:#}")));
                         }
                     }
                     Some(MenuAction::OpenWorkspace) => open_workspace(&cfg),
@@ -922,6 +1003,7 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
                             }
                             overlay.set_enabled(new_cfg.assistant.overlay);
                             v.set_config(&new_cfg);
+                            v.sync_login_item();
                             cfg = new_cfg;
                             inputs.send(Input::ReloadConfig);
                         }
