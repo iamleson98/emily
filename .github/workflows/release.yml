@@ -13,6 +13,8 @@ name: release
 on:
   push:
     tags: ["v*"]
+    # Test builds of the installers (artifacts only; a Release is made only for a v* tag).
+    branches: ["release-test/**"]
   workflow_dispatch:
 
 concurrency:
