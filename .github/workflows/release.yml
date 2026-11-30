@@ -1,0 +1,178 @@
+# Build the installers and publish a GitHub Release.
+#
+#   git tag v0.1.0 && git push origin v0.1.0     -> builds everything and creates the release
+#   Actions > release > Run workflow             -> builds everything, keeps the files as
+#                                                   workflow artifacts (no release)
+#
+# Produces: Emily-<version>-macos-arm64.dmg, Emily-<version>-macos-x86_64.dmg,
+#           Emily-<version>-windows-x64-setup.exe and SHA256SUMS.
+# The macOS images are unsigned (see scripts/make-dmg.sh for the switches that turn on signing
+# and notarizing once there is a certificate).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: arm64
+            runner: macos-14
+          - name: x86_64
+            # Intel runner: whisper.cpp and sherpa-onnx link statically per architecture, so a
+            # native build is safer than cross-compiling from arm64.
+            runner: macos-15-intel
+    name: macOS ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.name }}
+      - name: Check the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')"
+          if [ "$want" != "$have" ]; then
+            echo "tag $GITHUB_REF_NAME does not match the version $have in Cargo.toml" >&2
+            exit 1
+          fi
+      - name: Build Emily.app
+        run: scripts/bundle.sh
+        env:
+          # Ad-hoc signature: no certificate on the runner.
+          EMILY_SIGN_ID: "-"
+      - name: Make the disk image
+        run: scripts/make-dmg.sh
+      - name: Check the disk image
+        run: |
+          dmg="$(ls dist/Emily-*-macos-*.dmg)"
+          hdiutil verify "$dmg"
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
+          ls -la "$mnt"
+          test -d "$mnt/Emily.app"
+          hdiutil detach "$mnt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.name }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: C:\emily-target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> C:\\emily-target"
+          key: release
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $have = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $want = $env:GITHUB_REF_NAME.Substring(1)
+            if ($want -ne $have) { throw "tag $env:GITHUB_REF_NAME does not match the version $have in Cargo.toml" }
+          }
+          "version=$have" >> $env:GITHUB_OUTPUT
+      # sherpa-rs-sys copies its DLLs into target\<profile>\deps, which cargo no longer creates.
+      - name: Prepare the target folders
+        shell: pwsh
+        run: |
+          foreach ($p in 'debug', 'release') { foreach ($s in 'deps', 'examples') { New-Item -ItemType Directory -Force "C:\emily-target\$p\$s" | Out-Null } }
+      - name: Build emily.exe
+        run: cargo build --release -p emily
+      - name: Stage the files (exe, speech DLLs, Visual C++ runtime)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item C:\emily-target\release\emily.exe stage\
+          Copy-Item C:\emily-target\release\*.dll stage\
+          # The Visual C++ runtime goes next to emily.exe (app-local deployment): no separate
+          # redistributable, no administrator rights.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC" -Recurse -Directory -Filter 'Microsoft.VC*.CRT' |
+            Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch 'onecore|debug' } |
+            Sort-Object FullName | Select-Object -Last 1
+          if (-not $crt) { throw "Visual C++ runtime folder not found under $vs" }
+          Write-Host "Visual C++ runtime from $($crt.FullName)"
+          Copy-Item "$($crt.FullName)\*.dll" stage\
+          Get-ChildItem stage | Format-Table Name, Length
+          if (-not (Test-Path stage\vcruntime140.dll)) { throw "vcruntime140.dll is missing from the stage folder" }
+      - name: Check that the exe starts (no audio, no window)
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\stage;$env:PATH"
+          .\stage\emily.exe --version
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $p = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $p) { $iscc = $p }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc /DAppVersion=${{ steps.version.outputs.version }} /DSourceDir=$PWD\stage installer\windows\emily.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: dist/*-setup.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    needs: [macos, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd files
+          sha256sum Emily-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" files/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Emily ${GITHUB_REF_NAME#v}" \
+            --generate-notes

@@ -15,7 +15,33 @@ run **locally on your Mac**; only the text of your request goes to the AI provid
 - **Your providers:** DeepSeek (default), OpenRouter (including free models), Anthropic, OpenAI,
   Gemini, Groq, Meta (Muse Spark), xAI, Mistral, Ollama, or any OpenAI-compatible server.
 
-## Quick start
+## Install
+
+Download the file for your computer from the [latest release](https://github.com/iamleson98/emily/releases/latest).
+
+**Mac** (macOS 13 or newer): get `Emily-<version>-macos-arm64.dmg` for Apple Silicon (M1 and
+later) or `-x86_64.dmg` for an Intel Mac. Open it and drag **Emily** onto **Applications**.
+The first time, macOS says it cannot check the app (it is not signed yet): right-click
+**Emily** in Applications, choose **Open**, then **Open** again. You only do this once. If
+that is not offered, run `xattr -dr com.apple.quarantine /Applications/Emily.app` in Terminal.
+
+**Windows** (10 or 11, 64-bit): run `Emily-<version>-windows-x64-setup.exe`. It installs for
+your user only and asks for no administrator rights. If Windows SmartScreen says "Windows
+protected your PC" (the installer is not signed yet), click **More info**, then **Run anyway**.
+Leave "Start Emily when I sign in" ticked if you want her always there.
+
+Then Emily opens a **setup window** by herself: it helps you choose your AI provider, paste
+your key and download the speech models (about 950 MB, once). A dot (Mac) or icon (Windows
+notification area) shows she is listening; say "Hey Emily".
+
+To uninstall on a Mac, drag Emily out of Applications. On Windows use Settings > Apps; the
+uninstaller asks whether to keep your settings and memories (it keeps them by default).
+
+Each release lists `SHA256SUMS` so you can check your download.
+
+## Build from source
+
+### Quick start
 
 ```bash
 ./scripts/bundle.sh          # builds dist/Emily.app

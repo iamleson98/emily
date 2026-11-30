@@ -10,7 +10,8 @@
 # are no dylibs to copy. Started with no arguments the bundle's binary behaves like `emily run`,
 # so double-clicking Emily.app just works.
 #
-# The app icon is drawn by the binary itself (`emily icon-set`) and packed with iconutil.
+# The app icon is assets/Emily.icns (made by scripts/make-icons.sh from the icon drawn in code);
+# without it, the binary draws it (`emily icon-set`) and iconutil packs it.
 #
 # Signing identity: $EMILY_SIGN_ID (a name or SHA-1 fingerprint; "-" forces ad-hoc), else the
 # first "Apple Development" identity in your keychain, else ad-hoc. A stable identity matters:
@@ -35,7 +36,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h | --help)
-            sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -79,7 +80,11 @@ chmod 755 "$app/Contents/MacOS/emily"
 
 echo "==> drawing the app icon"
 icon_key=""
-if "$binary" icon-set "$work/$APP_NAME.iconset" > /dev/null 2>&1 \
+if [[ -f "$root/assets/$APP_NAME.icns" ]]; then
+    cp "$root/assets/$APP_NAME.icns" "$app/Contents/Resources/$APP_NAME.icns"
+    icon_key="    <key>CFBundleIconFile</key>
+    <string>$APP_NAME</string>"
+elif "$binary" icon-set "$work/$APP_NAME.iconset" > /dev/null 2>&1 \
     && iconutil -c icns "$work/$APP_NAME.iconset" -o "$app/Contents/Resources/$APP_NAME.icns"; then
     icon_key="    <key>CFBundleIconFile</key>
     <string>$APP_NAME</string>"
@@ -135,7 +140,12 @@ if [[ -z "$id" ]]; then
 fi
 if [[ -n "$id" && "$id" != "-" ]]; then
     echo "==> signing with identity $id"
-    sign=(codesign --force --sign "$id" --identifier "$BUNDLE_ID" --timestamp=none)
+    if [[ "$id" == "Developer ID"* ]]; then
+        # Ready for notarization (see make-dmg.sh): hardened runtime and a secure timestamp.
+        sign=(codesign --force --sign "$id" --identifier "$BUNDLE_ID" --options runtime --timestamp)
+    else
+        sign=(codesign --force --sign "$id" --identifier "$BUNDLE_ID" --timestamp=none)
+    fi
     signed="a stable identity"
 else
     echo "==> signing ad-hoc (set EMILY_SIGN_ID, or install an Apple Development certificate,"
