@@ -86,6 +86,41 @@ fn outside() -> AgentError {
     path_error("that path leaves the workspace")
 }
 
+/// Run `op`, and on Windows try again a few times when the file is briefly locked: while another
+/// write replaces the same file, Windows refuses to open it for a moment ("access denied" /
+/// sharing violation). Elsewhere `op` runs once.
+fn retry_when_locked<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match op() {
+            Err(e) if cfg!(windows) && tries < 20 && is_transient_lock(&e) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Windows errors that mean "in use right now", not "not allowed".
+fn is_transient_lock(e: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33).
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// [`canonicalize`] for a path that exists: a real escape is reported as leaving the workspace,
+/// anything else (after the Windows retry) as the input/output error it is.
+fn canonical_existing(p: &Path) -> Result<PathBuf, AgentError> {
+    retry_when_locked(|| canonicalize(p)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            outside()
+        } else {
+            AgentError::Io(e)
+        }
+    })
+}
+
 /// Resolve an existing path inside the workspace (following symlinks, then re-checking).
 pub(crate) fn resolve_existing(workspace: &Path, rel: &str) -> Result<PathBuf, AgentError> {
     let rel = lexical_relative(rel)?;
@@ -115,7 +150,7 @@ pub(crate) fn resolve_for_write(workspace: &Path, rel: &str) -> Result<PathBuf, 
     let target = root.join(rel);
     // A symlink at the target (even a dangling one) must not be followed out of the workspace.
     if target.symlink_metadata().is_ok() {
-        let real = canonicalize(&target).map_err(|_| outside())?;
+        let real = canonical_existing(&target)?;
         if !path_starts_with(&real, &root) {
             return Err(outside());
         }
@@ -128,7 +163,7 @@ pub(crate) fn resolve_for_write(workspace: &Path, rel: &str) -> Result<PathBuf, 
     let mut ancestor = target.parent();
     while let Some(a) = ancestor {
         if a.symlink_metadata().is_ok() {
-            let real = canonicalize(a).map_err(|_| outside())?;
+            let real = canonical_existing(a)?;
             if !path_starts_with(&real, &root) {
                 return Err(outside());
             }
@@ -528,7 +563,7 @@ pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), AgentError
             f.sync_all()
         });
     written
-        .and_then(|()| std::fs::rename(&tmp, target))
+        .and_then(|()| retry_when_locked(|| std::fs::rename(&tmp, target)))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })?;
