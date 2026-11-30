@@ -47,6 +47,9 @@ indicatif.workspace = true
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
 [features]
 default = ["embeddings"]
 # Real sentence embeddings for memory search (candle + all-MiniLM-L6-v2); see emily-memory.
