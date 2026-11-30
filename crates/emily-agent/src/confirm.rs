@@ -21,14 +21,19 @@
 //! "Just told" is enforced, not assumed. The question is delivered as `AgentEvent::Confirmation`
 //! (never through the markdown/speech sanitiser, which would hide `<...>` and links), and the
 //! app reports whether it was played to the end ([`ConfirmRegistry::mark_played`]). A yes only
-//! runs the batch when the latest question was heard completely: after an interruption, a
-//! failed sentence, or an announcement that was spoken in between, the next yes asks again
-//! instead of acting.
+//! runs the batch when the latest question was heard completely: after a failed sentence, an
+//! announcement that was spoken in between, or an interruption in the first moments of the
+//! question, the next yes asks again instead of acting.
+//!
+//! Two exceptions keep this from becoming nagging. A user who talks over the question *after*
+//! it had been playing for [`MIN_HEARD_BEFORE_ANSWER`] ("yes" in the middle of "Say yes to go
+//! ahead") has heard what is being asked: that yes counts. And one pending action is asked again
+//! at most once in a row: after that, a clear yes runs it.
 
 use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 
@@ -46,6 +51,27 @@ pub type ActionResult = Result<String, AgentError>;
 
 type ActionRun = Box<dyn FnOnce(CancellationToken) -> BoxFuture<'static, ActionResult> + Send>;
 
+/// How long the question must have been playing before a yes spoken over it counts. Shorter than
+/// this, the user cannot have heard what is being asked (every question starts with the same
+/// words, so the first second says nothing about the action).
+pub const MIN_HEARD_BEFORE_ANSWER: Duration = Duration::from_millis(1000);
+
+/// How a confirmation question was delivered, as the app reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionPlayed {
+    /// All of it was heard (or typed output was shown).
+    Complete,
+    /// The user talked over it (or stopped it) after it had been audible for this long, and
+    /// nothing else went wrong.
+    CutByUser {
+        /// How long the question was audible before it was cut.
+        heard: Duration,
+    },
+    /// A sentence failed, or something else went wrong: the user cannot be assumed to have
+    /// heard it.
+    Incomplete,
+}
+
 /// One action waiting for the user's yes.
 pub struct PendingAction {
     /// The tool that staged it (for logs).
@@ -57,6 +83,14 @@ pub struct PendingAction {
 }
 
 impl PendingAction {
+    /// Run the action now, without asking (trust mode, see `ToolContext::stage_or_run`).
+    /// Returns the finished deed in the past tense, as the closure given to
+    /// [`PendingAction::new`] does.
+    pub async fn run_now(self, cancel: CancellationToken) -> ActionResult {
+        tracing::info!(tool = %self.tool, action = %self.description, "running action without asking (trust mode)");
+        (self.run)(cancel).await
+    }
+
     /// An action that runs `run` after the user's yes. `run` must capture everything it needs,
     /// resolved now, and re-check anything that may have changed by then.
     pub fn new<F, Fut>(tool: &str, description: impl Into<String>, run: F) -> Self
@@ -138,6 +172,11 @@ struct Batch {
     /// When the latest question was played to the end; `None` while it was not (yet) heard
     /// completely, in which case a yes does not run the batch.
     asked: Option<Instant>,
+    /// How long the latest question was audible when the user talked over it; `None` unless it
+    /// was cut by the user (see [`QuestionPlayed::CutByUser`]).
+    cut_after: Option<Duration>,
+    /// How many times in a row this batch was asked again because the question was not heard.
+    reasks: u32,
     actions: Vec<PendingAction>,
 }
 
@@ -189,6 +228,8 @@ impl ConfirmRegistry {
                     turn: user_turn,
                     created: Instant::now(),
                     asked: None,
+                    cut_after: None,
+                    reasks: 0,
                     actions: vec![action],
                 });
             }
@@ -218,10 +259,28 @@ impl ConfirmRegistry {
     /// when all of it was heard (no interruption, no failed sentence). A complete question
     /// starts the time limit; an incomplete one makes the next yes ask again.
     pub fn mark_played(&self, user_turn: u64, complete: bool) {
+        self.mark_delivered(
+            user_turn,
+            if complete {
+                QuestionPlayed::Complete
+            } else {
+                QuestionPlayed::Incomplete
+            },
+        );
+    }
+
+    /// Like [`mark_played`](Self::mark_played), with the detail the app has: a question the user
+    /// talked over after it had played for a while ([`QuestionPlayed::CutByUser`]) can still be
+    /// answered by that very interruption.
+    pub fn mark_delivered(&self, user_turn: u64, played: QuestionPlayed) {
         if let Some(b) = self.lock().as_mut()
             && b.turn == user_turn
         {
-            b.asked = complete.then(Instant::now);
+            b.asked = matches!(played, QuestionPlayed::Complete).then(Instant::now);
+            b.cut_after = match played {
+                QuestionPlayed::CutByUser { heard } => Some(heard),
+                _ => None,
+            };
         }
     }
 
@@ -233,6 +292,7 @@ impl ConfirmRegistry {
         let mut slot = self.lock();
         let b = slot.as_mut().filter(|b| !b.actions.is_empty())?;
         b.asked = None;
+        b.cut_after = None;
         Some(question_for(&b.actions))
     }
 
@@ -293,6 +353,15 @@ impl ConfirmRegistry {
                 };
             }
             if !yes {
+                // The user cut the question off and only asks to hear it again ("what?"):
+                // that is not an answer, and not a no. Ask once more.
+                if b.asked.is_none()
+                    && b.cut_after.is_some()
+                    && b.reasks == 0
+                    && is_repeat_request(said)
+                {
+                    return reask(b, user_turn);
+                }
                 *slot = None;
                 return Resolution::Cancelled;
             }
@@ -300,21 +369,18 @@ impl ConfirmRegistry {
                 // Keep it, and let the answer to the repeated question count as the next turn.
                 b.turn = user_turn;
                 b.asked = None;
+                b.cut_after = None;
                 b.created = Instant::now();
                 return Resolution::NotHeard(format!(
                     "I didn't catch that clearly. {}",
                     question_for(&b.actions)
                 ));
             }
-            if b.asked.is_none() {
-                // The user never heard all of the question: a yes to it is not a yes to the
-                // action. Ask the whole question again.
-                b.turn = user_turn;
-                b.created = Instant::now();
-                return Resolution::Reask(format!(
-                    "I can't be sure you heard all of that, so I haven't done anything. {}",
-                    question_for(&b.actions)
-                ));
+            if b.asked.is_none() && !heard_enough_to_answer(b) {
+                // The user cannot have heard what was asked: a yes to it is not a yes to the
+                // action. Ask the whole question again, but only once in a row, so an answer
+                // that keeps coming early is not met with the same question for ever.
+                return reask(b, user_turn);
             }
             slot.take()
         };
@@ -322,6 +388,11 @@ impl ConfirmRegistry {
             return Resolution::Idle;
         };
         Resolution::Ran(run_batch(batch.actions, cancel).await)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reasks(&self) -> u32 {
+        self.lock().as_ref().map_or(0, |b| b.reasks)
     }
 
     #[cfg(test)]
@@ -349,6 +420,57 @@ impl ConfirmRegistry {
             .map(|b| b.actions.iter().map(|a| a.description.clone()).collect())
             .unwrap_or_default()
     }
+}
+
+/// Whether a yes may run the batch although the question was not played to the end: the user
+/// talked over it after it had played for a while, or it was already asked again once.
+fn heard_enough_to_answer(b: &Batch) -> bool {
+    b.reasks >= 1 || b.cut_after.is_some_and(|d| d >= MIN_HEARD_BEFORE_ANSWER)
+}
+
+/// Keep the batch and ask the whole question again.
+fn reask(b: &mut Batch, user_turn: u64) -> Resolution {
+    b.turn = user_turn;
+    b.created = Instant::now();
+    b.asked = None;
+    b.cut_after = None;
+    b.reasks += 1;
+    Resolution::Reask(format!(
+        "I can't be sure you heard all of that, so I haven't done anything. {}",
+        question_for(&b.actions)
+    ))
+}
+
+/// "What?", "say that again": the user asks to hear the question, which is neither yes nor no.
+fn is_repeat_request(said: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "what",
+        "what was that",
+        "what did you say",
+        "say that again",
+        "say again",
+        "again",
+        "repeat",
+        "repeat that",
+        "repeat it",
+        "sorry",
+        "pardon",
+        "huh",
+        "come again",
+    ];
+    let norm = said
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let core = norm
+        .strip_prefix("emily ")
+        .or_else(|| norm.strip_prefix("please "))
+        .unwrap_or(&norm);
+    PHRASES.contains(&core)
 }
 
 /// Remove a trailing full stop or similar, so descriptions can be put in a sentence.
@@ -770,25 +892,30 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(n.load(Ordering::SeqCst), 0);
-        // Reported incomplete (barge-in, a failed sentence).
-        reg.mark_played(2, false);
+        // Asked again once; that is all: a second yes in a row runs it (see the tests below).
+        // Complete: the next yes runs it, with or without an earlier re-ask.
+        reg.mark_played(2, true);
         assert!(matches!(
             resolve_unheard(&reg, 3, "yes", None).await,
-            Resolution::Reask(_)
-        ));
-        // A report for another turn is ignored.
-        reg.mark_played(1, true);
-        assert!(matches!(
-            resolve_unheard(&reg, 4, "yes", None).await,
-            Resolution::Reask(_)
-        ));
-        // Complete: the next yes runs it.
-        reg.mark_played(4, true);
-        assert!(matches!(
-            resolve_unheard(&reg, 5, "yes", None).await,
             Resolution::Ran(_)
         ));
         assert_eq!(n.load(Ordering::SeqCst), 1);
+        // Reported incomplete (a failed sentence): asked again.
+        let reg = ConfirmRegistry::new();
+        reg.stage(1, counting("Send it", &n, "sent it"));
+        reg.mark_played(1, false);
+        assert!(matches!(
+            resolve_unheard(&reg, 2, "yes", None).await,
+            Resolution::Reask(_)
+        ));
+        // A report for another turn is ignored.
+        let reg = ConfirmRegistry::new();
+        reg.stage(1, counting("Send it", &n, "sent it"));
+        reg.mark_played(7, true);
+        assert!(matches!(
+            resolve_unheard(&reg, 2, "yes", None).await,
+            Resolution::Reask(_)
+        ));
     }
 
     #[tokio::test]
@@ -879,5 +1006,163 @@ mod tests {
             resolve(&reg, 2, "go ahead", None).await,
             Resolution::Ran(_)
         ));
+    }
+
+    // ---- talking over the question ------------------------------------------------------------
+
+    fn cut_after(ms: u64) -> QuestionPlayed {
+        QuestionPlayed::CutByUser {
+            heard: Duration::from_millis(ms),
+        }
+    }
+
+    /// The question of turn 1 was cut by the user as reported, and the user then said `said`.
+    async fn answer_after_cut(
+        played: QuestionPlayed,
+        said: &str,
+    ) -> (Resolution, Arc<AtomicUsize>) {
+        let reg = ConfirmRegistry::new();
+        let n = Arc::new(AtomicUsize::new(0));
+        reg.stage(1, counting("Run: bash build.sh", &n, "ran it"));
+        reg.mark_delivered(1, played);
+        let out = resolve_unheard(&reg, 2, said, Some(0.9)).await;
+        (out, n)
+    }
+
+    #[tokio::test]
+    async fn a_yes_that_cuts_the_question_after_a_while_is_the_answer() {
+        for said in ["yes", "yes please", "go ahead"] {
+            let (out, n) = answer_after_cut(cut_after(2500), said).await;
+            assert!(matches!(out, Resolution::Ran(_)), "{said}: {out:?}");
+            assert_eq!(n.load(Ordering::SeqCst), 1, "{said}");
+        }
+        // Right at the limit counts too.
+        let (out, _) = answer_after_cut(
+            QuestionPlayed::CutByUser {
+                heard: MIN_HEARD_BEFORE_ANSWER,
+            },
+            "yes",
+        )
+        .await;
+        assert!(matches!(out, Resolution::Ran(_)), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_no_that_cuts_the_question_cancels_it() {
+        let (out, n) = answer_after_cut(cut_after(2500), "no").await;
+        assert_eq!(out, Resolution::Cancelled);
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+        let (out, _) = answer_after_cut(cut_after(2500), "open the browser").await;
+        assert_eq!(out, Resolution::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn an_early_interruption_asks_once_and_then_a_yes_runs_it() {
+        let reg = ConfirmRegistry::new();
+        let n = Arc::new(AtomicUsize::new(0));
+        reg.stage(1, counting("Run: bash build.sh", &n, "ran it"));
+        // Cut after half a second: the user cannot know what was asked.
+        reg.mark_delivered(1, cut_after(500));
+        let first = resolve_unheard(&reg, 2, "yes", Some(0.9)).await;
+        assert!(matches!(first, Resolution::Reask(_)), "{first:?}");
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+        assert_eq!(reg.reasks(), 1);
+        // Cut early again: asked once already, so this yes runs it.
+        reg.mark_delivered(2, cut_after(300));
+        let second = resolve_unheard(&reg, 3, "yes", Some(0.9)).await;
+        assert!(matches!(second, Resolution::Ran(_)), "{second:?}");
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_question_is_asked_once_then_a_yes_runs_it() {
+        let reg = ConfirmRegistry::new();
+        let n = Arc::new(AtomicUsize::new(0));
+        reg.stage(1, counting("Run: ls", &n, "ran it"));
+        reg.mark_played(1, false);
+        assert!(matches!(
+            resolve_unheard(&reg, 2, "yes", Some(0.9)).await,
+            Resolution::Reask(_)
+        ));
+        // The voice fails again on the repeat: not asked a third time.
+        reg.mark_played(2, false);
+        assert!(matches!(
+            resolve_unheard(&reg, 3, "yes", Some(0.9)).await,
+            Resolution::Ran(_)
+        ));
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_to_hear_it_again_asks_again_instead_of_dropping_it() {
+        for said in ["what?", "Say that again", "repeat that", "sorry"] {
+            let reg = ConfirmRegistry::new();
+            let n = Arc::new(AtomicUsize::new(0));
+            reg.stage(1, counting("Run: ls", &n, "ran it"));
+            reg.mark_delivered(1, cut_after(2000));
+            let out = resolve_unheard(&reg, 2, said, Some(0.9)).await;
+            let Resolution::Reask(text) = out else {
+                panic!("{said}: {out:?}")
+            };
+            assert!(text.contains("Emily needs your OK: Run: ls"), "{text}");
+            assert!(reg.has_pending());
+            assert_eq!(n.load(Ordering::SeqCst), 0);
+        }
+        // Not when the question was heard to the end (that is an answer: it drops), and not
+        // twice in a row.
+        let reg = ConfirmRegistry::new();
+        let n = Arc::new(AtomicUsize::new(0));
+        reg.stage(1, counting("Run: ls", &n, "ran it"));
+        reg.mark_played(1, true);
+        assert_eq!(
+            resolve_unheard(&reg, 2, "what?", Some(0.9)).await,
+            Resolution::Cancelled
+        );
+        let reg = ConfirmRegistry::new();
+        reg.stage(1, counting("Run: ls", &n, "ran it"));
+        reg.mark_delivered(1, cut_after(2000));
+        assert!(matches!(
+            resolve_unheard(&reg, 2, "what?", Some(0.9)).await,
+            Resolution::Reask(_)
+        ));
+        reg.mark_delivered(2, cut_after(2000));
+        assert_eq!(
+            resolve_unheard(&reg, 3, "what?", Some(0.9)).await,
+            Resolution::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn a_poorly_heard_yes_over_the_question_is_still_not_accepted() {
+        let reg = ConfirmRegistry::new();
+        let n = Arc::new(AtomicUsize::new(0));
+        reg.stage(1, counting("Run: ls", &n, "ran it"));
+        reg.mark_delivered(1, cut_after(3000));
+        let out = resolve_unheard(&reg, 2, "yes", Some(0.2)).await;
+        assert!(matches!(out, Resolution::NotHeard(_)), "{out:?}");
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_notice_in_between_still_makes_the_user_hear_the_question_again() {
+        let reg = ConfirmRegistry::new();
+        let n = Arc::new(AtomicUsize::new(0));
+        reg.stage(1, counting("Run: ls", &n, "ran it"));
+        reg.mark_delivered(1, cut_after(3000));
+        // A timer announcement was spoken after that: the old cut no longer counts.
+        assert!(reg.invalidate_question().is_some());
+        let out = resolve_unheard(&reg, 2, "yes", Some(0.9)).await;
+        assert!(matches!(out, Resolution::Reask(_)), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn run_now_runs_the_action_without_the_registry() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let done = counting("Run: ls", &n, "ran it")
+            .run_now(CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(done, "ran it");
+        assert_eq!(n.load(Ordering::SeqCst), 1);
     }
 }

@@ -288,6 +288,15 @@ refused commands stay refused.\n",
         p.push('\n');
     }
 
+    if agent.trust && !tools.is_empty() {
+        p.push_str(
+            "# Trust mode\n\
+- Trust mode is on: commands, file changes and clicks run at once, so do not say you will ask first.\n  \
+Emily still asks by herself before sending messages or paying, and after you read a web page,\n  \
+mail or a message in the same turn.\n\n",
+        );
+    }
+
     if has(tools, "ask_expert") {
         p.push_str(
             "# Thinking harder\n\
@@ -1000,5 +1009,19 @@ mod tests {
             p.contains("Never claim to be made by any other company")
                 || p.contains("Never \nclaim")
         );
+    }
+
+    #[test]
+    fn the_prompt_says_so_once_when_trust_mode_is_on() {
+        let tools = [spec("run_command"), spec("edit_file")];
+        let off = build(&Config::default(), &tools, None);
+        assert!(!off.contains("Trust mode"));
+        let mut cfg = Config::default();
+        cfg.agent.trust = true;
+        let on = build(&cfg, &tools, None);
+        assert_eq!(on.matches("Trust mode is on").count(), 1);
+        assert!(on.contains("do not say you will ask first"));
+        // Nothing to trust without tools.
+        assert!(!build(&cfg, &[], None).contains("Trust mode"));
     }
 }

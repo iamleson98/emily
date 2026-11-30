@@ -93,6 +93,8 @@ pub struct SettingsForm {
     pub web_search: SearchProvider,
     /// What Emily may do with the terminal.
     pub run_command: CommandMode,
+    /// Trust mode: do what I say without asking (still asks before sending messages or paying).
+    pub trust: bool,
     /// Model for talking.
     pub fast: ModelChoice,
     /// Model for heavy work.
@@ -139,6 +141,7 @@ pub fn read(cfg: &Config) -> SettingsForm {
         },
         web_search: cfg.tools.web_search,
         run_command: cfg.tools.run_command,
+        trust: cfg.agent.trust,
         fast: choice(&cfg.llm.fast_profile),
         smart: choice(&cfg.llm.smart_profile),
     }
@@ -407,6 +410,8 @@ pub fn apply(doc: &mut DocumentMut, form: &SettingsForm) -> Result<bool> {
         changed = true;
     }
 
+    changed |= put_flag(doc, &["agent", "trust"], before.trust, form.trust)?;
+
     for (profile, was, now) in [
         (&current.llm.fast_profile, &before.fast, trimmed(&form.fast)),
         (
@@ -427,6 +432,21 @@ pub fn apply(doc: &mut DocumentMut, form: &SettingsForm) -> Result<bool> {
 /// changed. Errors are worded for the user and nothing is written when there is one.
 pub fn save(path: &Path, form: &SettingsForm) -> Result<bool> {
     edit_config(path, |doc| apply(doc, form))
+}
+
+/// Turn trust mode (`agent.trust`) on or off: the tray menu's "Do What I Say Without Asking".
+/// Only that one value is written; comments and everything else in the file stay as they were.
+/// Returns whether the file changed.
+pub fn save_trust(path: &Path, on: bool) -> Result<bool> {
+    edit_config(path, |doc| {
+        let old = doc
+            .get("agent")
+            .and_then(Item::as_table_like)
+            .and_then(|t| t.get("trust"))
+            .and_then(Item::as_bool)
+            .unwrap_or(false);
+        put_flag(doc, &["agent", "trust"], old, on)
+    })
 }
 
 /// Set `microsoft.client_id` (the Setup window's Microsoft step).
@@ -595,6 +615,7 @@ max_tokens = 4000
             f.tools.exchange_rates = false;
             f.web_search = SearchProvider::Tavily;
             f.run_command = CommandMode::ReadOnly;
+            f.trust = true;
             f.fast = ModelChoice {
                 provider: "groq".into(),
                 model: "openai/gpt-oss-120b".into(),
@@ -622,6 +643,7 @@ max_tokens = 4000
         assert!(!cfg.tools.timers && !cfg.tools.calculator && !cfg.tools.exchange_rates);
         assert_eq!(cfg.tools.web_search, SearchProvider::Tavily);
         assert_eq!(cfg.tools.run_command, CommandMode::ReadOnly);
+        assert!(cfg.agent.trust);
         let (fast, smart) = (&cfg.llm.profiles["fast"], &cfg.llm.profiles["smart"]);
         assert_eq!(fast.provider, "groq");
         assert_eq!(fast.model, "openai/gpt-oss-120b");
@@ -636,6 +658,43 @@ max_tokens = 4000
             fast.max_tokens,
             Config::default().llm.profiles["fast"].max_tokens
         );
+    }
+
+    #[test]
+    fn trust_mode_is_off_in_the_form_until_it_is_switched_on() {
+        assert!(!form_of(ORIGINAL).trust);
+        let (text, cfg) = saved(ORIGINAL, |f| f.trust = true);
+        assert!(cfg.agent.trust);
+        assert!(text.contains("trust = true"), "{text}");
+        // The comments stay.
+        assert!(text.contains("# what she is called"), "{text}");
+        let (_, back) = saved(&text, |f| f.trust = false);
+        assert!(!back.agent.trust);
+    }
+
+    #[test]
+    fn the_tray_toggle_writes_only_the_trust_value() {
+        let tmp = dir();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, ORIGINAL).expect("write");
+        assert!(save_trust(&path, true).expect("on"));
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(Config::from_toml(&text).expect("config").agent.trust);
+        assert!(text.contains("# what she is called"), "{text}");
+        assert!(text.contains("# my servers"), "{text}");
+        // Nothing to do the second time.
+        assert!(!save_trust(&path, true).expect("again"));
+        assert!(save_trust(&path, false).expect("off"));
+        let off = std::fs::read_to_string(&path).expect("read");
+        assert!(!Config::from_toml(&off).expect("config").agent.trust);
+        assert!(off.contains("# what she is called"), "{off}");
+        // A file without an [agent] table gets one.
+        let bare = tmp.path().join("bare.toml");
+        std::fs::write(&bare, "# mine\n[tts]\nvoice = \"af_heart\"\n").expect("write");
+        assert!(save_trust(&bare, true).expect("bare"));
+        let text = std::fs::read_to_string(&bare).expect("read");
+        assert!(Config::from_toml(&text).expect("config").agent.trust);
+        assert!(text.starts_with("# mine"), "{text}");
     }
 
     #[test]

@@ -787,4 +787,21 @@ mod tests {
         .unwrap();
         assert!(rig.reg.question().unwrap().contains("“hi” by SMS to Ann"));
     }
+
+    #[tokio::test]
+    async fn trust_mode_never_sends_a_message_without_the_yes() {
+        let (t, sent) = tool();
+        let rig = Rig::new();
+        let ctx = crate::testutil::with_trust(rig.ctx(), true);
+        let out = t.call(args("Ann", "on my way"), &ctx).await.unwrap();
+        assert!(
+            out.starts_with("Staged for the user's confirmation:"),
+            "{out}"
+        );
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        // No reason is added: this is not about outside content.
+        assert!(!rig.reg.question().unwrap().contains("asking because"));
+        assert!(matches!(rig.say("yes", None).await, Resolution::Ran(_)));
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
 }

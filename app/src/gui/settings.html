@@ -216,7 +216,10 @@ footer .space { flex: 1; }
           ["confirm", "Ask me before anything that changes things"],
           ["read_only", "Only commands that read, never change"],
           ["off", "Never run commands"]], F.run_command, function (v) { F.run_command = v; }),
-          "Safe commands such as “what is in this folder” run at once in the first choice.")),
+          "Safe commands such as “what is in this folder” run at once in the first choice."),
+        checkbox("Do what I say without asking (still asks before sending messages or paying)", "trust", F),
+        h("div", { class: "hint small muted" }, "Commands, file changes and clicks run at once. I still ask after I read a web page, mail or a message."),
+        ),
 
       card("My brain", "Two AI models: a quick one for talking, and a stronger one for hard jobs.",
         modelPicker("For talking", "fast", "fast"),

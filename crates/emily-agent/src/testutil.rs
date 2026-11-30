@@ -63,6 +63,14 @@ pub(crate) fn test_ctx(workspace: &Path) -> ToolContext {
     }
 }
 
+/// `ctx` with trust mode (`agent.trust`) switched on or off.
+pub(crate) fn with_trust(mut ctx: ToolContext, on: bool) -> ToolContext {
+    let mut cfg = (*ctx.config).clone();
+    cfg.agent.trust = on;
+    ctx.config = Arc::new(cfg);
+    ctx
+}
+
 /// One scripted model response.
 pub(crate) struct Reply {
     pub events: Vec<Result<StreamEvent, LlmError>>,

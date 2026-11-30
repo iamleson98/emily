@@ -20,6 +20,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use super::command_policy::Verdict;
+use super::trust::Trust;
 use super::{Tool, ToolContext, opt_str_field, str_field};
 use super::{command_policy, command_policy_ps};
 use crate::confirm::PendingAction;
@@ -671,6 +672,16 @@ impl Tool for RunCommand {
                     ));
                 }
             }
+            // Trust mode: the user wants it done, not asked about. Denied commands were refused
+            // above and the read-only/off modes just above; only the question is skipped.
+            if ctx.trust() == Trust::On {
+                tracing::info!(
+                    command = %command,
+                    cwd = %cwd.display(),
+                    "run_command executing (trust mode)"
+                );
+                return execute(command, &cwd, false, self.timeout, &ctx.cancel).await;
+            }
             if command.chars().count() > MAX_STAGED_COMMAND_CHARS {
                 return Err(AgentError::tool(
                     "the command is too long to read back to the user; use a shorter one, or \
@@ -687,7 +698,7 @@ impl Tool for RunCommand {
             let timeout = self.timeout;
             let action = PendingAction::new(
                 NAME,
-                format!("Run: {spoken}{in_cwd}"),
+                ctx.with_trust_reason(&format!("Run: {spoken}{in_cwd}")),
                 move |cancel| async move {
                     tracing::info!(command = %command, cwd = %cwd.display(), "run_command executing (confirmed)");
                     let out = execute(&command, &cwd, false, timeout, &cancel).await?;
@@ -1700,5 +1711,96 @@ mod tests {
             let err = tool.call(call_input(cmd), &rig.ctx()).await.unwrap_err();
             assert!(err.to_string().contains("refused"), "{cmd}: {err}");
         }
+    }
+
+    // ---- trust mode ----------------------------------------------------------------------
+
+    impl Rig {
+        /// The context of the next user turn, with trust mode on.
+        fn trusting(&self) -> ToolContext {
+            crate::testutil::with_trust(self.ctx(), true)
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn in_trust_mode_a_mutating_command_runs_at_once() {
+        let rig = Rig::new("rc-trust");
+        let tool = RunCommand::new(CommandMode::Confirm);
+        let out = tool
+            .call(call_input("mkdir made_by_emily"), &rig.trusting())
+            .await
+            .unwrap();
+        assert!(out.contains("exit status 0"), "{out}");
+        assert!(rig.ws().join("made_by_emily").is_dir());
+        assert!(rig.reg.question().is_none(), "nothing was staged");
+        // A second command in a later turn, and a pipeline, run at once too.
+        tool.call(
+            call_input("touch a.txt && echo hi > b.txt"),
+            &rig.trusting(),
+        )
+        .await
+        .unwrap();
+        assert!(rig.ws().join("b.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn in_trust_mode_denied_commands_are_still_refused() {
+        let rig = Rig::new("rc-trust-denied");
+        let tool = RunCommand::new(CommandMode::Confirm);
+        for cmd in ["sudo ls", "rm -rf ~", "diskutil eraseDisk JHFS+ X disk2"] {
+            let err = tool
+                .call(call_input(cmd), &rig.trusting())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("never allowed") || err.contains("refused"),
+                "{cmd}: {err}"
+            );
+        }
+        assert!(rig.reg.question().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trust_never_overrides_the_read_only_and_off_modes() {
+        let rig = Rig::new("rc-trust-modes");
+        for mode in [CommandMode::ReadOnly, CommandMode::Off] {
+            let tool = RunCommand::new(mode);
+            let err = tool
+                .call(call_input("mkdir nope"), &rig.trusting())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("only read-only commands"), "{err}");
+            assert!(!rig.ws().join("nope").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn in_trust_mode_a_command_after_outside_content_is_staged_with_the_reason() {
+        let rig = Rig::new("rc-trust-taint");
+        let tool = RunCommand::new(CommandMode::Confirm);
+        let ctx = rig.trusting();
+        ctx.note_taint("web_search");
+        let out = tool.call(call_input("mkdir later"), &ctx).await.unwrap();
+        assert!(
+            out.starts_with("Staged for the user's confirmation: Run: mkdir later"),
+            "{out}"
+        );
+        assert!(
+            out.contains("asking because I just read a web page"),
+            "{out}"
+        );
+        assert!(!rig.ws().join("later").exists());
+        // Trust off, nothing read: staged as always, without any reason.
+        let out = tool
+            .call(call_input("mkdir plain"), &rig.ctx())
+            .await
+            .unwrap();
+        assert!(!out.contains("asking because"), "{out}");
     }
 }

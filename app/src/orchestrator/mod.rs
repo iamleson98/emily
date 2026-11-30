@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use emily_agent::agent::UserTurn;
-use emily_agent::{JobEvent, JobOutcome, JobStatus, TimerEvent};
+use emily_agent::{JobEvent, JobOutcome, JobStatus, QuestionPlayed, TimerEvent};
 use emily_audio::{
     AudioError, BargeInWatcher, Capture, CaptureEvent, CaptureOptions, Cue, MicHub, Utterance,
     Verdict, VoiceGate,
@@ -50,7 +50,7 @@ use crate::mode_store;
 use crate::runtime::{Needs, Runtime, stt_vocabulary};
 use crate::speak::{
     AudioOut, PlayGate, Rearm, SayHandle, SpeechSink, TurnObserver, drive_turn, interrupted_prefix,
-    question_heard_completely, speak_notice_then_question, speak_once,
+    question_played, speak_notice_then_question, speak_once,
 };
 use crate::ui::{UiEvent, UiSink, WakeStatus, truncate_chars};
 
@@ -2321,7 +2321,7 @@ impl Orchestrator {
             };
             let heard = speak_notice_then_question(tts, gate, cancel, &text, &question).await;
             if let Some(agent) = agent {
-                agent.lock().await.confirmation_played(heard);
+                agent.lock().await.confirmation_delivered(heard);
             }
         });
     }
@@ -2816,13 +2816,20 @@ async fn run_turn_job(ctx: TurnCtx) {
     // A confirmation question only counts once the user has heard all of it: not cut off by a
     // barge-in, no sentence skipped by a failing voice. Otherwise the next "yes" asks again.
     if run.confirmation.is_some() {
-        let complete = question_heard_completely(&report, &gate, run.reply_sentences, cancelled);
-        if !complete {
-            tracing::warn!(
+        let played = question_played(&report, &gate, run.reply_sentences, cancelled);
+        match played {
+            QuestionPlayed::Complete => {}
+            // The user talked over it after hearing a good part: if what they said is a clear
+            // yes, that answers it; anything else is handled as usual.
+            QuestionPlayed::CutByUser { heard } => tracing::info!(
+                heard_ms = heard.as_millis() as u64,
+                "the user talked over the confirmation question"
+            ),
+            QuestionPlayed::Incomplete => tracing::warn!(
                 "the confirmation question was not heard completely; it will be asked again"
-            );
+            ),
         }
-        agent.confirmation_played(complete);
+        agent.confirmation_delivered(played);
     }
     if report.spoken == 0 && report.failures > 0 && !cancelled && earcons {
         // The voice is broken: at least make some noise.

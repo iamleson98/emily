@@ -993,6 +993,20 @@ fn tainted_by_other_sources(ctx: &ToolContext, shared: &UiShared) -> bool {
             .any(|s| !UI_OWN_SOURCES.contains(&s.as_str()))
 }
 
+/// Why trust mode still asks in this turn: the first outside source, or the screen text.
+fn ui_taint_reason(ctx: &ToolContext) -> String {
+    let others: Vec<String> = ctx
+        .taint_sources()
+        .into_iter()
+        .filter(|s| !UI_OWN_SOURCES.contains(&s.as_str()))
+        .collect();
+    if others.is_empty() {
+        "I just read text from a browser or messaging app".to_owned()
+    } else {
+        crate::tools::trust::taint_reason(&others)
+    }
+}
+
 /// Words that make an action need the user's yes (matched on whole words, ignoring case).
 const RISKY_WORDS: &[&str] = &[
     "delete",
@@ -1677,14 +1691,106 @@ fn judge(op: &Op, probe: &Probe) -> Verdict {
 }
 
 /// [`judge`], plus the rules that do not depend on the action itself: in a terminal, messaging,
-/// editor or automation app every type, key, click and menu is staged, and so is everything in a turn that read content
-/// from outside the user's control (`tainted`).
+/// editor or automation app every type, key, click and menu is staged, and so is everything in a
+/// turn that read content from outside the user's control (`tainted`).
+#[cfg(test)]
 fn decide(op: &Op, probe: &Probe, tainted: bool) -> Verdict {
-    match judge(op, probe) {
+    decide_with(op, probe, tainted, false)
+}
+
+/// [`decide`] with trust mode (`trust`): in a turn that read nothing from outside, everything
+/// [`judge`] would only ask about runs at once, except what [`trust_keeps_asking`] names. The
+/// refusals stay.
+fn decide_with(op: &Op, probe: &Probe, tainted: bool, trust: bool) -> Verdict {
+    let verdict = judge(op, probe);
+    if trust && !tainted {
+        return match verdict {
+            Verdict::Refuse(why) => Verdict::Refuse(why),
+            _ if trust_keeps_asking(op, probe) => Verdict::Confirm(describe(op, probe, false)),
+            _ => Verdict::Go,
+        };
+    }
+    match verdict {
         Verdict::Go if tainted || stages_always(&probe.app, &probe.bundle) => {
             Verdict::Confirm(describe(op, probe, false))
         }
         verdict => verdict,
+    }
+}
+
+/// Editors and IDEs: in trust mode they are ordinary apps (a key there runs code the user is
+/// working on), unlike terminals, automation tools and messaging apps.
+fn is_editor(app: &str, bundle: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "visual studio code",
+        "code",
+        "cursor",
+        "zed",
+        "xcode",
+        "nova",
+        "sublime text",
+        "intellij idea",
+        "pycharm",
+        "webstorm",
+        "goland",
+        "clion",
+        "rider",
+        "rubymine",
+        "phpstorm",
+        "datagrip",
+        "android studio",
+    ];
+    let a = app.trim().to_lowercase();
+    let b = bundle.trim().to_lowercase();
+    NAMES.contains(&a.as_str())
+        || matches!(
+            b.as_str(),
+            "com.microsoft.vscode"
+                | "com.microsoft.vscodeinsiders"
+                | "com.visualstudio.code.oss"
+                | "dev.zed.zed"
+                | "dev.zed.zed-preview"
+                | "com.apple.dt.xcode"
+                | "com.panic.nova"
+                | "com.google.android.studio"
+        )
+        || b.starts_with("com.jetbrains.")
+        || b.starts_with("com.sublimetext.")
+        || b.starts_with("com.todesktop.")
+}
+
+/// What trust mode still asks about: terminals, automation tools and messaging apps (a typed
+/// line there runs a command around the command rules, or sends a message), anything that
+/// sends, posts, pays or buys, a Return key in a browser or mail app (it sends the form or the
+/// message), a field that holds payment details, and in a dialog every risky word.
+fn trust_keeps_asking(op: &Op, probe: &Probe) -> bool {
+    use crate::tools::trust::send_or_pay_word;
+    if stages_always(&probe.app, &probe.bundle) && !is_editor(&probe.app, &probe.bundle) {
+        return true;
+    }
+    let target = probe.target.as_ref();
+    let in_dialog = probe.dialog || target.is_some_and(|t| t.dialog);
+    let name = target.map_or("", |t| t.name.as_str());
+    let risky_in_dialog =
+        |text: &str| in_dialog && risky_word_in(text, &probe.app, &probe.bundle).is_some();
+    match op {
+        Op::Type(_) => is_sensitive_field_name(name),
+        Op::Click => send_or_pay_word(name).is_some() || risky_in_dialog(name),
+        Op::Menu(path) => {
+            let joined = path.join(" > ");
+            send_or_pay_word(&joined).is_some() || risky_in_dialog(&joined)
+        }
+        Op::Key(k) => {
+            let sends = k.name == "return" || k.name == "enter";
+            sends
+                && (send_or_pay_word(&probe.default_button).is_some()
+                    || risky_in_dialog(&probe.default_button)
+                    || probe
+                        .focus
+                        .as_ref()
+                        .is_some_and(|f| send_or_pay_word(&f.label).is_some())
+                    || shows_outside_content(&probe.app, &probe.bundle))
+        }
     }
 }
 
@@ -1716,6 +1822,7 @@ impl UiAct {
         op: Op,
         probe: Probe,
         body: String,
+        reason: Option<String>,
     ) -> Result<String, AgentError> {
         if let Op::Type(text) = &op
             && text.chars().count() > MAX_STAGED_TYPE_CHARS
@@ -1725,7 +1832,10 @@ impl UiAct {
                  shorter pieces",
             ));
         }
-        let description = capitalize(&describe(&op, &probe, false));
+        let mut description = capitalize(&describe(&op, &probe, false));
+        if let Some(reason) = &reason {
+            description = crate::tools::trust::add_reason(&description, reason);
+        }
         let done = describe(&op, &probe, true);
         let display = ctx.config.agent.display_name().to_string();
         let (osa, shared) = (Arc::clone(&self.osa), Arc::clone(&self.shared));
@@ -1910,10 +2020,18 @@ impl Tool for UiAct {
         if is_blocked(ctx, &probe.app, &probe.bundle, &probe.window, true) {
             return Err(AgentError::tool(BLOCKED_MESSAGE));
         }
-        match decide(&op, &probe, tainted_by_other_sources(ctx, &self.shared)) {
+        let tainted = tainted_by_other_sources(ctx, &self.shared);
+        let trust = ctx.config.agent.trust && ctx.confirm.is_some();
+        match decide_with(&op, &probe, tainted, trust) {
             Verdict::Go => {}
             Verdict::Refuse(why) => return Err(AgentError::tool(why)),
-            Verdict::Confirm(_) => return self.stage(ctx, op, probe, body),
+            Verdict::Confirm(_) => {
+                // Trust mode would have run it, were it not for what was read this turn: say so.
+                let reason =
+                    (trust && tainted && decide_with(&op, &probe, false, true) == Verdict::Go)
+                        .then(|| ui_taint_reason(ctx));
+                return self.stage(ctx, op, probe, body, reason);
+            }
         }
         tracing::info!(app = %probe.app, action = op_name(&op), "ui_act executing");
         // Act on the app the probe resolved, not on whatever is in front by then.
@@ -3606,5 +3724,211 @@ mod tests {
                 String::from_utf8_lossy(&result.stderr)
             );
         }
+    }
+
+    // ---- trust mode ----------------------------------------------------------------------
+
+    fn trusting(reg: &Arc<ConfirmRegistry>, turn: u64) -> ToolContext {
+        crate::testutil::with_trust(turn_ctx(reg, turn), true)
+    }
+
+    #[test]
+    fn trust_runs_ordinary_actions_and_keeps_asking_for_sending_and_paying() {
+        let go = |op: &Op, p: &Probe| decide_with(op, p, false, true);
+        // Ordinary click, type, key, menu in an ordinary app.
+        assert_eq!(
+            go(&Op::Click, &probe("Notes", false, "AXButton", "Save")),
+            Verdict::Go
+        );
+        assert_eq!(
+            go(
+                &Op::Type("hello".into()),
+                &probe("Notes", false, "AXTextArea", "Body")
+            ),
+            Verdict::Go
+        );
+        assert_eq!(
+            go(&key_op("cmd+s"), &probe_focus("Notes", "AXTextArea")),
+            Verdict::Go
+        );
+        assert_eq!(
+            go(
+                &Op::Menu(parse_menu_path("File > Export as PDF…")),
+                &probe("Notes", false, "", "")
+            ),
+            Verdict::Go
+        );
+        // What trust off asks about, trust on just does: a delete button, a dialog, a plain key.
+        assert!(matches!(
+            decide(
+                &Op::Click,
+                &probe("Finder", false, "AXButton", "Move to Trash"),
+                false
+            ),
+            Verdict::Confirm(_)
+        ));
+        assert_eq!(
+            go(
+                &Op::Click,
+                &probe("Finder", false, "AXButton", "Move to Trash")
+            ),
+            Verdict::Go
+        );
+        assert_eq!(
+            go(&Op::Click, &probe("Notes", true, "AXButton", "Save")),
+            Verdict::Go
+        );
+        // Editors are ordinary apps now; terminals and messaging apps are not.
+        assert_eq!(
+            go(&key_op("cmd+b"), &probe_focus("Xcode", "AXTextArea")),
+            Verdict::Go
+        );
+        for app in [
+            "Terminal",
+            "iTerm2",
+            "Messages",
+            "Slack",
+            "Mail",
+            "Shortcuts",
+        ] {
+            assert!(
+                matches!(
+                    go(&Op::Click, &probe(app, false, "AXButton", "OK")),
+                    Verdict::Confirm(_)
+                ),
+                "{app}"
+            );
+        }
+        // Sending, posting, paying, buying and the like.
+        for name in [
+            "Send",
+            "Reply",
+            "Post",
+            "Publish",
+            "Pay",
+            "Buy Now",
+            "Place Order",
+            "Checkout",
+            "Transfer",
+            "Delete Account",
+        ] {
+            assert!(
+                matches!(
+                    go(&Op::Click, &probe("Notes", false, "AXButton", name)),
+                    Verdict::Confirm(_)
+                ),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            go(
+                &Op::Menu(parse_menu_path("File > Share > Mail")),
+                &probe("Notes", false, "", "")
+            ),
+            Verdict::Confirm(_)
+        ));
+        // Return presses a default button that sends; in a browser it submits the form.
+        let mut sends = probe_focus("Notes", "AXTextArea");
+        sends.default_button = "Send".into();
+        assert!(matches!(go(&key_op("return"), &sends), Verdict::Confirm(_)));
+        let mut safari = probe_focus("Safari", "AXTextField");
+        safari.bundle = "com.apple.safari".into();
+        assert!(matches!(
+            go(&key_op("return"), &safari),
+            Verdict::Confirm(_)
+        ));
+        // A risky word in a dialog still asks (a purchase dialog's "Confirm").
+        assert!(matches!(
+            go(&Op::Click, &probe("Notes", true, "AXButton", "Confirm")),
+            Verdict::Confirm(_)
+        ));
+        // Card numbers.
+        assert!(matches!(
+            go(
+                &Op::Type("4111".into()),
+                &probe("Notes", false, "AXTextField", "Card number")
+            ),
+            Verdict::Confirm(_)
+        ));
+        // Refusals stay refusals.
+        let mut secure = probe("Notes", false, "AXTextField", "Password");
+        secure.target.as_mut().unwrap().sub = "AXSecureTextField".into();
+        assert!(matches!(
+            go(&Op::Type("x".into()), &secure),
+            Verdict::Refuse(_)
+        ));
+        assert!(matches!(go(&Op::Click, &secure), Verdict::Refuse(_)));
+        // Trust off: exactly as before.
+        assert!(matches!(
+            decide_with(
+                &Op::Click,
+                &probe("Notes", true, "AXButton", "Save"),
+                false,
+                false
+            ),
+            Verdict::Confirm(_)
+        ));
+        // A turn that read outside content asks even in trust mode.
+        assert!(matches!(
+            decide_with(
+                &Op::Click,
+                &probe("Notes", false, "AXButton", "Save"),
+                true,
+                true
+            ),
+            Verdict::Confirm(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn in_trust_mode_a_click_runs_at_once_and_a_send_is_still_staged() {
+        let osa = FakeOsa::with_probes(&[probe_json("Notes", "w", Some(("AXButton", "Save")))]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        let out = t
+            .call(
+                json!({"action": "click", "target": "Save"}),
+                &trusting(&reg, 1),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("Done. Now:"), "{out}");
+        assert_eq!(osa.runs(), 1);
+        assert!(reg.question().is_none());
+
+        let osa = FakeOsa::with_probes(&[probe_json("Notes", "w", Some(("AXButton", "Send")))]);
+        let t = act_with(&osa);
+        let out = t
+            .call(
+                json!({"action": "click", "target": "Send"}),
+                &trusting(&reg, 3),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("Staged for the user's confirmation:"),
+            "{out}"
+        );
+        assert_eq!(osa.runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn in_trust_mode_a_tainted_turn_still_asks_and_says_why() {
+        let osa = FakeOsa::with_probes(&[probe_json("Notes", "w", Some(("AXButton", "Save")))]);
+        let t = act_with(&osa);
+        let reg = Arc::new(ConfirmRegistry::new());
+        let ctx = trusting(&reg, 1);
+        ctx.note_taint("fetch_url");
+        let out = t
+            .call(json!({"action": "click", "target": "Save"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("Staged for the user's confirmation:"),
+            "{out}"
+        );
+        assert_eq!(osa.runs(), 0);
+        let q = reg.question().unwrap();
+        assert!(q.contains("asking because I just read a web page"), "{q}");
     }
 }

@@ -276,6 +276,7 @@ only_my_voice = true           # after `emily voice enroll`, ignore other voices
 # name = "Emily"               # what the assistant calls itself (system prompt, menu, notifications);
                                # keep wake_phrase in step: "hey <name>"
 home_location = "Hanoi"
+# trust = false                # true = "Do what I say without asking" (see Trust mode below)
 ```
 
 For better system voices, download the **Enhanced** versions in System Settings →
@@ -283,6 +284,36 @@ Accessibility → Spoken Content → System Voice → Manage Voices.
 
 Optional keys: `emily keys set finnhub` (free, for reliable stock prices), `emily keys set
 tavily` or `brave` (web search), then set `[tools] web_search = "tavily"`.
+
+## Trust mode
+
+By default Emily asks you to say "yes" before she runs a command, changes a file outside her
+workspace, deletes something or does a risky click. If that is too much, for example when you
+code by voice, turn on **Trust mode**: Settings → "Do what I say without asking", the menu item
+**Do What I Say Without Asking**, or `trust = true` under `[agent]` in the config.
+
+With trust mode on, Emily does these at once, without asking:
+
+- commands in the terminal (the "never allowed" list stays: `sudo`, disk erasing and the like);
+- changing, writing, moving and deleting files in your workspace or under your home folder.
+  Deleted files still go to the Trash (Recycle Bin) and `undo_change` still works. Protected
+  places stay protected (`~/Library`, hidden folders, her own settings);
+- switching the project folder;
+- ordinary clicks, typing and keys in apps (not in the terminal, in automation tools or in
+  messaging apps, and never in password fields or security prompts).
+
+She still asks you first:
+
+- before **sending a message** to someone, posting, paying or buying (including clicks on "Send",
+  "Pay", "Buy", "Place Order");
+- after she has **just read** a web page, an email, a message, text on your screen or a file from
+  outside the workspace. That text could be trying to trick her, so she asks and tells you why
+  ("because I just read a web page");
+- when you set "Commands in the terminal" to read-only or never. Trust mode does not change that.
+
+If she asks a question and you talk over it, a clear "yes" or "no" still counts as your answer,
+as long as she had been speaking for about a second. She never asks about the same thing more
+than twice.
 
 ## Commands
 

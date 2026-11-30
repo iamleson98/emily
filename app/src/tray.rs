@@ -170,6 +170,8 @@ pub struct TrayModel {
     pub prompt: Option<String>,
     /// The background task's status line ("Working on: chess program, 2 min").
     pub task: Option<String>,
+    /// Trust mode (`agent.trust`) is on: the menu's switch is ticked.
+    pub trust: bool,
 }
 
 /// Everything the menu shows, computed from the model. [`TrayView::refresh`] compares it with
@@ -206,6 +208,7 @@ impl TrayModel {
             name: cfg.agent.display_name().to_owned(),
             prompt: None,
             task: None,
+            trust: cfg.agent.trust,
         }
     }
 
@@ -380,6 +383,7 @@ enum MenuAction {
     OpenMemory,
     EditConfig,
     ReloadConfig,
+    ToggleTrust,
     ToggleLogin,
     Quit,
 }
@@ -394,6 +398,7 @@ struct MenuIds {
     memory: MenuId,
     edit: MenuId,
     reload: MenuId,
+    trust: MenuId,
     login: MenuId,
     quit: MenuId,
 }
@@ -409,6 +414,7 @@ impl MenuIds {
             (&self.memory, MenuAction::OpenMemory),
             (&self.edit, MenuAction::EditConfig),
             (&self.reload, MenuAction::ReloadConfig),
+            (&self.trust, MenuAction::ToggleTrust),
             (&self.login, MenuAction::ToggleLogin),
             (&self.quit, MenuAction::Quit),
         ];
@@ -441,6 +447,7 @@ struct TrayView {
     last: MenuItem,
     talk: MenuItem,
     mode_items: [CheckMenuItem; 3],
+    trust: CheckMenuItem,
     login: CheckMenuItem,
     ids: MenuIds,
     model: TrayModel,
@@ -482,6 +489,7 @@ impl TrayView {
         let memory = MenuItem::new("Open Memory", true, None);
         let edit = MenuItem::new("Edit Config", true, None);
         let reload = MenuItem::new("Reload Config", true, None);
+        let trust = CheckMenuItem::new(TRUST_LABEL, true, model.trust, None);
         let login = CheckMenuItem::new("Start at Login", true, login_item::is_enabled(), None);
         let quit = MenuItem::new(format!("Quit {}", model.name), true, None);
         let menu = Menu::new();
@@ -492,7 +500,7 @@ impl TrayView {
         );
         menu.append_items(&[
             &status, &talk, &mode_menu, &train, &sep1, &last, &sep2, &settings, &setup, &workspace,
-            &memory, &edit, &reload, &login, &sep3, &quit,
+            &memory, &edit, &reload, &trust, &login, &sep3, &quit,
         ])
         .context("could not build the tray menu")?;
         let ids = MenuIds {
@@ -509,6 +517,7 @@ impl TrayView {
             memory: memory.id().clone(),
             edit: edit.id().clone(),
             reload: reload.id().clone(),
+            trust: trust.id().clone(),
             login: login.id().clone(),
             quit: quit.id().clone(),
         };
@@ -538,6 +547,7 @@ impl TrayView {
             last,
             talk,
             mode_items,
+            trust,
             login,
             ids,
             model,
@@ -654,6 +664,8 @@ impl TrayView {
     }
 
     fn set_config(&mut self, cfg: &Config) {
+        self.trust.set_checked(cfg.agent.trust);
+        self.model.trust = cfg.agent.trust;
         self.model.hotkey_label = pretty_hotkey(&cfg.hotkey.key);
         self.model.wake_phrase = title_case(&cfg.assistant.wake_phrase);
         self.mode_items[0].set_text(mode_label(AssistantMode::Wake, &self.model.wake_phrase));
@@ -663,6 +675,17 @@ impl TrayView {
     fn sync_login_item(&self) {
         self.login.set_checked(login_item::is_enabled());
     }
+}
+
+/// The tray's trust switch, in plain words.
+const TRUST_LABEL: &str = "Do What I Say Without Asking";
+
+/// Flip trust mode in the config file at `path` (`current` is what it says now) and return the
+/// new value. Only `agent.trust` is written; the user's comments and the rest stay.
+fn toggled_trust(path: &std::path::Path, current: bool) -> Result<bool> {
+    let wanted = !current;
+    crate::gui::settings::save_trust(path, wanted)?;
+    Ok(wanted)
 }
 
 fn open_workspace(cfg: &Config) {
@@ -924,10 +947,23 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
             }
             Event::UserEvent(event @ (TrayEvent::Menu(_) | TrayEvent::ReloadConfig)) => {
                 let Some(v) = view.as_mut() else { return };
-                let action = match &event {
+                let mut action = match &event {
                     TrayEvent::Menu(menu) => v.ids.action(&menu.id),
                     _ => Some(MenuAction::ReloadConfig),
                 };
+                // Trust mode: write the new value into the config file (comments stay), then
+                // reload it like "Reload Config" does.
+                if action == Some(MenuAction::ToggleTrust) {
+                    action = match toggled_trust(&config_path, cfg.agent.trust) {
+                        Ok(_) => Some(MenuAction::ReloadConfig),
+                        Err(e) => {
+                            v.set_notice(Some(format!("Could not change trust mode: {e:#}")));
+                            // The menu flipped the tick by itself: put it back.
+                            v.trust.set_checked(cfg.agent.trust);
+                            None
+                        }
+                    };
+                }
                 match action {
                     Some(MenuAction::Talk) => {
                         inputs.send(if v.model.is_active() {
@@ -1009,6 +1045,8 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
                         }
                         Err(e) => v.set_notice(Some(format!("Config error: {e}"))),
                     },
+                    // Turned into a reload above.
+                    Some(MenuAction::ToggleTrust) => {}
                     Some(MenuAction::Quit) => quit(&inputs, ready, v, control_flow),
                     None => {}
                 }
@@ -1080,6 +1118,44 @@ fn quit(inputs: &InputSender, ready: bool, view: &mut TrayView, control_flow: &m
         view.set_notice(Some("Quitting\u{2026}".into()));
     } else {
         *control_flow = ControlFlow::Exit;
+    }
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+
+    #[test]
+    fn the_menu_switch_follows_the_config_and_writes_it_back() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "# mine\n[agent]\nname = \"Emily\"  # her name\n").expect("write");
+        assert!(!TrayModel::new(&Config::load_from(&path).expect("config"), None).trust);
+        // Switch on: the new value comes back and the file says so; the comments stay.
+        assert!(toggled_trust(&path, false).expect("on"));
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            text.contains("# mine") && text.contains("# her name"),
+            "{text}"
+        );
+        let cfg = Config::load_from(&path).expect("config");
+        assert!(cfg.agent.trust);
+        assert!(TrayModel::new(&cfg, None).trust);
+        // And off again.
+        assert!(!toggled_trust(&path, true).expect("off"));
+        assert!(!Config::load_from(&path).expect("config").agent.trust);
+    }
+
+    #[test]
+    fn a_broken_config_is_reported_not_overwritten() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[agent\nname = ").expect("write");
+        assert!(toggled_trust(&path, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "[agent\nname = "
+        );
     }
 }
 

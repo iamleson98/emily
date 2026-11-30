@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use emily_agent::agent::UserTurn;
 use emily_agent::speech::{SentenceChunker, sanitize_for_speech, verbatim_for_speech};
-use emily_agent::{Agent, AgentError, AgentEvent, TurnOutcome};
+use emily_agent::{Agent, AgentError, AgentEvent, QuestionPlayed, TurnOutcome};
 use emily_audio::{Cue, Player};
 use emily_tts::{Speech, TextToSpeech, TtsError};
 use futures::future::BoxFuture;
@@ -257,6 +257,16 @@ impl PlayGate {
             queued: st.replies.len(),
             drained: st.play_until <= cutoff,
         }
+    }
+
+    /// How long the first reply sentence had been audible when the gate was closed (a barge-in
+    /// or a cancel). `None` while the gate is open or when no reply sentence was queued;
+    /// zero when the gate closed before it started.
+    pub fn first_reply_audible_until_close(&self) -> Option<Duration> {
+        let st = lock(&self.state);
+        let closed = st.closed?;
+        let first = st.replies.first()?;
+        Some(closed.saturating_duration_since(first.starts_at))
     }
 
     /// What was heard when the gate was closed (or just now, if it is still open).
@@ -549,21 +559,45 @@ pub fn question_heard_completely(
         && gate.playback().queued == sentences_sent
 }
 
+/// How a confirmation question was delivered: [`QuestionPlayed::Complete`] when the user heard
+/// all of it (see [`question_heard_completely`]); [`QuestionPlayed::CutByUser`] when they talked
+/// over it (or it was cancelled) after it had been playing for a while and nothing failed, which
+/// lets that interruption answer it if it is a clear yes; otherwise [`QuestionPlayed::Incomplete`].
+pub fn question_played(
+    report: &WorkerReport,
+    gate: &PlayGate,
+    sentences_sent: usize,
+    cancelled: bool,
+) -> QuestionPlayed {
+    if question_heard_completely(report, gate, sentences_sent, cancelled) {
+        return QuestionPlayed::Complete;
+    }
+    if report.failures == 0
+        && let Some(heard) = gate.first_reply_audible_until_close()
+    {
+        return QuestionPlayed::CutByUser { heard };
+    }
+    QuestionPlayed::Incomplete
+}
+
 /// Speak a notice (an announcement) and then, in full and exactly as written, the confirmation
-/// `question` that was pending when it interrupted. Returns whether the user heard all of the
-/// question: not cancelled, nothing failed, everything played.
+/// `question` that was pending when it interrupted. Returns how the question was delivered.
 pub async fn speak_notice_then_question(
     tts: Arc<dyn TextToSpeech>,
     gate: Arc<PlayGate>,
     cancel: CancellationToken,
     notice: &str,
     question: &str,
-) -> bool {
+) -> QuestionPlayed {
     let sink = SpeechSink::start(tts, Arc::clone(&gate), cancel.clone(), || {});
     sink.say(notice.to_owned()).await;
     let queued = sink.say_reply(verbatim_for_speech(question)).await;
     let report = sink.finish().await;
-    queued && question_heard_completely(&report, &gate, 1, cancel.is_cancelled())
+    if queued {
+        question_played(&report, &gate, 1, cancel.is_cancelled())
+    } else {
+        QuestionPlayed::Incomplete
+    }
 }
 
 /// Callbacks for what happens during a turn. All default to no-ops.
@@ -1469,7 +1503,7 @@ mod tests {
             question,
         )
         .await;
-        assert!(heard);
+        assert_eq!(heard, QuestionPlayed::Complete);
         // The notice is not delayed; the question follows it, exactly.
         assert_eq!(*lock(&tts.calls), ["Your timer is done.", question]);
 
@@ -1483,6 +1517,46 @@ mod tests {
             question,
         )
         .await;
-        assert!(!heard);
+        assert_eq!(heard, QuestionPlayed::Incomplete);
+    }
+
+    #[tokio::test]
+    async fn a_question_cut_by_the_user_reports_how_long_it_was_heard() {
+        let ok_report = WorkerReport {
+            spoken: 1,
+            failures: 0,
+        };
+        let (_out, gate, tts) = setup(None);
+        let sink = SpeechSink::start(tts, Arc::clone(&gate), CancellationToken::new(), || {});
+        assert!(sink.say_reply("Question.".into()).await);
+        sink.finish().await;
+        assert_eq!(
+            question_played(&ok_report, &gate, 1, false),
+            QuestionPlayed::Complete
+        );
+        // Not cut yet: nothing to measure.
+        assert_eq!(gate.first_reply_audible_until_close(), None);
+        // Cut by a barge-in: the gate closed after the question had started.
+        gate.close_and_stop();
+        assert!(matches!(
+            question_played(&ok_report, &gate, 1, true),
+            QuestionPlayed::CutByUser { .. }
+        ));
+        // A failed sentence is never "heard enough".
+        let failed = WorkerReport {
+            spoken: 1,
+            failures: 1,
+        };
+        assert_eq!(
+            question_played(&failed, &gate, 1, true),
+            QuestionPlayed::Incomplete
+        );
+        // Closed before anything was queued: nothing was heard.
+        let (_out, empty, _tts) = setup(None);
+        empty.close_and_stop();
+        assert_eq!(
+            question_played(&ok_report, &empty, 1, true),
+            QuestionPlayed::Incomplete
+        );
     }
 }

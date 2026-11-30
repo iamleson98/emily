@@ -315,7 +315,7 @@ impl Tool for SetProject {
                 "now working in {name}; file paths and commands start there"
             ))
         });
-        ctx.stage(action)
+        ctx.stage_or_run(action).await
     }
 }
 
@@ -574,5 +574,48 @@ mod tests {
             .await
             .unwrap();
         assert!(out.starts_with("Moved"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn in_trust_mode_the_project_is_set_at_once_and_still_validated() {
+        let f = fx();
+        std::fs::create_dir_all(f.home.join("Documents/emily")).unwrap();
+        let trusting = |turn| crate::testutil::with_trust(ctx(&f, turn), true);
+        let out = f
+            .tool
+            .call(json!({"path": "~/Documents/emily"}), &trusting(1))
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("Done: now working in ~/Documents/emily"),
+            "{out}"
+        );
+        assert_eq!(f.state.get().unwrap(), f.home.join("Documents/emily"));
+        assert!(f.reg.question().is_none());
+        // Protected folders are still refused.
+        assert!(
+            f.tool
+                .call(json!({"path": "~/.ssh"}), &trusting(2))
+                .await
+                .is_err()
+        );
+        // After outside content was read this turn it asks, and says why.
+        std::fs::create_dir_all(f.home.join("Documents/other2")).unwrap();
+        let c = trusting(3);
+        c.note_taint("web_search");
+        let out = f
+            .tool
+            .call(json!({"path": "~/Documents/other2"}), &c)
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("Staged for the user's confirmation:"),
+            "{out}"
+        );
+        assert!(
+            out.contains("asking because I just read a web page"),
+            "{out}"
+        );
+        assert_eq!(f.state.get().unwrap(), f.home.join("Documents/emily"));
     }
 }

@@ -768,6 +768,11 @@ pub struct AgentConfig {
     pub coding_agent_command: Vec<String>,
     /// Timeout for the coding agent, seconds.
     pub coding_agent_timeout_secs: u64,
+    /// Trust mode: do what the user says without asking first. Commands, file changes, project
+    /// switches and ordinary clicks and typing run at once. Emily still asks before sending
+    /// messages, paying or buying, never touches protected places, and still asks in a turn
+    /// that has just read a web page, mail, a message or other outside text. Default: off.
+    pub trust: bool,
 }
 
 impl AgentConfig {
@@ -793,6 +798,7 @@ impl Default for AgentConfig {
             max_tool_rounds: 8,
             coding_agent_command: Vec::new(),
             coding_agent_timeout_secs: 900,
+            trust: false,
         }
     }
 }
@@ -1162,6 +1168,18 @@ mod tests {
         let cfg = Config::from_toml("[tools]\nsystem_status = false\n").unwrap();
         assert!(!cfg.tools.system_status);
         assert_eq!(cfg.tools.run_command, CommandMode::Confirm);
+    }
+
+    #[test]
+    fn trust_mode_is_off_by_default_and_parses_as_a_yes_no() {
+        assert!(!Config::default().agent.trust);
+        assert!(!Config::from_toml("").unwrap().agent.trust);
+        let cfg = Config::from_toml("[agent]\ntrust = true\n").unwrap();
+        assert!(cfg.agent.trust);
+        let again = Config::from_toml(&cfg.to_toml().unwrap()).unwrap();
+        assert!(again.agent.trust);
+        assert!(Config::from_toml("[agent]\ntrust = \"yes\"\n").is_err());
+        assert!(Config::from_toml("[agent]\ntrust = 1\n").is_err());
     }
 
     #[test]

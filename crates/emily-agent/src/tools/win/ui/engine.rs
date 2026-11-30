@@ -26,7 +26,7 @@ use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 
 use super::policy::{
-    BLOCKED_MESSAGE, KeyPress, check_app_allowed, clean, is_blocked_app, is_explorer,
+    BLOCKED_MESSAGE, KeyPress, check_app_allowed, clean, is_blocked_app, is_editor, is_explorer,
     is_password_name, is_sensitive_field_name, is_text_role, parse_key, parse_menu_path,
     risky_word_in, role_label, shows_outside_content, stages_always,
 };
@@ -759,12 +759,76 @@ pub(crate) fn judge(op: &Op, probe: &Probe) -> Verdict {
 /// [`judge`], plus the rules that do not depend on the action itself: in a terminal, messaging,
 /// editor or automation app every type, key, click and menu is staged, and so is everything in a
 /// turn that read content from outside the user's control (`tainted`).
+#[cfg(test)]
 pub(crate) fn decide(op: &Op, probe: &Probe, tainted: bool) -> Verdict {
-    match judge(op, probe) {
+    decide_with(op, probe, tainted, false)
+}
+
+/// [`decide`] with trust mode (`trust`): in a turn that read nothing from outside, everything
+/// [`judge`] would only ask about runs at once, except what [`trust_keeps_asking`] names. The
+/// refusals stay.
+pub(crate) fn decide_with(op: &Op, probe: &Probe, tainted: bool, trust: bool) -> Verdict {
+    let verdict = judge(op, probe);
+    if trust && !tainted {
+        return match verdict {
+            Verdict::Refuse(why) => Verdict::Refuse(why),
+            _ if trust_keeps_asking(op, probe) => Verdict::Confirm(describe(op, probe, false)),
+            _ => Verdict::Go,
+        };
+    }
+    match verdict {
         Verdict::Go if tainted || stages_always(&probe.app) => {
             Verdict::Confirm(describe(op, probe, false))
         }
         verdict => verdict,
+    }
+}
+
+/// What trust mode still asks about: terminals, automation tools and messaging apps (a typed
+/// line there runs a command around the command rules, or sends a message), anything that
+/// sends, posts, pays or buys, a Return key in a browser or mail app (it sends the form or the
+/// message), a field that holds payment details, and in a dialog every risky word.
+fn trust_keeps_asking(op: &Op, probe: &Probe) -> bool {
+    use crate::tools::trust::send_or_pay_word;
+    if stages_always(&probe.app) && !is_editor(&probe.app) {
+        return true;
+    }
+    let target = probe.target.as_ref();
+    let in_dialog = probe.dialog || target.is_some_and(|t| t.dialog);
+    let name = target.map_or("", |t| t.name.as_str());
+    let risky_in_dialog = |text: &str| in_dialog && risky_word_in(text, &probe.app).is_some();
+    match op {
+        Op::Type(_) => is_sensitive_field_name(name),
+        Op::Click => send_or_pay_word(name).is_some() || risky_in_dialog(name),
+        Op::Menu(path) => {
+            let joined = path.join(" > ");
+            send_or_pay_word(&joined).is_some() || risky_in_dialog(&joined)
+        }
+        Op::Key(k) => {
+            let sends = k.name == "return" || k.name == "enter";
+            sends
+                && (send_or_pay_word(&probe.default_button).is_some()
+                    || risky_in_dialog(&probe.default_button)
+                    || probe
+                        .focus
+                        .as_ref()
+                        .is_some_and(|f| send_or_pay_word(&f.label).is_some())
+                    || shows_outside_content(&probe.app))
+        }
+    }
+}
+
+/// Why trust mode still asks in this turn: the first outside source, or the screen text.
+fn ui_taint_reason(ctx: &ToolContext) -> String {
+    let others: Vec<String> = ctx
+        .taint_sources()
+        .into_iter()
+        .filter(|s| !UI_OWN_SOURCES.contains(&s.as_str()))
+        .collect();
+    if others.is_empty() {
+        "I just read text from a browser or messaging app".to_owned()
+    } else {
+        crate::tools::trust::taint_reason(&others)
     }
 }
 
@@ -852,6 +916,7 @@ impl UiAct {
         op: Op,
         probe: Probe,
         env: Env,
+        reason: Option<String>,
     ) -> Result<String, AgentError> {
         if let Op::Type(text) = &op
             && text.chars().count() > MAX_STAGED_TYPE_CHARS
@@ -861,7 +926,10 @@ impl UiAct {
                  shorter pieces",
             ));
         }
-        let description = capitalize(&describe(&op, &probe, false));
+        let mut description = capitalize(&describe(&op, &probe, false));
+        if let Some(reason) = &reason {
+            description = crate::tools::trust::add_reason(&description, reason);
+        }
         let done = describe(&op, &probe, true);
         let display = ctx.config.agent.display_name().to_string();
         let (runner, shared) = (Arc::clone(&self.runner), Arc::clone(&self.shared));
@@ -987,10 +1055,18 @@ impl Tool for UiAct {
         if is_blocked(ctx, &probe.app, &probe.window, true) {
             return Err(AgentError::tool(BLOCKED_MESSAGE));
         }
-        match decide(&op, &probe, tainted_by_other_sources(ctx, &self.shared)) {
+        let tainted = tainted_by_other_sources(ctx, &self.shared);
+        let trust = ctx.config.agent.trust && ctx.confirm.is_some();
+        match decide_with(&op, &probe, tainted, trust) {
             Verdict::Go => {}
             Verdict::Refuse(why) => return Err(AgentError::tool(why)),
-            Verdict::Confirm(_) => return self.stage(ctx, op, probe, env),
+            Verdict::Confirm(_) => {
+                // Trust mode would have run it, were it not for what was read this turn: say so.
+                let reason =
+                    (trust && tainted && decide_with(&op, &probe, false, true) == Verdict::Go)
+                        .then(|| ui_taint_reason(ctx));
+                return self.stage(ctx, op, probe, env, reason);
+            }
         }
         tracing::info!(app = %probe.app, action = op_name(&op), "ui_act executing");
         // Act on the app the probe resolved, not on whatever is in front by then.

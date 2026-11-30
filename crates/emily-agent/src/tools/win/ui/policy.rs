@@ -314,6 +314,32 @@ pub(crate) fn stages_always(app: &str) -> bool {
     STAGE_ALWAYS_APPS.contains(&norm_app(app).as_str())
 }
 
+/// Editors and IDEs (lowercase process names): in trust mode they are ordinary apps, unlike
+/// terminals, automation tools and messaging apps.
+pub(crate) fn is_editor(app: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "code",
+        "code - insiders",
+        "cursor",
+        "zed",
+        "devenv",
+        "idea64",
+        "idea",
+        "pycharm64",
+        "webstorm64",
+        "goland64",
+        "clion64",
+        "rider64",
+        "rubymine64",
+        "phpstorm64",
+        "datagrip64",
+        "studio64",
+        "notepad++",
+        "sublime_text",
+    ];
+    NAMES.contains(&norm_app(app).as_str())
+}
+
 /// File Explorer.
 pub(crate) fn is_explorer(app: &str) -> bool {
     norm_app(app) == "explorer"

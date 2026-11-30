@@ -51,6 +51,7 @@ pub mod stock;
 pub mod system_status;
 pub mod task;
 pub mod timers;
+pub mod trust;
 pub mod undo;
 pub mod weather;
 pub mod web_search;

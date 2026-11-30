@@ -965,6 +965,13 @@ impl Agent {
         self.confirm.mark_played(self.user_turns, complete);
     }
 
+    /// Like [`Agent::confirmation_played`], with how the question ended: when the user talked
+    /// over it after it had played for a while ([`crate::QuestionPlayed::CutByUser`]), their
+    /// interruption may itself be the answer.
+    pub fn confirmation_delivered(&self, played: crate::QuestionPlayed) {
+        self.confirm.mark_delivered(self.user_turns, played);
+    }
+
     /// Receive progress notes from long-running tools (`deep_work`: "Wrote parser.py") for the
     /// turns that follow. Replaces any earlier sink; senders are never blocked and a closed
     /// receiver is ignored.
@@ -2658,15 +2665,9 @@ mod tests {
             Some(AgentEvent::Confirmation { .. })
         ));
         assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
-        // Interrupted while it was played: still not.
+        // Interrupted again while it was played again: the same action is never asked about
+        // more than once in a row, so this yes runs it.
         agent.confirmation_played(false);
-        let (res, _) = run_unheard(&mut agent, "yes").await;
-        assert!(
-            matches!(res.unwrap(), TurnOutcome::Completed { text } if text.contains("haven't done"))
-        );
-        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
-        // Played to the end this time: the next yes runs it.
-        agent.confirmation_played(true);
         let (res, _) = run_unheard(&mut agent, "yes").await;
         assert_eq!(
             res.unwrap(),
@@ -2677,6 +2678,63 @@ mod tests {
         assert_eq!(ran.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(provider.requests().len(), 1, "never reached the model");
         assert_valid(agent.history());
+    }
+
+    #[tokio::test]
+    async fn a_yes_that_cuts_the_question_off_after_a_while_runs_it_without_asking_again() {
+        let (mut agent, provider, ran) = staged_agent(
+            vec![tool_turn_reply(vec![stage_call("a", "Do it")])],
+            vec![],
+        )
+        .await;
+        run_unheard(&mut agent, "do it").await.0.unwrap();
+        // The user said "yes" over the end of the question (it had played for 2 seconds).
+        agent.confirmation_delivered(crate::QuestionPlayed::CutByUser {
+            heard: Duration::from_secs(2),
+        });
+        let (res, _) = run_unheard(&mut agent, "yes").await;
+        assert_eq!(
+            res.unwrap(),
+            TurnOutcome::Completed {
+                text: "Done: did do it.".into()
+            }
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(provider.requests().len(), 1, "never reached the model");
+    }
+
+    #[tokio::test]
+    async fn a_yes_in_the_first_moments_of_the_question_asks_once_and_then_runs_it() {
+        let (mut agent, _, ran) = staged_agent(
+            vec![tool_turn_reply(vec![stage_call("a", "Do it")])],
+            vec![],
+        )
+        .await;
+        run_unheard(&mut agent, "do it").await.0.unwrap();
+        agent.confirmation_delivered(crate::QuestionPlayed::CutByUser {
+            heard: Duration::from_millis(300),
+        });
+        let (res, events) = run_unheard(&mut agent, "yes").await;
+        assert!(
+            matches!(res.unwrap(), TurnOutcome::Completed { text } if text.contains("haven't done"))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Confirmation { .. })
+        ));
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 0);
+        // Cut early again: no third question.
+        agent.confirmation_delivered(crate::QuestionPlayed::CutByUser {
+            heard: Duration::from_millis(200),
+        });
+        let (res, _) = run_unheard(&mut agent, "yes").await;
+        assert_eq!(
+            res.unwrap(),
+            TurnOutcome::Completed {
+                text: "Done: did do it.".into()
+            }
+        );
+        assert_eq!(ran.load(AtomicOrdering::SeqCst), 1);
     }
 
     #[tokio::test]

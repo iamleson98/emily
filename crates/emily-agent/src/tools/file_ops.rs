@@ -471,7 +471,7 @@ impl FileOps {
                 if existed { "overwrote" } else { "wrote" },
             ))
         });
-        ctx.stage(action)
+        ctx.stage_or_run(action).await
     }
 }
 
@@ -818,7 +818,7 @@ impl Tool for EditFile {
                 })?;
                 Ok(format!("{deed}, keeping a backup of the original"))
             });
-            return ctx.stage(action);
+            return ctx.stage_or_run(action).await;
         }
         let backup = job.apply().await?;
         Ok(format!(
@@ -967,7 +967,7 @@ impl Tool for MakeFolder {
                     Ok(format!("created the folder {label}"))
                 },
             );
-            return ctx.stage(action);
+            return ctx.stage_or_run(action).await;
         }
         let created = tokio::task::spawn_blocking(move || make_dirs(&full))
             .await
@@ -1088,7 +1088,7 @@ impl Tool for DeleteFile {
             journal.record_trash(&full, trashed, &shown);
             Ok(format!("moved {shown} to the {bin}"))
         });
-        ctx.stage(action)
+        ctx.stage_or_run(action).await
     }
 }
 
@@ -1173,7 +1173,7 @@ impl Tool for MoveFile {
                 journal.record_move(&src, &dst, &to_shown);
                 Ok(format!("moved {from_shown} to {to_shown}"))
             });
-            return ctx.stage(action);
+            return ctx.stage_or_run(action).await;
         }
         do_move(src.clone(), dst.clone()).await?;
         ops.journal.record_move(&src, &dst, &to_shown);
@@ -2391,6 +2391,226 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         move_to_trash(&file).await.unwrap();
         assert!(!file.exists());
+    }
+
+    // ---- trust mode ----------------------------------------------------------------------
+
+    fn trusting(f: &Fixture, turn: u64) -> ToolContext {
+        crate::testutil::with_trust(ctx(f, turn, ""), true)
+    }
+
+    #[tokio::test]
+    async fn in_trust_mode_changes_outside_the_workspace_run_at_once() {
+        use super::super::files::WriteFile;
+        let f = fixture();
+        let (edit, _, mv) = tools(&f);
+        let file = f.home.join("Desktop/n.txt");
+        std::fs::write(&file, "hello world").unwrap();
+        // Edit: made now, with a backup, and nothing is waiting for a yes.
+        let out = edit
+            .call(
+                json!({"path": "~/Desktop/n.txt", "find": "world", "replace": "there"}),
+                &trusting(&f, 1),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("Done: edited line 1 of ~/Desktop/n.txt"),
+            "{out}"
+        );
+        assert_eq!(rd(&file), "hello there");
+        assert_eq!(std::fs::read_dir(&f.env.backup_dir).unwrap().count(), 1);
+        assert!(f.reg.question().is_none());
+        // Write: a new file and an overwrite (with a backup of the original).
+        let w = WriteFile(Some(f.ops.clone()));
+        let out = w
+            .call(
+                json!({"path": "~/Desktop/new.txt", "content": "v1"}),
+                &trusting(&f, 2),
+            )
+            .await
+            .unwrap();
+        assert!(out.starts_with("Done:") && out.contains("wrote"), "{out}");
+        w.call(
+            json!({"path": "~/Desktop/new.txt", "content": "v2"}),
+            &trusting(&f, 3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rd(&f.home.join("Desktop/new.txt")), "v2");
+        assert_eq!(std::fs::read_dir(&f.env.backup_dir).unwrap().count(), 2);
+        // Folder and move.
+        let mk = MakeFolder(f.ops.clone());
+        mk.call(json!({"path": "~/Desktop/box"}), &trusting(&f, 4))
+            .await
+            .unwrap();
+        assert!(f.home.join("Desktop/box").is_dir());
+        let out = mv
+            .call(
+                json!({"from": "~/Desktop/n.txt", "to": "~/Desktop/box/n.txt"}),
+                &trusting(&f, 5),
+            )
+            .await
+            .unwrap();
+        assert!(out.starts_with("Done: moved"), "{out}");
+        assert!(f.home.join("Desktop/box/n.txt").exists() && !file.exists());
+        // Inside the workspace a move asks only in a project; in trust mode it just happens.
+        assert!(f.reg.question().is_none());
+    }
+
+    #[tokio::test]
+    async fn in_trust_mode_a_delete_runs_now_through_the_trash_and_can_be_undone() {
+        let f = fixture();
+        let (_, del, _) = tools(&f);
+        let file = f.home.join("Desktop/gone.txt");
+        std::fs::write(&file, "bye").unwrap();
+        let out = del
+            .call(json!({"path": "~/Desktop/gone.txt"}), &trusting(&f, 1))
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("Done: moved ~/Desktop/gone.txt to the"),
+            "{out}"
+        );
+        assert!(!file.exists());
+        assert_eq!(
+            *f.trashed.lock().unwrap(),
+            vec![file.clone()],
+            "went through the trash"
+        );
+        assert!(f.reg.question().is_none());
+        // Journaled, so undo_change knows about it.
+        assert_eq!(f.ops.journal.len(), 1);
+        // A delete in the workspace too.
+        std::fs::write(f.ws.join("w.txt"), "x").unwrap();
+        del.call(json!({"path": "w.txt"}), &trusting(&f, 2))
+            .await
+            .unwrap();
+        assert!(!f.ws.join("w.txt").exists());
+        assert_eq!(f.trashed.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn in_trust_mode_undo_outside_the_workspace_runs_at_once() {
+        let f = fixture();
+        let (edit, _, _) = tools(&f);
+        let file = f.home.join("Desktop/n.txt");
+        std::fs::write(&file, "hello world").unwrap();
+        edit.call(
+            json!({"path": "~/Desktop/n.txt", "find": "world", "replace": "there"}),
+            &trusting(&f, 1),
+        )
+        .await
+        .unwrap();
+        let out = undo(&f).call(json!({}), &trusting(&f, 2)).await.unwrap();
+        assert!(
+            out.starts_with("Undid the edit of ~/Desktop/n.txt"),
+            "{out}"
+        );
+        assert_eq!(rd(&file), "hello world");
+        assert!(f.reg.question().is_none());
+    }
+
+    #[tokio::test]
+    async fn in_trust_mode_protected_places_are_still_refused() {
+        use super::super::files::WriteFile;
+        let f = fixture();
+        let (edit, del, mv) = tools(&f);
+        std::fs::write(f.home.join(".ssh/id_rsa"), "key").unwrap();
+        std::fs::write(f.home.join("Desktop/a.txt"), "a").unwrap();
+        let w = WriteFile(Some(f.ops.clone()));
+        for path in ["~/.ssh/id_rsa", "~/Library/x.txt", "/etc/hosts", "~/.zshrc"] {
+            assert!(
+                w.call(json!({"path": path, "content": "x"}), &trusting(&f, 1))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+            assert!(
+                edit.call(
+                    json!({"path": path, "find": "a", "replace": "b"}),
+                    &trusting(&f, 1)
+                )
+                .await
+                .is_err(),
+                "{path}"
+            );
+            assert!(
+                del.call(json!({"path": path}), &trusting(&f, 1))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+        assert!(
+            mv.call(
+                json!({"from": "~/Desktop/a.txt", "to": "~/.ssh/a.txt"}),
+                &trusting(&f, 1)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(rd(&f.home.join(".ssh/id_rsa")), "key");
+        assert!(f.home.join("Desktop/a.txt").exists());
+        assert!(f.trashed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn in_trust_mode_outside_content_read_this_turn_still_asks_and_says_why() {
+        let f = fixture();
+        let (edit, del, _) = tools(&f);
+        let file = f.home.join("Desktop/n.txt");
+        std::fs::write(&file, "hello world").unwrap();
+        let c = trusting(&f, 1);
+        c.note_taint("fetch_url");
+        let out = edit
+            .call(
+                json!({"path": "~/Desktop/n.txt", "find": "world", "replace": "there"}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(staged(&out), "{out}");
+        assert_eq!(rd(&file), "hello world");
+        let q = f.reg.question().unwrap();
+        assert!(q.contains("(asking because I just read a web page)"), "{q}");
+        // The delete asks the same way, and only the yes runs it.
+        let c = trusting(&f, 3);
+        c.note_taint("mail_read");
+        let out = del
+            .call(json!({"path": "~/Desktop/n.txt"}), &c)
+            .await
+            .unwrap();
+        assert!(staged(&out), "{out}");
+        assert!(file.exists());
+        assert!(
+            f.reg
+                .question()
+                .unwrap()
+                .contains("asking because I just read an email")
+        );
+        assert!(matches!(say(&f, 4, "yes").await, Resolution::Ran(_)));
+        assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn trust_off_changes_nothing_about_staging() {
+        let f = fixture();
+        let (edit, _, _) = tools(&f);
+        let file = f.home.join("Desktop/n.txt");
+        std::fs::write(&file, "hello world").unwrap();
+        let c = crate::testutil::with_trust(ctx(&f, 1, ""), false);
+        c.note_taint("fetch_url");
+        let out = edit
+            .call(
+                json!({"path": "~/Desktop/n.txt", "find": "world", "replace": "there"}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(staged(&out), "{out}");
+        // No reason is added when trust mode is off.
+        assert!(!f.reg.question().unwrap().contains("asking because"));
     }
 }
 

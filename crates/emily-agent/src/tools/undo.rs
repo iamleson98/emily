@@ -532,7 +532,9 @@ impl Tool for UndoChange {
         for run in &runs {
             all_inside &= run.check()?;
         }
-        if all_inside {
+        // Trust mode: reaching beyond the workspace needs no yes either (the originals are in
+        // the journal and the Trash).
+        if all_inside || ctx.trust() == super::trust::Trust::On {
             let mut done = Vec::new();
             for run in runs {
                 done.push(run.run().await?);
@@ -555,9 +557,11 @@ impl Tool for UndoChange {
                     UndoKind::Folders { .. } => "remove the folder I made",
                 }
             );
-            let action = PendingAction::new("undo_change", description, move |_| async move {
-                run.run().await
-            });
+            let action = PendingAction::new(
+                "undo_change",
+                ctx.with_trust_reason(&description),
+                move |_| async move { run.run().await },
+            );
             summary = ctx.stage(action)?;
         }
         Ok(summary)
