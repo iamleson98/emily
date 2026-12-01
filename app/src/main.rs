@@ -68,6 +68,8 @@ fn sinks_for(command: &Command) -> Sinks {
         | Command::IconSet { .. }
         | Command::InstallLoginItem
         | Command::UninstallLoginItem => Sinks::ConsoleOnly,
+        #[cfg(feature = "preview")]
+        Command::PreviewSettings { .. } => Sinks::ConsoleOnly,
     }
 }
 
@@ -110,6 +112,8 @@ async fn run_async(command: Command, ctx: &Ctx) -> Result<ExitCode> {
         | Command::IconSet { .. }
         | Command::InstallLoginItem
         | Command::UninstallLoginItem => {}
+        #[cfg(feature = "preview")]
+        Command::PreviewSettings { .. } => {}
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -138,6 +142,8 @@ fn execute(command: Command, ctx: Ctx) -> Result<ExitCode> {
         Command::Plugins => cli::plugins_cmd::run(&ctx)?,
         Command::Install(args) => cli::install_cmd::run(args)?,
         Command::IconSet { dir } => app_icon::write_iconset(&dir)?,
+        #[cfg(feature = "preview")]
+        Command::PreviewSettings { dir } => gui::preview::run(&dir)?,
         Command::InstallLoginItem => cli::login_item::install()?,
         Command::UninstallLoginItem => cli::login_item::uninstall()?,
         other => {

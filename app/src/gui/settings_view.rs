@@ -8,26 +8,26 @@
 //!
 //! The window exists only while it is open: closing it drops the view and everything it holds.
 
-use std::sync::Arc;
+use std::rc::Rc;
 
 use anyhow::Result;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::setting::{
-    SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+    SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Theme, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _, Render,
+    App, AppContext as _, Axis, Bounds, Context, Entity, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
 
+use super::Requester;
 use super::events::GuiEvent;
 use super::protocol::{GuiKind, Link, Request, Secret};
 use super::settings::SettingsForm;
 use super::settings_model::{Brain, SettingsModel, Tone, choice_id, parse_choice};
-use super::tasks::Backend;
 
 /// The open Settings window, as the owner of the windows sees it.
 pub struct SettingsWindow {
@@ -37,7 +37,7 @@ pub struct SettingsWindow {
 
 impl SettingsWindow {
     /// Open the window. `backend` does the work behind it.
-    pub fn open(cx: &mut App, backend: Arc<Backend>) -> Result<Self> {
+    pub fn open(cx: &mut App, backend: Rc<dyn Requester>) -> Result<Self> {
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("Emily Settings".into()),
@@ -52,7 +52,7 @@ impl SettingsWindow {
             ..WindowOptions::default()
         };
         let (handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| SettingsView::new(backend, window, cx))
+            cx.new(|cx| SettingsView::new(backend, 0, window, cx))
         })?;
         Ok(Self { handle, view })
     }
@@ -76,13 +76,20 @@ impl SettingsWindow {
 }
 
 /// The view inside the window.
-struct SettingsView {
+pub(super) struct SettingsView {
     model: Entity<SettingsModel>,
-    backend: Arc<Backend>,
+    backend: Rc<dyn Requester>,
+    /// The page shown first (the sidebar's order).
+    first_page: usize,
 }
 
 impl SettingsView {
-    fn new(backend: Arc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        backend: Rc<dyn Requester>,
+        first_page: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Theme::sync_system_appearance(Some(window), cx);
         window
             .observe_window_appearance(|window, cx| {
@@ -92,14 +99,18 @@ impl SettingsView {
         let model = cx.new(|_| SettingsModel::new());
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         // Closing the window ends whatever it started (a microphone check, for one).
-        let owner = Arc::clone(&backend);
+        let owner = Rc::clone(&backend);
         cx.on_release(move |_, _| owner.window_closed()).detach();
-        backend.handle(GuiKind::Settings, Request::Ready);
-        backend.handle(GuiKind::Settings, Request::ListMics);
-        Self { model, backend }
+        backend.request(GuiKind::Settings, Request::Ready);
+        backend.request(GuiKind::Settings, Request::ListMics);
+        Self {
+            model,
+            backend,
+            first_page,
+        }
     }
 
-    fn on_event(&mut self, event: GuiEvent, cx: &mut Context<Self>) {
+    pub(super) fn on_event(&mut self, event: GuiEvent, cx: &mut Context<Self>) {
         self.model.update(cx, |model, cx| {
             model.apply(event);
             cx.notify();
@@ -122,7 +133,14 @@ impl Render for SettingsView {
             div()
                 .flex_1()
                 .min_h_0()
-                .child(Settings::new("emily-settings").pages(pages))
+                .child(
+                    Settings::new("emily-settings")
+                        .pages(pages)
+                        .default_selected_index(SelectIndex {
+                            page_ix: self.first_page,
+                            group_ix: None,
+                        }),
+                )
                 .into_any_element()
         };
         v_flex()
@@ -145,7 +163,11 @@ fn centered(text: String, cx: &App) -> impl IntoElement {
 }
 
 /// The bar at the bottom: the status line, Close and Save.
-fn footer(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -> impl IntoElement {
+fn footer(
+    model: &Entity<SettingsModel>,
+    backend: &Rc<dyn Requester>,
+    cx: &App,
+) -> impl IntoElement {
     let state = model.read(cx);
     let status_color = match state.status.tone {
         Tone::Muted => cx.theme().muted_foreground,
@@ -155,7 +177,7 @@ fn footer(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -> im
     };
     let save_enabled = state.can_save();
     let status = state.status.text.clone();
-    let (model, backend) = (model.clone(), Arc::clone(backend));
+    let (model, backend) = (model.clone(), Rc::clone(backend));
     h_flex()
         .w_full()
         .gap_3()
@@ -189,9 +211,9 @@ fn footer(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -> im
                     });
                     if let Some(save) = request {
                         if let Some(on) = save.login {
-                            backend.handle(GuiKind::Settings, Request::SetLogin { on });
+                            backend.request(GuiKind::Settings, Request::SetLogin { on });
                         }
-                        backend.handle(
+                        backend.request(
                             GuiKind::Settings,
                             Request::SaveSettings {
                                 settings: Box::new(save.form),
@@ -314,10 +336,16 @@ fn slider(
             .w_64()
             .gap_3()
             .items_center()
-            .child(div().flex_1().child(Slider::new(&state.read(cx).0)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Slider::new(&state.read(cx).0)),
+            )
             .child(
                 div()
                     .w_16()
+                    .flex_none()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(describe(current)),
@@ -352,31 +380,31 @@ fn button_row(
 
 /// A button that sends one request.
 fn request_row(
-    backend: &Arc<Backend>,
+    backend: &Rc<dyn Requester>,
     title: &str,
     description: impl Into<SharedString>,
     id: &'static str,
     label: impl Into<SharedString> + Clone + 'static,
     request: fn() -> Request,
 ) -> SettingItem {
-    let backend = Arc::clone(backend);
+    let backend = Rc::clone(backend);
     button_row(title, description, id, label, move |_| {
-        backend.handle(GuiKind::Settings, request());
+        backend.request(GuiKind::Settings, request());
     })
 }
 
 /// A button that opens the Setup window at a step.
 fn setup_row(
-    backend: &Arc<Backend>,
+    backend: &Rc<dyn Requester>,
     title: &str,
     description: impl Into<SharedString>,
     id: &'static str,
     label: impl Into<SharedString> + Clone + 'static,
     step: &'static str,
 ) -> SettingItem {
-    let backend = Arc::clone(backend);
+    let backend = Rc::clone(backend);
     button_row(title, description, id, label, move |_| {
-        backend.handle(
+        backend.request(
             GuiKind::Settings,
             Request::OpenSetup {
                 step: Some(step.to_owned()),
@@ -390,12 +418,12 @@ fn setup_row(
 /// A masked box, a Save button and the answer, for the key of `provider`.
 fn key_row(
     model: &Entity<SettingsModel>,
-    backend: &Arc<Backend>,
+    backend: &Rc<dyn Requester>,
     provider: String,
     label: String,
     ready: bool,
 ) -> SettingItem {
-    let (model, backend) = (model.clone(), Arc::clone(backend));
+    let (model, backend) = (model.clone(), Rc::clone(backend));
     let title = format!("{label} key");
     SettingItem::new(
         title,
@@ -421,13 +449,13 @@ fn key_row(
             };
             let submit = {
                 let (backend, provider, input) =
-                    (Arc::clone(&backend), provider.clone(), input.clone());
+                    (Rc::clone(&backend), provider.clone(), input.clone());
                 move |window: &mut Window, cx: &mut App| {
                     let typed = input.read(cx).value().to_string();
                     if typed.trim().is_empty() {
                         return;
                     }
-                    backend.handle(
+                    backend.request(
                         GuiKind::Settings,
                         Request::SaveKey {
                             provider: provider.clone(),
@@ -439,7 +467,7 @@ fn key_row(
                 }
             };
             v_flex()
-                .w_80()
+                .w_full()
                 .gap_2()
                 .child(
                     h_flex()
@@ -474,11 +502,12 @@ fn key_row(
         }),
     )
     .description("Stored in the system key store, never in the config file.")
+    .layout(Axis::Vertical)
 }
 
 // ----- the pages -----
 
-fn pages(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -> Vec<SettingPage> {
+fn pages(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<SettingPage> {
     vec![
         general_page(model, backend, cx),
         listening_page(model, backend, cx),
@@ -489,10 +518,14 @@ fn pages(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -> Vec
     ]
 }
 
-fn general_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -> SettingPage {
+fn general_page(
+    model: &Entity<SettingsModel>,
+    backend: &Rc<dyn Requester>,
+    cx: &App,
+) -> SettingPage {
     let init = model.read(cx).init().cloned();
     let wake_phrase = init.map(|i| i.wake_phrase).unwrap_or_default();
-    let (pick, open) = (Arc::clone(backend), Arc::clone(backend));
+    let (pick, open) = (Rc::clone(backend), Rc::clone(backend));
     let login = {
         let (reader, writer) = (model.clone(), model.clone());
         SettingField::switch(
@@ -505,19 +538,17 @@ fn general_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App)
             },
         )
     };
-    SettingPage::new("About you")
+    SettingPage::new("General")
         .default_open(true)
         .group(
             SettingGroup::new()
-                .title("About you")
+                .title("You")
+                .description("To change the wake phrase, use the config file.")
                 .item(
-                    SettingItem::new(
-                        "My name",
-                        text(model, |f| &f.name, |f, v| f.name = v),
-                    )
-                    .description(format!(
-                        "What I call myself. My wake phrase stays \u{201C}{wake_phrase}\u{201D}; to change that, use the config file."
-                    )),
+                    SettingItem::new("My name", text(model, |f| &f.name, |f, v| f.name = v))
+                        .description(format!(
+                            "What I call myself. Wake phrase: \u{201C}{wake_phrase}\u{201D}."
+                        )),
                 )
                 .item(
                     SettingItem::new(
@@ -542,14 +573,14 @@ fn general_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App)
                     "Pick the workspace folder in a dialog.",
                     "pick-folder",
                     "Choose\u{2026}",
-                    move |_| pick.handle(GuiKind::Settings, Request::PickFolder),
+                    move |_| pick.request(GuiKind::Settings, Request::PickFolder),
                 ))
                 .item(button_row(
                     "Open the folder",
                     "Show it in the file manager.",
                     "open-workspace",
                     "Open",
-                    move |_| open.handle(GuiKind::Settings, Request::OpenWorkspace),
+                    move |_| open.request(GuiKind::Settings, Request::OpenWorkspace),
                 )),
         )
         .group(
@@ -560,7 +591,11 @@ fn general_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App)
         )
 }
 
-fn listening_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -> SettingPage {
+fn listening_page(
+    model: &Entity<SettingsModel>,
+    backend: &Rc<dyn Requester>,
+    cx: &App,
+) -> SettingPage {
     let wake_phrase = model
         .read(cx)
         .init()
@@ -600,7 +635,7 @@ fn listening_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &Ap
                         },
                     ),
                 )
-                .description("Higher means I wake up more easily, but sometimes by mistake."),
+                .description("Higher wakes me more easily, with more mistakes."),
             )
             .item(
                 SettingItem::new("Shortcut", text(model, |f| &f.hotkey, |f, v| f.hotkey = v))
@@ -633,7 +668,7 @@ fn listening_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &Ap
     )
 }
 
-fn voice_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -> SettingPage {
+fn voice_page(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> SettingPage {
     let state = model.read(cx);
     let voices = state.init().map(|i| i.voices.clone()).unwrap_or_default();
     let has_voice = state.init().is_some_and(|i| i.has_voice);
@@ -714,7 +749,11 @@ fn voice_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -
         )
 }
 
-fn abilities_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -> SettingPage {
+fn abilities_page(
+    model: &Entity<SettingsModel>,
+    backend: &Rc<dyn Requester>,
+    cx: &App,
+) -> SettingPage {
     let (search, keystore) = {
         let state = model.read(cx);
         (
@@ -757,16 +796,14 @@ fn abilities_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &Ap
                     |f, v| f.run_command = v,
                 ),
             )
-            .description("Safe commands such as \u{201C}what is in this folder\u{201D} run at once in the first choice."),
+            .description("Safe ones run at once in the first choice."),
         )
         .item(
             SettingItem::new(
                 "Do what I say without asking",
                 switch(model, |f| f.trust, |f, v| f.trust = v),
             )
-            .description(
-                "Commands, file changes and clicks run at once. I still ask before sending messages or paying, and after I read a web page, mail or a message.",
-            ),
+            .description("I still ask before sending messages or paying."),
         );
     // The key row goes last: the rows before it keep their place when it comes and goes.
     let key_service = match search {
@@ -836,7 +873,7 @@ fn abilities_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &Ap
     page
 }
 
-fn brain_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -> SettingPage {
+fn brain_page(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> SettingPage {
     SettingPage::new("My brain")
         .description("Two AI models: a quick one for talking, and a stronger one for hard jobs.")
         .group(brain_group(model, backend, cx, Brain::Fast, "For talking"))
@@ -851,7 +888,7 @@ fn brain_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -
 
 fn brain_group(
     model: &Entity<SettingsModel>,
-    backend: &Arc<Backend>,
+    backend: &Rc<dyn Requester>,
     cx: &App,
     which: Brain,
     title: &'static str,
@@ -899,7 +936,7 @@ fn brain_group(
     match info {
         Some(info) if info.needs_key => {
             if info.has_page {
-                let (backend, id) = (Arc::clone(backend), provider.clone());
+                let (backend, id) = (Rc::clone(backend), provider.clone());
                 group = group.item(button_row(
                     "Where do I get a key?",
                     "Opens the service's page in your browser.",
@@ -909,7 +946,7 @@ fn brain_group(
                     },
                     "Open the page",
                     move |_| {
-                        backend.handle(
+                        backend.request(
                             GuiKind::Settings,
                             Request::OpenProviderPage {
                                 provider: id.clone(),
@@ -931,13 +968,17 @@ fn brain_group(
     group
 }
 
-fn computer_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App) -> SettingPage {
+fn computer_page(
+    model: &Entity<SettingsModel>,
+    backend: &Rc<dyn Requester>,
+    cx: &App,
+) -> SettingPage {
     let path = model
         .read(cx)
         .init()
         .map(|i| i.config_path.clone())
         .unwrap_or_default();
-    let help = Arc::clone(backend);
+    let help = Rc::clone(backend);
     SettingPage::new("This computer").group(
         SettingGroup::new()
             .title("Files and setup")
@@ -982,7 +1023,7 @@ fn computer_page(model: &Entity<SettingsModel>, backend: &Arc<Backend>, cx: &App
                 "help",
                 "Open help",
                 move |_| {
-                    help.handle(GuiKind::Settings, Request::OpenLink { link: Link::Help });
+                    help.request(GuiKind::Settings, Request::OpenLink { link: Link::Help });
                 },
             )),
     )

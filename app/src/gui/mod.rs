@@ -13,6 +13,8 @@
 // now most of it is unused. The marks come off with the windows.
 #[allow(dead_code)]
 pub mod events;
+#[cfg(feature = "preview")]
+pub mod preview;
 #[allow(dead_code)]
 pub mod protocol;
 #[allow(dead_code)]
@@ -24,6 +26,7 @@ pub mod status;
 #[allow(dead_code)]
 pub mod tasks;
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub use self::events::GuiEvent;
@@ -77,6 +80,25 @@ impl Emitter {
     }
 }
 
+/// What a window needs from the program: to ask for work, and to say it has closed. The
+/// [`Backend`] is the real one; a preview can stand in with one that does nothing.
+pub trait Requester {
+    /// Ask for something (answers come back as [`GuiEvent`]s).
+    fn request(&self, kind: GuiKind, request: protocol::Request);
+    /// The window was closed: stop what it started.
+    fn window_closed(&self);
+}
+
+impl Requester for Arc<Backend> {
+    fn request(&self, kind: GuiKind, request: protocol::Request) {
+        self.handle(kind, request);
+    }
+
+    fn window_closed(&self) {
+        Backend::window_closed(self);
+    }
+}
+
 /// The windows' owner. Created by the shell; windows are opened, fed and closed on the main
 /// thread. A window exists only while it is open.
 pub struct Gui {
@@ -105,7 +127,10 @@ impl Gui {
                 if let Some(window) = self.settings.as_ref().filter(|w| w.is_open(cx)) {
                     window.activate(cx);
                 } else {
-                    self.settings = Some(SettingsWindow::open(cx, Arc::clone(&self.backend))?);
+                    self.settings = Some(SettingsWindow::open(
+                        cx,
+                        Rc::new(Arc::clone(&self.backend)),
+                    )?);
                 }
                 Ok(())
             }

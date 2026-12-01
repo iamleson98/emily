@@ -39,6 +39,7 @@ chrono.workspace = true
 clap.workspace = true
 tray-icon.workspace = true
 gpui-kit.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 global-hotkey.workspace = true
 rpassword.workspace = true
 toml_edit.workspace = true
@@ -59,6 +60,9 @@ embeddings = ["emily-memory/embeddings"]
 # Optional abilities, one `plugin-<id>` feature each (see app/src/plugins.rs). A plugin is on
 # unless its `[plugins.<id>] enabled = false`, or it says otherwise by default.
 plugin-japanese = ["dep:emily-japanese"]
+# Developer tool: draws the Settings window into PNG files without opening a window
+# (`cargo test -p emily --features preview preview -- --ignored`, see gui/preview.rs).
+preview = ["gpui-kit/test-support", "dep:image"]
 
 [lints]
 workspace = true
