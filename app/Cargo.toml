@@ -40,6 +40,7 @@ clap.workspace = true
 tao.workspace = true
 wry.workspace = true
 tray-icon.workspace = true
+gpui-kit.workspace = true
 global-hotkey.workspace = true
 rpassword.workspace = true
 toml_edit.workspace = true

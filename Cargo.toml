@@ -81,6 +81,10 @@ clap = { version = "4.6.10", features = ["derive"] }
 tao = "0.38.0"
 wry = { version = "0.58.0", default-features = false, features = ["os-webview"] }
 tray-icon = "0.27.0"
+# The windows (Settings, Setup, overlay): gpui (Apache-2.0, from the Zed editor) with gpui-kit's
+# components (Apache-2.0). Pinned: gpui is pre-1.0 and changes often. No default features: the
+# X11 and web parts are for Linux and wasm only.
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 global-hotkey = "0.10.0"
 rpassword = "7.5.5"
 indicatif = "0.18.6"
