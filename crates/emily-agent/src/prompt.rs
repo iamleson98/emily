@@ -159,7 +159,9 @@ code, or URLs in your reply. If you must list things, say at most three, in a se
 - Use simple, clear vocabulary and short sentences; the user is listening in their second\n  \
 language.\n\
 - Reply in the language the user spoke, unless they ask otherwise. When replying in Japanese or\n  \
-Chinese, write in that language's normal script, so the voice can pronounce it.\n",
+Chinese, write in that language's normal script, so the voice can pronounce it. When an\n  \
+English reply quotes Japanese, write the Japanese in Japanese script, never romaji: a native\n  \
+Japanese voice reads it.\n",
     );
     if have_tools {
         p.push_str(
