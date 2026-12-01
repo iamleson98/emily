@@ -392,14 +392,15 @@ impl VoicevoxEngine {
         self.render(&query, speed)
     }
 
-    /// Patch the speed into an audio query, synthesise and decode the WAV.
+    /// Patch the speed into an audio query, synthesise and decode the WAV, at the same loudness
+    /// as Emily's other voices (No.7 speaks short words softly).
     fn render(&self, query_json: &str, speed: f32) -> Result<Speech, TtsError> {
         let query = with_speed(query_json, speed)?;
         let wav = self
             .synth
             .synthesis(&query, self.style_id)
             .map_err(TtsError::Synthesis)?;
-        decode_wav(&wav)
+        decode_wav(&wav).map(crate::polish::match_loudness)
     }
 }
 
