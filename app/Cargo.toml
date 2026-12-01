@@ -21,6 +21,7 @@ emily-agent.workspace = true
 emily-wake.workspace = true
 emily-voiceid.workspace = true
 emily-plugin.workspace = true
+emily-japanese = { workspace = true, optional = true }
 tokio.workspace = true
 toml.workspace = true
 reqwest.workspace = true
@@ -53,11 +54,12 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 winres = "0.1"
 
 [features]
-default = ["embeddings"]
+default = ["embeddings", "plugin-japanese"]
 # Real sentence embeddings for memory search (candle + all-MiniLM-L6-v2); see emily-memory.
 embeddings = ["emily-memory/embeddings"]
-# Optional abilities, one `plugin-<id>` feature each, off by default (see app/src/plugins.rs).
-# The plugin must also be switched on in the config: `[plugins.<id>] enabled = true`.
+# Optional abilities, one `plugin-<id>` feature each (see app/src/plugins.rs). A plugin is on
+# unless its `[plugins.<id>] enabled = false`, or it says otherwise by default.
+plugin-japanese = ["dep:emily-japanese"]
 
 [lints]
 workspace = true

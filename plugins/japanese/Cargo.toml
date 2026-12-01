@@ -1,0 +1,30 @@
+[package]
+name = "emily-japanese"
+description = "Emily plugin: a Japanese tutor (words, kana, pitch accent) for complete beginners"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+emily-agent.workspace = true
+emily-core.workspace = true
+emily-llm.workspace = true
+emily-plugin.workspace = true
+emily-tts.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+reqwest.workspace = true
+tokio-util.workspace = true
+
+[lints]
+workspace = true

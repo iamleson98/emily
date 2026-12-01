@@ -1513,6 +1513,7 @@ dependencies = [
  "emily-agent",
  "emily-audio",
  "emily-core",
+ "emily-japanese",
  "emily-llm",
  "emily-memory",
  "emily-plugin",
@@ -1600,6 +1601,28 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+]
+
+[[package]]
+name = "emily-japanese"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "emily-agent",
+ "emily-core",
+ "emily-llm",
+ "emily-plugin",
+ "emily-tts",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
 ]

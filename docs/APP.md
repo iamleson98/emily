@@ -174,3 +174,15 @@ Japanese is spoken by [VOICEVOX](https://voicevox.hiroshiba.jp/) (neural, runs l
 - **Kanji without kana:** `[tts] kanji_language = "ja"` (default) sends kanji-only text, such as "The word 日本 means Japan", to the `ja` voice; set `"zh"` to send it to the `zh` voice. Sentences with kana are always Japanese.
 - **Hardened builds:** `scripts/bundle.sh` signs Developer-ID builds with `scripts/entitlements.plist` (`disable-library-validation`) so the hardened runtime can load the downloaded VOICEVOX libraries.
 - **For plugins:** `emily_tts::voicevox::shared(models_dir, style)` gives the one shared engine, which also offers `analyze` (reading and pitch accent of any text) and `synthesize_phrases` (say a word with an exact accent).
+
+## Japanese tutor (plugin `japanese`, `plugins/japanese`)
+
+A tutor for a complete beginner. Emily talks English; every Japanese word is written in Japanese script so the VOICEVOX voice says it. Part 1 has no pronunciation scoring: the model leads the lesson from what you say, the plugin supplies the content, cards, progress and listening.
+
+- **Start:** say "let's practise Japanese" (or "practise kana", "practise phrases"). Say "stop" to end. The tool is called `japanese` (`start`, `stop`, `show`, `lookup`, `result`); `emily plugins` lists it.
+- **While practising:** Emily listens for English and Japanese and waits longer before she decides you are done (`pause_ms`). A note such as `Japanese practice on (words). Today: 3 done, 2 correct; weak: きって.` goes to the model with each message.
+- **Content:** the Nihongo Path pack (`plugins/japanese/content/pack.json`, N5 then N4 vocabulary, grammar, kana), embedded and parsed on first use.
+- **Progress:** `<data dir>/plugins/japanese/progress.json`, one Leitner box per word (due again after 0, 1, 2, 4, 7, 15, 30 days). A wrong answer goes back to box 1. A corrupt file is kept as `progress.json.bak` and practice starts fresh.
+- **Config** (`[plugins.japanese]`): `enabled` (default true), `voice` (default `"No.7/アナウンス"`, used for the reading and pitch), `new_per_day` (default 5, 1 to 20), `pause_ms` (default 1200, 500 to 4000). Unknown keys and values out of range are errors that name the plugin.
+- **Voice and pitch:** `emily models download voicevox` gives the voice and the pitch accent on the card (high moras in the accent colour, credit "VOICEVOX:No.7" in the footer). Without it the tutor still works: readings come from the pack, there is no pitch, and Japanese is spoken by Kyoko.
+- **Tests:** `cargo test -p emily-japanese`. One ignored test needs the Phase 0 VOICEVOX download: `cargo test -p emily-japanese --release -- --ignored --nocapture`.

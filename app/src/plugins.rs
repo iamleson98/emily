@@ -33,6 +33,12 @@ struct Entry {
 #[allow(unused_mut, clippy::vec_init_then_push)] // Empty until a plugin feature is on.
 fn registry() -> Vec<Entry> {
     let mut entries = Vec::new();
+    #[cfg(feature = "plugin-japanese")]
+    entries.push(Entry {
+        id: "japanese",
+        enabled_by_default: true,
+        build: |context| Ok(Arc::new(emily_japanese::JapanesePlugin::new(context)?)),
+    });
     #[cfg(test)]
     entries.push(Entry {
         id: "demo",
@@ -167,29 +173,63 @@ mod tests {
 
     #[test]
     fn a_plugin_is_off_unless_the_config_turns_it_on() {
-        assert_eq!(compiled(&config("")), [("demo", false)]);
+        assert_eq!(demo(&config("")), Some(false));
+        assert_eq!(demo(&config("[plugins.demo]\nenabled = true")), Some(true));
         assert_eq!(
-            compiled(&config("[plugins.demo]\nenabled = true")),
-            [("demo", true)]
+            demo(&config("[plugins.demo]\nenabled = false")),
+            Some(false)
         );
-        assert_eq!(
-            compiled(&config("[plugins.demo]\nenabled = false")),
-            [("demo", false)]
+        // Plugins that are on by default are built without any config.
+        let ids = build_scratch("").expect("build").ids();
+        assert!(!ids.contains(&"demo"));
+    }
+
+    /// Whether the demo plugin is enabled by `cfg`.
+    fn demo(cfg: &Config) -> Option<bool> {
+        compiled(cfg)
+            .into_iter()
+            .find(|(id, _)| *id == "demo")
+            .map(|(_, enabled)| enabled)
+    }
+
+    #[cfg(feature = "plugin-japanese")]
+    #[test]
+    fn the_japanese_tutor_is_on_by_default_and_can_be_switched_off() {
+        assert!(compiled(&config("")).contains(&("japanese", true)));
+        let off = config("[plugins.japanese]\nenabled = false");
+        assert!(compiled(&off).contains(&("japanese", false)));
+        assert!(
+            build_scratch("[plugins.japanese]\nenabled = false")
+                .expect("build")
+                .is_empty()
         );
-        assert!(build_scratch("").expect("build").is_empty());
+        let set = build_scratch("").expect("build");
+        let names: Vec<String> = set.tools().iter().map(|t| t.spec().name).collect();
+        assert_eq!(names, ["japanese"]);
+    }
+
+    #[cfg(feature = "plugin-japanese")]
+    #[test]
+    fn the_japanese_tutor_reports_bad_settings_by_name() {
+        let error = build_scratch("[plugins.japanese]\npause_ms = 5")
+            .err()
+            .expect("error");
+        let message = format!("{error:#}");
+        assert!(message.contains("plugin `japanese`"), "{message}");
+        assert!(message.contains("pause_ms"), "{message}");
     }
 
     #[test]
     fn unknown_plugin_tables_are_not_an_error() {
         let set = build_scratch("[plugins.nope]\nenabled = true").expect("build");
-        assert!(set.is_empty());
+        assert!(!set.ids().contains(&"nope"));
     }
 
     #[test]
     fn an_enabled_plugin_gets_its_own_settings_and_folder() {
         let set =
             build_scratch("[plugins.demo]\nenabled = true\ngreeting = \"hi\"").expect("build");
-        assert_eq!(set.ids(), ["demo"]);
+        assert!(set.ids().contains(&"demo"));
     }
 
     #[test]

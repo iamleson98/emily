@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "app"]
+members = ["crates/*", "plugins/*", "app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +18,7 @@ emily-memory = { path = "crates/emily-memory" }
 emily-agent = { path = "crates/emily-agent" }
 emily-wake = { path = "crates/emily-wake" }
 emily-voiceid = { path = "crates/emily-voiceid" }
+emily-japanese = { path = "plugins/japanese" }
 emily-plugin = { path = "crates/emily-plugin" }
 
 # async + utils

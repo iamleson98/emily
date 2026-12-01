@@ -1,0 +1,317 @@
+//! The state of the tutor, shared by the tool and the plugin: is practice on, what was done,
+//! the saved progress, and what to practise next.
+//!
+//! One [`Shared`] sits behind an `Arc`. The tool changes it (`start`, `stop`, `result`); the
+//! plugin reads it for [`note`](Shared::note) and [`listen_policy`](Shared::listen_policy), so
+//! the listening policy and the note always agree with what the tool did.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use chrono::NaiveDate;
+use emily_plugin::{CardSink, ListenPolicy};
+
+use crate::config::Config;
+use crate::content::{Pack, Vocab};
+use crate::progress::Progress;
+use crate::reading::Analyzer;
+
+/// Most items `start` hands over.
+pub const MAX_START_ITEMS: usize = 8;
+/// Most characters of items `start` hands over (about 800).
+pub const MAX_START_CHARS: usize = 800;
+
+/// What the practice is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    /// Vocabulary, in the beginner path.
+    Words,
+    /// Everyday expressions (greetings and set phrases).
+    Phrases,
+    /// Hiragana, row by row.
+    Kana,
+    /// Talking: the words are material for short role-plays.
+    Conversation,
+}
+
+impl Focus {
+    /// Parse the tool's `focus` (`None` = words).
+    pub fn parse(text: Option<&str>) -> Option<Self> {
+        match text.map(str::trim) {
+            None | Some("") | Some("words") => Some(Self::Words),
+            Some("phrases") => Some(Self::Phrases),
+            Some("kana") => Some(Self::Kana),
+            Some("conversation") => Some(Self::Conversation),
+            Some(_) => None,
+        }
+    }
+
+    /// The name used in the tool and the note.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Words => "words",
+            Self::Phrases => "phrases",
+            Self::Kana => "kana",
+            Self::Conversation => "conversation",
+        }
+    }
+}
+
+/// One thing to practise.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    /// What is recorded in the progress: the word as written, or the kana.
+    pub key: String,
+    /// The reading to show above the word, when it differs.
+    pub ruby: Option<String>,
+    /// A short gloss for the card (the meaning, or the romaji of a kana).
+    pub gloss: String,
+    /// The one line the model reads.
+    pub line: String,
+}
+
+/// `word (reading, romaji): meaning`, plus `. e.g. example` when asked.
+pub fn vocab_line(v: &Vocab, with_example: bool) -> String {
+    let reading = match (v.reading != v.word, v.romaji.is_empty()) {
+        (true, false) => format!(" ({}, {})", v.reading, v.romaji),
+        (true, true) => format!(" ({})", v.reading),
+        (false, false) => format!(" ({})", v.romaji),
+        (false, true) => String::new(),
+    };
+    let mut line = format!("{}{reading}: {}", v.word, v.meaning);
+    if let (true, Some(example)) = (with_example, &v.example_jp) {
+        line.push_str(". e.g. ");
+        line.push_str(example);
+    }
+    line
+}
+
+fn vocab_item(v: &Vocab) -> Item {
+    Item {
+        key: v.word.clone(),
+        ruby: (v.reading != v.word).then(|| v.reading.clone()),
+        gloss: v.meaning.clone(),
+        line: vocab_line(v, true),
+    }
+}
+
+/// The practice session so far.
+struct State {
+    /// `None` = practice is off.
+    focus: Option<Focus>,
+    progress: Progress,
+    done: u32,
+    correct: u32,
+    /// Words answered wrong and not yet right again, newest last.
+    weak: Vec<String>,
+}
+
+/// Everything the tool and the plugin share.
+pub struct Shared {
+    pub(crate) config: Config,
+    pub(crate) pack: &'static Pack,
+    pub(crate) analyzer: Arc<dyn Analyzer>,
+    pub(crate) ui: CardSink,
+    today: Box<dyn Fn() -> NaiveDate + Send + Sync>,
+    state: Mutex<State>,
+}
+
+impl Shared {
+    /// Build the shared state. `today` is the clock (injected so tests are deterministic).
+    pub fn new(
+        config: Config,
+        pack: &'static Pack,
+        progress: Progress,
+        analyzer: Arc<dyn Analyzer>,
+        ui: CardSink,
+        today: impl Fn() -> NaiveDate + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            config,
+            pack,
+            analyzer,
+            ui,
+            today: Box::new(today),
+            state: Mutex::new(State {
+                focus: None,
+                progress,
+                done: 0,
+                correct: 0,
+                weak: Vec::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether practice is on.
+    pub fn is_on(&self) -> bool {
+        self.lock().focus.is_some()
+    }
+
+    /// Switch practice on for `focus` with fresh counters; returns the items to start with
+    /// (at most [`MAX_START_ITEMS`] and [`MAX_START_CHARS`] characters).
+    pub fn start(&self, focus: Focus) -> Vec<Item> {
+        let mut state = self.lock();
+        state.focus = Some(focus);
+        state.done = 0;
+        state.correct = 0;
+        state.weak.clear();
+        let mut items = self.items(&state, focus);
+        items.truncate(MAX_START_ITEMS);
+        let mut chars = 0;
+        let mut keep = 0;
+        for item in &items {
+            chars += item.line.chars().count();
+            if keep > 0 && chars > MAX_START_CHARS {
+                break;
+            }
+            keep += 1;
+        }
+        items.truncate(keep);
+        items
+    }
+
+    /// Switch practice off; returns the one-line summary.
+    pub fn stop(&self) -> String {
+        let mut state = self.lock();
+        let was_on = state.focus.take().is_some();
+        let summary = match (was_on, state.done) {
+            (false, _) => "Practice was not on.".to_owned(),
+            (true, 0) => "Practice stopped. Nothing was practised.".to_owned(),
+            (true, done) => {
+                let mut text = format!("Practice stopped. {done} done, {} correct", state.correct);
+                if !state.weak.is_empty() {
+                    text.push_str(&format!("; still weak: {}", state.weak.join(", ")));
+                }
+                text.push('.');
+                text
+            }
+        };
+        state.done = 0;
+        state.correct = 0;
+        state.weak.clear();
+        summary
+    }
+
+    /// Record how an attempt at `text` went, save the progress, and return the next item, if
+    /// any. Pack words are recorded under their written form, so the model may pass the reading.
+    pub fn record(&self, text: &str, correct: bool) -> Option<Item> {
+        // A kana character is recorded as itself (え is also the reading of 絵).
+        let key = if self.pack.is_hiragana(text) {
+            text.to_owned()
+        } else {
+            self.pack
+                .find(text)
+                .map_or_else(|| text.to_owned(), |v| v.word.clone())
+        };
+        let mut state = self.lock();
+        state.progress.record(&key, correct, (self.today)());
+        if let Err(error) = state.progress.save() {
+            tracing::warn!(%error, "could not save the Japanese progress");
+        }
+        state.done += 1;
+        state.weak.retain(|w| *w != key);
+        if correct {
+            state.correct += 1;
+        } else {
+            state.weak.push(key);
+        }
+        let focus = state.focus.unwrap_or(Focus::Words);
+        self.items(&state, focus).into_iter().next()
+    }
+
+    /// What to practise now for `focus`: due items, then new ones.
+    fn items(&self, state: &State, focus: Focus) -> Vec<Item> {
+        let today = (self.today)();
+        let new_per_day = self.config.new_per_day as usize;
+        match focus {
+            Focus::Words | Focus::Conversation | Focus::Phrases => {
+                let phrases = focus == Focus::Phrases;
+                let universe: Vec<&Vocab> = self
+                    .pack
+                    .path()
+                    .filter(|v| !phrases || v.pos == "expression")
+                    .collect();
+                let keys: Vec<&str> = universe.iter().map(|v| v.word.as_str()).collect();
+                state
+                    .progress
+                    .plan(today, new_per_day, &keys)
+                    .iter()
+                    .filter_map(|key| universe.iter().find(|v| v.word == *key).copied())
+                    .map(vocab_item)
+                    .collect()
+            }
+            Focus::Kana => {
+                let kana: Vec<_> = self.pack.hiragana().collect();
+                let chars: Vec<&str> = kana.iter().map(|k| k.char.as_str()).collect();
+                let mut keys = state.progress.plan(today, 0, &chars);
+                // New kana: the first unstarted row (cut to fit), then whole rows while they fit.
+                let mut rows: Vec<(&str, Vec<&str>)> = Vec::new();
+                for k in kana.iter().filter(|k| !state.progress.started(&k.char)) {
+                    match rows.last_mut() {
+                        Some((row, chars)) if *row == k.row => chars.push(&k.char),
+                        _ => rows.push((&k.row, vec![&k.char])),
+                    }
+                }
+                let mut first = true;
+                for (_, chars) in rows {
+                    let room = MAX_START_ITEMS.saturating_sub(keys.len());
+                    if room == 0 || (!first && chars.len() > room) {
+                        break;
+                    }
+                    keys.extend(chars.into_iter().take(room).map(str::to_owned));
+                    first = false;
+                }
+                keys.iter()
+                    .filter_map(|key| kana.iter().find(|k| k.char == *key))
+                    .map(|k| Item {
+                        key: k.char.clone(),
+                        ruby: None,
+                        gloss: k.romaji.clone(),
+                        line: format!("{} ({})", k.char, k.romaji),
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// The saved entry for `key` (tests).
+    #[cfg(test)]
+    pub(crate) fn entry(&self, key: &str) -> Option<crate::progress::Entry> {
+        self.lock().progress.get(key).cloned()
+    }
+
+    /// The note for the model's next message while practice is on.
+    pub fn note(&self) -> Option<String> {
+        let state = self.lock();
+        let focus = state.focus?;
+        let mut note = format!(
+            "Japanese practice on ({}). Today: {} done, {} correct",
+            focus.name(),
+            state.done,
+            state.correct
+        );
+        if !state.weak.is_empty() {
+            let weak: Vec<&str> = state
+                .weak
+                .iter()
+                .rev()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            note.push_str(&format!("; weak: {}", weak.join(", ")));
+        }
+        note.push('.');
+        Some(note)
+    }
+
+    /// How to listen while practising: English and Japanese, and a pause long enough to think.
+    pub fn listen_policy(&self) -> Option<ListenPolicy> {
+        self.is_on().then(|| ListenPolicy {
+            languages: Some(vec!["en".to_owned(), "ja".to_owned()]),
+            min_end_silence_ms: Some(self.config.pause_ms),
+        })
+    }
+}
