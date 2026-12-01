@@ -372,6 +372,8 @@ mod tests {
             "pick_folder",
             "open_config",
             "open_workspace",
+            "open_memory",
+            "reload_config",
             "open_setup",
         ]
         .into();

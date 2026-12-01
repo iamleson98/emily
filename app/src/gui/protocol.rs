@@ -185,6 +185,10 @@ pub enum Request {
     OpenConfig,
     /// Settings window: open the workspace folder.
     OpenWorkspace,
+    /// Settings window: open the folder where Emily keeps her memory.
+    OpenMemory,
+    /// Settings window: read the config file again (after editing it by hand).
+    ReloadConfig,
     /// Settings window: open Setup (at a step, such as `voice`).
     OpenSetup {
         /// The step to start at.
@@ -246,6 +250,8 @@ impl Request {
             | Self::PickFolder
             | Self::OpenConfig
             | Self::OpenWorkspace
+            | Self::OpenMemory
+            | Self::ReloadConfig
             | Self::OpenSetup { .. } => kind == GuiKind::Settings,
             Self::Started
             | Self::StepDone { .. }
@@ -557,6 +563,10 @@ mod tests {
         assert!(save.allowed_in(GuiKind::Settings));
         assert!(!save.allowed_in(GuiKind::Setup));
         assert!(!Request::PickFolder.allowed_in(GuiKind::Setup));
+        assert!(Request::OpenMemory.allowed_in(GuiKind::Settings));
+        assert!(!Request::OpenMemory.allowed_in(GuiKind::Setup));
+        assert!(Request::ReloadConfig.allowed_in(GuiKind::Settings));
+        assert!(!Request::ReloadConfig.allowed_in(GuiKind::Setup));
         assert!(Request::Finish.allowed_in(GuiKind::Setup));
         assert!(!Request::Finish.allowed_in(GuiKind::Settings));
         assert!(!Request::EnrollStart.allowed_in(GuiKind::Settings));

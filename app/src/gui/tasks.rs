@@ -446,14 +446,18 @@ impl Backend {
                 });
             }
             Request::OpenWorkspace => match self.load_config() {
-                Ok(cfg) => {
-                    let dir = cfg.workspace_dir();
-                    if std::fs::create_dir_all(&dir).is_ok() {
-                        platform::open_detached(&dir, false);
-                    }
-                }
+                Ok(cfg) => open_folder(&emit, &cfg.workspace_dir()),
                 Err(e) => emit.event("notice", json!({"text": format!("{e:#}")})),
             },
+            Request::OpenMemory => match crate::runtime::memory_dir() {
+                Ok(dir) => open_folder(&emit, &dir),
+                Err(e) => emit.event("notice", json!({"text": format!("{e:#}")})),
+            },
+            Request::ReloadConfig => {
+                // The tray reads the file again and applies it, like after a save.
+                (self.send)(GuiMsg::ConfigSaved);
+                emit.event("notice", json!({"text": "Config file read again."}));
+            }
             Request::OpenSetup { step } => (self.send)(GuiMsg::OpenSetup(step)),
         }
     }
@@ -868,6 +872,17 @@ fn step_by_name(name: &str) -> Option<StepId> {
 }
 
 // ----- downloads -----
+
+/// Show a folder in the file manager, making it first if it does not exist yet.
+fn open_folder(emit: &Emitter, dir: &Path) {
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => platform::open_detached(dir, false),
+        Err(e) => emit.event(
+            "notice",
+            json!({"text": format!("Could not open {}: {e}", dir.display())}),
+        ),
+    }
+}
 
 async fn run_downloads(emit: &Emitter, config_path: &Path) -> Result<()> {
     let cfg = Config::load_from(config_path)?;
