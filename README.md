@@ -256,8 +256,11 @@ model = "google/gemma-4-31b-it:free"
 languages = ["en"]             # one entry forces that language; several restrict auto-detection
 vocabulary = ["Nvidia", "Saigon"]
 
-[tts.voices]                   # voices for other languages: "kokoro:<voice>", "system:<macOS voice>", "openai:<voice>"
-ja = "system:Kyoko"
+[tts]
+kanji_language = "ja"          # language of kanji-only text with no kana around it: "ja" | "zh"
+
+[tts.voices]                   # voices for other languages: "kokoro:<voice>", "system:<macOS voice>", "openai:<voice>", "voicevox:<speaker>/<style>"
+ja = "voicevox:No.7/アナウンス"   # natural Japanese (emily models download voicevox); falls back to "system:Kyoko" if not installed
 
 [assistant]
 mode = "wake"                  # wake | click | off

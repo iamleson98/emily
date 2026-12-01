@@ -142,7 +142,10 @@ if [[ -n "$id" && "$id" != "-" ]]; then
     echo "==> signing with identity $id"
     if [[ "$id" == "Developer ID"* ]]; then
         # Ready for notarization (see make-dmg.sh): hardened runtime and a secure timestamp.
-        sign=(codesign --force --sign "$id" --identifier "$BUNDLE_ID" --options runtime --timestamp)
+        # The entitlement lets the hardened runtime dlopen VOICEVOX's libraries, which are
+        # downloaded later and signed by someone else (see scripts/entitlements.plist).
+        sign=(codesign --force --sign "$id" --identifier "$BUNDLE_ID" --options runtime --timestamp
+            --entitlements "$root/scripts/entitlements.plist")
     else
         sign=(codesign --force --sign "$id" --identifier "$BUNDLE_ID" --timestamp=none)
     fi

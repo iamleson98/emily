@@ -11,10 +11,11 @@ use emily_core::config::{TtsBackend, TtsConfig};
 use emily_core::{LazyModel, Lease};
 
 use crate::error::TtsError;
-use crate::lang::split_spans;
+use crate::lang::{kanji_label, split_spans};
 use crate::mix;
 use crate::polish;
 use crate::system::strip_say_commands;
+use crate::voicevox::{self, SharedEngine, VoiceStyle};
 use crate::{
     KokoroTts, OpenAiTts, Speech, SystemTts, TextToSpeech, looks_like_kokoro_voice, models,
 };
@@ -36,13 +37,15 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    /// Parse `"backend:voice"` (`kokoro:zf_xiaoxiao`, `system:Kyoko`, `openai:alloy`).
+    /// Parse `"backend:voice"` (`kokoro:zf_xiaoxiao`, `system:Kyoko`, `openai:alloy`,
+    /// `voicevox:No.7/アナウンス`).
     pub(crate) fn parse(spec: &str) -> Option<Self> {
         let (backend, voice) = spec.split_once(':')?;
         let backend = match backend.trim().to_ascii_lowercase().as_str() {
             "kokoro" => TtsBackend::Kokoro,
             "system" => TtsBackend::System,
             "openai" => TtsBackend::Openai,
+            "voicevox" => TtsBackend::Voicevox,
             _ => return None,
         };
         Some(Self {
@@ -181,6 +184,11 @@ struct Backends {
     kokoro: LazyModel<KokoroTts, TtsError>,
     system: Mutex<HashMap<String, Arc<SystemTts>>>,
     openai: Mutex<HashMap<String, Arc<OpenAiTts>>>,
+    /// Where `models_dir/voicevox` lives. The engine itself is the process-wide
+    /// [`voicevox::shared`] one (about 200 MB), so a plugin using the same voice shares it.
+    models_dir: PathBuf,
+    /// Idle period handed to every VOICEVOX engine this router uses.
+    voicevox_idle: Mutex<Duration>,
     /// Backends that failed to set up, with the time and message of the failure.
     failed: Mutex<HashMap<BackendKey, (Instant, String)>>,
     failure_ttl: Duration,
@@ -190,6 +198,7 @@ struct Backends {
 enum BackendKey {
     Kokoro,
     OpenAi(String),
+    Voicevox,
 }
 
 /// A copy of a load error, for every caller that waited for the same load.
@@ -205,6 +214,7 @@ fn clone_error(e: &TtsError) -> TtsError {
             voice: voice.clone(),
             available: available.clone(),
         },
+        TtsError::Unavailable(m) => TtsError::Unavailable(m.clone()),
         other => TtsError::Synthesis(other.to_string()),
     }
 }
@@ -295,6 +305,38 @@ impl Backends {
         }
     }
 
+    /// The shared VOICEVOX engine for `voice` (not yet loaded), after checking the install.
+    fn voicevox_engine(&self, voice: &str) -> Result<Arc<SharedEngine>, TtsError> {
+        if let Some(e) = self.recent_failure(&BackendKey::Voicevox) {
+            return Err(e);
+        }
+        voicevox::check_installed(&voicevox::install::dir(&self.models_dir)).inspect_err(|e| {
+            self.remember_failure(BackendKey::Voicevox, e);
+        })?;
+        let engine = voicevox::shared(&self.models_dir, &VoiceStyle::parse(voice));
+        if let Ok(idle) = self.voicevox_idle.lock() {
+            engine.set_idle(*idle);
+        }
+        Ok(engine)
+    }
+
+    /// The VOICEVOX engine, waiting for it to load if necessary. Failures are remembered like
+    /// Kokoro's so a broken install costs one attempt per pause.
+    fn voicevox(&self, voice: &str) -> Result<Lease<voicevox::VoicevoxEngine>, TtsError> {
+        let engine = self.voicevox_engine(voice)?;
+        engine.get().map_err(|e| {
+            let err = clone_error(&e);
+            self.remember_failure(BackendKey::Voicevox, &err);
+            err
+        })
+    }
+
+    fn remember_failure(&self, key: BackendKey, e: &TtsError) {
+        if let Ok(mut failed) = self.failed.lock() {
+            failed.insert(key, (Instant::now(), e.to_string()));
+        }
+    }
+
     fn system(&self, voice: &str) -> Result<Arc<SystemTts>, TtsError> {
         let mut map = self.system.lock().map_err(|_| poisoned())?;
         Ok(Arc::clone(map.entry(voice.to_owned()).or_insert_with(
@@ -344,6 +386,10 @@ impl Backends {
             }
             TtsBackend::System => self.system(&target.voice)?.synthesize(text),
             TtsBackend::Openai => self.openai(&target.voice)?.synthesize(text),
+            TtsBackend::Voicevox => {
+                let engine = self.voicevox(&target.voice)?;
+                engine.synthesize(text, self.cfg.speed)
+            }
         }
     }
 }
@@ -364,6 +410,11 @@ pub struct RoutedTts {
     /// Source of `installed`; replaced in tests.
     list_installed: fn() -> Vec<InstalledVoice>,
     hinted: AtomicBool,
+    /// Language of Han-only text (`tts.kanji_language`): `"ja"` or `"zh"`.
+    kanji: &'static str,
+    /// Backends whose failure was already warned about (and when), so a fallback logs once per
+    /// failure TTL instead of once per sentence.
+    warned: Mutex<HashMap<BackendKey, Instant>>,
 }
 
 impl RoutedTts {
@@ -411,7 +462,7 @@ impl RoutedTts {
                 None => tracing::warn!(
                     language = lang.as_str(),
                     spec = spec.as_str(),
-                    "ignoring tts voice: expected `kokoro:<voice>`, `system:<voice>` or `openai:<voice>`"
+                    "ignoring tts voice: expected `kokoro:<voice>`, `system:<voice>`, `openai:<voice>` or `voicevox:<voice>`"
                 ),
             }
         }
@@ -423,6 +474,8 @@ impl RoutedTts {
             },
             system: Mutex::new(HashMap::new()),
             openai: Mutex::new(HashMap::new()),
+            models_dir: models_dir.to_path_buf(),
+            voicevox_idle: Mutex::new(idle),
             failed: Mutex::new(HashMap::new()),
             failure_ttl: FAILURE_TTL,
         };
@@ -433,6 +486,9 @@ impl RoutedTts {
             TtsBackend::Openai => {
                 backends.openai(&default.voice)?;
             }
+            TtsBackend::Voicevox => {
+                voicevox::check_installed(&voicevox::install::dir(models_dir))?;
+            }
             TtsBackend::System => {}
         }
         Ok(Self {
@@ -442,13 +498,15 @@ impl RoutedTts {
             installed: OnceLock::new(),
             list_installed,
             hinted: AtomicBool::new(false),
+            kanji: kanji_label(&cfg.kanji_language),
+            warned: Mutex::new(HashMap::new()),
         })
     }
 
     /// Which backend and voice speak `text`.
     #[cfg(test)]
     pub(crate) fn route(&self, text: &str) -> Target {
-        self.route_lang(crate::detect_language(text))
+        self.route_lang(crate::lang::detect_language_with(text, self.kanji))
     }
 
     /// Which backend and voice speak a span of language `lang` (`None` = default).
@@ -462,6 +520,12 @@ impl RoutedTts {
         if target.backend != TtsBackend::System {
             return target.clone();
         }
+        self.resolve_system(target, lang)
+    }
+
+    /// The installed macOS/Windows voice that stands in for the system voice `target` in `lang`
+    /// (the voice itself, another voice of the language, or the default voice).
+    fn resolve_system(&self, target: &Target, lang: &str) -> Target {
         let installed = self.installed.get_or_init(self.list_installed);
         match pick_system_voice(installed, &target.voice, lang) {
             Some(voice) => {
@@ -513,13 +577,62 @@ fn default_target(cfg: &TtsConfig) -> Target {
 }
 
 impl RoutedTts {
-    /// Speak one chunk with `target`, falling back to the default voice when the routed
-    /// backend cannot be set up.
+    /// The voice that stands in for `target` when its backend cannot be set up, if it has a
+    /// better one than the default voice. VOICEVOX only speaks Japanese, so the default (an
+    /// English voice) would be wrong: Japanese falls back to the system Japanese voice (Kyoko).
+    fn fallback_for(&self, target: &Target) -> Option<Target> {
+        match target.backend {
+            TtsBackend::Voicevox => {
+                let kyoko = Target {
+                    backend: TtsBackend::System,
+                    voice: "Kyoko".into(),
+                };
+                Some(self.resolve_system(&kyoko, "ja"))
+            }
+            _ => None,
+        }
+    }
+
+    /// Log that `target` is unavailable, once per failure TTL.
+    fn warn_unavailable(&self, target: &Target, using: &Target, e: &TtsError) {
+        let key = match target.backend {
+            TtsBackend::Voicevox => BackendKey::Voicevox,
+            TtsBackend::Kokoro => BackendKey::Kokoro,
+            _ => BackendKey::OpenAi(target.voice.clone()),
+        };
+        let ttl = self.backends.failure_ttl;
+        let due = self.warned.lock().is_ok_and(|mut w| {
+            let due = w.get(&key).is_none_or(|at| at.elapsed() >= ttl);
+            if due {
+                w.insert(key, Instant::now());
+            }
+            due
+        });
+        if due {
+            tracing::warn!(error = %e, ?target, ?using, "routed voice unavailable; using another voice");
+        }
+    }
+
+    /// Speak one chunk with `target`, falling back (to the target's own fallback voice, else the
+    /// default voice) when the routed backend cannot be set up.
     fn speak_chunk(&self, target: &Target, text: &str) -> Result<Speech, TtsError> {
         match self.backends.speak(target, text) {
             Err(e) if *target != self.default && is_unavailable(&e) => {
-                tracing::warn!(error = %e, ?target, "routed voice unavailable; using the default");
-                self.backends.speak(&self.default, text)
+                let using = self
+                    .fallback_for(target)
+                    .unwrap_or_else(|| self.default.clone());
+                self.warn_unavailable(target, &using, &e);
+                self.backends.speak(&using, text)
+            }
+            Err(e) if *target == self.default && is_unavailable(&e) => {
+                // A default that has its own fallback (VOICEVOX not installed) still speaks.
+                match self.fallback_for(target) {
+                    Some(using) => {
+                        self.warn_unavailable(target, &using, &e);
+                        self.backends.speak(&using, text)
+                    }
+                    None => Err(e),
+                }
             }
             other => other,
         }
@@ -528,7 +641,7 @@ impl RoutedTts {
     /// The text split into per-voice chunks (adjacent spans on the same voice are merged).
     fn plan(&self, text: &str) -> Vec<(Target, String)> {
         let mut plan: Vec<(Target, String)> = Vec::new();
-        for span in split_spans(text) {
+        for span in split_spans(text, self.kanji) {
             let target = self.route_lang(span.lang);
             match plan.last_mut() {
                 Some((t, chunk)) if *t == target => {
@@ -543,6 +656,11 @@ impl RoutedTts {
 }
 
 impl RoutedTts {
+    /// The default target and every routed one.
+    fn targets(&self) -> impl Iterator<Item = &Target> {
+        std::iter::once(&self.default).chain(self.voices.values())
+    }
+
     /// Synthesise `text` (already stripped of `say` commands) per language span, unpolished.
     fn synthesize_planned(&self, text: &str) -> Result<Speech, TtsError> {
         let plan = self.plan(text);
@@ -582,6 +700,16 @@ impl TextToSpeech for RoutedTts {
 
     fn set_idle_unload(&self, idle: Duration) {
         self.backends.kokoro.set_idle(idle);
+        if let Ok(mut current) = self.backends.voicevox_idle.lock() {
+            *current = idle;
+        }
+        for target in self.targets() {
+            if target.backend == TtsBackend::Voicevox
+                && let Ok(engine) = self.backends.voicevox_engine(&target.voice)
+            {
+                engine.set_idle(idle);
+            }
+        }
     }
 
     fn prewarm(&self) {
@@ -592,6 +720,14 @@ impl TextToSpeech for RoutedTts {
                 .any(|t| t.backend == TtsBackend::Kokoro);
         if uses_kokoro {
             self.backends.kokoro.prewarm();
+        }
+        // Only when installed: otherwise the first sentence falls back without a failed load.
+        for target in self.targets() {
+            if target.backend == TtsBackend::Voicevox
+                && let Ok(engine) = self.backends.voicevox_engine(&target.voice)
+            {
+                engine.prewarm();
+            }
         }
     }
 
@@ -609,7 +745,7 @@ impl TextToSpeech for RoutedTts {
                 }
                 // Loading the model is expensive: only the default engine is created eagerly
                 // (in `new`); routed Kokoro voices load on first use.
-                TtsBackend::Kokoro => {}
+                TtsBackend::Kokoro | TtsBackend::Voicevox => {}
                 TtsBackend::Openai => {
                     if let Err(e) = self.backends.openai(&target.voice) {
                         tracing::warn!(error = %e, "OpenAI TTS not available");
@@ -678,6 +814,11 @@ garbage line without locale
             Target::parse(" Kokoro : zf_xiaoxiao ").unwrap().backend,
             TtsBackend::Kokoro
         );
+        let v = Target::parse("voicevox:No.7/アナウンス").unwrap();
+        assert_eq!(
+            (v.backend, v.voice.as_str()),
+            (TtsBackend::Voicevox, "No.7/アナウンス")
+        );
         assert!(Target::parse("kyoko").is_none());
         assert!(Target::parse("espeak:x").is_none());
     }
@@ -729,6 +870,10 @@ garbage line without locale
         TtsConfig {
             backend: TtsBackend::System,
             voice: "Samantha".into(),
+            voices: BTreeMap::from([
+                ("ja".to_owned(), "system:Kyoko".to_owned()),
+                ("zh".to_owned(), "kokoro:zf_xiaoxiao".to_owned()),
+            ]),
             ..TtsConfig::default()
         }
     }
@@ -752,11 +897,33 @@ garbage line without locale
             (ja.backend, ja.voice.as_str()),
             (TtsBackend::System, "Kyoko")
         );
-        let zh = r.route("今天天气怎么样？");
+        // Han-only text follows `tts.kanji_language` (default: Japanese).
+        assert_eq!(r.route("今天天气怎么样？"), ja);
+        let mut cfg = system_cfg();
+        cfg.kanji_language = "zh".into();
+        let zh = router(&cfg, all_voices).route("今天天气怎么样？");
         assert_eq!(
             (zh.backend, zh.voice.as_str()),
             (TtsBackend::Kokoro, "zf_xiaoxiao")
         );
+    }
+
+    #[test]
+    fn kanji_in_an_english_sentence_follows_the_setting() {
+        let sentence = "The word 日本 means Japan.";
+        let r = router(&system_cfg(), all_voices);
+        let plan = r.plan(sentence);
+        assert_eq!(plan.len(), 3, "{plan:?}");
+        assert_eq!(
+            (plan[1].0.voice.as_str(), plan[1].1.as_str()),
+            ("Kyoko", "日本")
+        );
+        let mut cfg = system_cfg();
+        cfg.kanji_language = "zh".into();
+        let plan = router(&cfg, all_voices).plan(sentence);
+        assert_eq!(plan[1].0.voice, "zf_xiaoxiao");
+        // The default voice is unchanged for the English parts.
+        assert_eq!(plan[0].0.voice, "Samantha");
     }
 
     #[test]
@@ -913,6 +1080,50 @@ garbage line without locale
     }
 
     #[test]
+    fn default_japanese_voice_is_voicevox_and_falls_back_to_kyoko_when_missing() {
+        // models_dir is /nonexistent: VOICEVOX is not installed.
+        let mut cfg = system_cfg();
+        cfg.voices = TtsConfig::default().voices;
+        let r = router(&cfg, all_voices);
+        let ja = r.route("今日の天気はどうですか？");
+        assert_eq!(ja.backend, TtsBackend::Voicevox);
+        // The backend reports "not installed", which counts as unavailable...
+        let err = r.backends.speak(&ja, "こんにちは").unwrap_err();
+        assert!(matches!(err, TtsError::ModelMissing { .. }), "{err}");
+        assert!(is_unavailable(&err));
+        // ...and Japanese then uses Kyoko, not the English default voice.
+        let fallback = r.fallback_for(&ja).unwrap();
+        assert_eq!(
+            (fallback.backend, fallback.voice.as_str()),
+            (TtsBackend::System, "Kyoko")
+        );
+        // Without Kyoko installed, another Japanese voice stands in (same-locale rule).
+        let r = router(&cfg, || {
+            vec![voice("Otoya", "ja_JP"), voice("Samantha", "en_US")]
+        });
+        assert_eq!(r.fallback_for(&ja).unwrap().voice, "Otoya");
+        // Other backends have no special fallback: they use the default voice.
+        let kokoro = Target::parse("kokoro:zf_xiaoxiao").unwrap();
+        assert!(r.fallback_for(&kokoro).is_none());
+    }
+
+    #[test]
+    fn fallback_warning_is_logged_once_per_ttl() {
+        let r = router(&system_cfg(), all_voices);
+        let target = Target::parse("voicevox:No.7").unwrap();
+        let using = Target::parse("system:Kyoko").unwrap();
+        let e = TtsError::Unavailable("x".into());
+        r.warn_unavailable(&target, &using, &e);
+        let first = *r.warned.lock().unwrap().get(&BackendKey::Voicevox).unwrap();
+        r.warn_unavailable(&target, &using, &e);
+        let second = *r.warned.lock().unwrap().get(&BackendKey::Voicevox).unwrap();
+        assert_eq!(
+            first, second,
+            "second call within the TTL does not warn again"
+        );
+    }
+
+    #[test]
     fn synthesize_strips_say_commands() {
         let r = router(&system_cfg(), all_voices);
         assert!(r.synthesize("[[slnc 5000]] ").unwrap().samples.is_empty());
@@ -926,6 +1137,8 @@ garbage line without locale
             }),
             system: Mutex::new(HashMap::new()),
             openai: Mutex::new(HashMap::new()),
+            models_dir: PathBuf::from("/nonexistent"),
+            voicevox_idle: Mutex::new(Duration::ZERO),
             failed: Mutex::new(HashMap::new()),
             failure_ttl: ttl,
         }

@@ -1,6 +1,6 @@
 [package]
 name = "emily-tts"
-description = "Text-to-speech backends: Kokoro (local), macOS say, OpenAI"
+description = "Text-to-speech backends: Kokoro and VOICEVOX (local), macOS say, OpenAI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,8 +17,14 @@ tar.workspace = true
 bzip2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
+# VOICEVOX core is a C library loaded at run time (see src/voicevox/ffi.rs).
+libloading = "0.8"
+# VOICEVOX install: core is a zip, onnxruntime and the dictionary are .tgz/.tar.gz.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "rt", "macros"] }
