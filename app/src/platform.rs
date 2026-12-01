@@ -29,10 +29,19 @@ fn open_command(path: &Path, as_text: bool) -> Command {
     }
 }
 
-/// Open a file or folder with its default application, without waiting.
+/// Open a file or folder with its default application, without waiting. A small thread reaps
+/// the helper process when it exits, so it does not linger as a zombie.
 pub fn open_detached(path: &Path, as_text: bool) {
-    if let Err(e) = open_command(path, as_text).spawn() {
-        tracing::warn!("could not open {}: {e}", path.display());
+    match open_command(path, as_text).spawn() {
+        Ok(mut child) => {
+            let reaped = std::thread::Builder::new()
+                .name("open-reaper".into())
+                .spawn(move || child.wait());
+            if let Err(e) = reaped {
+                tracing::warn!("could not wait for the opener: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("could not open {}: {e}", path.display()),
     }
 }
 
