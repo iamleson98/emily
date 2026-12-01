@@ -1,9 +1,9 @@
 //! What the overlay shows and when, as a pure state machine.
 //!
-//! [`OverlayModel`] turns [`UiEvent`]s into a [`Frame`] for the page and into [`Cmd`]s for the
-//! window (show, hide, destroy), using the time it is given. Nothing here touches a window, so
-//! the whole lifecycle (appear on a conversation, fade 1.5 s after standing by, destroy the web
-//! view after a minute hidden) is unit-tested.
+//! [`OverlayModel`] turns [`UiEvent`]s into a [`Frame`] for the window and into [`Cmd`]s for it
+//! (show, hide, destroy), using the time it is given. Nothing here touches a window, so the
+//! whole lifecycle (appear on a conversation, fade 1.5 s after standing by, destroy the window
+//! after a minute hidden) is unit-tested.
 
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,9 @@ use crate::ui::UiEvent;
 
 /// How long the overlay stays after Emily goes back to standing by.
 pub const FADE_DELAY: Duration = Duration::from_millis(1500);
-/// How long the page's fade-out takes before the window is taken off screen.
+/// How long the fade-out takes before the window is taken off screen.
 pub const FADE_ANIMATION: Duration = Duration::from_millis(450);
-/// A web view that has been hidden this long is destroyed to free its memory.
+/// A window that has been hidden this long is destroyed to free its memory.
 pub const DESTROY_AFTER: Duration = Duration::from_secs(60);
 /// How long a message ("Setup needed") stays up.
 pub const NOTICE_FOR: Duration = Duration::from_secs(9);
@@ -31,13 +31,13 @@ pub enum Cmd {
     Show,
     /// Draw the current frame.
     Push,
-    /// Tell the page the microphone level.
+    /// The microphone level.
     Level(f32),
     /// Make the orb pulse once (the wake word was heard).
     Pulse,
-    /// Take the window off screen (the web view stays loaded).
+    /// Take the window off screen (it stays created).
     Hide,
-    /// Destroy the window and web view.
+    /// Destroy the window.
     Destroy,
 }
 
@@ -81,17 +81,7 @@ impl OverlayModel {
     /// A hidden overlay.
     pub fn new() -> Self {
         Self {
-            frame: Frame {
-                orb: Orb::Idle,
-                visible: false,
-                active: false,
-                heard: None,
-                low_confidence: false,
-                previous: None,
-                text: String::new(),
-                kind: TextKind::Status,
-                card: None,
-            },
+            frame: Frame::hidden(),
             text_is_reply: false,
             standby_at: None,
             hide_at: None,
@@ -100,12 +90,13 @@ impl OverlayModel {
         }
     }
 
-    /// What the page should draw now.
+    /// What the window should draw now.
     pub fn frame(&self) -> &Frame {
         &self.frame
     }
 
     /// The window is on screen (so the pointer should be tracked).
+    #[cfg(test)]
     pub fn on_screen(&self) -> bool {
         self.on_screen
     }
@@ -589,7 +580,7 @@ mod tests {
         assert!(m.tick(at(t0, 2499)).is_empty());
         assert_eq!(m.tick(at(t0, 2500)), vec![Cmd::Push]);
         assert!(!m.frame().visible);
-        assert!(m.on_screen(), "the page is still fading");
+        assert!(m.on_screen(), "the card is still fading");
         assert_eq!(m.next_deadline(), Some(at(t0, 2500) + FADE_ANIMATION));
 
         assert_eq!(m.tick(at(t0, 2500) + FADE_ANIMATION), vec![Cmd::Hide]);
@@ -597,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn the_web_view_is_destroyed_after_a_minute_hidden() {
+    fn the_window_is_destroyed_after_a_minute_hidden() {
         let t0 = Instant::now();
         let mut m = OverlayModel::new();
         m.apply(&state(AssistantState::Listening), t0);

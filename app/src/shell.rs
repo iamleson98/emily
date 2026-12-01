@@ -535,7 +535,7 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
             let shell = Shell {
                 view: view.flatten(),
                 hotkey,
-                overlay: Overlay::new(cfg.assistant.overlay),
+                overlay: Overlay::new(cfg.assistant.overlay, inputs.clone()),
                 gui,
                 inputs,
                 config_path,

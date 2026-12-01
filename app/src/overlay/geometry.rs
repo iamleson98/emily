@@ -28,12 +28,19 @@ pub const TOP_INSET: f64 = 40.0;
 
 /// Window size. The card can show up to eight lines of the sentence being spoken plus the
 /// transcript and the faded previous sentence, so the window is tall; it stays transparent and
-/// click-through everywhere except the orb (see [`over_orb`]), and the page keeps the orb at the
+/// click-through everywhere except the orb (see [`over_orb`]), and the view keeps the orb at the
 /// same place at the top whatever the card's height.
 pub const WINDOW_SIZE: (f64, f64) = (400.0, 320.0);
 
-/// The orb's centre inside the window, and how far from it a click still counts. The page lays
-/// the orb out at the same place (28 pt padding left of it to leave room for the glow, 56 pt wide, vertically centred).
+/// Space left of the orb for its glow.
+pub const ORB_LEFT: f64 = 28.0;
+/// Space above the orb.
+pub const ORB_TOP: f64 = 30.0;
+/// The orb's diameter.
+pub const ORB_SIZE: f64 = 56.0;
+
+/// The orb's centre inside the window, and how far from it a click still counts. The view lays
+/// the orb out from [`ORB_LEFT`], [`ORB_TOP`] and [`ORB_SIZE`]; a test keeps the two in step.
 const ORB_CENTRE: (f64, f64) = (56.0, 58.0);
 const ORB_RADIUS: f64 = 38.0;
 
@@ -92,10 +99,11 @@ mod tests {
     }
 
     #[test]
-    fn the_page_uses_the_same_window_height() {
-        let html = include_str!("overlay.html");
-        let want = format!("--win-h: {}px;", WINDOW_SIZE.1);
-        assert!(html.contains(&want), "overlay.html must declare `{want}`");
+    fn the_orb_is_laid_out_around_its_centre() {
+        assert_eq!(
+            (ORB_LEFT + ORB_SIZE / 2.0, ORB_TOP + ORB_SIZE / 2.0),
+            ORB_CENTRE
+        );
     }
 
     #[test]
