@@ -3,6 +3,7 @@
 .DS_Store
 /dist
 *.wav
+!/app/tests/fixtures/speech_en.wav
 /evals/recordings/
 __pycache__/
 .claude/worktrees/

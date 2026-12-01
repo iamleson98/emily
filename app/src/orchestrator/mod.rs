@@ -2556,6 +2556,20 @@ struct ReassureCfg {
     tick: Duration,
     /// What to say when the tool has reported no progress.
     phrase: String,
+    /// The time source (a test drives its own).
+    clock: fn_clock::Clock,
+}
+
+mod fn_clock {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    /// Where "now" comes from.
+    pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+    pub fn system() -> Clock {
+        Arc::new(Instant::now)
+    }
 }
 
 /// While a tool runs for a long time, say now and then that Emily is still on it, but never over
@@ -2573,6 +2587,7 @@ async fn reassure_while_working(
         pacing,
         tick,
         phrase,
+        clock,
     } = cfg;
     let mut ticker = tokio::time::interval(tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2582,7 +2597,7 @@ async fn reassure_while_working(
     loop {
         ticker.tick().await;
         let since = lock(&running).as_ref().map(|(_, since)| *since);
-        let now = Instant::now();
+        let now = clock();
         if gate.lead().is_zero() && progress::reassurance_due(pacing, since, last_said, said, now) {
             // A report already spoken is not repeated; the generic phrase stands in.
             let report = lock(&latest)
@@ -2681,6 +2696,7 @@ async fn run_turn_job(ctx: TurnCtx) {
             pacing: progress::Pacing::default(),
             tick: Duration::from_secs(1),
             phrase: errors::say(Msg::StillWorking),
+            clock: fn_clock::system(),
         },
     )));
     let mut progress = TurnProgress {
@@ -4071,12 +4087,9 @@ mod tests {
         (o, flags, ended_at)
     }
 
-    /// Real speech (a recorded sentence), 16 kHz mono.
+    /// Synthetic English speech (Kokoro), 16 kHz mono; see `app/tests/fixtures/README.md`.
     fn speech_sample() -> Vec<f32> {
-        let wav = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../docs/research/voice_Kim_Thanh.wav"
-        );
+        let wav = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/speech_en.wav");
         emily_audio::read_wav_16k_mono(std::path::Path::new(wav)).expect("fixture")
     }
 
@@ -4667,7 +4680,13 @@ mod tests {
         tts: Arc<LenTts>,
         sink: SpeechSink,
         task: JoinHandle<()>,
+        /// Test time: starts at `start` and only moves when the test says so.
+        start: Instant,
+        offset_ms: Arc<std::sync::atomic::AtomicU64>,
     }
+
+    /// The clock follows the real time until a test calls `at`.
+    const REAL_TIME: u64 = u64::MAX;
 
     fn reassuring(quiet_ms: u64, repeat_ms: u64) -> Reassuring {
         reassuring_with(quiet_ms, repeat_ms, repeat_ms)
@@ -4685,12 +4704,19 @@ mod tests {
         );
         let running: RunningTool = Arc::new(Mutex::new(None));
         let latest: LatestProgress = Arc::new(Mutex::new(None));
+        let start = Instant::now();
+        let offset_ms = Arc::new(std::sync::atomic::AtomicU64::new(REAL_TIME));
+        let clock_offset = Arc::clone(&offset_ms);
         let task = tokio::spawn(reassure_while_working(
             sink.say_handle(),
             Arc::clone(&gate),
             Arc::clone(&running),
             Arc::clone(&latest),
             ReassureCfg {
+                clock: Arc::new(move || match clock_offset.load(Ordering::SeqCst) {
+                    REAL_TIME => Instant::now(),
+                    ms => start + Duration::from_millis(ms),
+                }),
                 pacing: progress::Pacing {
                     quiet_for: Duration::from_millis(quiet_ms),
                     second_after: Duration::from_millis(second_ms),
@@ -4708,10 +4734,38 @@ mod tests {
             running,
             sink,
             task,
+            start,
+            offset_ms,
         }
     }
 
     impl Reassuring {
+        /// Move test time to `ms` after the start.
+        fn at(&self, ms: u64) {
+            self.offset_ms.store(ms, Ordering::SeqCst);
+        }
+
+        /// When a tool is said to have started, in test time.
+        fn tool_started(&self) {
+            *lock(&self.running) = Some(("deep_work".into(), self.start));
+        }
+
+        /// Wait (in real time, up to 5 s) until `n` reassurances have been spoken.
+        async fn until_spoken(&self, n: usize) {
+            for _ in 0..1000 {
+                if self.spoken() >= n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("expected {n} reassurances, got {}", self.spoken());
+        }
+
+        /// Give the loop plenty of ticks to act on the current test time.
+        async fn settle(&self) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
         fn spoken(&self) -> usize {
             lock(&self.out.queued).len()
         }
@@ -4729,43 +4783,50 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_tool_gets_a_reassurance_after_the_quiet_time_and_then_one_per_interval() {
-        // Windows timers tick about every 15 ms, so the interval is long enough that a late
-        // wake-up cannot make the second reassurance look early (or the first look late).
+        // Test time only moves when the test moves it, so a slow runner cannot change the gaps.
         let r = reassuring(60, 400);
-        *lock(&r.running) = Some(("deep_work".into(), Instant::now()));
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        r.tool_started();
+        r.at(20);
+        r.settle().await;
         assert_eq!(r.spoken(), 0, "still inside the quiet time");
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(r.spoken(), 1, "first reassurance");
+        r.at(60);
+        r.until_spoken(1).await;
         // The FakeOut audio is not "playing" (no lead), so only the interval holds it back.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        r.at(300);
+        r.settle().await;
         assert_eq!(r.spoken(), 1, "not again before the interval");
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        r.at(460);
+        r.until_spoken(2).await;
         assert_eq!(r.spoken(), 2, "and again after it");
         r.finish().await;
     }
 
     #[tokio::test]
     async fn reassurances_back_off_and_say_the_latest_progress_once() {
-        // Quiet 40 ms, second 120 ms after the first, then every 240 ms.
+        // Quiet 40 ms, second 120 ms after the first, then every 240 ms (in test time).
         let r = reassuring_with(40, 120, 240);
         *lock(&r.latest) = Some("Wrote parser.py".into());
-        *lock(&r.running) = Some(("deep_work".into(), Instant::now()));
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        r.tool_started();
+        r.at(40);
+        r.until_spoken(1).await;
         assert_eq!(r.texts(), ["Wrote parser dot py so far."]);
         // Nothing new reported: the generic phrase, and not before the 120 ms gap.
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        r.at(159);
+        r.settle().await;
         assert_eq!(r.spoken(), 1, "second one is 120 ms after the first");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        r.at(160);
+        r.until_spoken(2).await;
         assert_eq!(
             r.texts(),
             ["Wrote parser dot py so far.", "Still working on it."]
         );
         // A newer report is spoken at the next slot (240 ms after the second).
         *lock(&r.latest) = Some("Wrote test_parser.py".into());
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        r.at(399);
+        r.settle().await;
         assert_eq!(r.spoken(), 2, "third one is 240 ms after the second");
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        r.at(400);
+        r.until_spoken(3).await;
         assert_eq!(r.texts()[2], "Wrote test parser dot py so far.");
         r.finish().await;
     }
@@ -4813,15 +4874,17 @@ mod tests {
     #[tokio::test]
     async fn without_a_running_tool_nothing_is_said() {
         let r = reassuring(10, 20);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        r.at(100);
+        r.settle().await;
         assert_eq!(r.spoken(), 0);
         // A tool that finished stops the reassurances.
-        *lock(&r.running) = Some(("weather".into(), Instant::now()));
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        r.tool_started();
+        r.at(110);
+        r.until_spoken(1).await;
         let before = r.spoken();
-        assert!(before >= 1);
         *lock(&r.running) = None;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        r.at(500);
+        r.settle().await;
         assert_eq!(r.spoken(), before);
         r.finish().await;
     }
