@@ -41,8 +41,6 @@ pub struct Palette {
     pub ink_dim: Rgba,
     /// The card's background.
     pub card: Rgba,
-    /// The bright line along the card's top edge.
-    pub card_edge: Rgba,
     /// The card's border and its dividers.
     pub card_line: Rgba,
     /// Shadows (the card's and the orb's).
@@ -75,7 +73,6 @@ impl Palette {
                 ink: rgb(255, 255, 255, 0.94),
                 ink_dim: rgb(255, 255, 255, 0.6),
                 card: rgb(34, 35, 44, 0.90),
-                card_edge: rgb(255, 255, 255, 0.14),
                 card_line: rgb(255, 255, 255, 0.1),
                 shadow: rgb(0, 0, 0, 0.5),
                 badge: rgb(255, 255, 255, 0.16),
@@ -93,7 +90,6 @@ impl Palette {
                 ink: rgb(20, 22, 30, 0.92),
                 ink_dim: rgb(20, 22, 30, 0.58),
                 card: rgb(250, 250, 253, 0.92),
-                card_edge: rgb(255, 255, 255, 0.85),
                 card_line: rgb(20, 22, 30, 0.08),
                 shadow: rgb(30, 30, 60, 0.22),
                 badge: rgb(20, 22, 30, 0.12),

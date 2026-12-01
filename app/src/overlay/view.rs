@@ -179,8 +179,6 @@ impl OverlayView {
         let dim = |on: bool| if on { palette.ink_dim } else { palette.ink };
 
         let shadows = vec![
-            // The bright line along the top edge.
-            BoxShadow::new(px(0.0), px(1.0), palette.card_edge.into()).inset(),
             BoxShadow::new(px(0.0), px(10.0), palette.shadow.into()).blur_radius(px(30.0)),
             BoxShadow::new(
                 px(0.0),
