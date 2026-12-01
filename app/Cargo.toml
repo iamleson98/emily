@@ -45,6 +45,21 @@ rpassword.workspace = true
 toml_edit.workspace = true
 indicatif.workspace = true
 
+# The overlay window's raw handle (to let the mouse through it), and on macOS the AppKit calls
+# that do it. Same versions as gpui's own.
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSEvent",
+    "NSResponder",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+] }
+
 # Windows: the "start at login" registry value, and closing the console window of the tray app.
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
