@@ -148,14 +148,33 @@ pub fn interrupted_prefix(playback: &Playback, sentences_sent: usize) -> Option<
 /// was interrupted knows how much of its reply was actually heard.
 pub struct PlayGate {
     out: Arc<dyn AudioOut>,
+    /// Audio waits while this reads `false` (the echo canceller is being switched on: sound
+    /// queued before it is on would come out of the other output).
+    ready: Option<tokio::sync::watch::Receiver<bool>>,
     state: Mutex<GateState>,
 }
 
 impl PlayGate {
     /// A new open gate in front of `out`.
     pub fn new(out: Arc<dyn AudioOut>) -> Arc<Self> {
+        Self::build(out, None)
+    }
+
+    /// Like [`PlayGate::new`], but [`PlayGate::wait_ready`] waits while `ready` is `false`.
+    pub fn new_waiting(
+        out: Arc<dyn AudioOut>,
+        ready: tokio::sync::watch::Receiver<bool>,
+    ) -> Arc<Self> {
+        Self::build(out, Some(ready))
+    }
+
+    fn build(
+        out: Arc<dyn AudioOut>,
+        ready: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             out,
+            ready,
             state: Mutex::new(GateState {
                 closed: None,
                 play_until: Instant::now(),
@@ -228,6 +247,15 @@ impl PlayGate {
             };
             s.starts_at <= now && now <= heard_until + grace && mentions_name(&s.text, names)
         })
+    }
+
+    /// Resolve once audio may be queued: at once, unless the gate was made with
+    /// [`PlayGate::new_waiting`] and its signal reads `false`. A dropped signal counts as ready.
+    pub async fn wait_ready(&self) {
+        if let Some(rx) = &self.ready {
+            let mut rx = rx.clone();
+            let _ = rx.wait_for(|ready| *ready).await;
+        }
     }
 
     /// Refuse all further audio and silence what is playing, immediately.
@@ -380,6 +408,13 @@ async fn tts_worker(
             Ok(Ok(Ok(speech))) => {
                 if speech.samples.is_empty() {
                     continue;
+                }
+                // Synthesis above overlapped with whatever the gate waits for (the echo
+                // canceller opening); the sound itself must not be queued before it is on.
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = gate.wait_ready() => {}
                 }
                 if !gate.enqueue_text(speech, spoken_text, reply) {
                     break;
@@ -1508,6 +1543,35 @@ mod tests {
         gate.close_and_stop();
         assert!(!gate.mentions_name_at(t0 + Duration::from_millis(1500), grace, &names()));
         assert!(!gate.mentions_name_at(t0 + Duration::from_millis(2500), grace, &names()));
+    }
+
+    #[tokio::test]
+    async fn a_waiting_gate_holds_audio_until_it_is_ready() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let gate = PlayGate::new_waiting(FakeOut::new() as Arc<dyn AudioOut>, rx);
+        let waiting = tokio::time::timeout(Duration::from_millis(50), gate.wait_ready()).await;
+        assert!(waiting.is_err(), "must wait while not ready");
+        let g = Arc::clone(&gate);
+        let task = tokio::spawn(async move { g.wait_ready().await });
+        tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("ready in time")
+            .expect("no panic");
+    }
+
+    #[tokio::test]
+    async fn a_gate_without_a_signal_or_with_a_dropped_one_is_ready() {
+        let (_out, gate, _tts) = setup(None);
+        tokio::time::timeout(Duration::from_millis(50), gate.wait_ready())
+            .await
+            .expect("plain gate is ready");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let gate = PlayGate::new_waiting(FakeOut::new() as Arc<dyn AudioOut>, rx);
+        drop(tx);
+        tokio::time::timeout(Duration::from_millis(50), gate.wait_ready())
+            .await
+            .expect("dropped signal is ready");
     }
 
     #[test]

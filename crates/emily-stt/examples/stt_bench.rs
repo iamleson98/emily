@@ -1,6 +1,7 @@
 //! Compare old (no flash attention) and new (default) decoding on WAV files, using
 //! the real `WhisperStt::transcribe` path.
-//! Usage: stt_bench <model.bin> <wav>...   (env: GPU=0 for CPU, BEAM=5, LANGS=en,ja)
+//! Usage: stt_bench <model.bin> <wav>...   (env: GPU=0 for CPU, BEAM=5, LANGS=en,ja,
+//! NEW_MODEL=<other.bin> to compare two model files instead)
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use emily_stt::{SpeechToText, TranscribeOptions, WhisperStt};
@@ -44,9 +45,19 @@ fn main() {
         .collect();
     let model = Path::new(&args[1]);
     // Old: no flash attention. New: what `WhisperStt::load` does (flash attention with the GPU).
-    let old = WhisperStt::load_tuned(model, 0, gpu, false).unwrap();
+    // NEW_MODEL=<path>: compare two model files, both as production loads them.
     let flash = std::env::var("FLASH").map_or(gpu, |v| v != "0");
-    let new = WhisperStt::load_tuned(model, 0, gpu, flash).unwrap();
+    let (old, new) = if let Ok(other) = std::env::var("NEW_MODEL") {
+        (
+            WhisperStt::load(model, 0, gpu).unwrap(),
+            WhisperStt::load(Path::new(&other), 0, gpu).unwrap(),
+        )
+    } else {
+        (
+            WhisperStt::load_tuned(model, 0, gpu, false).unwrap(),
+            WhisperStt::load_tuned(model, 0, gpu, flash).unwrap(),
+        )
+    };
     let opts = TranscribeOptions {
         languages: langs,
         vocabulary: vec!["Emily".into(), "Rust".into()],

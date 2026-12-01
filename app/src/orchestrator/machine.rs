@@ -29,11 +29,12 @@ pub const MIN_CONFIDENCE: f32 = 0.25;
 pub const NO_SPEECH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Non-speech after speech that starts a speculative transcription while the microphone is
-/// still open (see `Orchestrator::on_pause`). The recorder counts it after its 150 ms hangover,
-/// so the voice has really been quiet for about 450 ms when this fires. The recogniser needs
-/// about a second, so every millisecond here is a millisecond off the reply; a pause that
-/// turns out to be a breath costs only a discarded (and cancellable) recognition.
-pub const PAUSE_AFTER: Duration = Duration::from_millis(300);
+/// still open (see `Orchestrator::on_pause`). The recorder counts it after its 150 ms hangover
+/// (in 16 ms frames), so the voice has really been quiet for about 190 ms when this fires. The
+/// recogniser needs about a second, so every millisecond here is a millisecond off the reply; a
+/// pause that turns out to be a breath costs only a discarded recognition, which stops at once
+/// (the recogniser's abort flag) and is replaced by the next pause's.
+pub const PAUSE_AFTER: Duration = Duration::from_millis(32);
 /// When the early transcript looks cut off, the pause may last this long in total before the
 /// recording ends (instead of `audio.end_silence_ms`).
 pub const UNFINISHED_PAUSE: Duration = Duration::from_secs(3);
@@ -4639,6 +4640,19 @@ mod tests {
         assert!(
             !merges_after_fast_end(ms(800), false, true),
             "a tool already started"
+        );
+    }
+
+    #[test]
+    fn the_speculative_decode_starts_soon_after_the_voice_stops() {
+        // Hangover (150 ms, rounded up to 16 ms frames) plus the pause: about 190 ms.
+        let hangover = 160;
+        let at = hangover + PAUSE_AFTER.as_millis() as u64;
+        assert!((150..=230).contains(&at), "{at} ms");
+        // The fast end still waits for its minimum silence from the real end of the voice.
+        assert_eq!(
+            fast_end_decision("What time is it.", 0.9, 0.3, &EndPhrases::default(), ms(at)),
+            FastEnd::After(FAST_END_MIN_SILENCE - ms(at))
         );
     }
 

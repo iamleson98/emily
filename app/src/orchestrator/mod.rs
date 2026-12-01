@@ -284,6 +284,12 @@ enum TaskMsg {
     },
     /// The wake-word model finished downloading (or failed to).
     WakeModel(Result<(), String>),
+    /// The echo-cancelling unit is on (or could not be started): the watcher for talking over
+    /// Emily, when there is one. `generation` is the engagement it belongs to.
+    EchoEngaged {
+        generation: u64,
+        watcher: Option<BargeInWatcher>,
+    },
     /// The mode was written to the config file (or not).
     ModeSaved(Result<(), String>),
     /// Learning the user's pronunciation of the wake word finished: the lines now saved in the
@@ -332,7 +338,6 @@ struct WakeKey {
 /// echo-cancelling stream (which also plays Emily's voice) when the first turn starts and back
 /// when the machine goes idle, and while it is on a watcher listens for the user talking over
 /// her.
-#[derive(Default)]
 struct EchoSession {
     /// The hub (the one that was switched, whatever a reload does to the runtime).
     hub: Option<MicHub>,
@@ -343,6 +348,28 @@ struct EchoSession {
     releasing: Option<JoinHandle<()>>,
     /// The "a device is named in the config" rule has been logged.
     rule_logged: bool,
+    /// Counts the engagements, so the result of one that is over is recognised.
+    generation: u64,
+    /// The switch is being made in the background (see `Orchestrator::engage_echo`).
+    engaging: Option<JoinHandle<()>>,
+    /// `false` while the switch is being made: replies wait for it before they play, because
+    /// audio queued earlier would go to the normal output and the rest through the unit.
+    ready: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for EchoSession {
+    fn default() -> Self {
+        Self {
+            hub: None,
+            engaged: false,
+            watcher: None,
+            releasing: None,
+            rule_logged: false,
+            generation: 0,
+            engaging: None,
+            ready: tokio::sync::watch::channel(true).0,
+        }
+    }
 }
 
 /// The wake-word detector's place in the app.
@@ -922,6 +949,12 @@ impl Orchestrator {
             TaskMsg::VoiceIdle { mark } => self.on_voice_idle(mark),
             TaskMsg::WakeStarted { generation, result } => self.on_wake_started(generation, result),
             TaskMsg::WakeModel(result) => self.on_wake_model(result),
+            TaskMsg::EchoEngaged {
+                generation,
+                watcher,
+            } => {
+                self.on_echo_engaged(generation, watcher);
+            }
             TaskMsg::ModeSaved(Ok(())) => {}
             TaskMsg::ModeSaved(Err(e)) => {
                 tracing::warn!("could not save the mode: {e}");
@@ -970,10 +1003,15 @@ impl Orchestrator {
     }
 
     /// Start of a turn: switch the microphone to the echo canceller (it also plays the reply),
-    /// and listen for the user talking over it. The switch happens before the turn starts, so
-    /// the first sentence already goes through it. Never fails: without the echo canceller
+    /// and listen for the user talking over it. Never fails: without the echo canceller
     /// everything works as before, minus talking over Emily.
-    async fn engage_echo(&mut self) {
+    ///
+    /// Opening the unit takes ~0.7 s, so it is done in the background while the model is asked
+    /// for the reply. It is not done earlier, during the recording, because switching streams
+    /// leaves a gap in the audio being recorded. What has to wait is playback: the reply's
+    /// gate holds its first sentence until the unit is on (`EchoSession::ready`), so the whole
+    /// reply goes through it, as before.
+    fn engage_echo(&mut self) {
         if self.echo.engaged {
             return;
         }
@@ -995,45 +1033,77 @@ impl Orchestrator {
         if self.rt.player.is_none() {
             return;
         }
-        if let Some(previous) = self.echo.releasing.take() {
-            let _ = previous.await;
-        }
         let watch = audio.use_barge_in();
         let voice = self.voice.clone();
         let tx = self.msgs_tx.clone();
+        let done = self.msgs_tx.clone();
+        let previous = self.echo.releasing.take();
+        self.echo.generation += 1;
+        let generation = self.echo.generation;
         self.echo.engaged = true;
         self.echo.hub = Some(hub.clone());
-        // Opening the unit takes a moment and blocks: off the async threads. The turn waits
-        // for it, so its cost is logged (`engage_ms`) to check it stays small.
-        let began = Instant::now();
-        let link = hub.echo_link();
-        let started = tokio::task::spawn_blocking(move || {
-            hub.set_echo_cancel(true);
-            if !watch {
-                return Ok(None);
+        self.echo.ready.send_replace(false);
+        self.echo.engaging = Some(tokio::spawn(async move {
+            // The last conversation's switch back must be over first.
+            if let Some(previous) = previous {
+                let _ = previous.await;
             }
-            BargeInWatcher::start(&hub, hub.echo_link(), voice, move |found| {
-                let _ = tx.send(TaskMsg::BargeIn {
-                    at: found.at,
-                    speech_ms: found.speech_ms,
-                });
+            // Opening the unit blocks: off the async threads. Its cost is logged
+            // (`engage_ms`) to check it stays hidden behind the model's.
+            let began = Instant::now();
+            let link = hub.echo_link();
+            let started = tokio::task::spawn_blocking(move || {
+                hub.set_echo_cancel(true);
+                if !watch {
+                    return Ok(None);
+                }
+                BargeInWatcher::start(&hub, hub.echo_link(), voice, move |found| {
+                    let _ = tx.send(TaskMsg::BargeIn {
+                        at: found.at,
+                        speech_ms: found.speech_ms,
+                    });
+                })
+                .map(Some)
             })
-            .map(Some)
-        })
-        .await;
-        tracing::info!(
-            engage_ms = began.elapsed().as_millis() as u64,
-            active = link.is_active(),
-            "echo cancellation engaged for this conversation"
-        );
-        match started {
-            Ok(Ok(watcher)) => self.echo.watcher = watcher,
-            Ok(Err(e)) => tracing::warn!("could not listen for talking over Emily: {e}"),
-            Err(e) => tracing::warn!("starting echo cancellation failed: {e}"),
-        }
+            .await;
+            tracing::info!(
+                engage_ms = began.elapsed().as_millis() as u64,
+                active = link.is_active(),
+                "echo cancellation engaged for this conversation"
+            );
+            let watcher = match started {
+                Ok(Ok(watcher)) => watcher,
+                Ok(Err(e)) => {
+                    tracing::warn!("could not listen for talking over Emily: {e}");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("starting echo cancellation failed: {e}");
+                    None
+                }
+            };
+            let _ = done.send(TaskMsg::EchoEngaged {
+                generation,
+                watcher,
+            });
+        }));
     }
 
-    /// Stop listening for the user talking over Emily until the next conversation (the reducer
+    /// The switch to the echo canceller is done: keep the watcher and let the reply play. A
+    /// result from a conversation that is over already is dropped.
+    fn on_echo_engaged(&mut self, generation: u64, watcher: Option<BargeInWatcher>) {
+        if !self.echo.engaged || generation != self.echo.generation {
+            if let Some(watcher) = watcher {
+                tokio::task::spawn_blocking(move || drop(watcher));
+            }
+            return;
+        }
+        self.echo.engaging = None;
+        self.echo.watcher = watcher;
+        self.echo.ready.send_replace(true);
+    }
+
+    /// Stop listening for barge-in until the next conversation (the reducer
     /// decided it only hears things that are not the user). The unit and the playback go on.
     fn stop_barge_in(&mut self) {
         if let Some(watcher) = self.echo.watcher.take() {
@@ -1056,14 +1126,24 @@ impl Orchestrator {
             return;
         }
         self.echo.engaged = false;
+        // Nothing waits for a switch that is no longer wanted.
+        self.echo.ready.send_replace(true);
+        let engaging = self.echo.engaging.take();
         let watcher = self.echo.watcher.take();
         let Some(hub) = self.echo.hub.take() else {
             return;
         };
-        // The previous release, if any, was awaited when this conversation engaged.
-        self.echo.releasing = Some(tokio::task::spawn_blocking(move || {
-            drop(watcher);
-            hub.set_echo_cancel(false);
+        // The previous release, if any, was awaited when this conversation engaged. A switch
+        // still being made finishes first, so the two never overlap.
+        self.echo.releasing = Some(tokio::spawn(async move {
+            if let Some(engaging) = engaging {
+                let _ = engaging.await;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(watcher);
+                hub.set_echo_cancel(false);
+            })
+            .await;
         }));
     }
 
@@ -1696,7 +1776,7 @@ impl Orchestrator {
             Action::SetMode(mode) => self.on_mode_set(mode),
             Action::Transcribe { job } => return self.transcribe(job),
             Action::StartTurn { job } => {
-                self.engage_echo().await;
+                self.engage_echo();
                 self.start_turn(job);
             }
             Action::Speak { job, text } => self.start_notice(job, text),
@@ -2395,7 +2475,10 @@ impl Orchestrator {
         });
 
         let cancel = CancellationToken::new();
-        let gate = PlayGate::new(Arc::new(player) as Arc<dyn AudioOut>);
+        let gate = PlayGate::new_waiting(
+            Arc::new(player) as Arc<dyn AudioOut>,
+            self.echo.ready.subscribe(),
+        );
         self.job = Some(JobHandle {
             id: job,
             cancel: cancel.clone(),
@@ -2472,7 +2555,10 @@ impl Orchestrator {
                 .and_then(|a| a.reask_confirmation())
         });
         let cancel = CancellationToken::new();
-        let gate = PlayGate::new(Arc::new(player) as Arc<dyn AudioOut>);
+        let gate = PlayGate::new_waiting(
+            Arc::new(player) as Arc<dyn AudioOut>,
+            self.echo.ready.subscribe(),
+        );
         self.job = Some(JobHandle {
             id: job,
             cancel: cancel.clone(),

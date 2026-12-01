@@ -353,6 +353,11 @@ impl SpeechToText for WhisperStt {
             .lock()
             .map_err(|_| SttError::Transcribe("whisper state lock poisoned".into()))?;
 
+        // Cancelled while waiting for the model (a speculative decode that was replaced): do not
+        // start it, so the decode that waits behind it is not delayed.
+        if abort::is_cancelled(opts.cancel.as_ref()) {
+            return Err(SttError::Cancelled);
+        }
         let cancelled = || abort::is_cancelled(opts.cancel.as_ref());
         let decode = |state: &mut WhisperState, lang: Option<&str>, beam: bool| {
             Self::run_full(
