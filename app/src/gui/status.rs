@@ -372,8 +372,10 @@ mod tests {
         );
         assert_eq!(status.provider, "deepseek");
         assert!(status.needs_key);
-        assert_eq!(status.models.len(), 3, "speech, voice, wake word");
-        assert_eq!(status.missing_models().len(), 3);
+        // Speech, voice, (the Japanese voice where VOICEVOX has a build), wake word.
+        let n = 3 + usize::from(emily_tts::voicevox::install::build().is_some());
+        assert_eq!(status.models.len(), n);
+        assert_eq!(status.missing_models().len(), n);
         assert!(status.missing_bytes() > 500_000_000);
         assert!(!status.is_complete());
         assert!(
@@ -461,7 +463,10 @@ mod tests {
                 models: vec![],
             },
         );
-        assert_eq!(status.models.len(), 2);
+        assert_eq!(
+            status.models.len(),
+            2 + usize::from(emily_tts::voicevox::install::build().is_some())
+        );
     }
 
     #[test]

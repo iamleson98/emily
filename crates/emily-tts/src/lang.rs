@@ -26,6 +26,12 @@ fn is_han(c: char) -> bool {
 /// * Han characters without kana give `"zh"`;
 /// * anything else gives `None` (use the default voice).
 pub fn detect_language(text: &str) -> Option<&'static str> {
+    detect_language_with(text, "zh")
+}
+
+/// Like [`detect_language`], with `kanji_language` (`"ja"` or `"zh"`) as the language of Han
+/// text that has no kana to tell Japanese from Chinese.
+pub fn detect_language_with(text: &str, kanji_language: &'static str) -> Option<&'static str> {
     let mut han = false;
     for c in text.chars() {
         if is_kana(c) {
@@ -33,7 +39,16 @@ pub fn detect_language(text: &str) -> Option<&'static str> {
         }
         han |= is_han(c);
     }
-    han.then_some("zh")
+    han.then_some(kanji_language)
+}
+
+/// The language label for a `tts.kanji_language` setting: `"zh"` only for `zh`, else `"ja"`.
+pub(crate) fn kanji_label(setting: &str) -> &'static str {
+    if setting.trim().eq_ignore_ascii_case("zh") {
+        "zh"
+    } else {
+        "ja"
+    }
 }
 
 /// A run of consecutive words to be spoken by one voice.
@@ -104,8 +119,9 @@ fn tokenize(text: &str) -> Vec<Word> {
 /// * Japanese (kana) and Chinese (Han) text always gets its own span, even without spaces.
 /// * Everything else is the default voice (`lang: None`).
 ///
+/// Han-only words (no kana anywhere in `text`) are labelled `kanji_language` (`"ja"`/`"zh"`).
 /// Adjacent words of the same language share a span. Empty text gives no spans.
-pub(crate) fn split_spans(text: &str) -> Vec<Span> {
+pub(crate) fn split_spans(text: &str, kanji_language: &'static str) -> Vec<Span> {
     let mut words = tokenize(text);
     // Kana anywhere makes the Han words Japanese too (kanji-only words are common in Japanese).
     if words.iter().any(|w| w.lang == Some("ja")) {
@@ -113,6 +129,11 @@ pub(crate) fn split_spans(text: &str) -> Vec<Span> {
             if w.lang == Some("zh") {
                 w.lang = Some("ja");
             }
+        }
+    }
+    for w in &mut words {
+        if w.lang == Some("zh") {
+            w.lang = Some(kanji_language);
         }
     }
     let mut spans: Vec<Span> = Vec::new();
@@ -174,7 +195,11 @@ mod tests {
     use super::{Span, split_spans};
 
     fn spans(text: &str) -> Vec<(Option<&'static str>, String)> {
-        split_spans(text)
+        spans_k(text, "zh")
+    }
+
+    fn spans_k(text: &str, kanji: &'static str) -> Vec<(Option<&'static str>, String)> {
+        split_spans(text, kanji)
             .into_iter()
             .map(|Span { lang, text }| (lang, text))
             .collect()
@@ -213,6 +238,40 @@ mod tests {
         assert_eq!(
             spans("你好,hello"),
             vec![(Some("zh"), "你好,".to_owned()), (None, "hello".to_owned())]
+        );
+    }
+
+    #[test]
+    fn han_only_text_follows_the_kanji_language() {
+        let text = "The word 日本 means Japan.";
+        assert_eq!(
+            spans_k(text, "ja"),
+            vec![
+                (None, "The word".to_owned()),
+                (Some("ja"), "日本".to_owned()),
+                (None, "means Japan.".to_owned()),
+            ]
+        );
+        assert_eq!(spans_k(text, "zh")[1], (Some("zh"), "日本".to_owned()));
+        // Kana anywhere in the sentence already decides: unchanged by the setting.
+        assert_eq!(
+            spans_k("今日の天気は?", "zh"),
+            one(Some("ja"), "今日の天気は?")
+        );
+        assert_eq!(super::detect_language_with("日本", "ja"), Some("ja"));
+        assert_eq!(super::detect_language_with("日本", "zh"), Some("zh"));
+        assert_eq!(super::kanji_label("ZH"), "zh");
+        assert_eq!(super::kanji_label("anything"), "ja");
+    }
+
+    #[test]
+    fn quoted_kana_is_a_japanese_span_inside_english() {
+        assert_eq!(
+            spans_k("「にっぽん」This phrase means \"Japan\".", "ja"),
+            vec![
+                (Some("ja"), "「にっぽん」".to_owned()),
+                (None, "This phrase means \"Japan\".".to_owned()),
+            ]
         );
     }
 }

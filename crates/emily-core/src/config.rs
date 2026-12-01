@@ -275,6 +275,11 @@ impl Config {
         }
         // `tts.voices` entries with an unknown backend prefix (old `vieneu:` voices) are not an
         // error: the speech router ignores them with a warning.
+        if !matches!(self.tts.kanji_language.as_str(), "ja" | "zh") {
+            return Err(CoreError::Invalid(
+                "tts.kanji_language must be \"ja\" or \"zh\"".into(),
+            ));
+        }
         if !(0.5..=2.0).contains(&self.tts.speed) {
             return Err(CoreError::Invalid(
                 "tts.speed must be between 0.5 and 2.0".into(),
@@ -483,6 +488,9 @@ pub enum TtsBackend {
     System,
     /// OpenAI cloud TTS (needs `openai` key).
     Openai,
+    /// Local VOICEVOX (natural Japanese voices; `emily models download voicevox`). The voice is
+    /// `No.7/アナウンス`, `No.7` or a numeric style id.
+    Voicevox,
 }
 
 /// Text-to-speech settings.
@@ -501,9 +509,16 @@ pub struct TtsConfig {
     /// OpenAI TTS model, used when backend = "openai".
     pub openai_model: String,
     /// Per-language voices as `"backend:voice"`, used when a sentence is detected to be in that
-    /// language (ISO-639-1 key). Backends: `kokoro`, `system` (macOS `say`), `openai`.
-    /// Languages not listed use `backend`/`voice` above.
+    /// language (ISO-639-1 key). Backends: `kokoro`, `system` (macOS `say`), `openai`,
+    /// `voicevox` (Japanese only: `voicevox:No.7/アナウンス`, `voicevox:冥鳴ひまり`, `voicevox:30`;
+    /// free for personal use with the credit "VOICEVOX:<speaker>"). If VOICEVOX is not installed
+    /// a `ja` voice falls back to `system:Kyoko`. Languages not listed use `backend`/`voice`
+    /// above.
     pub voices: BTreeMap<String, String>,
+    /// Language for kanji/hanzi text that has no kana around it to tell them apart: `"ja"`
+    /// (default) or `"zh"`. Decides whether "The word 日本 means Japan" is spoken by the `ja` or
+    /// the `zh` voice.
+    pub kanji_language: String,
 }
 
 /// The Kokoro model that runs best on this processor (measured, see docs/REVIEW-1.md X7):
@@ -531,9 +546,10 @@ impl Default for TtsConfig {
             kokoro_model: default_kokoro_model().into(),
             openai_model: "gpt-4o-mini-tts".into(),
             voices: BTreeMap::from([
-                ("ja".to_string(), "system:Kyoko".to_string()),
+                ("ja".to_string(), "voicevox:No.7/アナウンス".to_string()),
                 ("zh".to_string(), "kokoro:zf_xiaoxiao".to_string()),
             ]),
+            kanji_language: "ja".into(),
         }
     }
 }

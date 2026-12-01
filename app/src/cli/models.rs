@@ -73,7 +73,18 @@ pub fn catalog() -> Vec<Entry> {
         size_bytes: emily_memory::minilm::total_size(),
         description: emily_memory::minilm::DESCRIPTION,
     });
-    stt.chain(tts).chain(wake).chain(embed).collect()
+    // VOICEVOX (Japanese voice): only where VOICEVOX publishes a build.
+    let voicevox = (emily_tts::voicevox::install::build().is_some()).then(|| Entry {
+        kind: ModelKind::Tts,
+        id: emily_tts::voicevox::install::ID,
+        size_bytes: emily_tts::voicevox::install::total_size(),
+        description: emily_tts::voicevox::install::DESCRIPTION,
+    });
+    stt.chain(tts)
+        .chain(voicevox)
+        .chain(wake)
+        .chain(embed)
+        .collect()
 }
 
 /// Is the catalog entry fully present under `models_dir`?
@@ -82,6 +93,9 @@ pub fn is_installed(entry: &Entry, models_dir: &Path) -> bool {
         ModelKind::Stt => emily_stt::models::find(entry.id).is_some_and(|info| {
             std::fs::metadata(models_dir.join(info.file)).is_ok_and(|m| m.len() == info.size_bytes)
         }),
+        ModelKind::Tts if entry.id == emily_tts::voicevox::install::ID => {
+            emily_tts::voicevox::install::is_installed(models_dir)
+        }
         ModelKind::Tts => emily_tts::models::find(entry.id).is_some_and(|info| {
             emily_tts::models::missing_files(info, &models_dir.join(info.id)).is_empty()
         }),
@@ -125,8 +139,8 @@ pub async fn run(cmd: ModelsCmd, ctx: &Ctx) -> Result<()> {
     }
 }
 
-/// The models the current config needs: the speech model, for the Kokoro backend the voice, and
-/// unless Emily is switched off the wake-word model (17 MB; it is also fetched on demand when
+/// The models the current config needs: the speech model, for the Kokoro backend the voice,
+/// VOICEVOX (the default Japanese voice) where it has a build, and unless Emily is switched off the wake-word model (17 MB; it is also fetched on demand when
 /// the wake word is switched on).
 pub fn default_ids(cfg: &Config) -> Vec<String> {
     let mut ids = Vec::new();
@@ -137,6 +151,15 @@ pub fn default_ids(cfg: &Config) -> Vec<String> {
         && emily_tts::models::find(&cfg.tts.kokoro_model).is_some()
     {
         ids.push(cfg.tts.kokoro_model.clone());
+    }
+    let uses_voicevox = cfg.tts.backend == TtsBackend::Voicevox
+        || cfg
+            .tts
+            .voices
+            .values()
+            .any(|v| v.trim_start().to_ascii_lowercase().starts_with("voicevox:"));
+    if uses_voicevox && emily_tts::voicevox::install::build().is_some() {
+        ids.push(emily_tts::voicevox::install::ID.to_owned());
     }
     if cfg.assistant.mode != AssistantMode::Off {
         ids.push(emily_wake::models::KWS_EN.to_owned());
@@ -158,6 +181,9 @@ fn list(cfg: &Config, dir: &Path) {
         };
         let in_use = match entry.kind {
             ModelKind::Stt => cfg.stt.model == entry.id,
+            ModelKind::Tts if entry.id == emily_tts::voicevox::install::ID => {
+                default_ids(cfg).iter().any(|id| id == entry.id)
+            }
             ModelKind::Tts => {
                 cfg.tts.backend == TtsBackend::Kokoro && cfg.tts.kokoro_model == entry.id
             }
@@ -200,6 +226,10 @@ pub async fn download_with(
     let context = || format!("downloading {id}");
     if let Some(info) = emily_stt::models::find(id) {
         emily_stt::models::download(info, dir, &mut progress)
+            .await
+            .with_context(context)
+    } else if id == emily_tts::voicevox::install::ID {
+        emily_tts::voicevox::install::download(dir, &mut progress)
             .await
             .with_context(context)
     } else if let Some(info) = emily_tts::models::find(id) {
@@ -293,6 +323,21 @@ mod tests {
     }
 
     #[test]
+    fn voicevox_is_listed_where_it_has_a_build() {
+        let entry = catalog().into_iter().find(|e| e.id == "voicevox");
+        assert_eq!(
+            entry.is_some(),
+            emily_tts::voicevox::install::build().is_some()
+        );
+        if let Some(e) = entry {
+            assert_eq!(e.kind, ModelKind::Tts);
+            assert!(e.size_bytes > 80_000_000 && e.size_bytes < 100_000_000);
+            let dir = tempfile::tempdir().expect("tempdir");
+            assert!(!is_installed(&e, dir.path()));
+        }
+    }
+
+    #[test]
     fn sizes_are_readable() {
         assert_eq!(human_size(574_041_195), "574 MB");
         assert_eq!(human_size(1_624_555_275), "1.6 GB");
@@ -301,15 +346,32 @@ mod tests {
     #[test]
     fn defaults_follow_config() {
         let mut cfg = Config::default();
+        let has_voicevox = emily_tts::voicevox::install::build().is_some();
+        let expected = |head: &[&str], tail: &[&str]| -> Vec<String> {
+            let mut ids: Vec<String> = head.iter().map(|s| (*s).to_owned()).collect();
+            if has_voicevox {
+                ids.push("voicevox".into());
+            }
+            ids.extend(tail.iter().map(|s| (*s).to_owned()));
+            ids
+        };
         assert_eq!(
             default_ids(&cfg),
-            vec![
-                "large-v3-turbo-q5_0",
-                emily_core::config::default_kokoro_model(),
-                "kws-en"
-            ]
+            expected(
+                &[
+                    "large-v3-turbo-q5_0",
+                    emily_core::config::default_kokoro_model()
+                ],
+                &["kws-en"]
+            ),
+            "the default Japanese voice is VOICEVOX"
         );
         cfg.tts.backend = TtsBackend::System;
+        assert_eq!(
+            default_ids(&cfg),
+            expected(&["large-v3-turbo-q5_0"], &["kws-en"])
+        );
+        cfg.tts.voices.insert("ja".into(), "system:Kyoko".into());
         assert_eq!(default_ids(&cfg), vec!["large-v3-turbo-q5_0", "kws-en"]);
         cfg.stt.model = "/some/custom.bin".into();
         assert_eq!(default_ids(&cfg), vec!["kws-en"]);

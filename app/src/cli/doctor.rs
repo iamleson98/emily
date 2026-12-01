@@ -405,6 +405,20 @@ pub fn check_tts(cfg: &Config, models_dir: &Path) -> Check {
             }
         }
         TtsBackend::System => system_voice_check(name),
+        TtsBackend::Voicevox => {
+            let missing = emily_tts::voicevox::install::missing_files(
+                &emily_tts::voicevox::install::dir(models_dir),
+            );
+            if missing.is_empty() {
+                Check::pass(name, format!("VOICEVOX ({})", cfg.tts.voice))
+            } else {
+                Check::fail(
+                    name,
+                    format!("VOICEVOX files missing: {}", missing.join(", ")),
+                    "run `emily models download voicevox` (or set tts.backend = \"system\")",
+                )
+            }
+        }
         TtsBackend::Openai => match secrets::source("openai", None) {
             SecretSource::Missing => Check::fail(
                 name,

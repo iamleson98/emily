@@ -17,7 +17,7 @@ emily keys set <ID>        # prompt (hidden input) and store in Keychain
 emily keys list            # show every known id (providers + tavily/brave) with source: env / keychain / missing (never print values; masked only with --show-masked)
 emily keys remove <ID>
 emily models list          # catalog (stt + tts) with installed/missing + size
-emily models download [ID]... # default: the configured stt model + configured kokoro model + the wake-word model (kws-en, 17 MB)
+emily models download [ID]... # default: the configured stt model + configured kokoro model + voicevox (Japanese voice, ~90 MB, where VOICEVOX has a build) + the wake-word model (kws-en, 17 MB)
 emily config path|show|edit   # edit opens $EDITOR (fallback `open -t`)
 emily memory list|show <ID>|forget <ID>|search <QUERY>|open   # open = reveal memory dir in Finder
 emily install-login-item / uninstall-login-item   # LaunchAgent in ~/Library/LaunchAgents/dev.emily.agent.plist
@@ -162,3 +162,15 @@ Checks, each printed `✓`/`✗` with a fix hint: config parses; fast/smart/extr
 - `scripts/bundle.sh [--skip-build] [--out DIR]`: `cargo build --release`, create `dist/Emily.app/Contents/{MacOS,Resources}`, Info.plist (CFBundleIdentifier `dev.emily.agent`, LSUIElement true, NSMicrophoneUsageDescription "Emily listens for “Hey Emily” and to your requests. Audio stays on this Mac.", LSMinimumSystemVersion 13.0), copy the binary (everything is statically linked), draw the icon (`emily icon-set` + `iconutil` → `Emily.icns`), sign. Identity: `$EMILY_SIGN_ID` (`-` = ad-hoc), else the first "Apple Development" identity, else ad-hoc (same logic as `install-dev.sh`; a stable identity keeps the microphone permission across rebuilds). The bundle's binary with no arguments behaves like `emily run`.
 - `emily install` copies the bundle with `ditto` to `/Applications` (or `~/Applications` if that is not writable), then writes the LaunchAgent for the *bundle's* binary and loads it (which starts it). The tray's "Start at Login" only writes/removes the plist.
 - `install-login-item` writes a LaunchAgent that runs the bundle you are running from, else an installed bundle, else the current exe; `KeepAlive` false, `RunAtLoad` true; then `launchctl bootstrap gui/$UID <plist>`.
+
+## Japanese voice (VOICEVOX)
+
+Japanese is spoken by [VOICEVOX](https://voicevox.hiroshiba.jp/) (neural, runs locally, free for personal use) instead of the robotic macOS voice. The default is `[tts.voices] ja = "voicevox:No.7/アナウンス"` (speaker No.7, announcer style).
+
+- **Install:** `emily models download voicevox` (about 90 MB: VOICEVOX core 0.17.1, its onnxruntime 1.17.3, the Open JTalk dictionary and the No.7 voice) into `<models dir>/voicevox/{lib,dict,voices}`. The licence and terms texts are kept next to the files. Available on macOS (Apple Silicon and Intel), Windows x64 and Linux x64/arm64. About 200 MB of memory while loaded; it is unloaded after `assistant.idle_unload_secs`.
+- **Credit (required by the voice terms):** wherever the voice is heard or shown, credit it as "VOICEVOX:No.7" (`VoicevoxEngine::credit()` returns the text for the speaker in use).
+- **Not installed?** Japanese falls back to `system:Kyoko` (one warning in the log per failure pause), so nothing breaks.
+- **Other voices:** `ja = "voicevox:冥鳴ひまり"` (the speaker's ノーマル style), `ja = "voicevox:No.7/読み聞かせ"`, or a numeric style id `ja = "voicevox:30"`. Only the voice model that has the style is loaded; extra `.vvm` voice files can be put in `voices/`. Back to the old voice: `ja = "system:Kyoko"`.
+- **Kanji without kana:** `[tts] kanji_language = "ja"` (default) sends kanji-only text, such as "The word 日本 means Japan", to the `ja` voice; set `"zh"` to send it to the `zh` voice. Sentences with kana are always Japanese.
+- **Hardened builds:** `scripts/bundle.sh` signs Developer-ID builds with `scripts/entitlements.plist` (`disable-library-validation`) so the hardened runtime can load the downloaded VOICEVOX libraries.
+- **For plugins:** `emily_tts::voicevox::shared(models_dir, style)` gives the one shared engine, which also offers `analyze` (reading and pitch accent of any text) and `synthesize_phrases` (say a word with an exact accent).

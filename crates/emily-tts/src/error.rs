@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub enum TtsError {
     /// Required model files are absent.
     #[error(
-        "Kokoro model files missing in {} ({missing}); run `emily models download {id}`",
+        "speech model files missing in {} ({missing}); run `emily models download {id}`",
         dir.display()
     )]
     ModelMissing {
