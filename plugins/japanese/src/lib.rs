@@ -275,6 +275,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plugin = JapanesePlugin::new(context("", dir.path())).unwrap();
         plugin.shared().start(session::Focus::Kana);
+        let policy = plugin.listen_policy().unwrap();
+        assert_eq!(policy.audio_graded, None, "no drill without the scorer");
         let turn = emily_plugin::TurnInput {
             text: "あ".into(),
             language: Some("ja".into()),

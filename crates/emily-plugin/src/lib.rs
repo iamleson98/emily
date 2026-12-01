@@ -100,6 +100,10 @@ pub struct ListenPolicy {
     /// The pause that ends a turn is at least this long (a learner needs time to think). Raises
     /// both the normal end silence and the minimum of the fast end of turn.
     pub min_end_silence_ms: Option<u32>,
+    /// The plugin judges this turn from the audio itself (a pronunciation drill): the
+    /// transcript is only used to spot commands, so it is made fast (primary language only, no
+    /// beam re-decode) and is never dropped for low confidence.
+    pub audio_graded: Option<bool>,
 }
 
 /// What a plugin is given when it is built.

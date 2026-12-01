@@ -137,8 +137,13 @@ fn max_seconds(item: &DrillItem) -> f32 {
     2.0 + 0.6 * moras
 }
 
-/// Classify a turn: `text` as recognised, `seconds` of speech, during a drill on `item`.
-pub fn classify(text: &str, seconds: f32, item: &DrillItem) -> Heard {
+/// Below this transcript confidence the words are not trusted: a short sound that was heard as
+/// something else (Whisper's "Thank you.") is an attempt, not a question for the model.
+const MIN_CONFIDENCE: f32 = 0.5;
+
+/// Classify a turn: `text` as recognised (with its `confidence`, if known), `seconds` of speech,
+/// during a drill on `item`.
+pub fn classify(text: &str, confidence: Option<f32>, seconds: f32, item: &DrillItem) -> Heard {
     let all = words(text);
     let start = all
         .iter()
@@ -161,6 +166,9 @@ pub fn classify(text: &str, seconds: f32, item: &DrillItem) -> Heard {
     }
     if seconds > max_seconds(item) {
         return Heard::Other;
+    }
+    if confidence.is_some_and(|c| c < MIN_CONFIDENCE) {
+        return Heard::Attempt;
     }
     if has_japanese(text) {
         return Heard::Attempt;
@@ -211,7 +219,7 @@ mod tests {
             ("", "あ", "a"),
         ] {
             assert_eq!(
-                classify(text, 0.6, &item(target, romaji)),
+                classify(text, Some(0.9), 0.6, &item(target, romaji)),
                 Heard::Attempt,
                 "{text}"
             );
@@ -230,38 +238,66 @@ mod tests {
             "What does it mean?",
             "Huh, why is it different from English and the other letters I know",
         ] {
-            assert_eq!(classify(text, 1.0, &target), Heard::Other, "{text}");
+            assert_eq!(
+                classify(text, Some(0.9), 1.0, &target),
+                Heard::Other,
+                "{text}"
+            );
         }
         // Long speech is never an attempt at a single kana.
-        assert_eq!(classify("sa shi su se so", 6.0, &target), Heard::Other);
+        assert_eq!(
+            classify("sa shi su se so", Some(0.2), 6.0, &target),
+            Heard::Other
+        );
     }
 
     #[test]
     fn commands_are_recognised_with_fillers() {
         let target = item("い", "i");
         assert_eq!(
-            classify("Again.", 0.5, &target),
+            classify("Again.", Some(0.9), 0.5, &target),
             Heard::Command(Command::Again)
         );
         assert_eq!(
-            classify("Emily, say it again please.", 1.5, &target),
+            classify("Emily, say it again please.", Some(0.9), 1.5, &target),
             Heard::Command(Command::Again)
         );
         assert_eq!(
-            classify("Slower.", 0.5, &target),
+            classify("Slower.", Some(0.9), 0.5, &target),
             Heard::Command(Command::Slower)
         );
         assert_eq!(
-            classify("Move on.", 0.5, &target),
+            classify("Move on.", Some(0.9), 0.5, &target),
             Heard::Command(Command::Skip)
         );
         assert_eq!(
-            classify("I don't know.", 0.8, &target),
+            classify("I don't know.", Some(0.9), 0.8, &target),
             Heard::Command(Command::DontKnow)
         );
         assert_eq!(
-            classify("Um, I don’t know", 0.8, &target),
+            classify("Um, I don’t know", Some(0.9), 0.8, &target),
             Heard::Command(Command::DontKnow)
+        );
+    }
+
+    #[test]
+    fn a_garbled_low_confidence_transcript_is_an_attempt_not_a_question() {
+        let target = item("あ", "a");
+        assert_eq!(
+            classify("Thank you.", Some(0.3), 0.6, &target),
+            Heard::Attempt
+        );
+        assert_eq!(
+            classify("Thank you.", Some(0.9), 0.6, &target),
+            Heard::Other
+        );
+        assert_eq!(
+            classify("Again.", Some(0.3), 0.6, &target),
+            Heard::Command(Command::Again)
+        );
+        assert_eq!(
+            classify("Thank you.", Some(0.3), 9.0, &target),
+            Heard::Other
         );
     }
 }

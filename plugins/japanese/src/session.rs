@@ -221,7 +221,12 @@ impl Shared {
         let Some(drill) = &state.drill else {
             return false;
         };
-        classify(&turn.text, seconds(&turn.audio), drill.current()) != Heard::Other
+        classify(
+            &turn.text,
+            turn.confidence,
+            seconds(&turn.audio),
+            drill.current(),
+        ) != Heard::Other
     }
 
     /// Answer a claimed turn: grade the attempt (blocking: the scorer may load) or act on the
@@ -233,7 +238,10 @@ impl Shared {
                 return TurnReply::default();
             };
             let item = drill.current().clone();
-            (classify(&turn.text, seconds(&turn.audio), &item), item)
+            (
+                classify(&turn.text, turn.confidence, seconds(&turn.audio), &item),
+                item,
+            )
         };
         let check = match heard {
             Heard::Attempt => self.checker.check(&turn.audio, &item.kana),
@@ -416,10 +424,14 @@ impl Shared {
     }
 
     /// How to listen while practising: English and Japanese, and a pause long enough to think.
+    /// While a drill runs (it exists only with the scorer) the attempt is graded from the audio,
+    /// so the app makes the transcript fast and keeps it whatever its confidence; it then reads
+    /// English only, whatever `languages` says.
     pub fn listen_policy(&self) -> Option<ListenPolicy> {
         self.is_on().then(|| ListenPolicy {
             languages: Some(vec!["en".to_owned(), "ja".to_owned()]),
             min_end_silence_ms: Some(self.config.pause_ms),
+            audio_graded: self.lock().drill.is_some().then_some(true),
         })
     }
 }

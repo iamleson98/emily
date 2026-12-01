@@ -45,6 +45,7 @@ impl PluginSet {
         for policy in self.plugins.iter().filter_map(|p| p.listen_policy()) {
             merged.languages = merged.languages.or(policy.languages);
             merged.min_end_silence_ms = merged.min_end_silence_ms.or(policy.min_end_silence_ms);
+            merged.audio_graded = merged.audio_graded.or(policy.audio_graded);
         }
         merged
     }
@@ -177,11 +178,13 @@ mod tests {
         a.policy = Some(ListenPolicy {
             languages: Some(vec!["ja".into()]),
             min_end_silence_ms: None,
+            audio_graded: Some(true),
         });
         let mut b = Fake::new("b", "x");
         b.policy = Some(ListenPolicy {
             languages: Some(vec!["en".into()]),
             min_end_silence_ms: Some(1200),
+            audio_graded: Some(false),
         });
         let set = PluginSet::new(vec![
             Arc::new(a),
@@ -193,6 +196,7 @@ mod tests {
             ListenPolicy {
                 languages: Some(vec!["ja".into()]),
                 min_end_silence_ms: Some(1200),
+                audio_graded: Some(true),
             }
         );
     }

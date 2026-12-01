@@ -215,6 +215,9 @@ pub enum Event {
         /// longer because the early transcript looked unfinished), so it is not held to wait
         /// for more.
         patient: bool,
+        /// A plugin grades this turn from the audio itself (a pronunciation drill): the
+        /// transcript is only a hint, so its confidence is not held against it.
+        graded: bool,
     },
     /// Speech recognition failed.
     TranscribeFailed {
@@ -1441,6 +1444,7 @@ impl Machine {
                 confidence,
                 text,
                 patient,
+                graded,
             } => {
                 if self.phase == (Phase::Transcribing { job }) {
                     // What is said in a follow-up window must be understood well: it did not
@@ -1452,25 +1456,35 @@ impl Machine {
                     } else {
                         self.policy.min_confidence
                     };
-                    match classify_transcript(empty, confidence, min) {
-                        Heard::NotCaught if self.continuing => {
-                            tracing::info!(
-                                "no usable speech after an unfinished sentence; answering what was heard"
-                            );
-                            self.answer_held(out);
+                    // Graded turns are judged by the plugin from the audio: any recorded speech
+                    // is passed on, even an empty or doubtful transcript (the speech length was
+                    // already checked when the recording ended). A doubtful transcript is not
+                    // trusted to end the conversation either ("Thank you." is a common
+                    // misreading of a short sound), so it goes straight to the turn.
+                    if graded && (empty || !confidence.is_finite() || confidence < min) {
+                        tracing::info!(confidence, "graded turn kept despite low confidence");
+                        self.begin_turn(job, out);
+                    } else {
+                        match classify_transcript(empty, confidence, min) {
+                            Heard::NotCaught if self.continuing => {
+                                tracing::info!(
+                                    "no usable speech after an unfinished sentence; answering what was heard"
+                                );
+                                self.answer_held(out);
+                            }
+                            Heard::NotCaught => {
+                                tracing::info!(
+                                    confidence,
+                                    threshold = min,
+                                    empty,
+                                    follow_up = self.from_follow_up,
+                                    misses = self.misses + 1,
+                                    "transcript rejected as not caught"
+                                );
+                                self.missed(true, out);
+                            }
+                            Heard::Understood => self.understood(job, &text, patient, now, out),
                         }
-                        Heard::NotCaught => {
-                            tracing::info!(
-                                confidence,
-                                threshold = min,
-                                empty,
-                                follow_up = self.from_follow_up,
-                                misses = self.misses + 1,
-                                "transcript rejected as not caught"
-                            );
-                            self.missed(true, out);
-                        }
-                        Heard::Understood => self.understood(job, &text, patient, now, out),
                     }
                 }
             }
@@ -1816,6 +1830,7 @@ mod tests {
             1900,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -1856,6 +1871,7 @@ mod tests {
                 1900,
                 Event::Transcribed {
                     patient: false,
+                    graded: false,
                     job,
                     empty,
                     confidence,
@@ -1887,6 +1903,7 @@ mod tests {
             1900,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2081,6 +2098,7 @@ mod tests {
             1900,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2134,6 +2152,7 @@ mod tests {
             1800,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.8,
@@ -2176,6 +2195,7 @@ mod tests {
                 1900,
                 Event::Transcribed {
                     patient: false,
+                    graded: false,
                     job,
                     empty: false,
                     confidence: 0.9,
@@ -2205,6 +2225,7 @@ mod tests {
             1900,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2320,6 +2341,7 @@ mod tests {
             1900,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2354,6 +2376,7 @@ mod tests {
                 base + 1900,
                 Event::Transcribed {
                     patient: false,
+                    graded: false,
                     job,
                     empty: false,
                     confidence: 0.9,
@@ -2406,6 +2429,7 @@ mod tests {
                 ms + 30,
                 Event::Transcribed {
                     patient: false,
+                    graded: false,
                     job,
                     empty: text.is_empty(),
                     confidence,
@@ -2891,6 +2915,7 @@ mod tests {
             7500,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2905,6 +2930,66 @@ mod tests {
             ]
         );
         assert!(!a.contains(&Action::ExpireSession));
+    }
+
+    /// A short clip in the follow-up window, transcribed with this confidence.
+    fn follow_up_clip(graded: bool, empty: bool, confidence: f32) -> Vec<Action> {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let job = s.through_a_reply();
+        s.at(5000, Event::JobFinished { job });
+        s.at(5050, Event::CaptureStarted);
+        s.at(6000, Event::SpeechStarted);
+        s.at(6600, Event::SpeechEnded);
+        let job = s.job();
+        s.at(
+            6610,
+            Event::Captured {
+                job,
+                speech_ms: 600,
+                silent_input: false,
+            },
+        );
+        s.at(
+            7000,
+            Event::Transcribed {
+                patient: false,
+                graded,
+                job,
+                empty,
+                confidence,
+                text: if empty {
+                    String::new()
+                } else {
+                    "Thank you.".into()
+                },
+            },
+        )
+    }
+
+    #[test]
+    fn a_graded_low_confidence_transcript_in_a_follow_up_window_is_understood() {
+        for empty in [false, true] {
+            let a = follow_up_clip(true, empty, 0.34);
+            assert!(
+                a.iter().any(|x| matches!(x, Action::StartTurn { .. })),
+                "{empty}: {a:?}"
+            );
+            assert!(!a.contains(&Action::ExpireSession));
+        }
+    }
+
+    #[test]
+    fn an_ungraded_low_confidence_transcript_in_a_follow_up_window_is_still_rejected() {
+        let a = follow_up_clip(false, false, 0.34);
+        assert!(
+            !a.iter().any(|x| matches!(x, Action::StartTurn { .. })),
+            "{a:?}"
+        );
+        let a = follow_up_clip(false, true, 0.9);
+        assert!(
+            !a.iter().any(|x| matches!(x, Action::StartTurn { .. })),
+            "{a:?}"
+        );
     }
 
     #[test]
@@ -3092,6 +3177,7 @@ mod tests {
                 6900,
                 Event::Transcribed {
                     patient: false,
+                    graded: false,
                     job,
                     empty: false,
                     confidence: 0.9,
@@ -3409,6 +3495,7 @@ mod tests {
             300,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -3494,6 +3581,7 @@ mod tests {
                 ms + 800,
                 Event::Transcribed {
                     patient: false,
+                    graded: false,
                     job,
                     empty: text.is_empty(),
                     confidence,
@@ -3570,6 +3658,7 @@ mod tests {
             5900,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -4213,6 +4302,7 @@ mod tests {
             140,
             Event::Transcribed {
                 patient: true,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -4243,6 +4333,7 @@ mod tests {
             1100,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -4322,6 +4413,7 @@ mod tests {
             2300,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -4369,6 +4461,7 @@ mod tests {
                 ms,
                 Event::Transcribed {
                     patient: false,
+                    graded: false,
                     job,
                     empty: true,
                     confidence: 0.0,
@@ -4394,6 +4487,7 @@ mod tests {
                 ms + 800,
                 Event::Transcribed {
                     patient: false,
+                    graded: false,
                     job,
                     empty: false,
                     confidence: 0.9,
@@ -4539,6 +4633,7 @@ mod tests {
             2800,
             Event::Transcribed {
                 patient: false,
+                graded: false,
                 job,
                 empty: false,
                 confidence: 0.9,

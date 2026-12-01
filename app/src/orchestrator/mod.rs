@@ -216,6 +216,8 @@ struct SttInputs {
     cfg: Arc<Config>,
     /// What to decode for: `stt.languages`, or what a plugin asks for while it is active.
     languages: Vec<String>,
+    /// A plugin grades the turn from the audio: decode fast (the primary language, greedy).
+    graded: bool,
     memory: Option<Arc<emily_memory::MemoryStore>>,
     previous_text: Option<String>,
 }
@@ -225,10 +227,18 @@ impl SttInputs {
         TranscribeOptions {
             // Always the same order: a language detected last time is not a hint (one turn in
             // another language would make every later one come back labelled with it).
-            languages: self.languages,
+            languages: if self.graded {
+                self.languages.into_iter().take(1).collect()
+            } else {
+                self.languages
+            },
             vocabulary: stt_vocabulary(&self.cfg, self.memory.as_deref()),
             previous_text: self.previous_text,
-            beam_size: self.cfg.stt.beam_size,
+            beam_size: if self.graded {
+                1
+            } else {
+                self.cfg.stt.beam_size
+            },
             cancel: Some(cancel),
         }
     }
@@ -872,6 +882,7 @@ impl Orchestrator {
                     empty: heard.text.trim().is_empty(),
                     confidence: heard.confidence,
                     text: heard.text.clone(),
+                    graded: self.rt.plugins.listen_policy().audio_graded == Some(true),
                 };
                 self.stt_cancel = None;
                 if self.machine.phase == (Phase::Transcribing { job })
@@ -1908,11 +1919,10 @@ impl Orchestrator {
 
     /// The inputs for a transcription started now.
     fn stt_inputs(&self) -> SttInputs {
+        let policy = self.rt.plugins.listen_policy();
         SttInputs {
-            languages: self
-                .rt
-                .plugins
-                .listen_policy()
+            graded: policy.audio_graded == Some(true),
+            languages: policy
                 .languages
                 .unwrap_or_else(|| self.rt.cfg.stt.languages.clone()),
             cfg: Arc::clone(&self.rt.cfg),
@@ -5569,6 +5579,7 @@ mod tests {
         let policy = ListenPolicy {
             languages: Some(vec!["ja".into()]),
             min_end_silence_ms: None,
+            audio_graded: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -5592,6 +5603,28 @@ mod tests {
             ["en", "ja"],
             "no policy, no change"
         );
+    }
+
+    #[tokio::test]
+    async fn an_audio_graded_turn_is_decoded_fast_in_the_primary_language_only() {
+        let (mut o, _ui) = orchestrator().await;
+        let mut cfg = (*o.rt.cfg).clone();
+        cfg.stt.languages = vec!["en".into(), "ja".into()];
+        cfg.stt.beam_size = 5;
+        o.rt.cfg = Arc::new(cfg);
+        let cancel = Arc::new(AtomicBool::new(false));
+        o.rt.plugins = Practice::set(Some(ListenPolicy {
+            languages: Some(vec!["en".into(), "ja".into()]),
+            min_end_silence_ms: None,
+            audio_graded: Some(true),
+        }));
+        let fast = o.stt_inputs().options(Arc::clone(&cancel));
+        assert_eq!(fast.languages, ["en"]);
+        assert_eq!(fast.beam_size, 1);
+        o.rt.plugins = Practice::set(None);
+        let normal = o.stt_inputs().options(cancel);
+        assert_eq!(normal.languages, ["en", "ja"]);
+        assert_eq!(normal.beam_size, 5);
     }
 
     #[tokio::test]
@@ -5641,6 +5674,7 @@ mod tests {
             o.rt.plugins = Practice::set(Some(ListenPolicy {
                 languages: None,
                 min_end_silence_ms: Some(asked),
+                audio_graded: None,
             }));
             assert_eq!(o.capture_options().end_silence, Duration::from_millis(want));
         }
