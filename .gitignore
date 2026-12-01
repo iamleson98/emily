@@ -7,3 +7,6 @@
 /evals/recordings/
 __pycache__/
 .claude/worktrees/
+
+# Phase 0 listening samples (generated audio)
+tools/pronounce-ja/samples/

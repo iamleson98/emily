@@ -1,0 +1,91 @@
+# Phase 0 pronunciation test set. Columns separated by "|":
+# id | kind | ref | err_type | text | kana | romaji | accent | how
+# kind ok  = say it correctly (kana = the target, as pronounced: particle は→わ, へ→え, を→お).
+# kind err = say it WRONG on purpose; ref = the ok item it is scored against, kana = what to actually say.
+# accent = downstep mora (0 = flat/heiban), words only. romaji: doubled vowels are long, doubled consonants are the small っ pause.
+s01|ok|||はじめまして。|はじめまして|hajimemashite||
+s02|ok|||わたしは がくせいです。|わたしわがくせいです|watashi wa gakusei desu||
+s03|ok|||よろしく おねがいします。|よろしくおねがいします|yoroshiku onegai shimasu||
+s04|ok|||おはようございます。|おはようございます|ohayoo gozaimasu||
+s05|ok|||こんにちは。|こんにちわ|konnichiwa||
+s06|ok|||ありがとうございます。|ありがとうございます|arigatoo gozaimasu||
+s07|ok|||すみません。|すみません|sumimasen||
+s08|ok|||これは なんですか。|これわなんですか|kore wa nan desu ka||
+s09|ok|||トイレは どこですか。|といれわどこですか|toire wa doko desu ka||
+s10|ok|||水を ください。|みずおください|mizu o kudasai||
+s11|ok|||いくらですか。|いくらですか|ikura desu ka||
+s12|ok|||駅は どこですか。|えきわどこですか|eki wa doko desu ka||
+s13|ok|||日本語を 勉強しています。|にほんごおべんきょうしています|nihongo o benkyoo shite imasu||
+s14|ok|||わたしは ベトナムから 来ました。|わたしわべとなむからきました|watashi wa betonamu kara kimashita||
+s15|ok|||仕事は エンジニアです。|しごとわえんじにあです|shigoto wa enjinia desu||
+s16|ok|||明日 東京へ 行きます。|あしたとうきょうえいきます|ashita tookyoo e ikimasu||
+s17|ok|||コーヒーを 飲みたいです。|こーひーおのみたいです|koohii o nomitai desu||
+s18|ok|||ちょっと 待って ください。|ちょっとまってください|chotto matte kudasai||
+s19|ok|||もう 一度 お願いします。|もういちどおねがいします|moo ichido onegai shimasu||
+s20|ok|||ゆっくり 話して ください。|ゆっくりはなしてください|yukkuri hanashite kudasai||
+s21|ok|||わかりません。|わかりません|wakarimasen||
+s22|ok|||おばあさんは 元気です。|おばあさんわげんきです|obaasan wa genki desu||
+s23|ok|||おじいさんは 病院に います。|おじいさんわびょういんにいます|ojiisan wa byooin ni imasu||
+s24|ok|||切手を 買って ください。|きっておかってください|kitte o katte kudasai||
+s25|ok|||ビールを 二本 ください。|びーるおにほんください|biiru o nihon kudasai||
+s26|ok|||机の 上に 本が あります。|つくえのうえにほんがあります|tsukue no ue ni hon ga arimasu||
+s27|ok|||夏休みは いつですか。|なつやすみわいつですか|natsuyasumi wa itsu desu ka||
+s28|ok|||雑誌を 読みます。|ざっしおよみます|zasshi o yomimasu||
+s29|ok|||地図を 見せて ください。|ちずおみせてください|chizu o misete kudasai||
+s30|ok|||大学で 勉強しました。|だいがくでべんきょうしました|daigaku de benkyoo shimashita||
+s31|ok|||富士山は きれいです。|ふじさんわきれいです|fujisan wa kiree desu||
+s32|ok|||飛行機で 行きます。|ひこうきでいきます|hikooki de ikimasu||
+s33|ok|||学校は 九時からです。|がっこうわくじからです|gakkoo wa kuji kara desu||
+s34|ok|||もっと 食べて ください。|もっとたべてください|motto tabete kudasai||
+s35|ok|||ここに 座っても いいですか。|ここにすわってもいいですか|koko ni suwatte mo ii desu ka||
+s36|ok|||電車は 何時に 来ますか。|でんしゃわなんじにきますか|densha wa nanji ni kimasu ka||
+s37|ok|||宿題を 忘れました。|しゅくだいおわすれました|shukudai o wasuremashita||
+s38|ok|||一緒に 行きませんか。|いっしょにいきませんか|issho ni ikimasen ka||
+s39|ok|||昨日 学校へ 行きました。|きのうがっこうえいきました|kinoo gakkoo e ikimashita||
+s40|ok|||毎日 日本語を 勉強します。|まいにちにほんごおべんきょうします|mainichi nihongo o benkyoo shimasu||
+w01|ok|||雨 (rain)|あめ|ame|1|A-me: start high, drop on "me"
+w02|ok|||飴 (candy)|あめ|ame|0|a-ME: start low, go up on "me"
+w03|ok|||箸 (chopsticks)|はし|hashi|1|HA-shi: high, then drop
+w04|ok|||橋 (bridge)|はし|hashi|2|ha-SHI: low, then up
+w05|ok|||柿 (persimmon)|かき|kaki|0|ka-KI: low, then up
+w06|ok|||牡蠣 (oyster)|かき|kaki|1|KA-ki: high, then drop
+w07|ok|||日本 (Japan)|にほん|nihon|2|ni-HO-n: up on "ho", down on "n"
+w08|ok|||来て (come)|きて|kite|1|KI-te: high, then drop
+w09|ok|||切手 (stamp)|きって|kitte|0|ki-t-TE: low, short pause, then up
+w10|ok|||おばさん (aunt)|おばさん|obasan|0|o-BA-SA-N: low, then up and stay up
+w11|ok|||おばあさん (grandmother)|おばあさん|obaasan|2|o-BA-a-san: up on "ba", long "aa", then down
+w12|ok|||ビール (beer)|びーる|biiru|1|BII-ru: long "ii", high then drop
+w13|ok|||ビル (building)|びる|biru|1|BI-ru: short "i"
+w14|ok|||病院 (hospital)|びょういん|byooin|0|byo-O-I-N: "byo" is one sound
+w15|ok|||美容院 (hair salon)|びよういん|biyooin|2|bi-YO-o-in: "bi" and "yo" are separate
+e01|err|s22|long_short|おばあさんは 元気です。|おばさんわげんきです|obasan wa genki desu||Cut the long "aa" short: oba-san
+e02|err|s23|long_short|おじいさんは 病院に います。|おじさんわびょういんにいます|ojisan wa byooin ni imasu||Cut the long "ii" short: oji-san
+e03|err|s25|long_short|ビールを 二本 ください。|びるおにほんください|biru o nihon kudasai||Say "biru", short i
+e04|err|s16|long_short|明日 東京へ 行きます。|あしたときょうえいきます|ashita tokyo e ikimasu||Say "to-kyo" with both o short
+e05|err|s17|long_short|コーヒーを 飲みたいです。|こひーおのみたいです|kohii o nomitai desu||Say "ko" short in koohii
+e06|err|s20|geminate_drop|ゆっくり 話して ください。|ゆくりはなしてください|yukuri hanashite kudasai||No pause before "ku": yu-ku-ri
+e07|err|s24|geminate_drop|切手を 買って ください。|きておかってください|kite o katte kudasai||Say "kite", no pause
+e08|err|s18|geminate_drop|ちょっと 待って ください。|ちょとまってください|choto matte kudasai||Say "choto", no pause
+e09|err|s34|geminate_drop|もっと 食べて ください。|もとたべてください|moto tabete kudasai||Say "moto", no pause
+e10|err|s38|geminate_drop|一緒に 行きませんか。|いしょにいきませんか|isho ni ikimasen ka||Say "isho", no pause
+e11|err|s33|geminate_drop|学校は 九時からです。|がこうわくじからです|gakoo wa kuji kara desu||Say "gakoo", no pause
+e12|err|s35|geminate_drop|ここに 座っても いいですか。|ここにすわてもいいですか|koko ni suwate mo ii desu ka||Say "suwate", no pause
+e13|err|w08|geminate_add|来て (come)|きって|kitte||Add a pause: kit-te
+e14|err|w10|long_add|おばさん (aunt)|おばあさん|obaasan||Make it long: oba-a-san
+e15|err|s05|n_drop|こんにちは。|こにちわ|konichiwa||Drop the "n": ko-ni-chi-wa
+e16|err|s13|n_drop|日本語を 勉強しています。|にほごおべんきょうしています|nihogo o benkyoo shite imasu||Drop the "n": niho-go
+e17|err|s26|sound|机の 上に 本が あります。|すくえのうえにほんがあります|sukue no ue ni hon ga arimasu||Say "su" instead of "tsu"
+e18|err|s27|sound|夏休みは いつですか。|なちゅやすみわいつですか|nachuyasumi wa itsu desu ka||Say "chu" instead of "tsu"
+e19|err|s28|sound|雑誌を 読みます。|じゃっしおよみます|jasshi o yomimasu||Say "ja" instead of "za"
+e20|err|s30|sound|大学で 勉強しました。|たいがくでべんきょうしました|taigaku de benkyoo shimashita||Say "tai" instead of "dai"
+e21|err|s33|sound|学校は 九時からです。|かっこうわくじからです|kakkoo wa kuji kara desu||Say "ka" instead of "ga"
+e22|err|s32|sound|飛行機で 行きます。|しこうきでいきます|shikooki de ikimasu||Say "shi" instead of "hi"
+e23|err|s29|sound|地図を 見せて ください。|ちじゅおみせてください|chiju o misete kudasai||Say "ju" instead of "zu"
+e24|err|s37|sound|宿題を 忘れました。|しくだいおわすれました|shikudai o wasuremashita||Say "shi" instead of "shu"
+e25|err|s23|sound|おじいさんは 病院に います。|おじいさんわびよういんにいます|ojiisan wa biyooin ni imasu||Say "bi-yo" as two sounds
+e26|err|s10|word|水を ください。|みせおください|mise o kudasai||Say "mise" instead of "mizu"
+e27|err|w01|accent|雨 (rain)|あめ|ame||Say it WRONG: a-ME, low then up
+e28|err|w02|accent|飴 (candy)|あめ|ame||Say it WRONG: A-me, high then drop
+e29|err|w03|accent|箸 (chopsticks)|はし|hashi||Say it WRONG: ha-SHI, low then up
+e30|err|w05|accent|柿 (persimmon)|かき|kaki||Say it WRONG: KA-ki, high then drop
+e31|err|w07|accent|日本 (Japan)|にほん|nihon||Say it WRONG: NI-hon, high on "ni"

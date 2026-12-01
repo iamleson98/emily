@@ -1,0 +1,181 @@
+# Emily Japanese tutor — plan
+
+Goal: Emily teaches the user spoken Japanese from zero (target: work in Japan). She does three things:
+- she makes you speak, and she shows and reads kana and kanji;
+- she scores your pronunciation and tells you the one thing to fix;
+- she tracks your progress.
+
+She talks to you in English. Every Japanese word she says is spoken by a native-sounding Japanese voice, switched automatically mid-sentence.
+
+The tutor is the **first plugin**. Emily gets a small plugin system so that later abilities can be added, or unplugged, without touching her core.
+
+Everything runs locally and free. Only the conversation itself goes to DeepSeek, as normal chat does today, and practice turns skip DeepSeek altogether (see below).
+
+## Decisions so far (2026-12-01)
+
+| Topic | Decision | Why |
+|---|---|---|
+| Japanese voice | **VOICEVOX core 0.17** (MIT engine, free voices) with **No.7 (announcer style)**, speed 0.9. Credit "VOICEVOX:No.7" shown in the tutor card. | Natural neural voice. It can say any word with the exact pitch accent we choose. Kyoko (basic) sounded robotic. |
+| Readings and accent of any sentence | VOICEVOX's built-in OpenJTalk dictionary | Tested: 雨/飴, 箸/橋, 柿/牡蠣 and phrases came out right. It read 日本 as にっぽん, so when the reading is known we pass the kana and accent ourselves. Nihongo Path's pitch-accent field turned out to be empty, so it cannot be the source. |
+| Pronunciation scorer | `wav2vec2-large-xlsr-japanese-hiragana` (Apache-2.0), exported to ONNX int8: **319 MB, about 62 ms per sentence** | Best of four candidates (below). |
+| Scoring method | **Competing mistakes**: for each mora, build the likely learner mistakes and check whether one fits the audio clearly better than the correct version | Free decoding (letting the model write down what it "heard") gave many false alarms, as the Mandarin prototype did. Competing mistakes also name the exact error ("you said きて, not きって"). |
+| Speech recognition | whisper large-v3-turbo, as now. Forced to Japanese only while waiting for an attempt. | Already loaded; good Japanese. |
+
+### Phase 0 results so far (synthetic voices; your recordings are the real test)
+
+Test set: `tools/pronounce-ja/testset.psv`, made of:
+- 40 N5 sentences said correctly;
+- 15 words for pitch accent;
+- 31 deliberate mistakes: long vowels, っ, ん, close sounds, a wrong word and wrong accents.
+
+On Kyoko audio, at strictness 5:
+
+| Model | Size | Mistakes caught | Correct lines falsely flagged |
+|---|---|---|---|
+| large hiragana, int8 | 319 MB | **21/26** | **4/55** |
+| large hiragana, fp32 | 1.26 GB | 21/26 | 6/55 |
+| base hiragana | 378 MB | 6/26 | 4/55 |
+| ReazonSpeech aligner (int8) | 359 MB | 17/26 | 33/55 (its outputs are mostly kanji) |
+
+- **Still missed:** two long vowels cut short (おばあさん→おばさん, おじいさん→おじさん) and ご→こ. A duration check will be added for long vowels.
+- **VOICEVOX audio** (3 voices, same test set): sound checks catch 19–22 of 26 mistakes, with 2–5 of 55 correct lines falsely flagged at strictness 5. The usual misses are つ→す/ちゅ and が→か. These need a closer look on real speech, maybe a dedicated check.
+- **Accent check:** the pitch tracker works where the audio carries the pattern. はし high-to-low vs low-to-high is told apart in both directions. VOICEVOX barely changes the pitch of a vowel-initial word like あめ when said alone, so those synthetic cases prove nothing. Real recordings decide.
+- **Pass bar:**
+  - at least 80% of length and accent mistakes caught;
+  - at least 70% of sound mistakes caught;
+  - at most 1 false alarm per 10 correct lines;
+  - under 300 ms per line;
+  - model 400 MB or less.
+
+## Plugin system (in Emily's core)
+
+A plugin is a Rust crate that implements one trait. `app/src/plugins.rs` is the only file that lists plugins. Each plugin sits behind a cargo feature (`plugin-japanese`) and a config switch:
+
+```toml
+[plugins.japanese]
+enabled = true          # false = unplugged: no tools, no prompt text, no model loaded
+voice = "voicevox:No.7/announce"
+```
+
+**Unplugging costs nothing.** A disabled plugin adds:
+- zero tool schemas;
+- zero prompt tokens;
+- zero memory;
+- zero startup time.
+
+The core never names a plugin. Plugins never reach into core internals; they only use the hooks below.
+
+```rust
+pub trait Plugin: Send + Sync {
+    fn id(&self) -> &'static str;                        // "japanese"
+    /// Tools the LLM can call. Keep this small and stable: the tool list is part of the
+    /// cached prompt prefix. Long instructions go in tool results, not here.
+    fn tools(&self) -> Vec<Arc<dyn Tool>>;
+    /// Claim a user turn before the LLM sees it (practice attempts, quiz answers).
+    /// Return None to let the turn go to the LLM as usual.
+    fn handle_turn(&self, turn: &UserTurn, cx: &PluginContext) -> Option<TurnReply>;
+    /// A short note for the next LLM request (what happened in claimed turns),
+    /// using the same channel as today's background-task note.
+    fn note(&self) -> Option<String>;
+}
+```
+
+The hooks are small and generic, so any future plugin can use them:
+
+| Hook | What it gives a plugin | Tutor uses it for |
+|---|---|---|
+| `tools()` | normal `Tool`s (existing trait) | `japanese_practice`, which starts or stops a session and returns the lesson instructions as a tool result, so they are cached in history and never in every request |
+| `handle_turn()` | answer a turn locally, with zero tokens and about 0.3 s | scoring an attempt and speaking the templated fix |
+| `UserTurn.audio` | the 16 kHz samples of what you just said, next to the transcript | the pronunciation scorer |
+| `ListenPolicy` (set through `PluginContext`) | languages, forced language, end-of-turn pause, barge-in on/off | ja + en; force ja while waiting for an attempt; 1.2 s pause so a learner can think |
+| `Card` (overlay) | a simple card: title, rows of coloured text segments, credit line | kana, kanji, romaji, mora map (green/yellow/red), pitch line |
+| voices | per-language TTS backends (existing `[tts.voices]`) | new `voicevox` backend in `emily-tts`, so Japanese everywhere in Emily uses No.7, not only in the tutor |
+| `LazyModel` | load on first use, unload when idle (existing) | the scorer model and VOICEVOX models |
+| data dir | `~/Library/Application Support/emily/plugins/<id>/` | progress database, content pack |
+
+Built-ins such as weather and timers stay as they are. The plugin system is for optional abilities.
+
+## How a practice session flows
+
+1. You: "Let's practice Japanese." The LLM calls `japanese_practice(start)`. The tool:
+   - sets the ListenPolicy;
+   - loads the scorer (about 0.5 s);
+   - returns today's plan and the teaching rules, short, as the tool result.
+2. Emily, in English: "Repeat after me: **おばあさんは元気です**." The Japanese part is spoken by No.7, and the card shows kana, kanji, romaji and the meaning.
+3. You say it. The plugin's `handle_turn` claims the turn, because an attempt is expected:
+   - Score: understood (whisper), sounds, length and pitch.
+   - Template feedback: "Almost! Make おばあさん longer: o-ba-**a**-san." Then No.7 plays the word. Retry, slow, or next.
+   - No LLM call, so about 0.3 s and zero tokens.
+4. Questions ("why is it は not わ?"), role-plays and small talk go to the LLM as normal. The plugin's note tells it briefly how the drills went, for example "5 attempts, weak: long vowels".
+5. "Stop practice" restores the normal ListenPolicy. The scorer unloads after 5 idle minutes.
+
+Activities:
+- **repeat after me** (shadowing);
+- **say it in Japanese**, from an English meaning;
+- **reading quiz**: kana or word shown, you read it aloud;
+- **spelling**: shown and read mora by mora;
+- **role-plays** (konbini, self-introduction, job interview);
+- **daily 10 minutes**: due words plus weak sounds.
+
+Content comes from Nihongo Path, exported once into a read-only content pack:
+- vocabulary and kanji, with English meanings;
+- grammar;
+- sentences.
+
+Teaching language: English only. No Vietnamese, as the user asked on 2026-12-01.
+
+## How scoring works
+
+Emily always knows the target. She measures:
+
+| Check | How |
+|---|---|
+| **Understood** | whisper's Japanese transcript vs the target, compared in kana |
+| **Sounds** | competing mistakes per mora: つ→す/ちゅ, ず→じゅ, ざ→じゃ, voiced↔voiceless (が/か, だ/た…), ひ→し, ら-row, ゃゅょ dropped or split (びょ→びよ). Reported only above the tuned margin. |
+| **Length** | competing mistakes (っ dropped/added, long vowel cut/added, ん dropped) plus mora durations scaled by your speaking speed |
+| **Pitch accent** | own YIN pitch tracker → high/low per mora, compared with the dictionary accent. Scored lightly, mostly on words and short phrases. |
+
+Result:
+- 0–100 overall, plus the four sub-scores;
+- a mora map on the card;
+- **one** spoken fix at a time.
+
+## Phases
+
+### Phase 0 — prove the scorer (in progress)
+
+- [x] Test set + recording helper (`tools/pronounce-ja/record.py`; you run it, about 15 minutes)
+- [x] Bench (`tools/pronounce-ja/bench.py`); 4 models compared; int8 export verified
+- [x] VOICEVOX test: voice chosen, dictionary accents checked
+- [x] Accent check on VOICEVOX audio with deliberate wrong accents (works for はし; あめ inconclusive)
+- [ ] Duration check for long vowels
+- [ ] **Your recordings** → final thresholds, go/no-go per check
+- [ ] Choose the Rust runtime for the scorer. VOICEVOX ships its own onnxruntime, loaded dynamically, and Emily links sherpa-onnx's statically. Options:
+  - reuse VOICEVOX's runtime through `ort` with dynamic loading;
+  - or run the scorer in `tract` (pure Rust).
+
+  Measure both.
+- [ ] Delete the losing models (base, ReazonSpeech, fp32 large, Suzumatsu voice) and the Python venv
+
+### Phase 1 — plugin system + voice
+
+- Plugin trait and hooks (above), `[plugins]` config, `emily plugins list`.
+- `voicevox` TTS backend in `emily-tts`; Japanese everywhere uses No.7.
+- Tutor plugin, first part: practice tool, ListenPolicy, card, content pack, activities without scoring.
+
+### Phase 2 — scoring
+
+- `emily-japanese` scorer module: alignment, competing mistakes, durations, YIN pitch.
+- `handle_turn` drills with template feedback; mora map card.
+- Tests use synthetic VOICEVOX fixtures with injected mistakes, never private recordings.
+
+### Phase 3 — progress
+
+- Weak-sound tracking, spaced review of missed words, daily session.
+- Optional: send results to Nihongo Path.
+
+## Risks
+
+- **Whisper may "fix" your Japanese**, so a wrong word gets heard as right. That is why Understood is only one of four checks; the others use the expected text.
+- **Pitch accent in fast, connected speech is hard.** Score it lightly.
+- **Two onnxruntimes in one process** (sherpa static + VOICEVOX dynamic). Phase 0 checks this before any plugin code depends on it.
