@@ -56,8 +56,9 @@ const DONT_KNOW: [&str; 10] = [
 ];
 
 /// Words that mark a sentence for the model rather than an attempt. Words that are also kana
-/// readings (no, me, hi, you, i, e, o...) are not here.
-const NOT_ATTEMPT: [&str; 52] = [
+/// readings (no, me, hi, you, i, e, o, see, more...) are not here. A word with an apostrophe
+/// ("don't", "it's") also marks a sentence: no kana is written that way.
+const NOT_ATTEMPT: &[&str] = &[
     "emily",
     "let",
     "lets",
@@ -110,6 +111,24 @@ const NOT_ATTEMPT: [&str; 52] = [
     "word",
     "think",
     "understand",
+    "remember",
+    "forget",
+    "forgot",
+    "because",
+    "really",
+    "just",
+    "maybe",
+    "hard",
+    "difficult",
+    "confused",
+    "sorry",
+    "again",
+    "help",
+    "shape",
+    "character",
+    "characters",
+    "letter",
+    "letters",
 ];
 
 /// Leading fillers dropped before matching a command.
@@ -183,7 +202,8 @@ pub fn classify(text: &str, confidence: Option<f32>, seconds: f32, item: &DrillI
     }
     let moras = ctc::moras(&ctc::to_hiragana(&item.kana)).len();
     let limit = (moras + 2).max(4);
-    if all.len() <= limit && !all.iter().any(|w| NOT_ATTEMPT.contains(&w.as_str())) {
+    let english = |w: &String| w.contains('\'') || NOT_ATTEMPT.contains(&w.as_str());
+    if all.len() <= limit && !all.iter().any(english) {
         return Heard::Attempt;
     }
     Heard::Other
@@ -238,6 +258,11 @@ mod tests {
             "Okay.",
             "What does it mean?",
             "Huh, why is it different from English and the other letters I know",
+            // From a real session: the start of a sentence, cut off by a pause.
+            "Hey, I don't remember.",
+            "I forgot the shape.",
+            "It's hard.",
+            "Sorry, again?",
         ] {
             assert_eq!(
                 classify(text, Some(0.9), 1.0, &target),
