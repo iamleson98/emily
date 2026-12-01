@@ -27,6 +27,7 @@ use emily_llm::anthropic::AnthropicProvider;
 use emily_llm::openai::OpenAiCompatProvider;
 use emily_llm::{ChatRequest, EventStream, LlmError, LlmProvider, Message};
 use emily_memory::{ConversationLog, Memory, MemoryKind, MemoryStore};
+use emily_plugin::PluginSet;
 use emily_stt::{LazyStt, SpeechToText, TranscribeOptions};
 use emily_tts::{SystemTts, TextToSpeech, TtsError};
 use futures::future::BoxFuture;
@@ -34,6 +35,8 @@ use tokio::sync::Mutex;
 
 use crate::errors::{self, Msg};
 use crate::phrases::CachedTts;
+use crate::plugins;
+use crate::ui::CardRelay;
 
 /// How long the conversational (`fast`) provider may take to produce its first event before the
 /// turn fails with a friendly message instead of minutes of silence.
@@ -465,6 +468,10 @@ pub struct Reuse {
     jobs: JobRegistry,
     /// Timers and alarms likewise keep running (and are not duplicated) across a reload.
     timers: TimerRegistry,
+    /// The plugins stay as they are, with their state, while the `[plugins]` config is the same.
+    plugins: Arc<PluginSet>,
+    /// Always kept: the plugins' cards must keep reaching the UI.
+    card_relay: CardRelay,
 }
 
 impl Reuse {
@@ -528,6 +535,11 @@ pub struct Runtime {
     pub jobs: JobRegistry,
     /// Active timers and alarms, shared with the tools; owned here for the same reason.
     pub timers: TimerRegistry,
+    /// The enabled plugins (empty unless the config turns some on), shared by the agent's tools
+    /// and the orchestrator's turn claiming.
+    pub plugins: Arc<PluginSet>,
+    /// Where plugin cards go once the orchestrator has connected its UI.
+    pub card_relay: CardRelay,
     providers: ProviderPool,
     /// Spoken hints of the registered tools, for the phrase cache.
     tool_hints: Vec<String>,
@@ -578,6 +590,9 @@ impl Runtime {
             .map(|r| r.timers.clone())
             .unwrap_or_else(|| open_timers(&cfg, needs));
 
+        let card_relay = old.map(|r| r.card_relay.clone()).unwrap_or_default();
+        let (plugins, plugin_problem) = build_plugins(&cfg, needs, old, &card_relay);
+
         let (stt, tts, player, agent) = tokio::join!(
             async {
                 if !needs.stt {
@@ -620,14 +635,25 @@ impl Runtime {
             },
             async {
                 if needs.agent {
-                    Some(build_agent(&cfg, needs, old, plan, jobs.clone(), timers.clone()).await)
+                    Some(
+                        build_agent(
+                            &cfg,
+                            needs,
+                            old,
+                            plan,
+                            jobs.clone(),
+                            timers.clone(),
+                            &plugins,
+                        )
+                        .await,
+                    )
                 } else {
                     None
                 }
             },
         );
 
-        let mut problems = Vec::new();
+        let mut problems: Vec<Problem> = plugin_problem.into_iter().collect();
         let (stt, stt_is_new) = match stt {
             Some(Ok((s, fresh))) => (Some(s), fresh),
             Some(Err(p)) => {
@@ -718,6 +744,8 @@ impl Runtime {
             problems,
             jobs,
             timers,
+            plugins,
+            card_relay,
             providers,
             tool_hints,
             voice_is_new,
@@ -741,6 +769,8 @@ impl Runtime {
             providers: self.providers.clone(),
             jobs: self.jobs.clone(),
             timers: self.timers.clone(),
+            plugins: Arc::clone(&self.plugins),
+            card_relay: self.card_relay.clone(),
         }
     }
 
@@ -1060,6 +1090,30 @@ fn open_timers(cfg: &Config, needs: Needs) -> TimerRegistry {
     TimerRegistry::in_memory()
 }
 
+/// The plugins the config enables, built once and kept across reloads that do not change
+/// `[plugins]`. Only a run with an agent needs them. A plugin that cannot be built is a
+/// warning, not a failure: Emily starts without plugins.
+fn build_plugins(
+    cfg: &Config,
+    needs: Needs,
+    old: Option<&Reuse>,
+    relay: &CardRelay,
+) -> (Arc<PluginSet>, Option<Problem>) {
+    if !needs.agent {
+        return (Arc::default(), None);
+    }
+    if let Some(old) = old.filter(|r| r.cfg.plugins == cfg.plugins) {
+        return (Arc::clone(&old.plugins), None);
+    }
+    match plugins::build(cfg, relay.sink()) {
+        Ok(set) => (Arc::new(set), None),
+        Err(e) => (
+            Arc::default(),
+            Some(Problem::warning("plugin", format!("{e:#}"))),
+        ),
+    }
+}
+
 /// Providers, memory, tools and MCP servers, then the agent itself.
 async fn build_agent(
     cfg: &Arc<Config>,
@@ -1068,6 +1122,7 @@ async fn build_agent(
     plan: Option<Plan>,
     jobs: JobRegistry,
     timers: TimerRegistry,
+    plugins: &Arc<PluginSet>,
 ) -> Result<AgentParts, Problem> {
     let keep = |pick: fn(&Plan) -> bool| plan.as_ref().is_some_and(pick);
     let fast_profile = cfg.llm.profile(&cfg.llm.fast_profile).map_err(|e| {
@@ -1135,6 +1190,9 @@ async fn build_agent(
             })
         }
     };
+    for tool in plugins.tools() {
+        tools.register(tool);
+    }
     let hints = tool_hints(&tools);
 
     let consolidator =
@@ -1156,13 +1214,16 @@ async fn build_agent(
             ),
             _ => None,
         };
-    let agent = Agent::new(
+    let mut agent = Agent::new(
         Arc::clone(cfg),
         Arc::clone(&fast),
         tools,
         memory.clone(),
         log.clone(),
     );
+    if !plugins.is_empty() {
+        agent.set_turn_notes(Arc::clone(plugins) as Arc<dyn emily_agent::TurnNotes>);
+    }
     Ok(AgentParts {
         agent,
         fast,

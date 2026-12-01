@@ -20,6 +20,7 @@ mod orchestrator;
 mod overlay;
 mod phrases;
 mod platform;
+mod plugins;
 mod runtime;
 mod speak;
 #[cfg(test)]
@@ -61,6 +62,7 @@ fn sinks_for(command: &Command) -> Sinks {
         | Command::Config { .. }
         | Command::Memory { .. }
         | Command::Usage
+        | Command::Plugins
         | Command::Install(_)
         | Command::IconSet { .. }
         | Command::InstallLoginItem
@@ -102,6 +104,7 @@ async fn run_async(command: Command, ctx: &Ctx) -> Result<ExitCode> {
         | Command::Config { .. }
         | Command::Memory { .. }
         | Command::Usage
+        | Command::Plugins
         | Command::Install(_)
         | Command::IconSet { .. }
         | Command::InstallLoginItem
@@ -131,6 +134,7 @@ fn execute(command: Command, ctx: Ctx) -> Result<ExitCode> {
         Command::Config { cmd } => cli::config_cmd::run(cmd, &ctx)?,
         Command::Memory { cmd } => cli::memory_cmd::run(cmd, &ctx)?,
         Command::Usage => cli::usage_cmd::run(&ctx)?,
+        Command::Plugins => cli::plugins_cmd::run(&ctx)?,
         Command::Install(args) => cli::install_cmd::run(args)?,
         Command::IconSet { dir } => app_icon::write_iconset(&dir)?,
         Command::InstallLoginItem => cli::login_item::install()?,

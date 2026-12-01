@@ -20,7 +20,9 @@ emily-memory.workspace = true
 emily-agent.workspace = true
 emily-wake.workspace = true
 emily-voiceid.workspace = true
+emily-plugin.workspace = true
 tokio.workspace = true
+toml.workspace = true
 reqwest.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
@@ -54,6 +56,8 @@ winres = "0.1"
 default = ["embeddings"]
 # Real sentence embeddings for memory search (candle + all-MiniLM-L6-v2); see emily-memory.
 embeddings = ["emily-memory/embeddings"]
+# Optional abilities, one `plugin-<id>` feature each, off by default (see app/src/plugins.rs).
+# The plugin must also be switched on in the config: `[plugins.<id>] enabled = true`.
 
 [lints]
 workspace = true

@@ -19,7 +19,7 @@ pub mod tools;
 #[cfg(test)]
 mod testutil;
 
-pub use agent::{Agent, AgentEvent, TurnOutcome, UserTurn};
+pub use agent::{Agent, AgentEvent, TurnNotes, TurnOutcome, UserTurn};
 pub use confirm::{ConfirmRegistry, MIN_HEARD_BEFORE_ANSWER, PendingAction, QuestionPlayed};
 pub use error::AgentError;
 pub use jobs::{FinishedJob, JobEvent, JobOutcome, JobRegistry, JobStatus};

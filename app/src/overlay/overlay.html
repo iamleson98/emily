@@ -17,6 +17,11 @@
     --b: #29c7ff;
     --c: #ff5fa8;
     --warn: #ffb020;
+    /* Segment tones of a plugin card (readable on the light card). */
+    --t-good: #14803f;
+    --t-warn: #9a6200;
+    --t-bad: #c8283c;
+    --t-accent: #5444e0;
     /* Must equal geometry.rs WINDOW_SIZE.1 (a Rust test checks it). The card never grows beyond
        the window: its max-height is the window minus the room its shadow needs above and below. */
     --win-h: 320px;
@@ -35,6 +40,10 @@
       --a: #8478ff;
       --b: #3fd2ff;
       --c: #ff74b6;
+      --t-good: #5fd68a;
+      --t-warn: #ffc247;
+      --t-bad: #ff7a85;
+      --t-accent: #a79bff;
     }
   }
 
@@ -200,6 +209,26 @@
     font: 600 10px/15px -apple-system, system-ui, sans-serif;
     text-align: center;
   }
+  /* A plugin card: title, rows of inline segments, a small footer. It is the first part of the
+     card to give way when the window is full (the sentence being spoken never does). */
+  #plugin {
+    flex: 0 1 auto; min-height: 0; max-height: 150px;
+    overflow: hidden;
+    display: none;
+    margin-bottom: 7px; padding-bottom: 7px;
+    border-bottom: 1px solid var(--card-line);
+  }
+  #plugin.on { display: block; }
+  #plugin .title { font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-dim); margin-bottom: 3px; }
+  #plugin .row { font-size: 17px; line-height: 1.9; font-weight: 500; word-break: break-word; }
+  #plugin .row ruby rt { font-size: 9px; font-weight: 450; color: var(--ink-dim); }
+  #plugin .dim { color: var(--ink-dim); }
+  #plugin .good { color: var(--t-good); }
+  #plugin .warn { color: var(--t-warn); }
+  #plugin .bad { color: var(--t-bad); }
+  #plugin .accent { color: var(--t-accent); }
+  #plugin .footer { font-size: 10px; color: var(--ink-dim); opacity: 0.8; margin-top: 2px; }
+
   /* The sentence being spoken is never cut with an ellipsis. The box grows to 8 lines; a longer
      sentence scrolls (smoothly, at about the pace of speech: see followText in the script). */
   #prev {
@@ -255,6 +284,7 @@
   </div>
   <div id="col"><div id="card">
     <div id="heard"><span class="q"></span><span class="low" title="I wasn't sure I heard that right">?</span></div>
+    <div id="plugin"></div>
     <div id="prev"><span></span></div>
     <div id="scroll"><div id="text"></div></div>
   </div></div>
@@ -272,6 +302,8 @@
   var scroller = document.getElementById('scroll');
   var prev = document.getElementById('prev');
   var prevText = prev.querySelector('span');
+  var pluginBox = document.getElementById('plugin');
+  var lastCard = null;
   var follow = 0;
   var state = { active: false, orb: 'idle' };
   var target = 0, shown = 0, raf = 0, lastText = '';
@@ -309,6 +341,40 @@
     })(t0);
   }
 
+  // Draws a plugin card ({title, rows: [[{text, ruby, tone}]], footer}) or clears it. Built with
+  // createElement/textContent only: the data is never parsed as HTML.
+  var TONES = { dim: 1, good: 1, warn: 1, bad: 1, accent: 1 };
+  function el(tag, cls, str) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (str) e.textContent = str;
+    return e;
+  }
+  function drawCard(c) {
+    var key = c ? JSON.stringify(c) : null;
+    if (key === lastCard) return;
+    lastCard = key;
+    pluginBox.textContent = '';
+    pluginBox.classList.toggle('on', !!c);
+    if (!c) return;
+    if (c.title) pluginBox.appendChild(el('div', 'title', c.title));
+    (c.rows || []).forEach(function (row) {
+      var line = el('div', 'row');
+      row.forEach(function (seg) {
+        var tone = TONES[seg.tone] ? seg.tone : '';
+        if (seg.ruby) {
+          var r = el('ruby', tone, seg.text);
+          r.appendChild(el('rt', '', seg.ruby));
+          line.appendChild(r);
+        } else {
+          line.appendChild(el('span', tone, seg.text));
+        }
+      });
+      pluginBox.appendChild(line);
+    });
+    if (c.footer) pluginBox.appendChild(el('div', 'footer', c.footer));
+  }
+
   window.emily = {
     // A full description of what to show; see overlay/model.rs (Frame::to_json).
     update: function (f) {
@@ -333,7 +399,8 @@
         followText(f.text.length);
       }
       text.classList.toggle('status', f.kind === 'status');
-      card.classList.toggle('has-text', !!f.text || hasHeard);
+      drawCard(f.card);
+      card.classList.toggle('has-text', !!f.text || hasHeard || !!f.card);
     },
     level: function (x) { target = Math.max(0, Math.min(1, x)); kick(); },
     // One ripple leaves the orb: "I heard you" without a beep over the first words.

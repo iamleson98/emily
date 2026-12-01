@@ -139,6 +139,7 @@ impl UiSink for TerminalUi {
             | UiEvent::Prompt(_)
             | UiEvent::Progress(_)
             | UiEvent::Task(_)
+            | UiEvent::Card(_)
             | UiEvent::Reply(_) => {}
         }
     }

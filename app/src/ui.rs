@@ -1,7 +1,10 @@
 //! What the orchestrator tells the outside world (tray, terminal).
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use emily_core::AssistantState;
 use emily_core::config::AssistantMode;
+use emily_plugin::{Card, CardSink};
 
 /// What the wake-word detector is doing, for the status line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +64,9 @@ pub enum UiEvent {
         /// What the assistant answered.
         assistant: String,
     },
+    /// The plugin card to show above the reply (`Some`, replacing any earlier one), or to
+    /// clear (`None`: a plugin asked, or the conversation ended).
+    Card(Option<Card>),
     /// A one-line message (setup needed, reload result, ...).
     Notice(String),
     /// The orchestrator has finished shutting down.
@@ -72,6 +78,34 @@ pub enum UiEvent {
 pub trait UiSink: Send + Sync {
     /// Deliver one event.
     fn emit(&self, event: UiEvent);
+}
+
+/// Carries plugin cards to the UI. The plugins are built with the runtime, before the
+/// orchestrator (which owns the UI sink) exists, and survive a reload: they are given
+/// [`CardRelay::sink`] and the orchestrator [`connect`](CardRelay::connect)s the UI later.
+#[derive(Clone, Default)]
+pub struct CardRelay(Arc<Mutex<Option<Arc<dyn UiSink>>>>);
+
+impl CardRelay {
+    /// Send the cards to `ui` from now on.
+    pub fn connect(&self, ui: Arc<dyn UiSink>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(ui);
+    }
+
+    /// The sink to hand to plugins: cards go to the connected UI, or nowhere before that.
+    pub fn sink(&self) -> CardSink {
+        let relay = self.clone();
+        CardSink::new(move |card| {
+            let ui = relay
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(ui) = ui {
+                ui.emit(UiEvent::Card(card));
+            }
+        })
+    }
 }
 
 /// Shorten `text` to at most `max` characters, ending with an ellipsis when cut.
@@ -98,5 +132,33 @@ mod tests {
         assert!(cut.ends_with('…'));
         // Multi-byte characters are never split.
         assert_eq!(truncate_chars("héllo wörld", 6).chars().count(), 6);
+    }
+
+    #[test]
+    fn cards_reach_the_ui_once_it_is_connected() {
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<UiEvent>>);
+        impl UiSink for Seen {
+            fn emit(&self, event: UiEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let relay = CardRelay::default();
+        let sink = relay.sink();
+        // Nobody is listening yet: nothing happens, nothing fails.
+        sink.show(None);
+
+        let seen = Arc::new(Seen::default());
+        relay.connect(Arc::clone(&seen) as Arc<dyn UiSink>);
+        let card = Card {
+            title: "Hi".into(),
+            ..Card::default()
+        };
+        sink.show(Some(card.clone()));
+        sink.show(None);
+        assert_eq!(
+            *seen.0.lock().unwrap(),
+            [UiEvent::Card(Some(card)), UiEvent::Card(None)]
+        );
     }
 }

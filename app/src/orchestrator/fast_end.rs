@@ -9,16 +9,30 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use emily_audio::{AudioError, MicHub, ResumeWatcher, SpeechStart, VoiceGate};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::machine::{
-    Event, FAST_END_RESUME_WINDOW, FastEnd, JobId, fast_end_decision, merges_after_fast_end,
+    Event, FAST_END_MIN_SILENCE, FAST_END_RESUME_WINDOW, FastEnd, JobId, fast_end_decision,
+    merges_after_fast_end,
 };
 use super::{CaptureSlot, Heard, Orchestrator, TaskMsg, merge_heard};
 use crate::util::drop_off_loop;
+
+/// `decision` with the pause that must have passed raised to `wanted_ms` when a plugin asks for
+/// more than [`FAST_END_MIN_SILENCE`] (the decision itself only knows that one).
+fn with_min_silence(decision: FastEnd, wanted_ms: Option<u32>, silence: Duration) -> FastEnd {
+    let min = Duration::from_millis(u64::from(wanted_ms.unwrap_or(0)));
+    if decision == FastEnd::No || min <= FAST_END_MIN_SILENCE {
+        return decision;
+    }
+    match min.checked_sub(silence) {
+        Some(left) if !left.is_zero() => FastEnd::After(left),
+        _ => FastEnd::Now,
+    }
+}
 
 /// What the user can still undo about a reply: set by the turn task as it goes (see
 /// [`merges_after_fast_end`]).
@@ -201,13 +215,15 @@ impl Orchestrator {
             return;
         }
         let silence = Instant::now().saturating_duration_since(early.voice_end);
-        match fast_end_decision(
+        let decision = fast_end_decision(
             &heard.text,
             heard.confidence,
             min_confidence,
             &self.machine.policy.end_phrases,
             silence,
-        ) {
+        );
+        let wanted = self.rt.plugins.listen_policy().min_end_silence_ms;
+        match with_min_silence(decision, wanted, silence) {
             FastEnd::No => {}
             FastEnd::After(wait) => {
                 self.fast_end.deadline = Some(tokio::time::Instant::now() + wait);
@@ -271,5 +287,47 @@ impl Orchestrator {
         if let Some(turn) = self.fast_end.take_turn(job) {
             self.held = merge_heard(self.held.take(), Some(turn.heard));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_plugin_that_wants_a_longer_pause_raises_the_fast_end_minimum() {
+        // No wish, or one the built-in minimum already covers: the decision stands.
+        for wanted in [None, Some(0), Some(500)] {
+            assert_eq!(
+                with_min_silence(FastEnd::After(ms(100)), wanted, ms(400)),
+                FastEnd::After(ms(100))
+            );
+            assert_eq!(
+                with_min_silence(FastEnd::Now, wanted, ms(900)),
+                FastEnd::Now
+            );
+        }
+        // A longer wish: wait for what is left of it, or end at once when it has passed.
+        assert_eq!(
+            with_min_silence(FastEnd::Now, Some(1200), ms(600)),
+            FastEnd::After(ms(600))
+        );
+        assert_eq!(
+            with_min_silence(FastEnd::After(ms(100)), Some(1200), ms(400)),
+            FastEnd::After(ms(800))
+        );
+        assert_eq!(
+            with_min_silence(FastEnd::Now, Some(1200), ms(1300)),
+            FastEnd::Now
+        );
+        // A transcript that is not fit for a fast end stays that way.
+        assert_eq!(
+            with_min_silence(FastEnd::No, Some(1200), ms(2000)),
+            FastEnd::No
+        );
     }
 }

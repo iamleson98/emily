@@ -90,6 +90,7 @@ impl OverlayModel {
                 previous: None,
                 text: String::new(),
                 kind: TextKind::Status,
+                card: None,
             },
             text_is_reply: false,
             standby_at: None,
@@ -249,6 +250,18 @@ impl OverlayModel {
                     Vec::new()
                 }
             }
+            // A card belongs to a running conversation: one that arrives after it ended (a
+            // late tool call) must not bring the window back.
+            UiEvent::Card(card) => {
+                if !self.frame.active {
+                    if card.is_none() {
+                        self.frame.card = None;
+                    }
+                    return Vec::new();
+                }
+                self.frame.card.clone_from(card);
+                vec![Cmd::Push]
+            }
             UiEvent::Ready
             | UiEvent::Mode(_)
             | UiEvent::Wake(_)
@@ -292,6 +305,8 @@ impl OverlayModel {
         {
             self.hide_at = None;
             self.on_screen = false;
+            // The conversation is over: the next one starts without the old card.
+            self.frame.card = None;
             self.hidden_since = Some(now);
             cmds.push(Cmd::Hide);
         }
@@ -781,5 +796,36 @@ mod tests {
             );
         }
         assert!(!m.frame().visible);
+    }
+
+    fn drill_card() -> emily_plugin::Card {
+        emily_plugin::Card {
+            title: "Drill".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_plugin_card_belongs_to_the_conversation_and_goes_with_it() {
+        let t0 = Instant::now();
+        let mut m = OverlayModel::new();
+        // A card with no conversation does not bring the window up.
+        assert!(m.apply(&UiEvent::Card(Some(drill_card())), t0).is_empty());
+        assert!(m.frame().card.is_none());
+
+        m.apply(&state(AssistantState::Speaking), t0);
+        let cmds = m.apply(&UiEvent::Card(Some(drill_card())), t0);
+        assert_eq!(cmds, vec![Cmd::Push]);
+        assert_eq!(m.frame().card, Some(drill_card()));
+        assert_eq!(m.apply(&UiEvent::Card(None), t0), vec![Cmd::Push]);
+        assert!(m.frame().card.is_none());
+
+        // Left up at the end of the conversation, it is gone once the window is taken away.
+        m.apply(&UiEvent::Card(Some(drill_card())), t0);
+        m.apply(&state(AssistantState::Idle), t0);
+        assert!(m.frame().card.is_some(), "it fades out with the rest");
+        m.tick(at(t0, 1500));
+        m.tick(at(t0, 1500 + 450));
+        assert!(m.frame().card.is_none());
     }
 }

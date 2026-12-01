@@ -14,6 +14,7 @@ pub mod keys;
 pub mod login_item;
 pub mod memory_cmd;
 pub mod models;
+pub mod plugins_cmd;
 pub mod setup;
 pub mod usage_cmd;
 pub mod voice_cmd;
@@ -91,6 +92,8 @@ pub enum Command {
     },
     /// Show token usage (and estimated cost, once prices are set) for today, 7 and 30 days.
     Usage,
+    /// List the plugins compiled into this build, whether they are enabled, and their tools.
+    Plugins,
     /// Inspect and edit long-term memory.
     Memory {
         /// Subcommand.

@@ -125,6 +125,7 @@ pub fn affects_tray(event: &UiEvent) -> bool {
         event,
         UiEvent::Level(_)
             | UiEvent::Reply(_)
+            | UiEvent::Card(_)
             | UiEvent::Progress(_)
             | UiEvent::AssistantDelta(_)
             | UiEvent::WakeAck
@@ -271,6 +272,7 @@ impl TrayModel {
             UiEvent::AssistantDelta(_)
             | UiEvent::Level(_)
             | UiEvent::Reply(_)
+            | UiEvent::Card(_)
             | UiEvent::Progress(_)
             | UiEvent::WakeAck
             | UiEvent::Quit => {}

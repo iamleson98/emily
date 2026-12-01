@@ -18,6 +18,7 @@ emily-memory = { path = "crates/emily-memory" }
 emily-agent = { path = "crates/emily-agent" }
 emily-wake = { path = "crates/emily-wake" }
 emily-voiceid = { path = "crates/emily-voiceid" }
+emily-plugin = { path = "crates/emily-plugin" }
 
 # async + utils
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util", "signal"] }

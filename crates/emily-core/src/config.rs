@@ -39,6 +39,10 @@ pub struct Config {
     pub usage: UsageConfig,
     /// Microsoft account for the Windows calendar, contacts, mail drafts, reminders and notes.
     pub microsoft: MicrosoftConfig,
+    /// Optional abilities, one `[plugins.<id>]` table each. Core only reads `enabled`; the rest
+    /// of a table belongs to the plugin (see `emily-plugin`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, toml::Value>,
 }
 
 /// The Microsoft account used by the Windows calendar, contacts, mail, reminders (Microsoft To
@@ -242,6 +246,25 @@ impl Config {
                 "microsoft.client_id must be the Application (client) id from Microsoft Entra"
                     .into(),
             ));
+        }
+        for (id, table) in &self.plugins {
+            if id.is_empty()
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            {
+                return Err(CoreError::Invalid(format!(
+                    "plugin id `{id}` must be non-empty and use only [a-z0-9_]"
+                )));
+            }
+            let Some(table) = table.as_table() else {
+                return Err(CoreError::Invalid(format!("plugins.{id} must be a table")));
+            };
+            if table.get("enabled").is_some_and(|v| !v.is_bool()) {
+                return Err(CoreError::Invalid(format!(
+                    "plugins.{id}.enabled must be true or false"
+                )));
+            }
         }
         if !(1..=8).contains(&self.stt.beam_size) {
             return Err(CoreError::Invalid(
@@ -1103,6 +1126,35 @@ mod tests {
         assert_eq!(cfg.assistant.wake_phrase, "hey nova");
         assert_eq!(cfg.agent.display_name(), "Nova");
         assert_eq!(cfg.assistant.wake_extra_keywords, ["▁HE Y ▁NO VA"]);
+    }
+
+    #[test]
+    fn plugin_tables_keep_their_own_keys_and_round_trip() {
+        let text = "[plugins.japanese]\nenabled = true\nvoice = \"x\"\n[plugins.other]\n";
+        let cfg = Config::from_toml(text).expect("config");
+        assert_eq!(cfg.plugins.len(), 2);
+        assert_eq!(cfg.plugins["japanese"]["voice"].as_str(), Some("x"));
+        let again = Config::from_toml(&cfg.to_toml().expect("toml")).expect("round trip");
+        assert_eq!(again, cfg);
+        assert!(Config::default().plugins.is_empty());
+        assert!(
+            !Config::default()
+                .to_toml()
+                .expect("toml")
+                .contains("plugins")
+        );
+    }
+
+    #[test]
+    fn bad_plugin_tables_are_rejected() {
+        for bad in [
+            "[plugins.Japanese]\nenabled = true",
+            "[plugins.\"a-b\"]\nenabled = true",
+            "[plugins]\njapanese = true",
+            "[plugins.japanese]\nenabled = \"yes\"",
+        ] {
+            assert!(Config::from_toml(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

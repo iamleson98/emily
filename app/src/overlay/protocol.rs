@@ -4,6 +4,7 @@
 //! encoded as JSON (never spliced in by hand). Page to Rust: short plain-text messages through
 //! `window.ipc.postMessage`.
 
+use emily_plugin::Card;
 use serde_json::{Value, json};
 
 /// The orb's look. The page picks the animation from this.
@@ -77,6 +78,8 @@ pub struct Frame {
     pub text: String,
     /// How to style it.
     pub kind: TextKind,
+    /// A plugin's card, shown above the text (see [`Card`]).
+    pub card: Option<Card>,
 }
 
 impl Frame {
@@ -91,6 +94,7 @@ impl Frame {
             "prev": self.previous,
             "text": self.text,
             "kind": self.kind.as_str(),
+            "card": self.card,
         })
     }
 }
@@ -163,6 +167,7 @@ mod tests {
             previous: Some("Good morning.".into()),
             text: "It is sunny.".into(),
             kind: TextKind::Reply,
+            card: None,
         }
     }
 
@@ -184,7 +189,7 @@ mod tests {
                 "orb": "speaking", "visible": true, "active": true,
                 "heard": "what's the weather", "low": false,
                 "prev": "Good morning.",
-                "text": "It is sunny.", "kind": "reply",
+                "text": "It is sunny.", "kind": "reply", "card": null,
             })
         );
     }
@@ -287,5 +292,38 @@ mod tests {
         assert_eq!(parse_page_message("start"), Some(PageMessage::Start));
         assert_eq!(parse_page_message("quit"), None);
         assert_eq!(parse_page_message(""), None);
+    }
+
+    #[test]
+    fn a_card_is_encoded_with_its_rows_ruby_and_tones() {
+        use emily_plugin::{Card, Segment, Tone};
+        let mut f = frame();
+        f.card = Some(Card {
+            title: "Repeat".into(),
+            rows: vec![vec![
+                Segment {
+                    text: "元気".into(),
+                    ruby: Some("げんき".into()),
+                    tone: Tone::Good,
+                },
+                Segment {
+                    text: "です".into(),
+                    ruby: None,
+                    tone: Tone::Normal,
+                },
+            ]],
+            footer: Some("VOICEVOX:No.7".into()),
+        });
+        assert_eq!(
+            argument(&update_script(&f))["card"],
+            json!({
+                "title": "Repeat",
+                "rows": [[
+                    {"text": "元気", "ruby": "げんき", "tone": "good"},
+                    {"text": "です", "ruby": null, "tone": "normal"},
+                ]],
+                "footer": "VOICEVOX:No.7",
+            })
+        );
     }
 }

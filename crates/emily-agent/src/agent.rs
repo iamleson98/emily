@@ -1063,6 +1063,15 @@ pub struct Agent {
     /// Where the latest exchange starts in `history`: its length when that user turn began. `None`
     /// once the exchange is gone (the turn failed and was rolled back, or trimming dropped it).
     exchange_start: Option<usize>,
+    /// Extra per-turn notes from outside the agent (plugins), after the background-task note.
+    turn_notes: Option<Arc<dyn TurnNotes>>,
+}
+
+/// Short notes for the model's next user message, kept at its end so the cached prompt prefix
+/// stays the same. Each note becomes `\n<tag>text</tag>`.
+pub trait TurnNotes: Send + Sync {
+    /// The notes for this turn as `(tag, text)`; empty when there is nothing to say.
+    fn notes(&self) -> Vec<(String, String)>;
 }
 
 /// How many earlier user turns still count as tainted for the staging rules.
@@ -1106,7 +1115,13 @@ impl Agent {
             confirm: Arc::new(ConfirmRegistry::new()),
             taint_ring: VecDeque::new(),
             exchange_start: None,
+            turn_notes: None,
         }
+    }
+
+    /// Add the notes of `notes` to every user message from now on (see [`TurnNotes`]).
+    pub fn set_turn_notes(&mut self, notes: Arc<dyn TurnNotes>) {
+        self.turn_notes = Some(notes);
     }
 
     /// Whether actions are waiting for the user's yes (so the app can re-ask after speaking
@@ -1327,6 +1342,11 @@ impl Agent {
         // same): the model must not answer "is it running?" from memory.
         if let Some(note) = self.tools.job_note() {
             wrapped.push_str(&format!("\n<background_task>{note}</background_task>"));
+        }
+        if let Some(extra) = &self.turn_notes {
+            for (tag, text) in extra.notes() {
+                wrapped.push_str(&format!("\n<{tag}>{text}</{tag}>"));
+            }
         }
         if cancelled_note {
             wrapped = format!("{PENDING_CANCELLED_NOTE}\n{wrapped}");
@@ -2681,7 +2701,9 @@ mod tests {
         };
         let big = "x".repeat(1234);
         let mut parts = vec![
-            ContentPart::Text { text: "writing".into() },
+            ContentPart::Text {
+                text: "writing".into(),
+            },
             call("write_file", json!({"path": "a.md", "content": big})),
             call(
                 "make_pdf",
@@ -3958,6 +3980,25 @@ mod tests {
         );
         // The system prompt stays free of it (cache-friendly).
         assert!(!reqs[0].system.contains("cv rewrite"));
+    }
+
+    #[tokio::test]
+    async fn extra_turn_notes_follow_the_user_text() {
+        struct Fixed;
+        impl TurnNotes for Fixed {
+            fn notes(&self) -> Vec<(String, String)> {
+                vec![("plugin_demo".into(), "3 drills done".into())]
+            }
+        }
+        let provider = ScriptedProvider::sequence(vec![answer("Hello.")]);
+        let mut agent = agent_with(Config::default(), provider.clone(), echo_registry());
+        agent.set_turn_notes(Arc::new(Fixed));
+        run(&mut agent, "hi").await.0.unwrap();
+        let first = provider.requests()[0].messages[CONTEXT_MESSAGES].text();
+        assert!(
+            first.ends_with("\n<plugin_demo>3 drills done</plugin_demo>"),
+            "{first}"
+        );
     }
 
     #[tokio::test]

@@ -31,7 +31,8 @@ use emily_audio::{
 };
 use emily_core::config::AssistantMode;
 use emily_core::{AssistantState, Config};
-use emily_stt::{SttError, TranscribeOptions};
+use emily_plugin::{Card, Plugin, TurnInput};
+use emily_stt::{SpeechToText, SttError, TranscribeOptions, Transcript};
 use emily_wake::{WakeError, WakeEvent, WakeLabel, WakeListener, WakeOptions};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -114,9 +115,22 @@ struct Heard {
     confidence: f32,
     language: Option<String>,
     stt_ms: u64,
+    /// The speech this was recognised from (16 kHz mono), kept only while plugins are enabled:
+    /// one may claim the turn and want to listen to it.
+    audio: Option<Arc<[f32]>>,
 }
 
 impl Heard {
+    fn from_transcript(t: Transcript, audio: Option<Arc<[f32]>>) -> Self {
+        Heard {
+            text: t.text,
+            confidence: t.confidence,
+            language: t.language,
+            stt_ms: t.elapsed.as_millis() as u64,
+            audio,
+        }
+    }
+
     /// `self` followed by `next`: the words joined by one space, the least confident score,
     /// the recognition times added, the language of the first part.
     fn then(self, next: Heard) -> Heard {
@@ -129,7 +143,27 @@ impl Heard {
             confidence: self.confidence.min(next.confidence),
             language: self.language.or(next.language),
             stt_ms: self.stt_ms + next.stt_ms,
+            audio: match (self.audio, next.audio) {
+                (Some(first), Some(rest)) => Some([&*first, &*rest].concat().into()),
+                _ => None,
+            },
         }
+    }
+}
+
+/// Recognise `samples`. With `keep_audio` they also come back as shared audio for the turn
+/// (one conversion, then the recogniser reads that same buffer).
+fn recognise(
+    stt: &dyn SpeechToText,
+    samples: Vec<f32>,
+    opts: &TranscribeOptions,
+    keep_audio: bool,
+) -> (Result<Transcript, SttError>, Option<Arc<[f32]>>) {
+    if keep_audio {
+        let audio: Arc<[f32]> = samples.into();
+        (stt.transcribe(&audio, opts), Some(audio))
+    } else {
+        (stt.transcribe(&samples, opts), None)
     }
 }
 
@@ -180,6 +214,8 @@ fn can_reuse_early(
 /// Everything a transcription needs from the runtime, owned so it can move into a task.
 struct SttInputs {
     cfg: Arc<Config>,
+    /// What to decode for: `stt.languages`, or what a plugin asks for while it is active.
+    languages: Vec<String>,
     memory: Option<Arc<emily_memory::MemoryStore>>,
     previous_text: Option<String>,
 }
@@ -187,9 +223,9 @@ struct SttInputs {
 impl SttInputs {
     fn options(self, cancel: Arc<AtomicBool>) -> TranscribeOptions {
         TranscribeOptions {
-            // Always the configured order: a language detected last time is not a hint (one
-            // turn in another language would make every later one come back labelled with it).
-            languages: self.cfg.stt.languages.clone(),
+            // Always the same order: a language detected last time is not a hint (one turn in
+            // another language would make every later one come back labelled with it).
+            languages: self.languages,
             vocabulary: stt_vocabulary(&self.cfg, self.memory.as_deref()),
             previous_text: self.previous_text,
             beam_size: self.cfg.stt.beam_size,
@@ -613,6 +649,7 @@ impl Orchestrator {
         rt.jobs.set_listener(job_tx.clone());
         let (timer_tx, timer_events) = unbounded_channel();
         rt.timers.set_listener(timer_tx.clone());
+        rt.card_relay.connect(Arc::clone(&ui));
         Self {
             job_events,
             job_tx,
@@ -968,6 +1005,8 @@ impl Orchestrator {
         self.heard = None;
         self.held = None;
         self.last_user_text = None;
+        self.rt.plugins.session_ended();
+        self.ui.emit(UiEvent::Card(None));
         let Some(agent) = &self.rt.agent else { return };
         let history = agent.try_lock().ok().and_then(|mut a| a.end_session());
         if let Some(history) = history {
@@ -1463,10 +1502,18 @@ impl Orchestrator {
 
     fn capture_options(&self) -> CaptureOptions {
         let a = &self.rt.cfg.audio;
+        // A plugin may ask for longer pauses (a learner needs time to think); never shorter.
+        let end_silence_ms = a.end_silence_ms.max(
+            self.rt
+                .plugins
+                .listen_policy()
+                .min_end_silence_ms
+                .unwrap_or(0),
+        );
         CaptureOptions {
             device: Some(a.input_device.clone()).filter(|d| !d.trim().is_empty()),
             max_duration: Duration::from_secs(u64::from(a.max_utterance_secs)),
-            end_silence: Duration::from_millis(u64::from(a.end_silence_ms)),
+            end_silence: Duration::from_millis(u64::from(end_silence_ms)),
             min_speech: Duration::from_millis(u64::from(a.min_speech_ms)),
             pause_after: Some(PAUSE_AFTER),
             voice: self.voice.clone(),
@@ -1642,6 +1689,7 @@ impl Orchestrator {
             tracing::info!("conversation expired after idling; consolidating memories");
             // The next conversation starts fresh: last session's words are not context for it.
             self.last_user_text = None;
+            self.rt.plugins.session_ended();
             self.spawn_consolidation(history);
         }
     }
@@ -1854,6 +1902,12 @@ impl Orchestrator {
     /// The inputs for a transcription started now.
     fn stt_inputs(&self) -> SttInputs {
         SttInputs {
+            languages: self
+                .rt
+                .plugins
+                .listen_policy()
+                .languages
+                .unwrap_or_else(|| self.rt.cfg.stt.languages.clone()),
             cfg: Arc::clone(&self.rt.cfg),
             memory: self.rt.memory.clone(),
             previous_text: self.last_user_text.clone(),
@@ -1901,21 +1955,17 @@ impl Orchestrator {
                 .unwrap_or_else(Instant::now),
         });
         let tx = self.msgs_tx.clone();
+        let keep_audio = !self.rt.plugins.is_empty();
         self.tasks.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let opts = inputs.options(cancel);
-                stt.transcribe(&audio, &opts)
+                recognise(&*stt, audio, &opts, keep_audio)
             })
             .await;
             let heard = match result {
-                Ok(Ok(t)) => Some(Heard {
-                    text: t.text,
-                    confidence: t.confidence,
-                    language: t.language,
-                    stt_ms: t.elapsed.as_millis() as u64,
-                }),
-                Ok(Err(SttError::Cancelled)) => None,
-                Ok(Err(e)) => {
+                Ok((Ok(t), audio)) => Some(Heard::from_transcript(t, audio)),
+                Ok((Err(SttError::Cancelled), _)) => None,
+                Ok((Err(e), _)) => {
                     tracing::debug!("early transcription failed: {e}");
                     None
                 }
@@ -2052,24 +2102,21 @@ impl Orchestrator {
         let tx = self.msgs_tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.stt_cancel = Some(Arc::clone(&cancel));
+        let keep_audio = !self.rt.plugins.is_empty();
         self.tasks.spawn(async move {
             let opts = inputs.options(cancel);
             // `transcribe` normalises its own copy of the audio (emily_stt::prepare_audio).
-            let result =
-                tokio::task::spawn_blocking(move || stt.transcribe(&utterance.samples, &opts))
-                    .await;
+            let result = tokio::task::spawn_blocking(move || {
+                recognise(&*stt, utterance.samples, &opts, keep_audio)
+            })
+            .await;
             let msg = match result {
-                Ok(Ok(t)) => TaskMsg::Transcribed {
+                Ok((Ok(t), audio)) => TaskMsg::Transcribed {
                     job,
-                    heard: Heard {
-                        text: t.text,
-                        confidence: t.confidence,
-                        language: t.language,
-                        stt_ms: t.elapsed.as_millis() as u64,
-                    },
+                    heard: Heard::from_transcript(t, audio),
                     patient: false,
                 },
-                Ok(Err(SttError::Cancelled)) => {
+                Ok((Err(SttError::Cancelled), _)) => {
                     // Barge-in, cancel or shutdown: the job is stale, nobody is waiting for it.
                     tracing::debug!("transcription cancelled");
                     TaskMsg::TranscribeFailed {
@@ -2077,7 +2124,7 @@ impl Orchestrator {
                         spoken: errors::say(Msg::SttFailure),
                     }
                 }
-                Ok(Err(e)) => {
+                Ok((Err(e), _)) => {
                     tracing::warn!("transcription failed: {e}");
                     // The model is loaded on demand, so a missing or broken file shows up here.
                     let spoken = match e {
@@ -2138,6 +2185,7 @@ impl Orchestrator {
         timing.stt_ms = heard.stt_ms;
         timing.stt_confidence = heard.confidence;
         timing.language = heard.language.clone();
+        let claim = self.claim(&heard);
         let flags = self
             .fast_end
             .begin_turn(timing.fast_end, job, &heard, timing.end_of_speech);
@@ -2154,6 +2202,21 @@ impl Orchestrator {
             _display: self.show_sentences(&gate, &cancel),
         });
 
+        if let Some((plugin, input)) = claim {
+            self.tasks.spawn(run_plugin_turn(PluginTurnCtx {
+                job,
+                plugin,
+                input,
+                tts,
+                gate,
+                cancel,
+                tx: self.msgs_tx.clone(),
+                ui: Arc::clone(&self.ui),
+                timing,
+                flags,
+            }));
+            return;
+        }
         let ctx = TurnCtx {
             job,
             turn: UserTurn {
@@ -2173,6 +2236,28 @@ impl Orchestrator {
             earcons: self.rt.cfg.audio.earcons,
         };
         self.tasks.spawn(run_turn_job(ctx));
+    }
+
+    /// The plugin that wants to answer this understood turn itself, with the turn as it sees it.
+    /// None when no plugin is enabled or wants it, and while an action waits for the user's yes
+    /// (that answer belongs to the agent). Voice only: text mode has no audio to offer.
+    fn claim(&self, heard: &Heard) -> Option<(Arc<dyn Plugin>, TurnInput)> {
+        let audio = heard.audio.clone()?;
+        let confirming = self.rt.agent.as_ref().is_none_or(|a| match a.try_lock() {
+            Ok(agent) => agent.has_pending_confirmation(),
+            Err(_) => true,
+        });
+        if confirming {
+            return None;
+        }
+        let input = TurnInput {
+            text: heard.text.clone(),
+            language: heard.language.clone(),
+            confidence: Some(heard.confidence),
+            audio,
+        };
+        let plugin = self.rt.plugins.claimant(&input)?;
+        Some((plugin, input))
     }
 
     /// Show each sentence in the overlay at the moment it starts playing. The task ends with
@@ -2818,6 +2903,100 @@ async fn run_turn_job(ctx: TurnCtx) {
     );
 }
 
+/// Everything a claimed turn's task needs; moved into the task.
+struct PluginTurnCtx {
+    job: JobId,
+    plugin: Arc<dyn Plugin>,
+    input: TurnInput,
+    tts: Arc<dyn emily_tts::TextToSpeech>,
+    gate: Arc<PlayGate>,
+    cancel: CancellationToken,
+    tx: UnboundedSender<TaskMsg>,
+    ui: Arc<dyn UiSink>,
+    timing: JobTiming,
+    flags: Arc<TurnFlags>,
+}
+
+/// The task of a turn a plugin claimed. It looks like any assistant turn to the rest of the app
+/// (same speech queue, display, barge-in, cancel and follow-up) but never reaches the agent, so
+/// the exchange is not in its history: the plugin's note tells the model about it later.
+async fn run_plugin_turn(ctx: PluginTurnCtx) {
+    let PluginTurnCtx {
+        job,
+        plugin,
+        input,
+        tts,
+        gate,
+        cancel,
+        tx,
+        ui,
+        timing,
+        flags,
+    } = ctx;
+    // Always reports `Finished`, even if this task panics or is dropped.
+    let _finished = FinishGuard {
+        job,
+        tx: tx.clone(),
+    };
+    let user_text = input.text.clone();
+    let reply = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        reply = plugin.answer(input) => Some(reply),
+    };
+    let Some(reply) = reply else {
+        tracing::info!(plugin = plugin.id(), "claimed turn cancelled");
+        return;
+    };
+
+    // The card appears with the first word of the speech.
+    let card: Arc<Mutex<Option<Card>>> = Arc::new(Mutex::new(reply.card));
+    let sink = {
+        let (card, ui, tx, flags) = (
+            Arc::clone(&card),
+            Arc::clone(&ui),
+            tx.clone(),
+            Arc::clone(&flags),
+        );
+        SpeechSink::start(tts, Arc::clone(&gate), cancel.clone(), move || {
+            flags.spoke.store(true, Ordering::SeqCst);
+            let _ = tx.send(TaskMsg::Progress {
+                job,
+                state: AssistantState::Speaking,
+            });
+            if let Some(card) = lock(&card).take() {
+                ui.emit(UiEvent::Card(Some(card)));
+            }
+        })
+    };
+    let speech = reply.speech.trim().to_owned();
+    if !speech.is_empty() {
+        sink.say(speech.clone()).await;
+    }
+    sink.finish().await;
+    // Nothing was said (no speech, or the voice failed): the card is still worth showing.
+    if !cancel.is_cancelled()
+        && let Some(card) = lock(&card).take()
+    {
+        ui.emit(UiEvent::Card(Some(card)));
+    }
+    if !speech.is_empty() {
+        ui.emit(UiEvent::LastExchange {
+            user: user_text,
+            assistant: speech,
+        });
+    }
+    tracing::info!(
+        plugin = plugin.id(),
+        stt_ms = timing.stt_ms,
+        total_ms = Instant::now()
+            .saturating_duration_since(timing.voice_end)
+            .as_millis() as u64,
+        cancelled = cancel.is_cancelled(),
+        "claimed turn complete"
+    );
+}
+
 /// The signals that ask Emily to quit: `SIGINT` and `SIGTERM` on macOS; Ctrl+C, Ctrl+Break,
 /// closing the console and shutting Windows down on Windows.
 #[cfg(unix)]
@@ -2901,7 +3080,8 @@ pub fn spawn_signal_handler(inputs: InputSender) -> JoinHandle<()> {
 
 #[cfg(test)]
 mod tests {
-    use emily_stt::{SpeechToText, Transcript};
+    use emily_plugin::{ListenPolicy, PluginSet, TurnReply};
+    use futures::future::BoxFuture;
 
     use super::*;
     use crate::errors::MIC_PERMISSION_STATUS;
@@ -4066,6 +4246,7 @@ mod tests {
             confidence: 0.9,
             language: None,
             stt_ms: 300,
+            audio: None,
         }
     }
 
@@ -4231,6 +4412,7 @@ mod tests {
                 confidence: 0.9,
                 language: Some("en".into()),
                 stt_ms: 5,
+                audio: None,
             },
         })
         .await;
@@ -4260,6 +4442,7 @@ mod tests {
                 confidence: 0.8,
                 language: None,
                 stt_ms: 5,
+                audio: None,
             },
         })
         .await;
@@ -4284,6 +4467,7 @@ mod tests {
                 confidence: 0.0,
                 language: None,
                 stt_ms: 5,
+                audio: None,
             },
         })
         .await;
@@ -5134,6 +5318,7 @@ mod tests {
             confidence,
             language: language.map(str::to_owned),
             stt_ms,
+            audio: None,
         };
         let both = merge_heard(
             Some(part("Check the weather in", 0.9, Some("en"), 100)),
@@ -5157,5 +5342,296 @@ mod tests {
             "Hi"
         );
         assert!(merge_heard(None, None).is_none());
+    }
+
+    // ---- plugins ----------------------------------------------------------------------------
+
+    /// Claims turns that contain "practice", answers with a fixed card and the length of the
+    /// audio it was given, and optionally asks for a way of listening.
+    struct Practice {
+        policy: Option<ListenPolicy>,
+        hang: bool,
+    }
+
+    impl Practice {
+        fn set(policy: Option<ListenPolicy>) -> Arc<PluginSet> {
+            Arc::new(PluginSet::new(vec![Arc::new(Self {
+                policy,
+                hang: false,
+            })]))
+        }
+    }
+
+    impl Plugin for Practice {
+        fn id(&self) -> &'static str {
+            "practice"
+        }
+        fn claims(&self, turn: &TurnInput) -> bool {
+            turn.text.contains("practice")
+        }
+        fn answer(&self, turn: TurnInput) -> BoxFuture<'_, TurnReply> {
+            Box::pin(async move {
+                if self.hang {
+                    std::future::pending::<()>().await;
+                }
+                TurnReply {
+                    speech: format!("Heard {} samples.", turn.audio.len()),
+                    card: Some(Card {
+                        title: "Drill".into(),
+                        ..Card::default()
+                    }),
+                }
+            })
+        }
+        fn listen_policy(&self) -> Option<ListenPolicy> {
+            self.policy.clone()
+        }
+    }
+
+    fn heard_with_audio(text: &str) -> Heard {
+        Heard {
+            text: text.into(),
+            confidence: 0.9,
+            language: Some("en".into()),
+            stt_ms: 5,
+            audio: Some(Arc::from(vec![0.0_f32; 16_000])),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_a_plugin_wants_is_claimed_and_every_other_turn_is_not() {
+        let (mut o, _ui) = orchestrator().await;
+        let agent = agent_with(ScriptedProvider::text(&["Hi."]), None);
+        o.rt.agent = Some(Arc::new(tokio::sync::Mutex::new(agent)));
+        // Nothing is claimed while no plugin is enabled.
+        assert!(o.claim(&heard_with_audio("let us practice")).is_none());
+
+        o.rt.plugins = Practice::set(None);
+        let (plugin, input) = o
+            .claim(&heard_with_audio("let us practice"))
+            .expect("claimed");
+        assert_eq!(plugin.id(), "practice");
+        assert_eq!(input.audio.len(), 16_000);
+        assert_eq!(input.language.as_deref(), Some("en"));
+        // Other turns, and turns that were heard without audio, go to the agent as before.
+        assert!(o.claim(&heard_with_audio("what time is it")).is_none());
+        let mut silent = heard_with_audio("let us practice");
+        silent.audio = None;
+        assert!(o.claim(&silent).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_answer_waiting_for_a_yes_is_never_claimed() {
+        let (mut o, _ui) = orchestrator().await;
+        let (mut agent, _ran) = crate::testkit::staging_agent(ScriptedProvider::rounds(vec![
+            crate::testkit::stage_round(&[], "Delete it"),
+        ]));
+        let (events, _rx) = unbounded_channel();
+        agent
+            .run_turn(
+                UserTurn::typed("delete it"),
+                events,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("turn");
+        assert!(agent.has_pending_confirmation());
+        o.rt.agent = Some(Arc::new(tokio::sync::Mutex::new(agent)));
+        o.rt.plugins = Practice::set(None);
+        assert!(o.claim(&heard_with_audio("yes let us practice")).is_none());
+    }
+
+    struct PluginTurn {
+        ctx: PluginTurnCtx,
+        rx: UnboundedReceiver<TaskMsg>,
+        ui: Arc<RecordingUi>,
+        cancel: CancellationToken,
+    }
+
+    fn plugin_turn(plugin: Practice, tts: Arc<LenTts>, out: Arc<FakeOut>) -> PluginTurn {
+        let gate = PlayGate::new(out as Arc<dyn AudioOut>);
+        let cancel = CancellationToken::new();
+        let (tx, rx) = unbounded_channel();
+        let ui = Arc::new(RecordingUi::default());
+        let ctx = PluginTurnCtx {
+            job: 1,
+            plugin: Arc::new(plugin),
+            input: TurnInput {
+                text: "let us practice".into(),
+                language: Some("en".into()),
+                confidence: Some(0.9),
+                audio: Arc::from(vec![0.0_f32; 16_000]),
+            },
+            tts,
+            gate,
+            cancel: cancel.clone(),
+            tx,
+            ui: Arc::clone(&ui) as Arc<dyn UiSink>,
+            timing: JobTiming {
+                end_of_speech: Instant::now(),
+                voice_end: Instant::now(),
+                fast_end: false,
+                speech_ms: 1000,
+                stt_ms: 200,
+                stt_confidence: 0.9,
+                language: Some("en".into()),
+            },
+            flags: Arc::default(),
+        };
+        PluginTurn {
+            ctx,
+            rx,
+            ui,
+            cancel,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claimed_turn_is_spoken_and_shown_like_a_reply_without_the_agent() {
+        let (out, tts) = (FakeOut::new(), LenTts::new(None));
+        let mut t = plugin_turn(
+            Practice {
+                policy: None,
+                hang: false,
+            },
+            Arc::clone(&tts),
+            Arc::clone(&out),
+        );
+        run_plugin_turn(t.ctx).await;
+
+        assert_eq!(*lock(&tts.calls), ["Heard 16000 samples."]);
+        assert!(!lock(&out.queued).is_empty(), "the reply was played");
+        let events = t.ui.events();
+        assert!(events.iter().any(|e| matches!(
+            e, UiEvent::Card(Some(card)) if card.title == "Drill"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::LastExchange { user, assistant }
+                if user == "let us practice" && assistant == "Heard 16000 samples."
+        )));
+        let mut finished = false;
+        while let Ok(msg) = t.rx.try_recv() {
+            finished |= matches!(msg, TaskMsg::Finished { job: 1 });
+        }
+        assert!(finished, "the machine is told the turn is over");
+    }
+
+    #[tokio::test]
+    async fn a_claimed_turn_can_be_cancelled_before_it_answers() {
+        let (out, tts) = (FakeOut::new(), LenTts::new(None));
+        let mut t = plugin_turn(
+            Practice {
+                policy: None,
+                hang: true,
+            },
+            Arc::clone(&tts),
+            out,
+        );
+        let task = tokio::spawn(run_plugin_turn(t.ctx));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        t.cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the turn winds down")
+            .expect("no panic");
+        assert!(lock(&tts.calls).is_empty(), "nothing is said");
+        assert!(matches!(t.rx.try_recv(), Ok(TaskMsg::Finished { job: 1 })));
+        assert!(t.ui.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_plugins_languages_reach_the_recogniser_and_end_with_it() {
+        let (mut o, _ui) = orchestrator().await;
+        let stt = Arc::new(RecordsOpts(Mutex::new(Vec::new()), "practice", "ja"));
+        o.rt.stt = Some(stt.clone());
+        let mut cfg = (*o.rt.cfg).clone();
+        cfg.stt.languages = vec!["en".into(), "ja".into()];
+        o.rt.cfg = Arc::new(cfg);
+        let policy = ListenPolicy {
+            languages: Some(vec!["ja".into()]),
+            min_end_silence_ms: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        o.rt.plugins = Practice::set(Some(policy));
+        // Early and final decoding both build their options from here.
+        assert_eq!(
+            o.stt_inputs().options(Arc::clone(&cancel)).languages,
+            ["ja"]
+        );
+        o.machine.phase = Phase::Finishing { job: 3 };
+        let now = Instant::now();
+        o.on_capture_finished(3, now, Ok(silence(1500, false)), now)
+            .await;
+        pump(&mut o).await;
+        assert_eq!(*lock(&stt.0), [vec!["ja".to_owned()]]);
+
+        // The plugin lets go: the configured languages are back.
+        o.rt.plugins = Practice::set(None);
+        assert_eq!(
+            o.stt_inputs().options(cancel).languages,
+            ["en", "ja"],
+            "no policy, no change"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_speech_of_a_turn_is_kept_only_when_there_are_plugins() {
+        let (mut o, _ui) = orchestrator().await;
+        o.rt.stt = Some(Arc::new(InstantStt));
+        for (plugins, kept) in [(Arc::default(), false), (Practice::set(None), true)] {
+            o.rt.plugins = plugins;
+            o.machine.phase = Phase::Finishing { job: 3 };
+            let now = Instant::now();
+            o.on_capture_finished(3, now, Ok(silence(1500, false)), now)
+                .await;
+            let msg = tokio::time::timeout(Duration::from_secs(5), o.msgs_rx.recv())
+                .await
+                .expect("a message in time");
+            let Some(TaskMsg::Transcribed { heard, .. }) = msg else {
+                panic!("a transcript");
+            };
+            assert_eq!(heard.audio.map(|a| a.len()), kept.then_some(16_000));
+        }
+    }
+
+    #[test]
+    fn a_merged_transcript_carries_the_audio_of_both_parts() {
+        let part = |samples: &[f32]| Heard {
+            audio: Some(samples.into()),
+            ..heard_with_audio("x")
+        };
+        let both = merge_heard(Some(part(&[1.0, 2.0])), Some(part(&[3.0]))).unwrap();
+        assert_eq!(both.audio.as_deref(), Some(&[1.0, 2.0, 3.0][..]));
+        let one = merge_heard(None, Some(part(&[3.0]))).unwrap();
+        assert_eq!(one.audio.as_deref(), Some(&[3.0][..]));
+    }
+
+    #[tokio::test]
+    async fn a_plugin_can_ask_for_a_longer_pause_but_never_a_shorter_one() {
+        let (mut o, _ui) = orchestrator().await;
+        let configured = u64::from(o.rt.cfg.audio.end_silence_ms);
+        assert_eq!(
+            o.capture_options().end_silence,
+            Duration::from_millis(configured)
+        );
+        for (asked, want) in [
+            (configured as u32 + 1600, configured + 1600),
+            (100, configured),
+        ] {
+            o.rt.plugins = Practice::set(Some(ListenPolicy {
+                languages: None,
+                min_end_silence_ms: Some(asked),
+            }));
+            assert_eq!(o.capture_options().end_silence, Duration::from_millis(want));
+        }
+    }
+
+    #[tokio::test]
+    async fn ending_the_conversation_clears_the_plugin_card() {
+        let (mut o, ui) = orchestrator().await;
+        o.end_session();
+        assert!(ui.events().contains(&UiEvent::Card(None)));
     }
 }
