@@ -155,6 +155,19 @@ pub fn tones(count: usize, accent: usize) -> Vec<bool> {
         .collect()
 }
 
+/// The expected high/low pattern of a word whose reading `kana` has several moras and is ONE
+/// accent phrase of the same length in `analyzer`'s reading of `text`. `None` when the pitch
+/// cannot be told (no analyzer, several phrases, a different mora count): then none is checked.
+pub fn word_tones(analyzer: &dyn Analyzer, text: &str, kana: &str) -> Option<Vec<bool>> {
+    let analysis = analyzer.analyze(text).ok()?;
+    let [phrase] = analysis.phrases.as_slice() else {
+        return None;
+    };
+    let chars = crate::score::ctc::to_hiragana(kana);
+    let count = crate::score::ctc::moras(&chars).len();
+    (count >= 2 && phrase.moras.len() == count).then(|| tones(count, phrase.accent))
+}
+
 /// The romaji of each mora of a phrase (kana in hiragana). A small `っ` shows the consonant it
 /// doubles and `ー` the vowel it repeats, so the pieces join into the word's romaji.
 fn mora_romaji(kana: &[String]) -> Vec<String> {
@@ -308,6 +321,23 @@ mod tests {
         // a single mora with the drop on it is high
         assert_eq!(tones(1, 1), [true]);
         assert!(tones(0, 0).is_empty());
+    }
+
+    #[test]
+    fn word_tones_need_one_phrase_of_the_same_length() {
+        assert_eq!(word_tones(&Fake, "雨", "あめ"), Some(vec![true, false]));
+        assert_eq!(word_tones(&Fake, "橋", "はし"), Some(vec![false, true]));
+        assert_eq!(
+            word_tones(&Fake, "名前", "なまえ"),
+            Some(vec![false, true, true])
+        );
+        // another mora count, two phrases, one mora, an unknown word
+        assert_eq!(word_tones(&Fake, "雨", "あめあめ"), None);
+        assert_eq!(
+            word_tones(&Fake, "おはようございます", "おはようございます"),
+            None
+        );
+        assert_eq!(word_tones(&Fake, "謎", "なぞ"), None);
     }
 
     #[test]

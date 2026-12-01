@@ -132,8 +132,8 @@ Emily always knows the target. She measures:
 |---|---|
 | **Understood** | whisper's Japanese transcript vs the target, compared in kana |
 | **Sounds** | competing mistakes per mora: つ→す/ちゅ, ず→じゅ, ざ→じゃ, voiced↔voiceless (が/か, だ/た…), ひ→し, ら-row, ゃゅょ dropped or split (びょ→びよ). Reported only above the tuned margin. |
-| **Length** | competing mistakes (っ dropped/added, long vowel cut/added, ん dropped) plus mora durations scaled by your speaking speed |
-| **Pitch accent** | own YIN pitch tracker → high/low per mora, compared with the dictionary accent. Scored lightly, mostly on words and short phrases. |
+| **Length** | competing mistakes (っ dropped/added, long vowel cut/added, ん dropped) plus mora durations from the alignment, compared with the attempt's own typical mora (so your speaking speed does not matter) |
+| **Pitch accent** | own YIN pitch tracker → pitch steps between moras, compared with the dictionary accent. Scored lightly, on single words only. |
 
 Result:
 - 0–100 overall, plus the four sub-scores;
@@ -148,7 +148,7 @@ Result:
 - [x] Bench (`tools/pronounce-ja/bench.py`); 4 models compared; int8 export verified
 - [x] VOICEVOX test: voice chosen, dictionary accents checked
 - [x] Accent check on VOICEVOX audio with deliberate wrong accents (works for はし; あめ inconclusive)
-- [ ] Duration check for long vowels
+- [x] Duration check for long vowels: built in Rust (2026-12-01, below). On synthetic audio it only helps a little; real recordings decide.
 - [ ] **Your recordings** → final thresholds, go/no-go per check
 - [x] Rust runtime for the scorer: the ONNX Runtime 1.17.1 that sherpa-onnx already links statically, called through its C API (`plugins/japanese/src/score/ort.rs`). No second runtime, no download.
 - [x] Deleted the losing models (base, ReazonSpeech, fp32 large, Suzumatsu and Himari voices) and the Python venv (2026-12-01). Kept: the int8 scorer (now in `models/ja-scorer`), VOICEVOX test files, the No.7 reference clips for `record.py`, and the synthetic Kyoko takes for the bench.
@@ -168,7 +168,14 @@ Why it mattered: the first real lessons showed whisper writing short Japanese as
 - [x] Attempt vs question (`heard.rs`) from transcript words and speech length; questions go to the model, whose note says where the drill is.
 - [x] `tts.japanese_speed` (default 1.0), separate from `tts.speed`.
 - [x] Rust scorer on the real model, synthetic takes (`bench_on_the_test_set`), strictness normal: Kyoko 21/26 caught, 1/55 false alarms; VOICEVOX No.7 21/26 caught, 3/55 (Python bench: 21/26, 4/55). The row/column check is for single kana only and "vowel too long" is not checked: both raised false alarms on right takes.
-- [ ] Durations for long vowels, YIN pitch on words.
+- [x] Durations and pitch (`score/length.rs`, `score/pitch.rs`), built 2026-12-01. Order of feedback: sound, then length, then pitch; one fix at a time.
+  - **Mora timing** comes from the Viterbi alignment: a mora starts at its first token's frame and ends where the next starts (20 ms frames; the last mora is not timed, the model's last frame is a single spike). Only length moras are timed (second half of a long vowel, っ, ん), from 3 moras up, against the median mora of the attempt (first and last left out from 5 moras). Only "too short" is checked.
+  - **Rule** (normal; gentle and stricter in `Strictness::limits`): a っ or ん under 0.3 of a typical mora is too short on its own; any length mora is also too short when the sound check half-suspects it (its "cut short" reading wins by more than 0.5 of the margin, i.e. 2.5) and it is below 0.8 of a typical mora (a long vowel: its mora plus the one before, over two typical moras, below 1.05). A long vowel is never judged on timing alone: the aligner puts a dropped vowel's token inside the next mora, so the raw duration of the vowel stayed normal (ratios 1.0 to 1.2 for both right and cut takes).
+  - **Bench, sounds only to sounds+length** (`bench_on_the_test_set`, 26 mistakes, 55 right takes): normal: Kyoko 21/26 to 22/26, 1/55 false alarms both; No.7 21/26 to 23/26, 3/55 both. Gentle: Kyoko 20 to 21/26, 0/55; No.7 18/26 both, 2/55. Strict: Kyoko 21 to 22/26, 2/55; No.7 23/26 both, 4 to 5/55. Long vowels cut short: Kyoko 3/5 to 4/5, No.7 3/5 to 5/5. Dropped っ and ん were already caught by the sound check (9/9 on both voices at normal); the timing rule adds nothing there on synthetic audio. The long-vowel gain rests on 3 items, so it is thin evidence; the rule needs sound evidence so it stays quiet on right takes.
+  - **Pitch**: YIN (16 kHz, 10 ms hop, 40 ms window, 70 to 500 Hz, gate at a tenth of the loudest frame) in about 2 ms for 3 s of audio (release; 0.3 ms for a one-word take). Steps are measured only where the expected pattern changes (low to high after the first mora, high to low at the downstep): a rise compares the whole moras; a drop compares the second half of the high mora (the peak, which VOICEVOX and real voices put at its end) with the second half of the low one. A step more than 1.0 st the wrong way (gentle 2.0, strict 0.5) is a fault. A rise into the last mora is not judged (a word said alone ends low; VOICEVOX's own two-mora low-high words do not rise), so two-mora low-high words have no verdict, nor do words ending in a devoiced mora (はし, かき). Only single-phrase words whose VOICEVOX mora count equals the scorer's are checked; the expected tones are computed once when the drill starts.
+  - **Pitch bench** (`pitch_bench`, VOICEVOX No.7 アナウンス, 34 words, each with its right accent and a wrong one, normal strictness): right takes falsely flagged 0/25 for consonant-initial words, 2/9 for vowel-initial words (あめ, いのち said atamadaka: known limit, No.7 barely moves the pitch of a vowel-initial word alone); wrong takes caught 8/25 (8 of the 15 that could be measured; 19 takes had no verdict). The misses are takes whose wrong accent leaves a flat step instead of an opposite one (flat is not "clearly wrong"). Measured wrong takes that go the opposite way are caught reliably (steps of -3 to -12 st). **The 80% pass bar is not reached on synthetic audio**; the threshold stays conservative (few false alarms matter more than catches).
+  - **Feedback**: a pitch-only miss says "Sounds right. Pitch: 「はし」 goes high, then low. Again: 「はし」." and paints the two moras of the step yellow. In the recall pass it counts as right in the spaced review (the sounds were right) and is named in the set summary and the practice note ("pitch to practise: …").
+  - **Cost**: pitch adds under 1 ms per line; the whole line (sounds, length, pitch) takes about 250 ms on average in the bench, mostly the competing-mistake alignments.
 - [ ] Tune margins on the user's recordings.
 - [ ] Ship the model: host the int8 file (needs the user's OK to publish) and add `emily models download ja-scorer`. Until then it is copied by hand.
 

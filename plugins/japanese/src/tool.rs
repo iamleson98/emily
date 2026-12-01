@@ -74,7 +74,11 @@ impl Tool for JapaneseTool {
                 let focus = Focus::parse(name).ok_or_else(|| {
                     AgentError::tool("`focus` must be words, phrases, kana or conversation")
                 })?;
-                Ok(start(shared, focus))
+                // Reading the words may load VOICEVOX: off the async thread.
+                let shared = Arc::clone(shared);
+                tokio::task::spawn_blocking(move || start(&shared, focus))
+                    .await
+                    .map_err(|e| AgentError::tool(format!("could not start practice: {e}")))
             }
             Some("stop") => {
                 shared.ui.show(None);
@@ -292,6 +296,14 @@ mod tests {
     }
 
     fn rig_scoring(config: Config, checker: crate::score::fake::Fake) -> Rig {
+        rig_full(config, checker, Arc::new(Fake))
+    }
+
+    fn rig_full(
+        config: Config,
+        checker: crate::score::fake::Fake,
+        analyzer: Arc<dyn crate::reading::Analyzer>,
+    ) -> Rig {
         let fake = Arc::new(checker);
         let dir = tempfile::tempdir().unwrap();
         let cards = Arc::new(Mutex::new(Vec::new()));
@@ -300,7 +312,7 @@ mod tests {
             config,
             dir.path().join("progress.json"),
             CardSink::new(move |card| log.lock().unwrap().push(card)),
-            Arc::new(Fake),
+            analyzer,
             Arc::clone(&fake) as Arc<dyn crate::score::Checker>,
             || NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
         );
@@ -658,6 +670,65 @@ mod tests {
         assert_eq!(
             rig.plugin.note().as_deref(),
             Some("Japanese practice on (words). Today: 1 done, 1 correct.")
+        );
+    }
+
+    /// Reads every text as one flat five-mora phrase (こんにちは).
+    struct OnePhrase;
+
+    impl crate::reading::Analyzer for OnePhrase {
+        fn analyze(&self, _text: &str) -> Result<crate::reading::Analysis, String> {
+            Ok(crate::reading::Analysis {
+                phrases: vec![crate::reading::Phrase {
+                    moras: ["コ", "ン", "ニ", "チ", "ワ"].map(String::from).to_vec(),
+                    accent: 5,
+                }],
+                credit: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pitch_only_miss_is_right_in_the_spaced_review_but_kept_in_the_note() {
+        let config = Config {
+            new_per_day: 1,
+            ..Config::default()
+        };
+        let rig = rig_full(
+            config,
+            crate::score::fake::Fake::saying("こんにちわ"),
+            Arc::new(OnePhrase),
+        );
+        // The first transition (low to high) is heard falling.
+        rig.fake.sound_pitch(&[Some(-3.0), None, None, None]);
+        rig.ok(json!({"action": "start"})).await;
+        let reply = rig.plugin.answer(turn("Konnichiwa.")).await;
+        assert_eq!(
+            reply.speech,
+            "Sounds right. Pitch: 「こんにちは」 starts low and rises. Again: 「こんにちは」."
+        );
+        let reply = rig.plugin.answer(turn("Konnichiwa.")).await;
+        assert!(
+            reply.speech.starts_with("Let's move on"),
+            "{}",
+            reply.speech
+        );
+        assert_eq!(rig.plugin.shared().entry("こんにちは"), None);
+        // Recall: the sounds are right, so the review counts it as right.
+        let reply = rig.plugin.answer(turn("Konnichiwa.")).await;
+        assert!(reply.speech.contains("1 of 1 right"), "{}", reply.speech);
+        assert!(
+            reply.speech.contains("Pitch to practise: 「こんにちは」."),
+            "{}",
+            reply.speech
+        );
+        assert_eq!(rig.plugin.shared().entry("こんにちは").unwrap().correct, 1);
+        let note = rig.plugin.note().unwrap();
+        assert!(note.contains("pitch to practise: こんにちは"), "{note}");
+        assert!(
+            rig.ok(json!({"action": "stop"}))
+                .await
+                .contains("pitch: こんにちは")
         );
     }
 

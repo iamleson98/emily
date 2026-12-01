@@ -201,6 +201,7 @@ mod tests {
             romaji: romaji.into(),
             meaning: None,
             hint: None,
+            tones: None,
         }
     }
 

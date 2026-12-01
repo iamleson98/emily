@@ -11,7 +11,7 @@
 
 use emily_plugin::{Card, Segment, Tone};
 
-use crate::score::{Check, ctc};
+use crate::score::{Check, Fault, Limits, Verdict, ctc};
 
 /// What is being drilled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,9 @@ pub struct DrillItem {
     pub meaning: Option<String>,
     /// A picture hint for the shape (kana).
     pub hint: Option<String>,
+    /// The expected pitch of each mora (`true` = high), when it is a single accent phrase worth
+    /// checking (words only; `None` = pitch is not checked).
+    pub tones: Option<Vec<bool>>,
 }
 
 /// The two passes.
@@ -70,6 +73,8 @@ pub struct Step {
     pub card: Card,
     /// A recall result to save: (key, right).
     pub record: Option<(String, bool)>,
+    /// The key of a word whose sounds were right in recall but whose pitch was not.
+    pub pitch_miss: Option<String>,
     /// The drill is over; practice goes back to the model.
     pub finished: bool,
 }
@@ -90,6 +95,8 @@ pub struct Drill {
     /// Recall results so far.
     right: u32,
     missed: Vec<String>,
+    /// Words said right in recall with the wrong pitch.
+    pitch_missed: Vec<String>,
     turns: usize,
     footer: Option<String>,
 }
@@ -106,6 +113,7 @@ impl Drill {
             revealed: false,
             right: 0,
             missed: Vec::new(),
+            pitch_missed: Vec::new(),
             turns: 0,
             footer: credit,
         })
@@ -164,8 +172,10 @@ impl Drill {
         }
     }
 
-    /// Grade an attempt. `check` is `None` when the audio could not be scored.
-    pub fn attempt(&mut self, check: Option<&Check>, margin: f64) -> Step {
+    /// Grade an attempt. `check` is `None` when the audio could not be scored. A sound
+    /// fault comes first, then a length fault, then pitch (which only counts in practice;
+    /// in recall the sounds were right, so it is recorded as right and kept for the summary).
+    pub fn attempt(&mut self, check: Option<&Check>, limits: &Limits) -> Step {
         self.turns += 1;
         let item = self.current().clone();
         let Some(check) = check.filter(|c| !c.heard.is_empty()) else {
@@ -175,48 +185,61 @@ impl Drill {
                 None,
             );
         };
-        let fault = check.worst(margin);
         let practice = self.stage == Stage::Repeat || self.revealed;
-        match fault {
-            None => {
-                let praise = PRAISE[self.turns % PRAISE.len()];
-                let record = (!practice).then(|| (item.key.clone(), true));
-                if record.is_some() {
-                    self.right += 1;
-                }
-                let lead = if self.stage == Stage::Recall && !self.revealed {
-                    format!("{praise} 「{}」.", item.text)
-                } else {
-                    praise.to_owned()
-                };
-                self.advance(lead, record)
+        match check.verdict(limits) {
+            Verdict::Fine => self.pass(&item, practice),
+            Verdict::Pitch(_) if !practice => {
+                self.pitch_missed.push(item.key.clone());
+                let mut step = self.pass(&item, practice);
+                step.pitch_miss = Some(item.key);
+                step
             }
-            Some((mora, fault)) => {
-                self.tries += 1;
-                let map = Some(mora_map(&item.kana, mora));
-                if self.tries < 2 {
-                    let speech = if practice {
-                        let said = mora_text(&item.kana, mora);
-                        format!(
-                            "Close: {}. Again: 「{}」.",
-                            fault.describe(&said),
-                            item.text
-                        )
-                    } else {
-                        "Not quite. Try once more.".to_owned()
-                    };
-                    let shown = if practice { map } else { None };
-                    return self.say(speech, shown, None);
-                }
-                if practice {
-                    let lead = format!("Let's move on; we'll come back to 「{}」.", item.text);
-                    self.advance(lead, None)
-                } else {
-                    self.missed.push(item.key.clone());
-                    let lead = format!("That one is 「{}」.", item.text);
-                    self.advance(lead, Some((item.key, false)))
-                }
+            Verdict::Pitch(fault) => {
+                let said = format!("Sounds right. Pitch: {}", pitch_hint(&item));
+                let hint = format!("{said} Again: 「{}」.", item.text);
+                let map = mora_map(&item.kana, &[fault.from, fault.to], Tone::Warn);
+                self.miss(&item, practice, hint, map)
             }
+            Verdict::Sound(mora, fault) | Verdict::Length(mora, fault) => {
+                let hint = sound_hint(&item, mora, fault);
+                let map = mora_map(&item.kana, &[mora], Tone::Bad);
+                self.miss(&item, practice, hint, map)
+            }
+        }
+    }
+
+    /// The attempt was right: praise it, record it in recall, move on.
+    fn pass(&mut self, item: &DrillItem, practice: bool) -> Step {
+        let praise = PRAISE[self.turns % PRAISE.len()];
+        let record = (!practice).then(|| (item.key.clone(), true));
+        if record.is_some() {
+            self.right += 1;
+        }
+        let lead = if self.stage == Stage::Recall && !self.revealed {
+            format!("{praise} 「{}」.", item.text)
+        } else {
+            praise.to_owned()
+        };
+        self.advance(lead, record)
+    }
+
+    /// A miss: one more try with `hint` (and the mora `map`) in practice, then move on.
+    fn miss(&mut self, item: &DrillItem, practice: bool, hint: String, map: Vec<Segment>) -> Step {
+        self.tries += 1;
+        if self.tries < 2 {
+            return if practice {
+                self.say(hint, Some(map), None)
+            } else {
+                self.say("Not quite. Try once more.".to_owned(), None, None)
+            };
+        }
+        if practice {
+            let lead = format!("Let's move on; we'll come back to 「{}」.", item.text);
+            self.advance(lead, None)
+        } else {
+            self.missed.push(item.key.clone());
+            let lead = format!("That one is 「{}」.", item.text);
+            self.advance(lead, Some((item.key.clone(), false)))
         }
     }
 
@@ -285,11 +308,20 @@ impl Drill {
             let missed: Vec<String> = self.missed.iter().map(|k| format!("「{k}」")).collect();
             end.push_str(&format!(" We'll review {} again soon.", missed.join(" ")));
         }
+        if !self.pitch_missed.is_empty() {
+            let words: Vec<String> = self
+                .pitch_missed
+                .iter()
+                .map(|k| format!("「{k}」"))
+                .collect();
+            end.push_str(&format!(" Pitch to practise: {}.", words.join(" ")));
+        }
         end.push_str(" More, or stop here?");
         Step {
             speech: end,
             card: self.summary_card(),
             record,
+            pitch_miss: None,
             finished: true,
         }
     }
@@ -304,6 +336,7 @@ impl Drill {
             speech,
             card: self.card(map),
             record,
+            pitch_miss: None,
             finished: false,
         }
     }
@@ -366,6 +399,8 @@ impl Drill {
             .map(|item| {
                 let tone = if self.missed.contains(&item.key) {
                     Tone::Bad
+                } else if self.pitch_missed.contains(&item.key) {
+                    Tone::Warn
                 } else {
                     Tone::Good
                 };
@@ -403,14 +438,42 @@ fn mora_text(kana: &str, index: usize) -> String {
         .unwrap_or_default()
 }
 
-/// The reading with the mora at `bad` in red and the rest in green.
-fn mora_map(kana: &str, bad: usize) -> Vec<Segment> {
+/// What to tell the learner about a wrong sound or length on mora `mora`.
+fn sound_hint(item: &DrillItem, mora: usize, fault: &Fault) -> String {
+    let said = mora_text(&item.kana, mora);
+    format!(
+        "Close: {}. Again: 「{}」.",
+        fault.describe(&said),
+        item.text
+    )
+}
+
+/// How the word's pitch goes, in a few words: `「はし」 goes high, then low`.
+fn pitch_hint(item: &DrillItem) -> String {
+    let word = format!("「{}」", item.text);
+    let Some(tones) = &item.tones else {
+        return format!("{word}.");
+    };
+    if tones.first() == Some(&true) {
+        return format!("{word} goes high, then low.");
+    }
+    match tones.iter().rposition(|&high| high) {
+        Some(last) if last + 1 < tones.len() => format!(
+            "{word} rises, then drops after 「{}」.",
+            mora_text(&item.kana, last)
+        ),
+        _ => format!("{word} starts low and rises."),
+    }
+}
+
+/// The reading with the moras in `marks` in the `mark` tone and the rest in green.
+fn mora_map(kana: &str, marks: &[usize], mark: Tone) -> Vec<Segment> {
     let chars = ctc::to_hiragana(kana);
     ctc::moras(&chars)
         .iter()
         .enumerate()
         .map(|(i, &(a, b))| {
-            let tone = if i == bad { Tone::Bad } else { Tone::Good };
+            let tone = if marks.contains(&i) { mark } else { Tone::Good };
             plain(&chars[a..b].iter().collect::<String>(), tone)
         })
         .collect()
@@ -433,7 +496,12 @@ fn slow(kana: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Strictness;
     use crate::score::ctc::tests::speaking;
+
+    fn normal() -> Limits {
+        Strictness::Normal.limits()
+    }
 
     fn kana_items() -> Vec<DrillItem> {
         ["あ", "い"]
@@ -445,6 +513,7 @@ mod tests {
                 romaji: if *k == "あ" { "a".into() } else { "i".into() },
                 meaning: None,
                 hint: crate::hints::shape(k),
+                tones: None,
             })
             .collect()
     }
@@ -462,11 +531,11 @@ mod tests {
         assert_eq!(card.footer.as_deref(), Some("1 of 2 · VOICEVOX:No.7"));
         assert!(card.rows.iter().flatten().any(|s| s.text.contains("apple")));
 
-        let step = drill.attempt(Some(&said("あ", "あ")), 5.0);
+        let step = drill.attempt(Some(&said("あ", "あ")), &normal());
         assert!(step.speech.ends_with("Next: 「い」."), "{}", step.speech);
         assert_eq!(step.record, None);
 
-        let step = drill.attempt(Some(&said("い", "い")), 5.0);
+        let step = drill.attempt(Some(&said("い", "い")), &normal());
         assert!(
             step.speech.contains("Now without my help"),
             "{}",
@@ -477,7 +546,7 @@ mod tests {
         assert_eq!(step.card.rows.len(), 1, "recall shows only the kana");
         assert_eq!(drill.stage(), Stage::Recall);
 
-        let step = drill.attempt(Some(&said("あ", "あ")), 5.0);
+        let step = drill.attempt(Some(&said("あ", "あ")), &normal());
         assert_eq!(step.record, Some(("あ".into(), true)));
         assert!(
             step.speech.contains("「あ」."),
@@ -485,10 +554,10 @@ mod tests {
             step.speech
         );
 
-        let step = drill.attempt(Some(&said("え", "い")), 5.0);
+        let step = drill.attempt(Some(&said("え", "い")), &normal());
         assert_eq!(step.speech, "Not quite. Try once more.");
         assert_eq!(step.record, None);
-        let step = drill.attempt(Some(&said("え", "い")), 5.0);
+        let step = drill.attempt(Some(&said("え", "い")), &normal());
         assert_eq!(step.record, Some(("い".into(), false)));
         assert!(step.finished);
         assert!(
@@ -510,9 +579,10 @@ mod tests {
             romaji: "obaasan".into(),
             meaning: Some("grandmother".into()),
             hint: None,
+            tones: None,
         }];
         let mut drill = Drill::new(Kind::Word, items, None).unwrap();
-        let step = drill.attempt(Some(&said("おばさん", "おばあさん")), 5.0);
+        let step = drill.attempt(Some(&said("おばさん", "おばあさん")), &normal());
         assert_eq!(
             step.speech,
             "Close: hold 「あ」 longer, it's a long sound. Again: 「おばあさん」."
@@ -523,7 +593,7 @@ mod tests {
             tones,
             [Tone::Good, Tone::Good, Tone::Bad, Tone::Good, Tone::Good]
         );
-        let step = drill.attempt(Some(&said("おばさん", "おばあさん")), 5.0);
+        let step = drill.attempt(Some(&said("おばさん", "おばあさん")), &normal());
         assert!(step.speech.starts_with("Let's move on"), "{}", step.speech);
         assert!(
             step.speech.contains("How do you say \"grandmother\"?"),
@@ -537,9 +607,9 @@ mod tests {
     #[test]
     fn nothing_heard_asks_again_without_counting() {
         let mut drill = Drill::new(Kind::Kana, kana_items(), None).unwrap();
-        let step = drill.attempt(Some(&said("", "あ")), 5.0);
+        let step = drill.attempt(Some(&said("", "あ")), &normal());
         assert_eq!(step.speech, "I didn't catch that. Say 「あ」.");
-        let step = drill.attempt(None, 5.0);
+        let step = drill.attempt(None, &normal());
         assert_eq!(step.speech, "I didn't catch that. Say 「あ」.");
         assert_eq!(drill.current().key, "あ");
     }
@@ -553,6 +623,7 @@ mod tests {
             romaji: "konnichiwa".into(),
             meaning: Some("Hello".into()),
             hint: None,
+            tones: None,
         }];
         let mut drill = Drill::new(Kind::Word, items, None).unwrap();
         assert_eq!(drill.command(Command::Again).speech, "Say 「こんにちは」.");
@@ -571,7 +642,7 @@ mod tests {
         assert_eq!(step.record, Some(("こんにちは".into(), false)));
         assert_eq!(step.card.title, "Repeat after me");
         // After the answer was shown, a right attempt is practice: nothing more is recorded.
-        let step = drill.attempt(Some(&said("こんにちわ", "こんにちわ")), 5.0);
+        let step = drill.attempt(Some(&said("こんにちわ", "こんにちわ")), &normal());
         assert_eq!(step.record, None);
         assert!(step.finished);
         assert!(step.speech.contains("0 of 1 right"), "{}", step.speech);
@@ -586,5 +657,168 @@ mod tests {
             "{note}"
         );
         assert!(note.ends_with("end with: Say 「あ」."), "{note}");
+    }
+
+    fn hashi() -> Vec<DrillItem> {
+        vec![DrillItem {
+            key: "はし".into(),
+            text: "はし".into(),
+            kana: "はし".into(),
+            romaji: "hashi".into(),
+            meaning: Some("chopsticks".into()),
+            hint: None,
+            tones: Some(vec![true, false]),
+        }]
+    }
+
+    /// An attempt at はし with the sounds right and the pitch step as given.
+    fn with_pitch(step: f32) -> Check {
+        let mut check = said("はし", "はし");
+        check.pitch = Some(crate::score::pitch::Pitch {
+            tones: vec![true, false],
+            steps: vec![Some(step)],
+        });
+        check
+    }
+
+    #[test]
+    fn a_pitch_only_miss_in_repeat_says_the_sounds_were_right_and_marks_the_step() {
+        let mut drill = Drill::new(Kind::Word, hashi(), None).unwrap();
+        // The pitch rose where it should drop.
+        let step = drill.attempt(Some(&with_pitch(2.5)), &normal());
+        assert_eq!(
+            step.speech,
+            "Sounds right. Pitch: 「はし」 goes high, then low. Again: 「はし」."
+        );
+        let tones: Vec<Tone> = step
+            .card
+            .rows
+            .last()
+            .unwrap()
+            .iter()
+            .map(|s| s.tone)
+            .collect();
+        assert_eq!(tones, [Tone::Warn, Tone::Warn]);
+        assert_eq!(step.record, None);
+        // A second miss moves on without a record, as sounds do.
+        let step = drill.attempt(Some(&with_pitch(2.5)), &normal());
+        assert!(step.speech.starts_with("Let's move on"), "{}", step.speech);
+        assert_eq!(drill.stage(), Stage::Recall);
+        // A step in the right direction, or too small to be sure, is fine.
+        let mut drill = Drill::new(Kind::Word, hashi(), None).unwrap();
+        let step = drill.attempt(Some(&with_pitch(-3.0)), &normal());
+        assert!(
+            step.speech.contains("Now without my help"),
+            "{}",
+            step.speech
+        );
+        let mut drill = Drill::new(Kind::Word, hashi(), None).unwrap();
+        let step = drill.attempt(Some(&with_pitch(0.4)), &normal());
+        assert!(
+            step.speech.contains("Now without my help"),
+            "{}",
+            step.speech
+        );
+    }
+
+    #[test]
+    fn pitch_is_described_by_its_shape() {
+        let item = |text: &str, tones: &[bool]| DrillItem {
+            key: text.into(),
+            text: text.into(),
+            kana: text.into(),
+            romaji: String::new(),
+            meaning: None,
+            hint: None,
+            tones: Some(tones.to_vec()),
+        };
+        assert_eq!(
+            pitch_hint(&item("はし", &[true, false])),
+            "「はし」 goes high, then low."
+        );
+        assert_eq!(
+            pitch_hint(&item("はし", &[false, true])),
+            "「はし」 starts low and rises."
+        );
+        assert_eq!(
+            pitch_hint(&item("にほん", &[false, true, false])),
+            "「にほん」 rises, then drops after 「ほ」."
+        );
+    }
+
+    #[test]
+    fn sounds_come_before_length_and_length_before_pitch() {
+        let items = vec![DrillItem {
+            key: "ゆっくり".into(),
+            text: "ゆっくり".into(),
+            kana: "ゆっくり".into(),
+            romaji: "yukkuri".into(),
+            meaning: None,
+            hint: None,
+            tones: Some(vec![false, true, true, true]),
+        }];
+        let wrong_pitch = crate::score::pitch::Pitch {
+            tones: vec![false, true, true, true],
+            steps: vec![Some(-3.0), None, None],
+        };
+        // Pitch alone.
+        let mut check = said("ゆっくり", "ゆっくり");
+        check.pitch = Some(wrong_pitch.clone());
+        let mut drill = Drill::new(Kind::Word, items.clone(), None).unwrap();
+        assert!(
+            drill
+                .attempt(Some(&check), &normal())
+                .speech
+                .starts_with("Sounds right. Pitch:")
+        );
+        // A too-short っ as well: the length is named first.
+        check.lengths[1] = Some(crate::score::length::Measured {
+            ratio: 0.1,
+            fault: Fault::MissingPause,
+        });
+        let mut drill = Drill::new(Kind::Word, items.clone(), None).unwrap();
+        let speech = drill.attempt(Some(&check), &normal()).speech;
+        assert!(
+            speech.starts_with("Close: add the little pause"),
+            "{speech}"
+        );
+        // A wrong sound as well: the sound is named first.
+        let mut wrong = said("ゆくり", "ゆっくり");
+        wrong.pitch = Some(wrong_pitch);
+        wrong.lengths[1] = check.lengths[1].clone();
+        let mut drill = Drill::new(Kind::Word, items, None).unwrap();
+        let speech = drill.attempt(Some(&wrong), &normal()).speech;
+        assert!(
+            speech.starts_with("Close: add the little pause"),
+            "{speech}"
+        );
+        assert_eq!(
+            wrong.verdict(&normal()),
+            Verdict::Sound(1, &Fault::MissingPause)
+        );
+    }
+
+    #[test]
+    fn in_recall_a_pitch_only_miss_counts_as_right_and_is_kept_for_the_summary() {
+        let mut drill = Drill::new(Kind::Word, hashi(), None).unwrap();
+        drill.attempt(Some(&with_pitch(-3.0)), &normal());
+        assert_eq!(drill.stage(), Stage::Recall);
+        let step = drill.attempt(Some(&with_pitch(2.5)), &normal());
+        assert_eq!(step.record, Some(("はし".into(), true)));
+        assert_eq!(step.pitch_miss.as_deref(), Some("はし"));
+        assert!(step.finished);
+        assert!(step.speech.contains("1 of 1 right"), "{}", step.speech);
+        assert!(
+            step.speech.contains("Pitch to practise: 「はし」."),
+            "{}",
+            step.speech
+        );
+        assert_eq!(step.card.rows[0][0].tone, Tone::Warn);
+        // Without a pitch miss the summary says nothing about pitch.
+        let mut drill = Drill::new(Kind::Word, hashi(), None).unwrap();
+        drill.attempt(Some(&with_pitch(-3.0)), &normal());
+        let step = drill.attempt(Some(&with_pitch(-3.0)), &normal());
+        assert!(!step.speech.contains("Pitch"), "{}", step.speech);
+        assert_eq!(step.pitch_miss, None);
     }
 }

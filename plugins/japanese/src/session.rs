@@ -15,7 +15,7 @@ use crate::content::{Pack, Vocab};
 use crate::drill::{Drill, DrillItem, Kind, Step};
 use crate::heard::{Heard, classify};
 use crate::progress::Progress;
-use crate::reading::Analyzer;
+use crate::reading::{Analyzer, word_tones};
 use crate::score::Checker;
 
 /// Most items `start` hands over.
@@ -103,6 +103,7 @@ fn vocab_item(v: &Vocab) -> Item {
             romaji: v.romaji.clone(),
             meaning: Some(v.meaning.clone()),
             hint: None,
+            tones: None,
         },
     }
 }
@@ -118,6 +119,8 @@ struct State {
     weak: Vec<String>,
     /// The drill that runs by itself, if any.
     drill: Option<Drill>,
+    /// Words said right with the wrong pitch, newest last.
+    pitch_weak: Vec<String>,
 }
 
 /// Everything the tool and the plugin share.
@@ -156,6 +159,7 @@ impl Shared {
                 correct: 0,
                 weak: Vec::new(),
                 drill: None,
+                pitch_weak: Vec::new(),
             }),
         }
     }
@@ -172,11 +176,13 @@ impl Shared {
     /// Switch practice on for `focus` with fresh counters; returns the items to start with
     /// (at most [`MAX_START_ITEMS`] and [`MAX_START_CHARS`] characters).
     pub fn start(&self, focus: Focus) -> Vec<Item> {
+        // Reading the words may load VOICEVOX, so do it before taking the lock.
         let mut state = self.lock();
         state.focus = Some(focus);
         state.done = 0;
         state.correct = 0;
         state.weak.clear();
+        state.pitch_weak.clear();
         let mut items = self.items(&state, focus);
         items.truncate(MAX_START_ITEMS);
         let mut chars = 0;
@@ -197,7 +203,12 @@ impl Shared {
             } else {
                 Kind::Word
             };
-            let drill_items = items.iter().map(|i| i.drill.clone()).collect();
+            let mut drill_items: Vec<DrillItem> = items.iter().map(|i| i.drill.clone()).collect();
+            if kind == Kind::Word {
+                for item in &mut drill_items {
+                    item.tones = word_tones(self.analyzer.as_ref(), &item.text, &item.kana);
+                }
+            }
             state.drill = Drill::new(kind, drill_items, self.credit());
             self.checker.prewarm();
         }
@@ -244,7 +255,9 @@ impl Shared {
             )
         };
         let check = match heard {
-            Heard::Attempt => self.checker.check(&turn.audio, &item.kana),
+            Heard::Attempt => self
+                .checker
+                .check(&turn.audio, &item.kana, item.tones.as_deref()),
             _ => None,
         };
         let mut state = self.lock();
@@ -257,13 +270,17 @@ impl Shared {
         }
         let step: Step = match heard {
             Heard::Command(command) => drill.command(command),
-            _ => drill.attempt(check.as_ref(), self.config.strictness.margin()),
+            _ => drill.attempt(check.as_ref(), &self.config.strictness.limits()),
         };
         if step.finished {
             state.drill = None;
         }
         if let Some((key, correct)) = &step.record {
             self.note_result(&mut state, key, *correct);
+        }
+        if let Some(key) = &step.pitch_miss {
+            state.pitch_weak.retain(|w| w != key);
+            state.pitch_weak.push(key.clone());
         }
         TurnReply {
             speech: step.speech,
@@ -284,6 +301,9 @@ impl Shared {
                 if !state.weak.is_empty() {
                     text.push_str(&format!("; still weak: {}", state.weak.join(", ")));
                 }
+                if !state.pitch_weak.is_empty() {
+                    text.push_str(&format!("; pitch: {}", state.pitch_weak.join(", ")));
+                }
                 text.push('.');
                 text
             }
@@ -291,6 +311,7 @@ impl Shared {
         state.done = 0;
         state.correct = 0;
         state.weak.clear();
+        state.pitch_weak.clear();
         summary
     }
 
@@ -382,6 +403,7 @@ impl Shared {
                             romaji: k.romaji.clone(),
                             meaning: None,
                             hint: crate::hints::shape(&k.char),
+                            tones: None,
                         },
                     })
                     .collect()
@@ -414,6 +436,16 @@ impl Shared {
                 .map(String::as_str)
                 .collect();
             note.push_str(&format!("; weak: {}", weak.join(", ")));
+        }
+        if !state.pitch_weak.is_empty() {
+            let words: Vec<&str> = state
+                .pitch_weak
+                .iter()
+                .rev()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            note.push_str(&format!("; pitch to practise: {}", words.join(", ")));
         }
         note.push('.');
         if let Some(drill) = &state.drill {

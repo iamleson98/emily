@@ -6,8 +6,10 @@
 //! five idle minutes. The scoring itself is in [`ctc`].
 
 pub mod ctc;
+pub mod length;
 #[cfg(not(windows))]
 mod ort;
+pub mod pitch;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +18,26 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use emily_core::LazyModel;
 
-pub use ctc::{Check, Fault};
+pub use ctc::{Check, Fault, Verdict};
+pub use pitch::PitchFault;
+
+/// How picky each check is (from the strictness setting; tuned on the Phase 0 bench).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// A competing wrong sound must win by this much log likelihood.
+    pub margin: f64,
+    /// A っ or ん shorter than this share of the typical mora is too short on its own.
+    pub len_ratio: f64,
+    /// A length mora whose "cut short" reading wins by more than this share of `margin` ...
+    pub len_combo_gain: f64,
+    /// ... is also too short when a long vowel's two moras together measure below this
+    /// (in typical moras, 1.0 = as long as the others)...
+    pub len_combo_vowel: f64,
+    /// ... or a っ or ん measures below this.
+    pub len_combo_other: f64,
+    /// A pitch step that goes this many semitones the wrong way is a fault.
+    pub pitch_st: f64,
+}
 
 /// The folder of the model under the models directory.
 pub const DIR: &str = "ja-scorer";
@@ -36,9 +57,10 @@ const MIN_SAMPLES: usize = 3_200;
 
 /// Something that can check an attempt at a target (the real model, or a fake in tests).
 pub trait Checker: Send + Sync {
-    /// Check `audio` (16 kHz mono) as an attempt at `kana`. `None` = no scorer or no usable
-    /// audio.
-    fn check(&self, audio: &[f32], kana: &str) -> Option<Check>;
+    /// Check `audio` (16 kHz mono) as an attempt at `kana`. `tones` is the word's expected
+    /// high/low pattern, one per mora, when its pitch should be checked. `None` = no scorer or
+    /// no usable audio.
+    fn check(&self, audio: &[f32], kana: &str, tones: Option<&[bool]>) -> Option<Check>;
     /// Start loading the model in the background.
     fn prewarm(&self) {}
     /// Whether this checker can score at all (the model is installed).
@@ -135,6 +157,22 @@ fn normalise(audio: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+/// The pitch verdict for the log: `skipped`, `unmeasured`, or the steps in semitones
+/// (expected direction positive) as `+2.1 -0.4`.
+fn pitch_summary(check: &Check) -> String {
+    match &check.pitch {
+        None => "skipped".to_owned(),
+        Some(p) => {
+            let steps: Vec<String> = p.right_way().iter().map(|s| format!("{s:+.1}")).collect();
+            if steps.is_empty() {
+                "unmeasured".to_owned()
+            } else {
+                steps.join(" ")
+            }
+        }
+    }
+}
+
 /// The real scorer: the model in `<models>/ja-scorer`, loaded lazily.
 pub struct Scorer {
     dir: PathBuf,
@@ -156,7 +194,7 @@ impl Scorer {
 }
 
 impl Checker for Scorer {
-    fn check(&self, audio: &[f32], kana: &str) -> Option<Check> {
+    fn check(&self, audio: &[f32], kana: &str, tones: Option<&[bool]>) -> Option<Check> {
         if !self.available() || audio.len() < MIN_SAMPLES {
             return None;
         }
@@ -179,11 +217,17 @@ impl Checker for Scorer {
                 return None;
             }
         };
-        let result = ctc::check(&lp, &target);
+        let mut result = ctc::check(&lp, &target);
+        let pitch_started = std::time::Instant::now();
+        result.pitch = tones.and_then(|t| pitch::measure(audio, &result.spans, t));
+        let pitch_ms = pitch_started.elapsed().as_millis() as u64;
         tracing::info!(
             target = kana,
             heard = %result.heard,
             worst = result.moras.iter().map(|m| m.0).fold(0.0, f64::max),
+            length_ratio = result.worst_ratio().map(|r| (r * 100.0).round() / 100.0),
+            pitch = %pitch_summary(&result),
+            pitch_ms,
             ms = started.elapsed().as_millis() as u64,
             "attempt scored"
         );
@@ -213,6 +257,9 @@ pub(crate) mod fake {
     pub struct Fake {
         /// `None` = not installed.
         pub said: Mutex<Option<String>>,
+        /// The pitch steps (semitones, one per mora boundary) the learner is heard with; used
+        /// when the item has expected tones.
+        pub pitch: Mutex<Option<Vec<Option<f32>>>>,
     }
 
     impl Fake {
@@ -220,6 +267,7 @@ pub(crate) mod fake {
         pub fn saying(kana: &str) -> Self {
             Self {
                 said: Mutex::new(Some(kana.to_owned())),
+                pitch: Mutex::new(None),
             }
         }
 
@@ -227,15 +275,25 @@ pub(crate) mod fake {
         pub fn say(&self, kana: &str) {
             *self.said.lock().unwrap() = Some(kana.to_owned());
         }
+
+        /// The next attempts have these pitch steps (one per mora boundary).
+        pub fn sound_pitch(&self, steps: &[Option<f32>]) {
+            *self.pitch.lock().unwrap() = Some(steps.to_vec());
+        }
     }
 
     impl Checker for Fake {
-        fn check(&self, _audio: &[f32], kana: &str) -> Option<Check> {
+        fn check(&self, _audio: &[f32], kana: &str, tones: Option<&[bool]>) -> Option<Check> {
             let said = self.said.lock().unwrap().clone()?;
-            Some(ctc::check(
-                &ctc::tests::speaking(&said),
-                &ctc::to_hiragana(kana),
-            ))
+            let mut check = ctc::check(&ctc::tests::speaking(&said), &ctc::to_hiragana(kana));
+            let heard = self.pitch.lock().unwrap().clone();
+            if let (Some(tones), Some(steps)) = (tones, heard) {
+                check.pitch = Some(super::pitch::Pitch {
+                    tones: tones.to_vec(),
+                    steps,
+                });
+            }
+            Some(check)
         }
         fn available(&self) -> bool {
             self.said.lock().unwrap().is_some()
@@ -261,7 +319,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let scorer = Scorer::new(dir.path());
         assert!(!scorer.available());
-        assert_eq!(scorer.check(&[0.1; 16_000], "あ"), None);
+        assert_eq!(scorer.check(&[0.1; 16_000], "あ", None), None);
     }
 
     /// Needs the model in `~/Library/Application Support/emily/models/ja-scorer` and a WAV of
@@ -278,20 +336,23 @@ mod tests {
         let audio = read_wav_16k(Path::new(&wav));
         let scorer = Scorer::new(&models);
         assert!(scorer.available());
-        let result = scorer.check(&audio, &kana).unwrap();
+        let result = scorer.check(&audio, &kana, None).unwrap();
         println!("{kana}: heard {} moras {:?}", result.heard, result.moras);
     }
 
     /// The Phase 0 bench on synthetic voices, through the Rust scorer: how many deliberate
-    /// mistakes are caught and how many right takes raise a false alarm, per margin. Run with
-    /// `JA_BENCH_AUDIO=~/Library/Caches/emily-phase0/kyoko cargo test -p emily-japanese
-    /// --release -- --ignored bench_on_the_test_set --nocapture`. Synthetic audio only.
+    /// mistakes (sounds and length) are caught and how many right takes raise a false alarm,
+    /// per strictness. Run with `JA_BENCH_AUDIO=~/Library/Caches/emily-phase0/kyoko cargo test
+    /// -p emily-japanese --release -- --ignored bench_on_the_test_set --nocapture`. Set
+    /// `JA_BENCH_DUMP=1` to list the length ratios of every item. Synthetic audio only.
     #[test]
     #[ignore = "needs the scoring model and the Phase 0 synthetic audio"]
     fn bench_on_the_test_set() {
+        use crate::config::Strictness;
         let home = std::env::var("HOME").unwrap();
         let models = Path::new(&home).join("Library/Application Support/emily/models");
         let audio = PathBuf::from(std::env::var("JA_BENCH_AUDIO").unwrap());
+        let dump = std::env::var("JA_BENCH_DUMP").is_ok();
         let set = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/pronounce-ja/testset.psv"),
         )
@@ -304,8 +365,8 @@ mod tests {
         let kana_of = |id: &str| rows.iter().find(|r| r[0] == id).map(|r| r[5]).unwrap();
         let scorer = Scorer::new(&models);
         assert!(scorer.available());
-        let mut oks = Vec::new();
-        let mut errs = Vec::new();
+        // (id, error type or "ok", check)
+        let mut takes: Vec<(&str, &str, Check)> = Vec::new();
         let started = std::time::Instant::now();
         for row in &rows {
             let (id, kind, reference, err) = (row[0], row[1], row[2], row[3]);
@@ -318,38 +379,275 @@ mod tests {
             } else {
                 row[5]
             };
-            let result = scorer.check(&read_wav_16k(&path), target).unwrap();
-            let worst = result.moras.iter().map(|m| m.0).fold(0.0, f64::max);
-            if kind == "ok" {
-                if let Some((mora, fault)) = result.worst(5.0) {
-                    println!(
-                        "  false alarm {id} {target} mora {mora}: {fault:?} ({worst:.1}) heard {}",
-                        result.heard
-                    );
-                }
-                oks.push((id, worst));
-            } else {
-                errs.push((id, worst, result.worst(5.0).map(|(_, f)| f.clone())));
+            let result = scorer.check(&read_wav_16k(&path), target, None).unwrap();
+            if dump {
+                let ratios: Vec<String> = result
+                    .lengths
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| {
+                        let m = m.as_ref()?;
+                        let kind = match m.fault {
+                            Fault::TooShort => 'V',
+                            Fault::MissingPause => 'G',
+                            _ => 'N',
+                        };
+                        Some(format!(
+                            "{i}{kind}:{:.2}({:.1})",
+                            m.ratio, result.moras[i].0
+                        ))
+                    })
+                    .collect();
+                println!(
+                    "  dump {id} {} {target} {}",
+                    if kind == "ok" { "ok" } else { err },
+                    ratios.join(" ")
+                );
             }
+            takes.push((id, if kind == "ok" { "ok" } else { err }, result));
         }
+        let oks = takes.iter().filter(|t| t.1 == "ok").count();
         println!(
-            "{} right takes, {} mistakes, {:?}",
-            oks.len(),
-            errs.len(),
+            "{oks} right takes, {} mistakes, scored in {:?}",
+            takes.len() - oks,
             started.elapsed()
         );
-        for margin in [3.0, 5.0, 7.0] {
-            let caught = errs.iter().filter(|e| e.1 > margin).count();
-            let alarms = oks.iter().filter(|o| o.1 > margin).count();
-            println!(
-                "margin {margin}: caught {caught}/{} false alarms {alarms}/{}",
-                errs.len(),
-                oks.len()
-            );
+        let types = [
+            "long_short",
+            "geminate_drop",
+            "n_drop",
+            "geminate_add",
+            "long_add",
+            "sound",
+            "word",
+        ];
+        for strictness in [Strictness::Gentle, Strictness::Normal, Strictness::Strict] {
+            let limits = strictness.limits();
+            // Sounds alone: the margin of the old scorer.
+            let sounds_only = |t: &Check| t.worst(limits.margin).is_some();
+            let with_length = |t: &Check| !matches!(t.verdict(&limits), Verdict::Fine);
+            for (name, flag) in [
+                ("sounds only", &sounds_only as &dyn Fn(&Check) -> bool),
+                ("sounds+length", &with_length),
+            ] {
+                let caught = takes.iter().filter(|t| t.1 != "ok" && flag(&t.2)).count();
+                let alarms: Vec<&str> = takes
+                    .iter()
+                    .filter(|t| t.1 == "ok" && flag(&t.2))
+                    .map(|t| t.0)
+                    .collect();
+                let per_type: Vec<String> = types
+                    .iter()
+                    .map(|ty| {
+                        let all = takes.iter().filter(|t| t.1 == *ty).count();
+                        let hit = takes.iter().filter(|t| t.1 == *ty && flag(&t.2)).count();
+                        format!("{ty} {hit}/{all}")
+                    })
+                    .collect();
+                println!(
+                    "{strictness:?} {name}: caught {caught}/{} false alarms {}/{oks} {alarms:?} | {}",
+                    takes.len() - oks,
+                    alarms.len(),
+                    per_type.join(", ")
+                );
+            }
         }
-        for (id, worst, fault) in &errs {
-            println!("  {id} {worst:.1} {fault:?}");
+        let limits = Strictness::Normal.limits();
+        for (id, ty, check) in &takes {
+            let verdict = check.verdict(&limits);
+            if (*ty == "ok") != matches!(verdict, Verdict::Fine) {
+                println!("  {id} {ty}: {verdict:?}");
+            }
         }
+    }
+
+    /// The pitch bench on a synthetic voice: VOICEVOX (`[plugins.japanese]` default voice, No.7
+    /// アナウンス) says words with the right accent and with a wrong one (`set_accent`), and the
+    /// pitch check judges both against the right pattern. Reports, per strictness, the right
+    /// takes falsely flagged and the wrong takes caught (vowel-initial words apart: No.7 barely
+    /// moves the pitch of those when it says them alone). Needs the scoring model and the
+    /// VOICEVOX install. Writes the takes as WAVs under `JA_BENCH_OUT` when set (use the
+    /// scratchpad). `cargo test -p emily-japanese --release -- --ignored pitch_bench --nocapture`.
+    #[test]
+    #[ignore = "needs the scoring model and VOICEVOX"]
+    fn pitch_bench() {
+        use crate::config::Strictness;
+        use crate::reading::tones;
+        use emily_tts::voicevox::{self, VoiceStyle};
+
+        // (reading, downstep mora; 0 = flat)
+        const WORDS: [(&str, usize); 36] = [
+            ("あめ", 1),
+            ("あめ", 0),
+            ("はし", 1),
+            ("はし", 0),
+            ("かき", 0),
+            ("かき", 1),
+            ("にほん", 2),
+            ("きて", 1),
+            ("きって", 0),
+            ("おばさん", 0),
+            ("おばあさん", 2),
+            ("びーる", 1),
+            ("びる", 1),
+            ("びょういん", 0),
+            ("びよういん", 2),
+            ("さくら", 0),
+            ("ともだち", 0),
+            ("あたま", 3),
+            ("こころ", 2),
+            ("おとこ", 3),
+            ("いのち", 1),
+            ("せんせい", 3),
+            ("にほんご", 0),
+            ("たまご", 2),
+            ("くるま", 0),
+            ("かばん", 0),
+            ("えき", 1),
+            ("みず", 0),
+            ("さかな", 0),
+            ("ねこ", 1),
+            ("いぬ", 2),
+            ("やま", 2),
+            ("かわ", 2),
+            ("なまえ", 3),
+            ("さむい", 3),
+            ("ことば", 3),
+        ];
+        let home = std::env::var("HOME").unwrap();
+        let models = Path::new(&home).join("Library/Application Support/emily/models");
+        let out = std::env::var("JA_BENCH_OUT").ok().map(PathBuf::from);
+        let engine = voicevox::shared(&models, &VoiceStyle::parse("No.7/アナウンス"));
+        let engine = engine.get().unwrap();
+        let scorer = Scorer::new(&models);
+        assert!(scorer.available());
+        let mut takes: Vec<Take> = Vec::new();
+        let mut pitch_ms = Vec::new();
+        for (kana, accent) in WORDS {
+            let mut phrases = engine.analyze(kana).unwrap();
+            if phrases.len() != 1 {
+                println!("  skipped {kana}: {} accent phrases", phrases.len());
+                continue;
+            }
+            let n = phrases[0].moras.len();
+            let right = if accent == 0 { n } else { accent.min(n) };
+            // The wrong accent: flat becomes "high on the first", anything else becomes flat;
+            // a word that is flat by its length (two moras) and low-high becomes high-low.
+            let wrong = if right == n { 1 } else { n };
+            let expected = tones(n, right);
+            for (label, set) in [("right", right), ("wrong", wrong)] {
+                phrases[0].set_accent(set);
+                let speech = engine.synthesize_phrases(&phrases, 1.0).unwrap();
+                let audio = resample_16k(&speech.samples, speech.sample_rate);
+                if let Some(dir) = &out {
+                    std::fs::create_dir_all(dir).unwrap();
+                    write_wav_16k(&dir.join(format!("{kana}-a{accent}-{label}.wav")), &audio);
+                }
+                let result = scorer.check(&audio, kana, Some(&expected)).unwrap();
+                let started = std::time::Instant::now();
+                let _ = pitch::measure(&audio, &result.spans, &expected);
+                pitch_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                let vowel_first = "あいうえお".contains(kana.chars().next().unwrap());
+                if std::env::var("JA_BENCH_DUMP").is_ok() {
+                    let steps = result.pitch.as_ref().map(pitch::Pitch::right_way);
+                    println!(
+                        "  {kana} a{accent} {label} {:?} steps {steps:.1?}",
+                        result.spans
+                    );
+                }
+                takes.push(Take {
+                    word: format!("{kana}({accent})"),
+                    vowel_first,
+                    right: label == "right",
+                    pitch: result.pitch,
+                });
+            }
+        }
+        for strictness in [Strictness::Gentle, Strictness::Normal, Strictness::Strict] {
+            let limit = strictness.limits().pitch_st;
+            for (name, vowel_first) in [("consonant-initial", false), ("vowel-initial", true)] {
+                let group: Vec<_> = takes
+                    .iter()
+                    .filter(|t| t.vowel_first == vowel_first)
+                    .collect();
+                let flagged = |t: &&&Take| t.pitch.as_ref().and_then(|p| p.fault(limit)).is_some();
+                let (rights, wrongs): (Vec<_>, Vec<_>) =
+                    group.iter().copied().partition(|t| t.right);
+                let alarms: Vec<&str> = rights
+                    .iter()
+                    .filter(|t| flagged(t))
+                    .map(|t| t.word.as_str())
+                    .collect();
+                let missed: Vec<&str> = wrongs
+                    .iter()
+                    .filter(|t| !flagged(t))
+                    .map(|t| t.word.as_str())
+                    .collect();
+                let unmeasured = group.iter().filter(|t| t.pitch.is_none()).count();
+                let measured = wrongs.iter().filter(|t| t.pitch.is_some()).count();
+                println!(
+                    "{strictness:?} {name} (limit {limit} st): right takes flagged {}/{} {alarms:?}; wrong takes caught {}/{} (of {measured} measured) missed {missed:?}; unmeasured {unmeasured}",
+                    alarms.len(),
+                    rights.len(),
+                    wrongs.len() - missed.len(),
+                    wrongs.len(),
+                );
+            }
+        }
+        pitch_ms.sort_by(f64::total_cmp);
+        println!(
+            "pitch measure over {} takes: median {:.1} ms, max {:.1} ms",
+            pitch_ms.len(),
+            pitch_ms[pitch_ms.len() / 2],
+            pitch_ms[pitch_ms.len() - 1]
+        );
+    }
+
+    /// One synthesised take of the pitch bench.
+    struct Take {
+        word: String,
+        vowel_first: bool,
+        right: bool,
+        pitch: Option<pitch::Pitch>,
+    }
+
+    /// Linear resampling to 16 kHz (test helper).
+    fn resample_16k(samples: &[f32], rate: u32) -> Vec<f32> {
+        if rate == 16_000 {
+            return samples.to_vec();
+        }
+        let step = f64::from(rate) / 16_000.0;
+        (0..(samples.len() as f64 / step) as usize)
+            .map(|i| {
+                let pos = i as f64 * step;
+                let (a, frac) = (pos as usize, (pos.fract()) as f32);
+                let next = samples.get(a + 1).copied().unwrap_or(samples[a]);
+                samples[a] * (1.0 - frac) + next * frac
+            })
+            .collect()
+    }
+
+    /// 16-bit mono 16 kHz WAV writer (test helper).
+    fn write_wav_16k(path: &Path, audio: &[f32]) {
+        let data: Vec<u8> = audio
+            .iter()
+            .flat_map(|&s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+            .collect();
+        let mut bytes = Vec::with_capacity(44 + data.len());
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + data.len() as u32).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(16_000u32.to_le_bytes());
+        bytes.extend(32_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((data.len() as u32).to_le_bytes());
+        bytes.extend(data);
+        std::fs::write(path, bytes).unwrap();
     }
 
     /// 16-bit or float mono 16 kHz WAV, the plain way (test helper).

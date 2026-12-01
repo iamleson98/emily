@@ -8,6 +8,10 @@
 
 use std::collections::HashMap;
 
+use super::Limits;
+use super::length::{self, Measured};
+use super::pitch::{Pitch, PitchFault};
+
 /// Small kana that join the mora before them.
 const SMALL: &str = "ゃゅょぁぃぅぇぉゎ";
 
@@ -150,13 +154,13 @@ fn equivalents(kana: &[char], j: usize) -> Vec<char> {
 
 /// What kind of length mora `kana[j]` is, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Long {
+pub(super) enum Long {
     Geminate,
     Vowel,
     N,
 }
 
-fn long_kind(kana: &[char], j: usize) -> Option<Long> {
+pub(super) fn long_kind(kana: &[char], j: usize) -> Option<Long> {
     let c = kana[j];
     match c {
         'っ' => return Some(Long::Geminate),
@@ -494,6 +498,19 @@ fn viterbi(
     Alignment { score, first, last }
 }
 
+/// What the learner said that is wrong, by priority: sounds first, then length, then pitch.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict<'a> {
+    /// Nothing to correct.
+    Fine,
+    /// A wrong sound on this mora.
+    Sound(usize, &'a Fault),
+    /// A long vowel, っ or ん too short on this mora.
+    Length(usize, &'a Fault),
+    /// The pitch goes the wrong way.
+    Pitch(PitchFault),
+}
+
 /// The result of checking one attempt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
@@ -502,10 +519,16 @@ pub struct Check {
     /// For each target mora: the best competing mistake's gain over the target (0 = none
     /// better), and that mistake.
     pub moras: Vec<(f64, Option<Fault>)>,
+    /// For each target mora: its first frame (20 ms) and the frame where the next one starts.
+    pub spans: Vec<(usize, usize)>,
+    /// For each target mora: how long it was against the typical mora, if it is a length mora.
+    pub lengths: Vec<Option<Measured>>,
+    /// The pitch, when it was measured (set by the scorer, not by [`check`]).
+    pub pitch: Option<Pitch>,
 }
 
 impl Check {
-    /// The worst mora above `margin`: its index, and the fault.
+    /// The worst mora above `margin`: its index, and the fault. Sounds only.
     pub fn worst(&self, margin: f64) -> Option<(usize, &Fault)> {
         self.moras
             .iter()
@@ -516,15 +539,71 @@ impl Check {
             .map(|(i, _, fault)| (i, fault))
     }
 
-    /// Whether every mora is fine at `margin`.
+    /// Whether every sound is fine at `margin`.
     pub fn passed(&self, margin: f64) -> bool {
         self.worst(margin).is_none()
     }
+
+    /// The length mora cut shortest, if one is too short at `limits` (see [`length`]).
+    pub fn length_fault(&self, limits: &Limits) -> Option<(usize, &Fault)> {
+        self.lengths
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let m = m.as_ref()?;
+                let gain = self.moras.get(i).map_or(0.0, |g| g.0);
+                length::too_short(m, gain, limits).then_some((i, m.ratio, &m.fault))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _, fault)| (i, fault))
+    }
+
+    /// The first thing to correct: a sound, else a length, else the pitch.
+    pub fn verdict(&self, limits: &Limits) -> Verdict<'_> {
+        if let Some((mora, fault)) = self.worst(limits.margin) {
+            return Verdict::Sound(mora, fault);
+        }
+        if let Some((mora, fault)) = self.length_fault(limits) {
+            return Verdict::Length(mora, fault);
+        }
+        match self.pitch.as_ref().and_then(|p| p.fault(limits.pitch_st)) {
+            Some(fault) => Verdict::Pitch(fault),
+            None => Verdict::Fine,
+        }
+    }
+
+    /// The smallest length ratio of any length mora (for the log).
+    pub fn worst_ratio(&self) -> Option<f64> {
+        self.lengths
+            .iter()
+            .flatten()
+            .map(|m| m.ratio)
+            .min_by(f64::total_cmp)
+    }
+}
+
+/// Where each target mora starts: its first token's first frame, up to the next mora's start
+/// (the last mora ends after its last frame). `moras` are the character spans of
+/// [`moras`].
+fn mora_frames(al: &Alignment, moras: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let starts: Vec<usize> = moras.iter().map(|&(a, _)| al.first[a]).collect();
+    moras
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, b))| {
+            let end = starts
+                .get(i + 1)
+                .copied()
+                .unwrap_or_else(|| al.last[b - 1] + 1);
+            (starts[i], end.max(starts[i]))
+        })
+        .collect()
 }
 
 /// Check an attempt at `kana` (hiragana).
 pub fn check(lp: &LogProbs, kana: &[char]) -> Check {
-    let base = lp.align(kana).score;
+    let aligned = lp.align(kana);
+    let base = aligned.score;
     let spans = moras(kana);
     let mut out: Vec<(f64, Option<Fault>)> = vec![(0.0, None); spans.len()];
     for v in variants(kana) {
@@ -533,9 +612,13 @@ pub fn check(lp: &LogProbs, kana: &[char]) -> Check {
             out[v.mora] = (gain, Some(v.fault));
         }
     }
+    let frames = mora_frames(&aligned, &spans);
     Check {
         heard: lp.greedy(),
+        lengths: length::measure(kana, &frames),
+        spans: frames,
         moras: out,
+        pitch: None,
     }
 }
 
@@ -552,6 +635,12 @@ pub(crate) mod tests {
 
     /// Log probs that strongly say `spoken`: each char for 3 frames, blank between.
     pub(crate) fn speaking(spoken: &str) -> LogProbs {
+        let parts: Vec<(char, usize)> = spoken.chars().map(|c| (c, 3)).collect();
+        speaking_timed(&parts)
+    }
+
+    /// Like [`speaking`], with each char held for its own number of frames.
+    pub(crate) fn speaking_timed(parts: &[(char, usize)]) -> LogProbs {
         let alphabet: Vec<(char, usize)> = ALPHABET
             .chars()
             .enumerate()
@@ -565,9 +654,9 @@ pub(crate) mod tests {
             logits.extend(row);
         };
         frame(0);
-        for c in spoken.chars() {
+        for &(c, frames) in parts {
             let id = alphabet.iter().find(|(x, _)| *x == c).unwrap().1;
-            for _ in 0..3 {
+            for _ in 0..frames {
                 frame(id);
             }
             frame(0);
@@ -580,6 +669,24 @@ pub(crate) mod tests {
     fn moras_join_small_kana() {
         assert_eq!(moras(&k("きょう")), [(0, 2), (2, 3)]);
         assert_eq!(moras(&k("キッテ")), [(0, 1), (1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn each_mora_gets_its_frames_from_the_alignment() {
+        // Frame 0 is blank, then each char for 3 frames and a blank.
+        let result = check(&speaking("あいう"), &k("あいう"));
+        assert_eq!(result.spans, [(1, 5), (5, 9), (9, 12)]);
+        // A small kana joins its mora: きょ is one span.
+        let result = check(&speaking("きょう"), &k("きょう"));
+        assert_eq!(result.spans, [(1, 9), (9, 12)]);
+        // An even attempt has no length problem; one with a squeezed vowel is measured short.
+        let even = check(&speaking("おばあさんです"), &k("おばあさんです"));
+        let ratio = even.lengths[2].as_ref().unwrap().ratio;
+        assert!((0.9..=1.1).contains(&ratio), "{ratio}");
+        assert_eq!(
+            even.verdict(&crate::config::Strictness::Normal.limits()),
+            Verdict::Fine
+        );
     }
 
     #[test]

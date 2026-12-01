@@ -3,6 +3,8 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::score::Limits;
+
 /// Smallest and largest `new_per_day`.
 pub(crate) const NEW_PER_DAY: (i64, i64) = (1, 20);
 /// Smallest and largest `pause_ms`.
@@ -44,6 +46,25 @@ impl Strictness {
             Self::Gentle => 7.0,
             Self::Normal => 5.0,
             Self::Strict => 3.0,
+        }
+    }
+}
+
+impl Strictness {
+    /// All the thresholds of the scorer (see [`Limits`]; tuned on the Phase 0 bench).
+    pub fn limits(self) -> Limits {
+        let (len_ratio, len_combo_gain, len_combo_vowel, len_combo_other, pitch_st) = match self {
+            Self::Gentle => (0.2, 0.7, 0.95, 0.7, 2.0),
+            Self::Normal => (0.3, 0.5, 1.05, 0.8, 1.0),
+            Self::Strict => (0.4, 0.3, 1.15, 0.9, 0.5),
+        };
+        Limits {
+            margin: self.margin(),
+            len_ratio,
+            len_combo_gain,
+            len_combo_vowel,
+            len_combo_other,
+            pitch_st,
         }
     }
 }
@@ -120,6 +141,22 @@ mod tests {
             3.0
         );
         assert!(parse("strictness = \"very\"").is_err());
+    }
+
+    #[test]
+    fn stricter_means_every_threshold_flags_more() {
+        let (g, n, s) = (
+            Strictness::Gentle.limits(),
+            Strictness::Normal.limits(),
+            Strictness::Strict.limits(),
+        );
+        assert_eq!(n.margin, 5.0);
+        assert!(g.margin > n.margin && n.margin > s.margin);
+        assert!(g.len_ratio < n.len_ratio && n.len_ratio < s.len_ratio);
+        assert!(g.len_combo_gain > n.len_combo_gain && n.len_combo_gain > s.len_combo_gain);
+        assert!(g.len_combo_vowel < n.len_combo_vowel && n.len_combo_vowel < s.len_combo_vowel);
+        assert!(g.len_combo_other < n.len_combo_other && n.len_combo_other < s.len_combo_other);
+        assert!(g.pitch_st > n.pitch_st && n.pitch_st > s.pitch_st);
     }
 
     #[test]
