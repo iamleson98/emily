@@ -244,6 +244,22 @@ yes. Never ask for confirmation yourself and never repeat a staged call.\n",
         if has(tools, "edit_file") && has(tools, "search_files") {
             p.push_str(&code_work_section(tools));
         }
+        if has(tools, "read_pdf") {
+            p.push_str(
+                "- read_pdf reads the text of a PDF (not pictures or layout). A PDF cannot be edited in\n  \
+place.\n",
+            );
+        }
+        if has(tools, "make_pdf") {
+            p.push_str(
+                "- To change a PDF (a CV, a letter): read_pdf it, then write the whole new document as\n  \
+compact, styled HTML with inline CSS (use @page { size: A4; margin: 14mm }) and render it with\n  \
+make_pdf to a NEW file next to the original, e.g. \"<name> (updated).pdf\". Never overwrite the\n  \
+original unless the user asks. Then say where the new file is and offer to open it (open_file\n  \
+opens files in the workspace; for others, give the path). Keep what the user did not ask you to\n  \
+change word for word.\n",
+            );
+        }
     }
     p.push('\n');
 
@@ -670,6 +686,26 @@ mod tests {
             stt_confidence: conf,
             language: None,
         }
+    }
+
+    #[test]
+    fn pdf_guidance_names_the_read_then_render_workflow() {
+        let cfg = Config::default();
+        let names = |list: &[&str]| -> Vec<ToolSpec> { list.iter().map(|n| spec(n)).collect() };
+        let plain = build(&cfg, &names(&["read_file"]), None);
+        assert!(!plain.contains("read_pdf") && !plain.contains("make_pdf"));
+        let both = build(&cfg, &names(&["read_file", "read_pdf", "make_pdf"]), None);
+        for needle in [
+            "read_pdf it",
+            "inline CSS",
+            "make_pdf",
+            "(updated).pdf",
+            "offer to open",
+        ] {
+            assert!(both.contains(needle), "{needle}");
+        }
+        let read_only = build(&cfg, &names(&["read_file", "read_pdf"]), None);
+        assert!(read_only.contains("read_pdf reads") && !read_only.contains("(updated).pdf"));
     }
 
     #[test]

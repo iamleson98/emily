@@ -360,6 +360,11 @@ fn re(pattern: &str) -> Regex {
 
 static FENCED: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)```.*?```"));
 static UNCLOSED_FENCE: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)```.*$"));
+/// Model special-token markup such as `<｜DSML｜…>` or `<｜end▁of▁sentence｜>`; an unclosed DSML
+/// start swallows the rest.
+static SPECIAL_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?s)</?\s*[｜|]+\s*DSML[^<>]*>|</?\s*[｜|][^<>｜|]*[｜|][^<>]*>"));
+static DSML_TAIL: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)<\s*[｜|]+\s*DSML.*$"));
 static IMAGE: LazyLock<Regex> = LazyLock::new(|| re(r"!\[([^\]]*)\]\([^)]*\)"));
 static LINK: LazyLock<Regex> = LazyLock::new(|| re(r"\[([^\]]+)\]\([^)]*\)"));
 static REF_LINK: LazyLock<Regex> = LazyLock::new(|| re(r"\[([^\]]+)\]\[[^\]]*\]"));
@@ -441,8 +446,10 @@ pub fn verbatim_for_speech(text: &str) -> String {
 /// inline code (to its content), tables, fenced code (dropped), HTML tags and emoji; bare URLs
 /// become "a link"; whitespace is collapsed. Returns an empty string if nothing speakable is left.
 pub fn sanitize_for_speech(text: &str) -> String {
+    let text = DSML_TAIL.replace_all(text, "");
+    let text = SPECIAL_TOKEN.replace_all(&text, "");
     let text = FENCED.replace_all(
-        text,
+        &text,
         |caps: &regex::Captures<'_>| {
             if caps[0].contains('\n') { "\n" } else { " " }
         },
@@ -489,6 +496,24 @@ pub fn sanitize_for_speech(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn special_token_markup_is_never_spoken() {
+        assert_eq!(
+            sanitize_for_speech("Hello. <｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"x\">"),
+            "Hello."
+        );
+        assert_eq!(
+            sanitize_for_speech("Done <｜end▁of▁sentence｜> now"),
+            "Done now"
+        );
+        assert_eq!(
+            sanitize_for_speech("a </｜DSML｜function_calls> b <|im_end|>"),
+            "a b"
+        );
+        assert_eq!(sanitize_for_speech("1 < 2 and 3 > 2"), "1 < 2 and 3 > 2");
+        assert_eq!(sanitize_for_speech("<｜｜DSML｜｜ calls>"), "");
+    }
 
     /// Push `deltas`, then finish; return all chunks in order.
     fn chunks(deltas: &[&str]) -> Vec<String> {

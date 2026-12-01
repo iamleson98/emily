@@ -11,6 +11,7 @@
 
 pub mod anthropic;
 pub mod error;
+mod dsml;
 mod http;
 pub mod openai;
 mod sse;

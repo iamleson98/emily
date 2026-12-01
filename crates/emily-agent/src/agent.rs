@@ -112,13 +112,18 @@ impl UserTurn {
 /// The tool-result text for a call whose arguments the LLM layer could not parse. A registry
 /// with `append_file` belongs to the `deep_work` sub-agent, which can be told how to work in
 /// smaller pieces instead of retrying the same oversized call.
-fn invalid_args_message(input: &serde_json::Value, registry: &ToolRegistry) -> String {
+fn invalid_args_message(tool: &str, input: &serde_json::Value, registry: &ToolRegistry) -> String {
     if input["__truncated"].as_bool().unwrap_or(false) {
         if registry.contains("append_file") {
             "Your tool call was cut off: your output limit ran out before its arguments were \
 finished, so nothing was written. Do not retry the same large call. Write smaller pieces: split \
 the program into several modules of under about 250 lines, one file per write_file call, and for \
 a single long file write the first part with write_file and continue with append_file."
+                .into()
+        } else if tool == "deep_work" {
+            "Your deep_work call was cut off: its brief was too long for your output limit, so \
+nothing was started. Do not paste long content into deep_work. Give it a short brief instead: the \
+task, the key facts, and the file paths (it can read files itself)."
                 .into()
         } else {
             "Your tool call's arguments were cut off (output token limit) or invalid JSON. Don't retry the same large call; for long content use deep_work.".into()
@@ -745,7 +750,13 @@ async fn run_tools(
     let blocked: Vec<bool> = tools
         .iter()
         .zip(calls)
-        .map(|(t, call)| tainted && t.as_ref().is_some_and(|t| t.sensitive_for(&call.input)))
+        .map(|(t, call)| {
+            // A call with unparseable arguments never runs, so it is never "blocked" or staged:
+            // the model must learn that its arguments were bad, not that security refused it.
+            tainted
+                && call.input.get("__invalid_arguments").is_none()
+                && t.as_ref().is_some_and(|t| t.sensitive_for(&call.input))
+        })
         .collect();
     for ((call, tool), blocked) in calls.iter().zip(&tools).zip(&blocked) {
         if *blocked {
@@ -787,7 +798,7 @@ async fn run_tools(
         let result = match tool {
             None => Err(AgentError::tool(format!("unknown tool `{}`", call.name))),
             Some(_) if call.input.get("__invalid_arguments").is_some() => {
-                Err(AgentError::tool(invalid_args_message(&call.input, cfg.registry)))
+                Err(AgentError::tool(invalid_args_message(&call.name, &call.input, cfg.registry)))
             }
             Some(tool) => {
                 let limit: Duration = tool.timeout();
@@ -2492,6 +2503,47 @@ mod tests {
                 .any(|e| matches!(e, AgentEvent::ToolStarted { name, .. } if name == "writer"))
         );
         assert_valid(agent.history());
+    }
+
+    #[tokio::test]
+    async fn cut_off_calls_in_a_tainted_turn_get_the_arguments_message_not_the_block() {
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let provider = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![call("a", "web", json!({})), done(StopReason::ToolUse)]),
+            Reply::ok(vec![
+                call(
+                    "b",
+                    "writer",
+                    json!({"__invalid_arguments": "EOF", "__truncated": true}),
+                ),
+                done(StopReason::ToolUse),
+            ]),
+            answer("ok"),
+        ]);
+        let tools = registry(vec![Arc::new(Web), Arc::new(Writer(runs.clone()))]);
+        let mut agent = agent_with(Config::default(), provider.clone(), tools);
+        let (res, events) = run(&mut agent, "read it").await;
+        assert!(res.is_ok());
+        let results = tool_results(&provider.requests()[2]);
+        assert_eq!(results.len(), 2);
+        assert!(results[1].1);
+        assert!(results[1].0.contains("cut off"), "{}", results[1].0);
+        assert_ne!(results[1].0, BLOCKED_BY_TAINT);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(events.iter().any(
+            |e| matches!(e, AgentEvent::ToolFinished { name, ok: false } if name == "writer")
+        ));
+    }
+
+    #[test]
+    fn cut_off_deep_work_is_told_to_use_a_short_brief() {
+        let reg = registry(vec![Arc::new(Web)]);
+        let input = json!({"__invalid_arguments": "EOF", "__truncated": true});
+        let m = invalid_args_message("deep_work", &input, &reg);
+        assert!(m.contains("short brief") && m.contains("file paths"), "{m}");
+        assert!(!m.contains("use deep_work"), "{m}");
+        let other = invalid_args_message("write_file", &input, &reg);
+        assert!(other.contains("use deep_work"), "{other}");
     }
 
     #[tokio::test]

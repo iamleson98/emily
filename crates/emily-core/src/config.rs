@@ -577,7 +577,7 @@ pub struct ProfileConfig {
 pub const REASONING_EFFORTS: [&str; 4] = ["none", "low", "high", "max"];
 
 fn default_max_tokens() -> u32 {
-    1024
+    4096
 }
 
 /// LLM configuration.
@@ -605,7 +605,9 @@ impl Default for LlmConfig {
             ProfileConfig {
                 provider: "deepseek".into(),
                 model: "deepseek-flash".into(),
-                max_tokens: 1024,
+                // A cap only (spoken replies stay short because of the prompt); it must fit a long
+                // tool call such as a deep_work brief, or the call is cut off.
+                max_tokens: 4096,
                 temperature: None,
                 // Spoken replies are latency critical: no thinking phase before the first token.
                 reasoning_effort: Some("none".into()),
@@ -1263,7 +1265,7 @@ mod tests {
         assert_eq!(cfg.hotkey.mode, HotkeyMode::Toggle);
         assert_eq!(cfg.hotkey.key, "Alt+Space");
         assert_eq!(cfg.llm.profiles["fast"].provider, "groq");
-        assert_eq!(cfg.llm.profiles["fast"].max_tokens, 1024);
+        assert_eq!(cfg.llm.profiles["fast"].max_tokens, 4096);
     }
 
     #[test]

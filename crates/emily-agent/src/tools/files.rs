@@ -1,4 +1,5 @@
-//! Workspace file tools: `read_file`, `write_file`, `append_file`, `list_files`, `open_file`.
+//! Workspace file tools: `read_file`, `write_file`, `append_file`, `list_files`, `open_file`,
+//! `read_pdf`, `make_pdf` (the last two live in [`super::pdf`]).
 //!
 //! All paths are relative to the workspace folder. Absolute paths, `..` components and symlinks
 //! (on Windows also junctions) that lead outside the workspace are rejected. On Windows the
@@ -45,6 +46,8 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(AppendFile),
         Arc::new(ListFiles(None)),
         Arc::new(OpenFile),
+        Arc::new(super::pdf::ReadPdf(None)),
+        Arc::new(super::pdf::MakePdf(None)),
     ]
 }
 
@@ -174,7 +177,7 @@ pub(crate) fn resolve_for_write(workspace: &Path, rel: &str) -> Result<PathBuf, 
     Err(outside())
 }
 
-fn display_rel(workspace: &Path, full: &Path) -> String {
+pub(crate) fn display_rel(workspace: &Path, full: &Path) -> String {
     let root = canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let rel = platform_paths::strip_base(full, &root).unwrap_or_else(|| full.to_path_buf());
     platform_paths::display(&rel)

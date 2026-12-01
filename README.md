@@ -232,7 +232,7 @@ Everything has a sensible default; only set what you want to change.
 fast_profile = "fast"          # deepseek-flash: conversation
 smart_profile = "smart"        # deepseek-v4-pro: ask_expert / deep_work
 
-# Built-in profiles: fast = deepseek-flash, max_tokens 1024, reasoning_effort "none" (no thinking
+# Built-in profiles: fast = deepseek-flash, max_tokens 4096, reasoning_effort "none" (no thinking
 # phase, so the first word arrives quickly); smart = deepseek-v4-pro, max_tokens 64000,
 # reasoning_effort "high". reasoning_effort is none | low | high | max, sent to OpenAI-compatible
 # servers only (thinking tokens count toward max_tokens); leave it out for the provider default.

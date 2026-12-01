@@ -9,6 +9,7 @@ use futures::future::BoxFuture;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
+use crate::dsml::DsmlFilter;
 use crate::error::LlmError;
 use crate::http;
 use crate::sse::{self, SseParser};
@@ -238,6 +239,8 @@ pub(crate) struct OpenAiStreamState {
     seen: BTreeSet<usize>,
     last_index: usize,
     emitted_calls: bool,
+    /// Catches DeepSeek's tool-call markup written as plain text.
+    dsml: DsmlFilter,
     stop: Option<StopReason>,
     usage: Usage,
     finished: bool,
@@ -267,6 +270,7 @@ impl OpenAiStreamState {
             seen: BTreeSet::new(),
             last_index: 0,
             emitted_calls: false,
+            dsml: DsmlFilter::default(),
             stop: None,
             usage: Usage::default(),
             finished: false,
@@ -291,6 +295,22 @@ impl OpenAiStreamState {
 
     /// Emit the accumulated reasoning and tool calls (idempotent).
     fn flush(&mut self, out: &mut Vec<StreamEvent>) {
+        let (held, dsml_calls) = self.dsml.finish();
+        if !held.is_empty() {
+            out.push(StreamEvent::TextDelta(held));
+        }
+        // Native tool calls win; the markup text was already dropped.
+        let native = self.calls.values().any(|c| !c.name.is_empty());
+        if !native {
+            for (i, call) in dsml_calls.into_iter().enumerate() {
+                self.emitted_calls = true;
+                out.push(StreamEvent::ToolCall {
+                    id: format!("dsml_{i}"),
+                    name: call.name,
+                    input: call.input,
+                });
+            }
+        }
         if !self.reasoning.is_empty() {
             out.push(StreamEvent::Thinking {
                 text: std::mem::take(&mut self.reasoning),
@@ -398,7 +418,15 @@ impl OpenAiStreamState {
         };
         let delta = &choice["delta"];
         if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
-            out.push(StreamEvent::TextDelta(t.to_string()));
+            let pushed = self.dsml.push(t);
+            if !pushed.text.is_empty() {
+                out.push(StreamEvent::TextDelta(pushed.text));
+            }
+            if self.calls.is_empty() {
+                for (id, name) in pushed.started {
+                    out.push(StreamEvent::ToolStart { id, name });
+                }
+            }
         }
         // DeepSeek and others use `reasoning_content`; OpenRouter uses `reasoning`.
         let reasoning = delta["reasoning_content"]
@@ -495,6 +523,90 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn content_chunk(t: &str) -> String {
+        json!({"choices":[{"delta":{"content":t}}]}).to_string()
+    }
+
+    const DSML: &str = "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"run_command\">\n<｜｜DSML｜｜ parameter name=\"command\" string=\"true\">ls</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+
+    fn run_content(parts: &[String], finish: &str, extra: &[&str]) -> Vec<StreamEvent> {
+        let mut lines: Vec<String> = parts.iter().map(|p| content_chunk(p)).collect();
+        lines.extend(extra.iter().map(|s| s.to_string()));
+        lines.push(format!(
+            r#"{{"choices":[{{"delta":{{}},"finish_reason":"{finish}"}}]}}"#
+        ));
+        lines.push("[DONE]".into());
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        run_all("deepseek", &refs).unwrap()
+    }
+
+    fn text_of(evs: &[StreamEvent]) -> String {
+        evs.iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dsml_text_becomes_a_tool_call() {
+        let full = format!("Starting. {DSML}");
+        let parts: Vec<String> = full.chars().map(String::from).collect();
+        let evs = run_content(&parts, "stop", &[]);
+        assert_eq!(text_of(&evs), "Starting. ");
+        assert!(
+            matches!(evs.iter().find(|e| matches!(e, StreamEvent::ToolStart { .. })),
+                Some(StreamEvent::ToolStart { id, name }) if id == "dsml_0" && name == "run_command")
+        );
+        let calls: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall { id, name, input } => Some((id, name, input)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "dsml_0");
+        assert_eq!(calls[0].2["command"], "ls");
+        assert!(matches!(
+            evs.last(),
+            Some(StreamEvent::Done {
+                stop_reason: StopReason::ToolUse,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn truncated_dsml_is_flagged_like_truncated_json() {
+        let cut = &DSML[..DSML.find("ls</").unwrap() + 2];
+        let evs = run_content(&[cut.to_string()], "length", &[]);
+        let call = evs
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCall { input, .. } => Some(input),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(call["__truncated"], true);
+    }
+
+    #[test]
+    fn native_calls_win_over_dsml_text() {
+        let native = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"pwd\"}"}}]}}]}"#;
+        let evs = run_content(&[format!("ok {DSML}")], "tool_calls", &[native]);
+        assert_eq!(text_of(&evs), "ok ");
+        let ids: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["c1"]);
     }
 
     #[test]

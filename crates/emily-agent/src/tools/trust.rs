@@ -90,7 +90,13 @@ pub(crate) fn add_reason(text: &str, reason: &str) -> String {
 pub(crate) fn is_own_work(tool: &str) -> bool {
     matches!(
         tool,
-        "run_command" | "read_file" | "list_files" | "search_files" | "find_files" | "coding_agent"
+        "run_command"
+            | "read_file"
+            | "read_pdf"
+            | "list_files"
+            | "search_files"
+            | "find_files"
+            | "coding_agent"
     )
 }
 
@@ -236,6 +242,7 @@ mod tests {
         for t in [
             "run_command",
             "read_file",
+            "read_pdf",
             "search_files",
             "find_files",
             "list_files",

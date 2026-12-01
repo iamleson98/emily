@@ -42,6 +42,7 @@ mod win_ui_host {
 pub mod memory;
 pub mod msgraph;
 mod page_text;
+pub mod pdf;
 pub(crate) mod platform_paths;
 pub mod project;
 pub mod recall;
@@ -731,6 +732,8 @@ mod tests {
             "read_file",
             "list_files",
             "open_file",
+            "read_pdf",
+            "make_pdf",
             "search_files",
             "find_files",
             "edit_file",
@@ -921,7 +924,7 @@ mod tests {
         let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
         let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
         // Windows has no iMessage and no Shortcuts tools (4 fewer).
-        assert_eq!(reg.len(), if cfg!(windows) { 50 } else { 54 });
+        assert_eq!(reg.len(), if cfg!(windows) { 52 } else { 56 });
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(

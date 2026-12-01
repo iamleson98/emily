@@ -175,7 +175,7 @@ fn sub_agent_registry(
     for tool in file_tools() {
         match tool.spec().name.as_str() {
             "open_file" => {}
-            "write_file" | "append_file" => registry.register(Arc::new(Recording {
+            "write_file" | "append_file" | "make_pdf" => registry.register(Arc::new(Recording {
                 inner: tool,
                 written: written.clone(),
                 workspace: workspace.to_path_buf(),
@@ -679,7 +679,14 @@ mod tests {
         let names: Vec<_> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
             names,
-            ["read_file", "write_file", "append_file", "list_files"]
+            [
+                "read_file",
+                "write_file",
+                "append_file",
+                "list_files",
+                "read_pdf",
+                "make_pdf"
+            ]
         );
         assert_eq!(reqs[1].messages.len(), 3);
     }
