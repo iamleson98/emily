@@ -231,16 +231,16 @@ impl Shell {
     }
 
     /// Timers: the overlay's deadlines and the next icon frame.
-    fn tick(&mut self, now: Instant) {
-        self.overlay.poll(now);
+    fn tick(&mut self, now: Instant, cx: &mut App) {
+        self.overlay.poll(now, cx);
         if let Some(v) = self.view.as_mut() {
             v.tick(now);
         }
     }
 
-    fn handle(&mut self, msg: ShellMsg, now: Instant) -> Flow {
+    fn handle(&mut self, msg: ShellMsg, now: Instant, cx: &mut App) -> Flow {
         match msg {
-            ShellMsg::Gui(msg) => self.on_gui(msg),
+            ShellMsg::Gui(msg) => self.on_gui(msg, cx),
             ShellMsg::Ui(event) => {
                 if matches!(event, UiEvent::Quit) {
                     return Flow::Quit;
@@ -248,7 +248,7 @@ impl Shell {
                 if matches!(event, UiEvent::Ready) {
                     self.ready = true;
                 }
-                self.overlay.handle(&event, now);
+                self.overlay.handle(&event, now, cx);
                 if let Some(v) = self.view.as_mut() {
                     if let UiEvent::Level(level) = event {
                         v.on_level(level);
@@ -267,9 +267,9 @@ impl Shell {
             ShellMsg::Icon(_) => {}
             ShellMsg::Menu(event) => {
                 let action = self.view.as_ref().and_then(|v| v.ids.action(&event.id));
-                return self.on_action(action);
+                return self.on_action(action, cx);
             }
-            ShellMsg::ReloadConfig => return self.on_action(Some(MenuAction::ReloadConfig)),
+            ShellMsg::ReloadConfig => return self.on_action(Some(MenuAction::ReloadConfig), cx),
         }
         Flow::Continue
     }
@@ -285,22 +285,21 @@ impl Shell {
         }
     }
 
-    fn on_gui(&mut self, msg: GuiMsg) {
+    fn on_gui(&mut self, msg: GuiMsg, cx: &mut App) {
         match msg {
-            // No window shows events yet.
-            GuiMsg::Event(..) => {}
-            GuiMsg::Close(kind) => self.gui.close(kind),
+            GuiMsg::Event(kind, event) => self.gui.deliver(kind, event, cx),
+            GuiMsg::Close(kind) => self.gui.close(kind, cx),
             GuiMsg::OpenSetup(step) => {
                 self.gui.backend().set_start_at(step);
-                self.open_window(GuiKind::Setup);
+                self.open_window(GuiKind::Setup, cx);
             }
             // Turned into `ShellMsg::ReloadConfig` before it gets here.
             GuiMsg::ConfigSaved => {}
         }
     }
 
-    fn open_window(&mut self, kind: GuiKind) {
-        if let Err(e) = self.gui.open(kind) {
+    fn open_window(&mut self, kind: GuiKind, cx: &mut App) {
+        if let Err(e) = self.gui.open(kind, cx) {
             self.notice(format!("Could not open {kind:?}: {e:#}"));
         }
     }
@@ -314,7 +313,7 @@ impl Shell {
         self.notice(format!("{name} is still starting; try again in a moment."));
     }
 
-    fn on_action(&mut self, mut action: Option<MenuAction>) -> Flow {
+    fn on_action(&mut self, mut action: Option<MenuAction>, cx: &mut App) -> Flow {
         // Trust mode: write the new value into the config file (comments stay), then reload it
         // like "Reload Config" does.
         if action == Some(MenuAction::ToggleTrust) {
@@ -342,14 +341,14 @@ impl Shell {
             }
             Some(MenuAction::OpenSetup) => {
                 self.gui.backend().set_start_at(None);
-                self.open_window(GuiKind::Setup);
+                self.open_window(GuiKind::Setup, cx);
             }
-            Some(MenuAction::OpenSettings) => self.open_window(GuiKind::Settings),
+            Some(MenuAction::OpenSettings) => self.open_window(GuiKind::Settings, cx),
             Some(MenuAction::OpenWorkspace) => open_workspace(&self.cfg),
             Some(MenuAction::OpenMemory) => open_memory_folder(),
             Some(MenuAction::EditConfig) => edit_config(&self.config_path),
             Some(MenuAction::ToggleLogin) => self.toggle_login(),
-            Some(MenuAction::ReloadConfig) => self.reload_config(),
+            Some(MenuAction::ReloadConfig) => self.reload_config(cx),
             // Turned into a reload above.
             Some(MenuAction::ToggleTrust) | None => {}
             Some(MenuAction::Quit) => return self.quit(),
@@ -379,7 +378,7 @@ impl Shell {
         }
     }
 
-    fn reload_config(&mut self) {
+    fn reload_config(&mut self, cx: &mut App) {
         let new_cfg = match Config::load_from(&self.config_path) {
             Ok(c) => c,
             Err(e) => return self.notice(format!("Config error: {e}")),
@@ -389,7 +388,7 @@ impl Shell {
         {
             self.notice(warning);
         }
-        self.overlay.set_enabled(new_cfg.assistant.overlay);
+        self.overlay.set_enabled(new_cfg.assistant.overlay, cx);
         if let Some(v) = self.view.as_mut() {
             v.set_config(&new_cfg);
             v.sync_login_item();
@@ -562,7 +561,7 @@ async fn pump(mut shell: Shell, mut rx: UnboundedReceiver<ShellMsg>, cx: &mut As
             Some(dur) => match select(rx.next(), cx.background_executor().timer(dur)).await {
                 Either::Left((msg, _)) => msg,
                 Either::Right(_) => {
-                    shell.tick(Instant::now());
+                    cx.update(|cx| shell.tick(Instant::now(), cx));
                     continue;
                 }
             },
@@ -570,10 +569,15 @@ async fn pump(mut shell: Shell, mut rx: UnboundedReceiver<ShellMsg>, cx: &mut As
         };
         let Some(msg) = msg else { return };
         let now = Instant::now();
-        let flow = shell.handle(msg, now);
-        shell.tick(now);
+        let flow = cx.update(|cx| {
+            let flow = shell.handle(msg, now, cx);
+            shell.tick(now, cx);
+            if flow == Flow::Quit {
+                cx.quit();
+            }
+            flow
+        });
         if flow == Flow::Quit {
-            cx.update(|cx| cx.quit());
             return;
         }
     }

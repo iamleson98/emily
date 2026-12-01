@@ -17,6 +17,8 @@ pub mod protocol;
 
 use std::time::Instant;
 
+use gpui_kit::App;
+
 use self::model::OverlayModel;
 use crate::ui::UiEvent;
 
@@ -36,7 +38,7 @@ impl Overlay {
     }
 
     /// Turn the overlay on or off (`assistant.overlay`, after a config reload).
-    pub fn set_enabled(&mut self, enabled: bool) {
+    pub fn set_enabled(&mut self, enabled: bool, _cx: &mut App) {
         if self.enabled == enabled {
             return;
         }
@@ -47,14 +49,14 @@ impl Overlay {
     }
 
     /// Follow what `event` says.
-    pub fn handle(&mut self, event: &UiEvent, now: Instant) {
+    pub fn handle(&mut self, event: &UiEvent, now: Instant, _cx: &mut App) {
         if self.enabled {
             self.model.apply(event, now);
         }
     }
 
     /// Run due timers.
-    pub fn poll(&mut self, now: Instant) {
+    pub fn poll(&mut self, now: Instant, _cx: &mut App) {
         if self.enabled {
             self.model.tick(now);
         }

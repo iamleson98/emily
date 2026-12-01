@@ -28,6 +28,7 @@ pub use self::events::GuiEvent;
 pub use self::protocol::{GuiKind, level_of};
 use self::tasks::Backend;
 use anyhow::{Result, bail};
+use gpui_kit::App;
 
 /// What the windows (and their background work) ask the shell to do.
 #[allow(dead_code)]
@@ -89,13 +90,16 @@ impl Gui {
         &self.backend
     }
 
-    /// Show the window of `kind`.
-    pub fn open(&mut self, kind: GuiKind) -> Result<()> {
+    /// Show the window of `kind`: a new one, or the one that is open (brought to the front).
+    pub fn open(&mut self, kind: GuiKind, _cx: &mut App) -> Result<()> {
         bail!("the {kind:?} window is not available yet")
     }
 
+    /// Hand an event from the background work to the window of `kind` (ignored when closed).
+    pub fn deliver(&mut self, _kind: GuiKind, _event: GuiEvent, _cx: &mut App) {}
+
     /// Close the window of `kind`.
-    pub fn close(&mut self, _kind: GuiKind) {
+    pub fn close(&mut self, _kind: GuiKind, _cx: &mut App) {
         self.backend.window_closed();
     }
 }
