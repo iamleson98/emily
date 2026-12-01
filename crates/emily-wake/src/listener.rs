@@ -3,13 +3,16 @@
 //!
 //! The microphone itself belongs to [`emily_audio::MicHub`]: this listener only subscribes to it
 //! (so the hub opens the device if nobody else has) and feeds the [`Detector`] in 100 ms chunks.
+//! A [`SoundGate`] skips the detector while the room is quiet (most of the day), keeping the last
+//! [`PREROLL`] of audio to feed first when sound starts, so no phrase loses its beginning.
 //! That is also what makes the wake-to-capture hand-off lossless: the hub keeps ~2 s of audio,
 //! and [`WakeEvent::Detected::at`] is the time the phrase *ended*, so a capture can start from
 //! there with [`emily_audio::Capture::start_from_hub`] without opening anything.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -18,6 +21,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::detector::{CHUNK_SAMPLES, Detector, WakeLabel};
 use crate::error::WakeError;
+use crate::gate::{PREROLL, SoundGate};
 
 /// Rate the hub delivers and the detector consumes.
 const SAMPLE_RATE: f64 = 16_000.0;
@@ -71,6 +75,8 @@ pub enum WakeEvent {
 pub struct WakeListener {
     suppressed: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    /// Samples the detector has processed (the gate skips the rest).
+    fed: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -95,12 +101,14 @@ impl WakeListener {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let suppressed = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
+        let fed = Arc::new(AtomicU64::new(0));
         let worker = Worker::new(
             sub,
             detector,
             event_tx,
             Arc::clone(&suppressed),
             Arc::clone(&stopped),
+            Arc::clone(&fed),
         );
         let handle = thread::Builder::new()
             .name("emily-wake-detect".into())
@@ -111,6 +119,7 @@ impl WakeListener {
             WakeListener {
                 suppressed,
                 stopped,
+                fed,
                 worker: Some(handle),
             },
             event_rx,
@@ -122,6 +131,12 @@ impl WakeListener {
     /// stream when suppression ends.
     pub fn set_suppressed(&self, suppressed: bool) {
         self.suppressed.store(suppressed, Ordering::Release);
+    }
+
+    /// How many samples the detector has processed so far. The gate skips quiet audio, so on
+    /// a quiet microphone this stays far below the samples delivered.
+    pub fn samples_processed(&self) -> u64 {
+        self.fed.load(Ordering::Relaxed)
     }
 
     /// Stop and unsubscribe (also done on drop). Returns within about a second even if the
@@ -172,6 +187,15 @@ struct Worker {
     newest_end: Option<Instant>,
     /// The hub open for which a permission problem was already reported.
     permission_reported_for: Option<u64>,
+    /// Whether the room is loud enough for the detector to listen.
+    gate: SoundGate,
+    /// Whether the detector heard the previous chunk.
+    listening: bool,
+    /// The latest audio the gate skipped (about [`PREROLL`]), oldest first.
+    preroll: VecDeque<MicChunk>,
+    preroll_samples: usize,
+    /// Samples fed to the detector (shared with [`WakeListener::samples_processed`]).
+    fed: Arc<AtomicU64>,
 }
 
 impl Worker {
@@ -181,6 +205,7 @@ impl Worker {
         events: UnboundedSender<WakeEvent>,
         suppressed: Arc<AtomicBool>,
         stopped: Arc<AtomicBool>,
+        fed: Arc<AtomicU64>,
     ) -> Self {
         Self {
             sub,
@@ -192,6 +217,11 @@ impl Worker {
             pending: Vec::with_capacity(CHUNK_SAMPLES * 2),
             newest_end: None,
             permission_reported_for: None,
+            gate: SoundGate::default(),
+            listening: false,
+            preroll: VecDeque::new(),
+            preroll_samples: 0,
+            fed,
         }
     }
 
@@ -242,8 +272,49 @@ impl Worker {
         self.was_suppressed = suppressed;
         if suppressed {
             self.pending.clear();
+            self.clear_preroll();
+            self.listening = false;
             return;
         }
+        let open = self.gate.update(&chunk.samples);
+        if open && !self.listening {
+            // Sound started: listen from a clean stream, beginning with the audio just before it.
+            self.detector.reset();
+            self.pending.clear();
+            for skipped in std::mem::take(&mut self.preroll) {
+                self.feed(&skipped);
+            }
+            self.preroll_samples = 0;
+        }
+        self.listening = open;
+        if open {
+            self.feed(chunk);
+        } else {
+            self.keep(chunk);
+        }
+    }
+
+    /// Remember a chunk the gate skipped, keeping only the latest [`PREROLL`].
+    fn keep(&mut self, chunk: &MicChunk) {
+        self.preroll_samples += chunk.samples.len();
+        self.preroll.push_back(chunk.clone());
+        let limit = (PREROLL.as_secs_f64() * SAMPLE_RATE) as usize;
+        while let Some(front) = self.preroll.front() {
+            if self.preroll_samples - front.samples.len() < limit {
+                break;
+            }
+            self.preroll_samples -= front.samples.len();
+            self.preroll.pop_front();
+        }
+    }
+
+    fn clear_preroll(&mut self) {
+        self.preroll.clear();
+        self.preroll_samples = 0;
+    }
+
+    /// Run one chunk through the detector (in [`CHUNK_SAMPLES`] pieces) and report detections.
+    fn feed(&mut self, chunk: &MicChunk) {
         self.pending.extend_from_slice(&chunk.samples);
         self.newest_end = Some(chunk.end);
         while self.pending.len() >= CHUNK_SAMPLES {
@@ -260,6 +331,7 @@ impl Worker {
                 });
             }
             self.pending.drain(..CHUNK_SAMPLES);
+            self.fed.fetch_add(CHUNK_SAMPLES as u64, Ordering::Relaxed);
         }
     }
 
@@ -376,6 +448,63 @@ mod tests {
         // The hub can hand a capture the audio from there on.
         assert!(!hub.preroll_since(at).is_empty());
         listener.stop();
+    }
+
+    #[test]
+    fn a_quiet_microphone_never_runs_the_detector() {
+        let Some(model) = model_dir() else { return };
+        let (hub, feeder) = MicHub::with_feeder(16_000);
+        let (listener, mut events) = WakeListener::start(opts(&model, &hub)).expect("start");
+        feed(&feeder, &quiet(10.0), Instant::now(), 0);
+        settle();
+        assert_eq!(listener.samples_processed(), 0, "10 s of a quiet room");
+        assert!(rt().block_on(next(&mut events, 1)).is_none());
+        listener.stop();
+    }
+
+    /// The gate may skip quiet audio but must never cost a detection: at every level at which
+    /// the detector alone hears the phrase, the gated listener hears it too, even after a long
+    /// silence (the phrase start comes from the pre-roll).
+    #[test]
+    fn the_gate_never_loses_a_phrase_the_detector_would_hear() {
+        let Some(model) = model_dir() else { return };
+        let Some(speech) = synth("Karen", "Hey Emily.") else {
+            return;
+        };
+        for gain in [1.0f32, 0.3, 0.1, 0.03] {
+            let voice: Vec<f32> = speech.iter().map(|s| s * gain).collect();
+            let mut bare = Detector::new(&model, "hey emily", 0.5).expect("detector");
+            let heard_bare = !bare.scan(&voice).is_empty();
+
+            let (hub, feeder) = MicHub::with_feeder(16_000);
+            let (listener, mut events) = WakeListener::start(opts(&model, &hub)).expect("start");
+            let mut clip = quiet(8.0);
+            clip.extend(&voice);
+            clip.extend(quiet(2.0));
+            let total = clip.len() as u64;
+            feed(&feeder, &clip, Instant::now(), 0);
+            let heard_gated = matches!(
+                rt().block_on(next(&mut events, 5)),
+                Some(WakeEvent::Detected {
+                    label: WakeLabel::Wake,
+                    ..
+                })
+            );
+            settle();
+            let processed = listener.samples_processed();
+            println!(
+                "gain {gain}: bare {heard_bare}, gated {heard_gated}, processed {processed}/{total}"
+            );
+            assert!(
+                heard_gated || !heard_bare,
+                "gain {gain}: the gate lost the phrase"
+            );
+            assert!(
+                processed < total / 2,
+                "gain {gain}: the silence was skipped"
+            );
+            listener.stop();
+        }
     }
 
     #[test]
