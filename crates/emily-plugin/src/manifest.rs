@@ -131,10 +131,21 @@ impl Setting {
     pub fn check(&self, value: &Value) -> Result<(), String> {
         let label = self.label;
         match (&self.kind, value) {
-            (SettingKind::Number { min, max, step, .. }, Value::Number(n)) => {
+            (
+                SettingKind::Number {
+                    min,
+                    max,
+                    step,
+                    unit,
+                    ..
+                },
+                Value::Number(n),
+            ) => {
                 if !(*min..=*max).contains(n) {
+                    let (min, max) = (unit.show(*min), unit.show(*max));
                     Err(format!("{label} must be between {min} and {max}."))
                 } else if (n - min) % (*step).max(1) != 0 {
+                    let step = unit.show(*step);
                     Err(format!("{label} must go up in steps of {step}."))
                 } else {
                     Ok(())
