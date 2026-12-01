@@ -29,8 +29,9 @@ pub const PAUSE_CUT_MS: u32 = 10;
 const _: () = assert!(PAUSE_SENTENCE_MS > PAUSE_CLAUSE_MS && PAUSE_CLAUSE_MS > PAUSE_CUT_MS);
 
 /// Loudness of the spoken parts that [`match_loudness`] brings a voice to (RMS of the voiced
-/// 20 ms frames, dBFS). Kokoro's `af_heart` speaks at about -22; the other voices meet it there.
-pub const VOICE_LEVEL_DB: f32 = -21.5;
+/// 20 ms frames, dBFS). Kokoro's `af_heart` speaks at about -22; a levelled voice sits a little
+/// above it, so a Japanese word in an English sentence is never the weaker part.
+pub const VOICE_LEVEL_DB: f32 = -19.5;
 /// [`match_loudness`] never lets a peak go above this (dBFS): no clipping.
 const PEAK_LIMIT_DB: f32 = -1.0;
 /// [`match_loudness`] never raises a chunk by more than this (dB), so a nearly silent chunk
