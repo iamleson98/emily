@@ -17,6 +17,8 @@ pub mod events;
 pub mod protocol;
 #[allow(dead_code)]
 pub mod settings;
+pub mod settings_model;
+mod settings_view;
 #[allow(dead_code)]
 pub mod status;
 #[allow(dead_code)]
@@ -26,6 +28,7 @@ use std::sync::Arc;
 
 pub use self::events::GuiEvent;
 pub use self::protocol::{GuiKind, level_of};
+use self::settings_view::SettingsWindow;
 use self::tasks::Backend;
 use anyhow::{Result, bail};
 use gpui_kit::App;
@@ -74,15 +77,20 @@ impl Emitter {
     }
 }
 
-/// The windows' owner. Created by the shell; windows are opened and closed on the main thread.
+/// The windows' owner. Created by the shell; windows are opened, fed and closed on the main
+/// thread. A window exists only while it is open.
 pub struct Gui {
     backend: Arc<Backend>,
+    settings: Option<SettingsWindow>,
 }
 
 impl Gui {
     /// A Gui whose windows talk to `backend`.
     pub fn new(backend: Arc<Backend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            settings: None,
+        }
     }
 
     /// The backend, for the code that starts the first-run check.
@@ -91,15 +99,35 @@ impl Gui {
     }
 
     /// Show the window of `kind`: a new one, or the one that is open (brought to the front).
-    pub fn open(&mut self, kind: GuiKind, _cx: &mut App) -> Result<()> {
-        bail!("the {kind:?} window is not available yet")
+    pub fn open(&mut self, kind: GuiKind, cx: &mut App) -> Result<()> {
+        match kind {
+            GuiKind::Settings => {
+                if let Some(window) = self.settings.as_ref().filter(|w| w.is_open(cx)) {
+                    window.activate(cx);
+                } else {
+                    self.settings = Some(SettingsWindow::open(cx, Arc::clone(&self.backend))?);
+                }
+                Ok(())
+            }
+            GuiKind::Setup => bail!("the Setup window is not available yet"),
+        }
     }
 
     /// Hand an event from the background work to the window of `kind` (ignored when closed).
-    pub fn deliver(&mut self, _kind: GuiKind, _event: GuiEvent, _cx: &mut App) {}
+    pub fn deliver(&mut self, kind: GuiKind, event: GuiEvent, cx: &mut App) {
+        if kind == GuiKind::Settings
+            && let Some(window) = self.settings.as_ref().filter(|w| w.is_open(cx))
+        {
+            window.deliver(event, cx);
+        }
+    }
 
     /// Close the window of `kind`.
-    pub fn close(&mut self, _kind: GuiKind, _cx: &mut App) {
+    pub fn close(&mut self, kind: GuiKind, cx: &mut App) {
+        if kind == GuiKind::Settings {
+            self.settings = None;
+        }
+        let _ = cx;
         self.backend.window_closed();
     }
 }
