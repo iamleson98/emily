@@ -109,6 +109,10 @@ impl Tool for OpenUrl {
         }
     }
 
+    fn early_hint(&self) -> Option<String> {
+        None // the phrase depends on the action
+    }
+
     fn spoken_hint(&self, input: &Value) -> Option<String> {
         Some(if input.get("directions_to").is_some() {
             "Opening directions.".into()
@@ -211,6 +215,10 @@ impl Tool for ScreenPower {
                 "additionalProperties": false
             }),
         }
+    }
+
+    fn early_hint(&self) -> Option<String> {
+        None // the phrase depends on the action
     }
 
     fn spoken_hint(&self, input: &Value) -> Option<String> {

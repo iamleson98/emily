@@ -299,11 +299,19 @@ impl AnthropicStreamState {
                         text: cb["thinking"].as_str().unwrap_or_default().to_string(),
                         signature: None,
                     },
-                    Some("tool_use") => Block::ToolUse {
-                        id: cb["id"].as_str().unwrap_or_default().to_string(),
-                        name: cb["name"].as_str().unwrap_or_default().to_string(),
-                        json: String::new(),
-                    },
+                    Some("tool_use") => {
+                        if let Some(name) = cb["name"].as_str().filter(|n| !n.is_empty()) {
+                            out.push(StreamEvent::ToolStart {
+                                id: cb["id"].as_str().unwrap_or_default().to_string(),
+                                name: name.to_string(),
+                            });
+                        }
+                        Block::ToolUse {
+                            id: cb["id"].as_str().unwrap_or_default().to_string(),
+                            name: cb["name"].as_str().unwrap_or_default().to_string(),
+                            json: String::new(),
+                        }
+                    }
                     _ => Block::Other,
                 };
                 self.blocks.insert(index, block);
@@ -407,7 +415,15 @@ mod tests {
     use futures::StreamExt;
 
     /// Split a recorded SSE transcript into (event, data) pairs and run it through the parser.
+    /// The events without the early `ToolStart` markers (see `tool_start_is_announced_early`).
     fn run(transcript: &str) -> Result<Vec<StreamEvent>, LlmError> {
+        Ok(run_all(transcript)?
+            .into_iter()
+            .filter(|e| !matches!(e, StreamEvent::ToolStart { .. }))
+            .collect())
+    }
+
+    fn run_all(transcript: &str) -> Result<Vec<StreamEvent>, LlmError> {
         let mut st = AnthropicStreamState::default();
         let mut out = Vec::new();
         for frame in transcript.trim().split("\n\n") {
@@ -423,6 +439,27 @@ mod tests {
             out.extend(st.handle(event, &data)?);
         }
         Ok(out)
+    }
+
+    #[test]
+    fn tool_start_is_announced_early() {
+        let evs = run_all(TEXT_AND_TOOLS).unwrap();
+        let starts: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolStart { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, ["get_weather", "get_time"]);
+        // Each start comes before its call.
+        let pos = |f: &dyn Fn(&StreamEvent) -> bool| evs.iter().position(f).unwrap();
+        assert!(
+            pos(&|e| matches!(e, StreamEvent::ToolStart { name, .. } if name == "get_weather"))
+                < pos(
+                    &|e| matches!(e, StreamEvent::ToolCall { name, .. } if name == "get_weather")
+                )
+        );
     }
 
     const TEXT_AND_TOOLS: &str = r#"event: message_start

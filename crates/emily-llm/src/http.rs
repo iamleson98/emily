@@ -27,12 +27,29 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 /// Longest error message kept from a response body.
 const MAX_ERROR_CHARS: usize = 300;
 
+/// How long an idle connection stays in the pool.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// TCP keep-alive probes, so a dead connection is noticed and a NAT mapping stays open.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+/// HTTP/2 PING interval while idle (one tiny frame) and how long to wait for the answer before
+/// the connection is dropped and the next request opens a fresh one.
+const HTTP2_PING_EVERY: Duration = Duration::from_secs(25);
+const HTTP2_PING_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Build the shared per-provider client. There is no total timeout (streams can be long); the
 /// read timeout bounds the gap between chunks instead.
 pub(crate) fn build_client(connect_timeout: Duration) -> Result<Client, LlmError> {
     Ok(Client::builder()
         .connect_timeout(connect_timeout)
         .read_timeout(crate::sse::IDLE_TIMEOUT)
+        // Keep the one connection alive between turns (the default drops it after 90 s idle, and
+        // a NAT or the server may close a silent one sooner): a request on a live connection
+        // skips DNS, TCP and TLS (measured 40-70 ms to api.deepseek.com, more on a bad network).
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .tcp_keepalive(TCP_KEEPALIVE)
+        .http2_keep_alive_interval(HTTP2_PING_EVERY)
+        .http2_keep_alive_timeout(HTTP2_PING_TIMEOUT)
+        .http2_keep_alive_while_idle(true)
         .user_agent(concat!("emily/", env!("CARGO_PKG_VERSION")))
         .build()?)
 }
@@ -242,6 +259,13 @@ pub(crate) async fn warm(client: &Client, url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_client_builds_with_keep_alive_settings() {
+        assert!(build_client(Duration::from_secs(5)).is_ok());
+        assert!(HTTP2_PING_TIMEOUT < HTTP2_PING_EVERY);
+        assert!(TCP_KEEPALIVE < POOL_IDLE_TIMEOUT);
+    }
 
     #[test]
     fn extracts_nested_error_message() {

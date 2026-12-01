@@ -291,6 +291,10 @@ impl Tool for Reminders {
         }
     }
 
+    fn early_hint(&self) -> Option<String> {
+        None // the phrase depends on the action
+    }
+
     fn spoken_hint(&self, input: &Value) -> Option<String> {
         Some(
             match input.get("action").and_then(Value::as_str) {

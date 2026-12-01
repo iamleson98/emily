@@ -43,6 +43,18 @@ pub enum AgentEvent {
         /// The complete question, starting with "Emily needs your OK".
         question: String,
     },
+    /// The model named a tool; its arguments are still being written. `hint` is the tool's
+    /// argument-independent hint, to speak at once if nothing was said yet. `may_be_quiet` says
+    /// that a tool that then runs in silence deserves an "On it." (false for tools that stop to
+    /// ask the user first). A [`AgentEvent::ToolStarted`] for the call follows later.
+    ToolPreparing {
+        /// Tool name.
+        name: String,
+        /// Spoken hint, if the tool has one that does not depend on its arguments.
+        hint: Option<String>,
+        /// Whether silence while this tool runs should be filled.
+        may_be_quiet: bool,
+    },
     /// A tool call began; `hint` is a short phrase to speak if nothing was said yet.
     ToolStarted {
         /// Tool name.
@@ -626,6 +638,14 @@ async fn stream_round(
                 all_text.push_str(&delta);
                 cfg.emit(AgentEvent::TextDelta(delta));
             }
+            Some(Ok(StreamEvent::ToolStart { name, .. })) => {
+                let tool = cfg.registry.get(&name);
+                cfg.emit(AgentEvent::ToolPreparing {
+                    hint: tool.as_ref().and_then(|t| t.early_hint()),
+                    may_be_quiet: tool.as_ref().is_some_and(|t| !t.sensitive()),
+                    name,
+                });
+            }
             Some(Ok(StreamEvent::Thinking { text: t, signature })) => {
                 flush_text(&mut text, &mut parts);
                 parts.push(ContentPart::Thinking { text: t, signature });
@@ -1020,6 +1040,31 @@ impl Agent {
             ContentPart::Text { .. } => false,
             _ => true,
         });
+    }
+
+    /// Take back the latest exchange as if it never happened: the user's turn and a plain text
+    /// reply to it (an `[interrupted]` stub, or a reply nobody heard). The user went on talking
+    /// before anything was said or done, so their words are sent again, joined to the new ones.
+    ///
+    /// Does nothing (returns `false`) unless the history ends with exactly those two messages:
+    /// a turn that ran tools is never taken back.
+    pub fn discard_last_exchange(&mut self) -> bool {
+        let n = self.history.len();
+        if n < 2 {
+            return false;
+        }
+        let (user, reply) = (&self.history[n - 2], &self.history[n - 1]);
+        let plain_reply = reply.role == Role::Assistant
+            && reply
+                .content
+                .iter()
+                .all(|p| matches!(p, ContentPart::Text { .. } | ContentPart::Thinking { .. }));
+        if !is_turn_start(user) || !plain_reply {
+            return false;
+        }
+        self.history.truncate(n - 2);
+        self.user_turns = self.user_turns.saturating_sub(1);
+        true
     }
 
     /// Reset and return the finished history for consolidation (`None` if no user turn happened).
@@ -1497,6 +1542,63 @@ mod tests {
         assert_eq!(req.model, Config::default().llm.profiles["fast"].model);
         assert_eq!(req.messages.len(), 1);
         assert_eq!(req.tools.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tool_named_early_is_announced_before_it_starts() {
+        let provider = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![
+                StreamEvent::ToolStart {
+                    id: "c1".into(),
+                    name: "echo".into(),
+                },
+                call("c1", "echo", json!({"msg": "hi"})),
+                done(StopReason::ToolUse),
+            ]),
+            answer("Done."),
+        ]);
+        let mut agent = agent_with(Config::default(), provider, echo_registry());
+        let (res, events) = run(&mut agent, "say hi").await;
+        assert!(res.is_ok());
+        assert_eq!(
+            events[..2],
+            [
+                AgentEvent::ToolPreparing {
+                    name: "echo".into(),
+                    hint: Some("Echoing.".into()),
+                    may_be_quiet: true,
+                },
+                AgentEvent::ToolStarted {
+                    name: "echo".into(),
+                    hint: Some("Echoing.".into())
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_tool_named_early_has_no_hint_and_no_quiet_phrase() {
+        let provider = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![
+                StreamEvent::ToolStart {
+                    id: "c1".into(),
+                    name: "nope".into(),
+                },
+                call("c1", "nope", json!({})),
+                done(StopReason::ToolUse),
+            ]),
+            answer("Sorry."),
+        ]);
+        let mut agent = agent_with(Config::default(), provider, echo_registry());
+        let (_res, events) = run(&mut agent, "x").await;
+        assert_eq!(
+            events[0],
+            AgentEvent::ToolPreparing {
+                name: "nope".into(),
+                hint: None,
+                may_be_quiet: false,
+            }
+        );
     }
 
     #[tokio::test]
@@ -3242,6 +3344,20 @@ mod tests {
         );
         agent.mark_interrupted("");
         assert_eq!(agent.history().last().unwrap().text(), "[interrupted]");
+        assert_valid(agent.history());
+    }
+
+    #[tokio::test]
+    async fn discard_last_exchange_takes_back_a_plain_exchange_only() {
+        let provider = ScriptedProvider::sequence(vec![answer("One."), answer("Two.")]);
+        let mut agent = agent_with(Config::default(), provider, echo_registry());
+        assert!(!agent.discard_last_exchange(), "nothing to take back");
+        run(&mut agent, "first").await.0.unwrap();
+        run(&mut agent, "second").await.0.unwrap();
+        let before = agent.history().len();
+        assert!(agent.discard_last_exchange());
+        assert_eq!(agent.history().len(), before - 2);
+        assert!(agent.history().last().unwrap().text().contains("One."));
         assert_valid(agent.history());
     }
 

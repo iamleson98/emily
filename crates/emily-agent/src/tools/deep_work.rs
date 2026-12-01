@@ -131,6 +131,9 @@ impl Tool for Recording {
     fn spoken_hint(&self, input: &Value) -> Option<String> {
         self.inner.spoken_hint(input)
     }
+    fn early_hint(&self) -> Option<String> {
+        self.inner.early_hint()
+    }
     fn timeout(&self) -> Duration {
         self.inner.timeout()
     }

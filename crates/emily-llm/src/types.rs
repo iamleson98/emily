@@ -178,6 +178,15 @@ pub enum StreamEvent {
         /// Anthropic signature, if any.
         signature: Option<String>,
     },
+    /// The model began a tool call: its name is known, the arguments are still streaming. Only
+    /// a hint for early reactions (a spoken "Checking the weather."); the complete
+    /// [`StreamEvent::ToolCall`] always follows. Providers that cannot tell early never send it.
+    ToolStart {
+        /// Call id (may be empty when the provider sends it later).
+        id: String,
+        /// Tool name.
+        name: String,
+    },
     /// A complete tool call. Emitted once its arguments are fully received and parsed.
     ToolCall {
         /// Call id.

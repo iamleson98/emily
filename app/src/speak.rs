@@ -43,6 +43,12 @@ pub const MAX_LEAD: Duration = Duration::from_secs(8);
 const SYNTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Slack added to the expected playback time before giving up on the player draining.
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
+/// A tool without a spoken hint (or whose hint is only for some calls, like a command that
+/// changes something) has run this long with nothing said yet: say [`WORKING_HINT`].
+pub const WORKING_AFTER: Duration = Duration::from_millis(1500);
+/// The one short phrase said when a tool leaves the turn silent. Kept in the phrase cache (see
+/// `Runtime::fixed_phrases`), so it starts at once.
+pub const WORKING_HINT: &str = "On it.";
 
 /// Where synthesised audio goes. Implemented by [`Player`]; tests use a recording fake.
 pub trait AudioOut: Send + Sync {
@@ -640,9 +646,24 @@ struct Driver<'a> {
     tools: Vec<String>,
     first_token: Option<Instant>,
     confirmation: Option<String>,
+    /// How long a hint-less tool may run in silence before [`WORKING_HINT`].
+    working_after: Duration,
+    /// Tools started and not finished.
+    running: usize,
+    /// When to say [`WORKING_HINT`], if a tool is running in silence.
+    quiet_deadline: Option<tokio::time::Instant>,
 }
 
 impl Driver<'_> {
+    /// The silence timer ran out: say the short phrase, unless something was said meanwhile.
+    async fn say_working(&mut self) {
+        self.quiet_deadline = None;
+        if !self.spoken_any {
+            let text = WORKING_HINT.to_owned();
+            self.hint(&text).await;
+        }
+    }
+
     /// Speak a piece of the reply.
     async fn speak(&mut self, raw: &str) {
         let Some(sink) = self.sink else { return };
@@ -682,6 +703,7 @@ impl Driver<'_> {
     async fn on_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::TextDelta(delta) => {
+                self.quiet_deadline = None;
                 self.first_token.get_or_insert_with(Instant::now);
                 self.observer.text_delta(&delta);
                 if self.sink.is_some() {
@@ -699,9 +721,33 @@ impl Driver<'_> {
                 self.speak_verbatim(&question).await;
                 self.confirmation = Some(question);
             }
+            AgentEvent::ToolPreparing {
+                hint, may_be_quiet, ..
+            } => {
+                // The model has named a tool but is still writing its arguments (seconds, for
+                // a long command): speak what is known now, and start the silence timer here.
+                if self.sink.is_some()
+                    && let Some(rest) = self.chunker.finish()
+                {
+                    self.speak(&rest).await;
+                }
+                if let Some(hint) = hint
+                    && !self.spoken_any
+                {
+                    self.hint(&hint).await;
+                }
+                if may_be_quiet
+                    && !self.spoken_any
+                    && self.sink.is_some()
+                    && self.quiet_deadline.is_none()
+                {
+                    self.quiet_deadline = Some(tokio::time::Instant::now() + self.working_after);
+                }
+            }
             AgentEvent::ToolStarted { name, hint } => {
                 self.observer.tool_started(&name);
                 self.tools.push(name);
+                self.running += 1;
                 // Text before a tool call ("Let me check.") has no trailing whitespace yet, so
                 // the chunker is still holding it; say it now, ahead of the hint and before the
                 // next round's text can be glued onto it.
@@ -715,8 +761,18 @@ impl Driver<'_> {
                 {
                     self.hint(&hint).await;
                 }
+                // Nothing said and nothing to say: if the tool takes a while, say so.
+                if !self.spoken_any && self.sink.is_some() && self.quiet_deadline.is_none() {
+                    self.quiet_deadline = Some(tokio::time::Instant::now() + self.working_after);
+                }
             }
-            AgentEvent::ToolFinished { name, ok } => self.observer.tool_finished(&name, ok),
+            AgentEvent::ToolFinished { name, ok } => {
+                self.running = self.running.saturating_sub(1);
+                if self.running == 0 {
+                    self.quiet_deadline = None;
+                }
+                self.observer.tool_finished(&name, ok);
+            }
         }
     }
 }
@@ -734,6 +790,18 @@ pub async fn drive_turn(
     cancel: &CancellationToken,
     observer: &mut dyn TurnObserver,
 ) -> TurnRun {
+    drive_turn_with(agent, turn, sink, cancel, observer, WORKING_AFTER).await
+}
+
+/// [`drive_turn`] with its own silence limit for tools without a hint.
+async fn drive_turn_with(
+    agent: &mut Agent,
+    turn: UserTurn,
+    sink: Option<&SpeechSink>,
+    cancel: &CancellationToken,
+    observer: &mut dyn TurnObserver,
+    working_after: Duration,
+) -> TurnRun {
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let mut driver = Driver {
         sink,
@@ -744,14 +812,24 @@ pub async fn drive_turn(
         tools: Vec::new(),
         first_token: None,
         confirmation: None,
+        working_after,
+        running: 0,
+        quiet_deadline: None,
     };
 
     let run = agent.run_turn(turn, events_tx, cancel.clone());
     tokio::pin!(run);
     let result = loop {
+        let quiet = driver.quiet_deadline;
         tokio::select! {
             Some(event) = events_rx.recv() => driver.on_event(event).await,
             result = &mut run => break result,
+            () = async {
+                match quiet {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => driver.say_working().await,
         }
     };
     while let Ok(event) = events_rx.try_recv() {
@@ -1212,6 +1290,170 @@ mod tests {
         let heard = gate.playback_at(Instant::now() + Duration::from_secs(60));
         assert_eq!(heard.prefix, "It is sunny.");
         assert_eq!(heard.queued, 1);
+    }
+
+    /// A tool named `weather` with no spoken hint that takes `0` to run.
+    struct QuietTool(Duration);
+
+    #[async_trait::async_trait]
+    impl emily_agent::Tool for QuietTool {
+        fn spec(&self) -> emily_llm::ToolSpec {
+            emily_llm::ToolSpec {
+                name: "weather".into(),
+                description: "quiet".into(),
+                input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            }
+        }
+        async fn call(
+            &self,
+            _input: serde_json::Value,
+            _ctx: &emily_agent::ToolContext,
+        ) -> Result<String, AgentError> {
+            tokio::time::sleep(self.0).await;
+            Ok("done".into())
+        }
+    }
+
+    async fn quiet_tool_turn(tool_time: Duration, preamble: &[&str]) -> (Arc<LenTts>, TurnRun) {
+        let (_out, gate, tts) = setup(None);
+        let cancel = CancellationToken::new();
+        let sink = SpeechSink::start(
+            Arc::clone(&tts) as Arc<dyn TextToSpeech>,
+            Arc::clone(&gate),
+            cancel.clone(),
+            || {},
+        );
+        let provider =
+            ScriptedProvider::rounds(vec![tool_round(preamble), reply(&["It is sunny."])]);
+        let mut tools = emily_agent::ToolRegistry::new();
+        tools.register(Arc::new(QuietTool(tool_time)));
+        let mut agent = Agent::new(
+            Arc::new(emily_core::Config::default()),
+            provider,
+            tools,
+            None,
+            None,
+        );
+        let run = drive_turn_with(
+            &mut agent,
+            UserTurn::typed("weather?"),
+            Some(&sink),
+            &cancel,
+            &mut Collect(String::new()),
+            Duration::from_millis(60),
+        )
+        .await;
+        sink.finish().await;
+        (tts, run)
+    }
+
+    #[tokio::test]
+    async fn a_slow_tool_without_a_hint_gets_one_short_phrase() {
+        let (tts, run) = quiet_tool_turn(Duration::from_millis(400), &[]).await;
+        assert_eq!(*lock(&tts.calls), vec![WORKING_HINT, "It is sunny."]);
+        // The phrase is not part of the reply.
+        assert_eq!(run.reply_sentences, 1);
+    }
+
+    /// Feed events to a `Driver` by hand (no agent), with a silence limit of `after`.
+    async fn drive_events(
+        events: Vec<AgentEvent>,
+        after: Duration,
+    ) -> (Arc<LenTts>, Driver<'static>) {
+        let (_out, gate, tts) = setup(None);
+        let sink: &'static SpeechSink = Box::leak(Box::new(SpeechSink::start(
+            Arc::clone(&tts) as Arc<dyn TextToSpeech>,
+            gate,
+            CancellationToken::new(),
+            || {},
+        )));
+        let observer: &'static mut Collect = Box::leak(Box::new(Collect(String::new())));
+        let mut driver = Driver {
+            sink: Some(sink),
+            observer,
+            chunker: SentenceChunker::new(),
+            spoken_any: false,
+            reply_sentences: 0,
+            tools: Vec::new(),
+            first_token: None,
+            confirmation: None,
+            working_after: after,
+            running: 0,
+            quiet_deadline: None,
+        };
+        for e in events {
+            driver.on_event(e).await;
+        }
+        (tts, driver)
+    }
+
+    fn preparing(hint: Option<&str>, may_be_quiet: bool) -> AgentEvent {
+        AgentEvent::ToolPreparing {
+            name: "weather".into(),
+            hint: hint.map(str::to_owned),
+            may_be_quiet,
+        }
+    }
+
+    fn started(hint: Option<&str>) -> AgentEvent {
+        AgentEvent::ToolStarted {
+            name: "weather".into(),
+            hint: hint.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_early_hint_is_spoken_once_and_not_repeated_at_start() {
+        let (tts, driver) = drive_events(
+            vec![
+                preparing(Some("Checking the weather."), true),
+                started(Some("Checking the weather.")),
+            ],
+            Duration::from_millis(60),
+        )
+        .await;
+        sleep_for_synthesis().await;
+        assert_eq!(*lock(&tts.calls), vec!["Checking the weather."]);
+        assert!(driver.quiet_deadline.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_silence_timer_starts_when_the_tool_is_named_and_survives_its_start() {
+        let (tts, mut driver) =
+            drive_events(vec![preparing(None, true)], Duration::from_millis(60)).await;
+        let at = driver.quiet_deadline.expect("timer started at the name");
+        driver.on_event(started(None)).await;
+        assert_eq!(driver.quiet_deadline, Some(at), "not restarted");
+        driver.say_working().await;
+        // Said once; a second round of the same does not repeat it.
+        driver.on_event(preparing(None, true)).await;
+        driver.on_event(started(None)).await;
+        assert!(driver.quiet_deadline.is_none());
+        sleep_for_synthesis().await;
+        assert_eq!(*lock(&tts.calls), vec![WORKING_HINT]);
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_asks_first_gets_no_early_quiet_timer() {
+        let (_tts, driver) =
+            drive_events(vec![preparing(None, false)], Duration::from_millis(60)).await;
+        assert!(driver.quiet_deadline.is_none());
+    }
+
+    async fn sleep_for_synthesis() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn a_fast_tool_without_a_hint_stays_silent_until_the_reply() {
+        let (tts, _run) = quiet_tool_turn(Duration::ZERO, &[]).await;
+        assert_eq!(*lock(&tts.calls), vec!["It is sunny."]);
+    }
+
+    #[tokio::test]
+    async fn no_phrase_when_something_was_already_said() {
+        let (tts, _run) = quiet_tool_turn(Duration::from_millis(400), &["Let me check"]).await;
+        assert_eq!(*lock(&tts.calls), vec!["Let me check", "It is sunny."]);
     }
 
     // ---- the wake-word guard and the overlay's view of the speech ---------------------------

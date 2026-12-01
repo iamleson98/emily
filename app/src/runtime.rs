@@ -781,6 +781,7 @@ impl Runtime {
         // Including "You're welcome." and "Still working on it.": both must be instant.
         let mut phrases = errors::fixed_notices(&self.fast_provider_id);
         phrases.extend(self.tool_hints.iter().cloned());
+        phrases.push(crate::speak::WORKING_HINT.to_owned());
         for problem in &self.problems {
             if let Some(spoken) = &problem.spoken {
                 phrases.push(spoken.clone());
@@ -1648,6 +1649,7 @@ mod tests {
             &errors::say(Msg::Welcome),
             &errors::say(Msg::StillWorking),
             "Checking the weather.",
+            crate::speak::WORKING_HINT,
             "I need an API key. Run emily setup.",
         ] {
             assert!(

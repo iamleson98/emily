@@ -50,6 +50,9 @@ const VOICE_HANG_FRAMES: usize = 4;
 /// The final verdict looks at no more than this much of the kept speech (the latest part).
 const VOICE_FINAL_MAX_FRAMES: usize = 500;
 
+/// The "milliseconds" of an extension request that means "end now" ([`Capture::end_now`]).
+const END_NOW: u32 = u32::MAX;
+
 /// Options for [`Capture::start`] and [`Capture::start_from_hub`].
 #[derive(Debug, Clone)]
 pub struct CaptureOptions {
@@ -120,6 +123,11 @@ pub struct Utterance {
     pub voice: Option<Verdict>,
     /// Milliseconds of speech left out because it was judged to be another voice.
     pub ignored_ms: u32,
+    /// How long the voice had been quiet when this recording was finalised: the non-speech
+    /// after the last speech, plus the endpointer's hangover (which keeps reporting speech for
+    /// a moment after the voice stopped). Subtract it from "now" to get when the user really
+    /// stopped talking. 0 when no speech was detected.
+    pub trailing_silence_ms: u32,
 }
 
 /// A live microphone recording.
@@ -288,6 +296,17 @@ impl Capture {
         let ms = u32::try_from(total.as_millis()).unwrap_or(u32::MAX);
         self.extension
             .store((u64::from(id) << 32) | u64::from(ms), Ordering::Release);
+    }
+
+    /// End the recording right now, but only if the pause that raised
+    /// [`CaptureEvent::Paused`] with this `id` is still the current one (no speech since). The
+    /// end is signalled as [`CaptureEvent::SpeechEnded`] within a frame or so. Race-safe: if
+    /// speech resumes first, or `id` is stale, nothing ends and the recording goes on.
+    pub fn end_now(&self, id: u32) {
+        self.extension.store(
+            (u64::from(id) << 32) | u64::from(END_NOW),
+            Ordering::Release,
+        );
     }
 
     /// Stop the stream (own-stream mode), let the processing thread drain and flush, and
@@ -579,8 +598,14 @@ impl<C: SpeechClassifier> Pipeline<C> {
         }
         let (id, ms) = ((raw >> 32) as u32, raw as u32);
         if self.paused.as_ref().is_some_and(|(p, _, _)| *p == id) {
-            self.endpointer.set_end_silence_ms(ms.max(self.base_end_ms));
-            self.extended = true;
+            if ms == END_NOW {
+                // The next non-speech frame ends it; a speech frame instead resumes the pause
+                // (which restores the normal end silence), so a late request cannot cut in.
+                self.endpointer.set_end_silence_ms(0);
+            } else {
+                self.endpointer.set_end_silence_ms(ms.max(self.base_end_ms));
+                self.extended = true;
+            }
         }
     }
 
@@ -873,6 +898,7 @@ impl<C: SpeechClassifier> Pipeline<C> {
             } else {
                 self.endpointer.speech_ms()
             };
+            let trailing_silence_ms = self.trailing_silence_ms();
             return Utterance {
                 samples: self.kept_audio(&range),
                 speech_ms,
@@ -881,6 +907,7 @@ impl<C: SpeechClassifier> Pipeline<C> {
                 extended: matched.is_some() && self.extended,
                 voice,
                 ignored_ms,
+                trailing_silence_ms,
             };
         }
         Utterance {
@@ -891,7 +918,17 @@ impl<C: SpeechClassifier> Pipeline<C> {
             extended: false,
             voice,
             ignored_ms,
+            trailing_silence_ms: 0,
         }
+    }
+
+    /// See [`Utterance::trailing_silence_ms`].
+    fn trailing_silence_ms(&self) -> u32 {
+        let Some(last) = self.flags.iter().rposition(|&f| f) else {
+            return 0;
+        };
+        let quiet_frames = (self.flags.len() - 1 - last) as u32;
+        quiet_frames * FRAME_MS + self.cfg.hangover_ms
     }
 }
 
@@ -1033,6 +1070,83 @@ mod tests {
         feed(&mut p, &tone(4_000), &mut events);
         let u = p.finish(&mut |_| {});
         assert_eq!(u.pause_id, None);
+    }
+
+    /// A pipeline that has heard 0.5 s of speech and 0.6 s of silence: pause 1 is raised and the
+    /// recording would normally last until 1.5 s of silence.
+    fn paused_pipeline(ext: &Arc<AtomicU64>) -> (Pipeline<Energy>, Vec<CaptureEvent>) {
+        let mut p = Pipeline::new(
+            16_000,
+            &pause_opts(Some(300), 1500),
+            Energy,
+            Arc::clone(ext),
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        feed(&mut p, &tone(8_000), &mut events);
+        feed(&mut p, &silence(600), &mut events);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CaptureEvent::Paused { id: 1, .. }))
+        );
+        assert!(!events.contains(&CaptureEvent::SpeechEnded));
+        (p, events)
+    }
+
+    fn end_now_request(id: u32) -> u64 {
+        (u64::from(id) << 32) | u64::from(END_NOW)
+    }
+
+    #[test]
+    fn end_now_ends_the_current_pause_at_once() {
+        let ext = Arc::new(AtomicU64::new(0));
+        let (mut p, mut events) = paused_pipeline(&ext);
+        ext.store(end_now_request(1), Ordering::Release);
+        feed(&mut p, &silence(100), &mut events);
+        assert!(events.contains(&CaptureEvent::SpeechEnded), "{events:?}");
+        let u = p.finish(&mut |_| {});
+        // The snapshot the early transcript was made from is exactly what is returned.
+        assert_eq!(u.pause_id, Some(1));
+        assert!(!u.extended);
+    }
+
+    #[test]
+    fn end_now_for_another_pause_does_nothing() {
+        let ext = Arc::new(AtomicU64::new(0));
+        let (mut p, mut events) = paused_pipeline(&ext);
+        ext.store(end_now_request(7), Ordering::Release);
+        feed(&mut p, &silence(600), &mut events);
+        assert!(!events.contains(&CaptureEvent::SpeechEnded), "{events:?}");
+    }
+
+    #[test]
+    fn end_now_loses_the_race_against_resumed_speech() {
+        let ext = Arc::new(AtomicU64::new(0));
+        let (mut p, mut events) = paused_pipeline(&ext);
+        // Speech comes back in the same stretch of audio the request is applied to.
+        ext.store(end_now_request(1), Ordering::Release);
+        feed(&mut p, &tone(4_000), &mut events);
+        assert!(events.contains(&CaptureEvent::Resumed));
+        assert!(!events.contains(&CaptureEvent::SpeechEnded), "{events:?}");
+        // The request is stale now: a new quiet stretch ends only after the normal silence.
+        feed(&mut p, &silence(1000), &mut events);
+        assert!(!events.contains(&CaptureEvent::SpeechEnded), "{events:?}");
+        feed(&mut p, &silence(1000), &mut events);
+        assert!(events.contains(&CaptureEvent::SpeechEnded));
+    }
+
+    #[test]
+    fn trailing_silence_counts_from_when_the_voice_stopped() {
+        let (u, _) = run(&[tone(16_000), silence(700)].concat(), 30);
+        // 700 ms of quiet after the tone, give or take a frame.
+        assert!(
+            (650..=900).contains(&u.trailing_silence_ms),
+            "{}",
+            u.trailing_silence_ms
+        );
+        let (u, _) = run(&silence(1000), 30);
+        assert_eq!(u.trailing_silence_ms, 0);
     }
 
     #[test]

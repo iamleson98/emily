@@ -225,6 +225,8 @@ struct PendingCall {
     id: String,
     name: String,
     args: String,
+    /// A `ToolStart` was emitted for it.
+    announced: bool,
 }
 
 /// Pure state machine for Chat Completions SSE chunks.
@@ -329,7 +331,8 @@ impl OpenAiStreamState {
         });
     }
 
-    fn apply_tool_call_delta(&mut self, tc: &Value) {
+    /// Returns a [`StreamEvent::ToolStart`] the first time a call has a name.
+    fn apply_tool_call_delta(&mut self, tc: &Value) -> Option<StreamEvent> {
         let id = tc["id"].as_str().filter(|s| !s.is_empty());
         let index = match tc["index"].as_u64().and_then(|i| usize::try_from(i).ok()) {
             Some(i) => i,
@@ -348,6 +351,14 @@ impl OpenAiStreamState {
         if let Some(args) = tc["function"]["arguments"].as_str() {
             call.args.push_str(args);
         }
+        if !call.announced && !call.name.is_empty() {
+            call.announced = true;
+            return Some(StreamEvent::ToolStart {
+                id: call.id.clone(),
+                name: call.name.clone(),
+            });
+        }
+        None
     }
 
     /// Handle one SSE `data` payload and return the resulting stream events.
@@ -398,7 +409,7 @@ impl OpenAiStreamState {
         }
         if let Some(tcs) = delta["tool_calls"].as_array() {
             for tc in tcs {
-                self.apply_tool_call_delta(tc);
+                out.extend(self.apply_tool_call_delta(tc));
             }
         }
         if let Some(reason) = choice["finish_reason"].as_str() {
@@ -433,7 +444,15 @@ mod tests {
     use super::*;
     use crate::ToolSpec;
 
+    /// The events without the early `ToolStart` markers (see `tool_start_comes_with_the_name`).
     fn run(provider: &str, data_lines: &[&str]) -> Result<Vec<StreamEvent>, LlmError> {
+        Ok(run_all(provider, data_lines)?
+            .into_iter()
+            .filter(|e| !matches!(e, StreamEvent::ToolStart { .. }))
+            .collect())
+    }
+
+    fn run_all(provider: &str, data_lines: &[&str]) -> Result<Vec<StreamEvent>, LlmError> {
         let mut st = OpenAiStreamState::new(provider);
         let mut out = Vec::new();
         for d in data_lines {
@@ -476,6 +495,29 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn tool_start_comes_with_the_name_before_the_arguments_finish() {
+        let evs = run_all(
+            "deepseek",
+            &[
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"run_command","arguments":""}}]}}]}"#,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"command\":"}}]}}]}"#,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+                "[DONE]",
+            ],
+        )
+        .unwrap();
+        // Exactly one start, first, then the call, then Done.
+        assert!(
+            matches!(&evs[0], StreamEvent::ToolStart { id, name } if id == "c1" && name == "run_command"),
+            "{evs:?}"
+        );
+        assert!(matches!(&evs[1], StreamEvent::ToolCall { .. }), "{evs:?}");
+        assert!(matches!(&evs[2], StreamEvent::Done { .. }), "{evs:?}");
+        assert_eq!(evs.len(), 3);
     }
 
     #[test]

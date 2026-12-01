@@ -367,6 +367,12 @@ pub struct AudioConfig {
     /// Talk over Emily to interrupt her, without saying "stop" or "Hey Emily". Needs
     /// `echo_cancel`.
     pub barge_in: bool,
+    /// Hands-free listening: answer as soon as the words are recognised and you have been quiet
+    /// for about half a second, instead of waiting for `end_silence_ms`. If you start talking
+    /// again a moment later (a pause to think), what you said is joined to the new words and
+    /// Emily answers once. Needs `barge_in` (that is what hears you carry on); `false` always
+    /// waits for the full `end_silence_ms`.
+    pub fast_end: bool,
     /// Once your voice is learned (`emily voice enroll`), ignore other voices (videos, the TV,
     /// other people): they no longer interrupt Emily or end up in what she hears. Without a
     /// learned voice this does nothing.
@@ -386,6 +392,12 @@ impl AudioConfig {
     pub fn use_barge_in(&self) -> bool {
         self.barge_in && self.use_echo_cancel()
     }
+
+    /// Should a hands-free recording end as soon as the transcript is ready? Needs barge-in:
+    /// it is what notices that the user carried on after all.
+    pub fn use_fast_end(&self) -> bool {
+        self.fast_end && self.use_barge_in()
+    }
 }
 
 impl Default for AudioConfig {
@@ -399,6 +411,7 @@ impl Default for AudioConfig {
             earcons: true,
             echo_cancel: true,
             barge_in: true,
+            fast_end: true,
             only_my_voice: true,
         }
     }
@@ -1213,6 +1226,16 @@ mod tests {
         assert!(a.use_echo_cancel(), "blank means the default");
         a.output_device = "Speakers".into();
         assert!(!a.use_echo_cancel() && !a.use_barge_in());
+    }
+
+    #[test]
+    fn fast_end_is_on_by_default_and_needs_barge_in() {
+        let mut a = AudioConfig::default();
+        assert!(a.fast_end && a.use_fast_end());
+        let cfg: Config = toml::from_str("[audio]\nfast_end = false\n").unwrap();
+        assert!(!cfg.audio.fast_end && !cfg.audio.use_fast_end());
+        a.barge_in = false;
+        assert!(!a.use_fast_end());
     }
 
     #[test]

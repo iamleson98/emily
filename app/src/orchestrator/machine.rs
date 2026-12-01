@@ -29,11 +29,22 @@ pub const MIN_CONFIDENCE: f32 = 0.25;
 pub const NO_SPEECH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Non-speech after speech that starts a speculative transcription while the microphone is
-/// still open (see `Orchestrator::on_pause`).
-pub const PAUSE_AFTER: Duration = Duration::from_millis(450);
+/// still open (see `Orchestrator::on_pause`). The recorder counts it after its 150 ms hangover,
+/// so the voice has really been quiet for about 450 ms when this fires. The recogniser needs
+/// about a second, so every millisecond here is a millisecond off the reply; a pause that
+/// turns out to be a breath costs only a discarded (and cancellable) recognition.
+pub const PAUSE_AFTER: Duration = Duration::from_millis(300);
 /// When the early transcript looks cut off, the pause may last this long in total before the
 /// recording ends (instead of `audio.end_silence_ms`).
 pub const UNFINISHED_PAUSE: Duration = Duration::from_secs(3);
+
+/// Fast end of turn (hands-free only): once the early transcript of the current pause is ready
+/// and looks finished, the recording ends as soon as the voice has been quiet this long (counted
+/// from when it really stopped), instead of waiting for `audio.end_silence_ms`.
+pub const FAST_END_MIN_SILENCE: Duration = Duration::from_millis(500);
+/// After a fast end, speech that starts within this long is taken as the rest of the same
+/// request, provided Emily has not yet said or done anything (see [`merges_after_fast_end`]).
+pub const FAST_END_RESUME_WINDOW: Duration = Duration::from_millis(2500);
 
 /// After a transcript that looks cut off, how long to wait for the user to start talking again.
 pub const CONTINUE_WAIT: Duration = Duration::from_secs(4);
@@ -61,6 +72,47 @@ const MORE_IN_NOTIFICATION: &str = "The rest is in the notification.";
 
 /// Identifies one utterance from the end of recording through the end of the reply.
 pub type JobId = u64;
+
+/// What to do about ending a hands-free recording early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastEnd {
+    /// End the recording now.
+    Now,
+    /// The transcript is fine but the voice has not been quiet long enough: end it after this.
+    After(Duration),
+    /// Keep the normal end silence (or the longer one for an unfinished sentence).
+    No,
+}
+
+/// Decide whether the early transcript (`text`, recognised with `confidence`) of the current
+/// pause allows ending the recording now. `silence` is how long the voice has really been quiet.
+/// `min_confidence` is the threshold the final transcript will have to pass anyway, so a fast
+/// end never ends a recording the normal path would have rejected or waited longer for.
+pub fn fast_end_decision(
+    text: &str,
+    confidence: f32,
+    min_confidence: f32,
+    end_phrases: &EndPhrases,
+    silence: Duration,
+) -> FastEnd {
+    if text.trim().is_empty() || confidence < min_confidence {
+        return FastEnd::No;
+    }
+    if looks_unfinished(text) && end_phrases.classify(text).is_none() {
+        return FastEnd::No;
+    }
+    match FAST_END_MIN_SILENCE.checked_sub(silence) {
+        Some(left) if !left.is_zero() => FastEnd::After(left),
+        _ => FastEnd::Now,
+    }
+}
+
+/// After a fast end, is speech that starts `resumed_after` later the rest of the same request?
+/// Only while the reply has not been heard at all (`spoke`) and no tool has started
+/// (`tool_started`: it might have changed something that cannot be called back).
+pub fn merges_after_fast_end(resumed_after: Duration, spoke: bool, tool_started: bool) -> bool {
+    !spoke && !tool_started && resumed_after <= FAST_END_RESUME_WINDOW
+}
 
 /// Requests from outside the orchestrator (hotkey, menu, terminal, signals).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +154,15 @@ pub enum Event {
     /// The user started talking over Emily's reply (heard on the echo-cancelled microphone).
     BargeIn {
         /// Where the recording should start: a little before their first word, so it is in it.
+        at: Instant,
+    },
+    /// The user carried on talking after a fast end of turn, before anything was said or done
+    /// (the shell checked [`merges_after_fast_end`]): drop that turn and listen for the rest of
+    /// the request, which is joined to what was already understood.
+    ResumeAfterFastEnd {
+        /// The job that was cancelled.
+        job: JobId,
+        /// Where the recording should start: a little before their first word.
         at: Instant,
     },
     /// Learning the wake word finished (or could not start).
@@ -244,6 +305,12 @@ pub enum Action {
     },
     /// Forget any kept transcript (the request was cancelled).
     DropHeld,
+    /// Put the transcript of this (just cancelled) job back as the kept first part of the
+    /// request: the turn was dropped because the user carried on talking.
+    RestoreFastEnd {
+        /// Utterance id.
+        job: JobId,
+    },
     /// Run speech recognition on the captured utterance.
     Transcribe {
         /// Utterance id.
@@ -939,6 +1006,59 @@ impl Machine {
         self.start_listening(Source::Wake, false, now, Some(at), true, out);
     }
 
+    /// The user carried on after a fast end of turn: cancel the turn that had started and listen
+    /// for the rest, as for an unfinished sentence (the first part is kept and joined). Nothing
+    /// is lost if the "speech" turns out to be noise: the kept part is then answered as it was.
+    fn resume_after_fast_end(
+        &mut self,
+        job: JobId,
+        at: Instant,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        if !self.can_resume_after_fast_end(job) {
+            return;
+        }
+        tracing::info!("the user carried on after a fast end of turn; taking the turn back");
+        let continuations = self.continuations.max(1);
+        out.push(Action::CancelJob);
+        out.push(Action::RestoreFastEnd { job });
+        self.start_listening(Source::Wake, false, now, Some(at), true, out);
+        self.barge_listening = false;
+        self.continuing = true;
+        self.continuations = continuations;
+        out.push(Action::ArmContinueTimeout);
+    }
+
+    /// Is `job` a reply that has not started to be heard, so it can still be taken back?
+    pub fn can_resume_after_fast_end(&self, job: JobId) -> bool {
+        self.notice_job != Some(job)
+            && self.policy.assistant != AssistantMode::Off
+            && matches!(
+                self.phase,
+                Phase::Responding { job: current, speaking: false } if current == job
+            )
+    }
+
+    /// The confidence the transcript of the recording being made must reach, for a fast end.
+    /// `None`: this recording cannot end early (a held key, or nothing to answer).
+    pub fn fast_end_min_confidence(&self) -> Option<f32> {
+        if self.policy.assistant == AssistantMode::Off
+            || self.policy.setup_hint.is_some()
+            || self.barge_off
+            || !matches!(self.phase, Phase::Listening { hold: false, .. })
+        {
+            return None;
+        }
+        Some(if self.from_follow_up && !self.continuing {
+            self.policy
+                .min_confidence
+                .max(self.policy.follow_up_min_confidence)
+        } else {
+            self.policy.min_confidence
+        })
+    }
+
     /// Can the user talk over what is playing now? Only over a real reply: a short notice ("Sorry,
     /// I didn't catch that") is not worth interrupting, and its own sound would only trigger
     /// another false barge-in. Not once barge-in was turned off for the conversation.
@@ -1179,6 +1299,7 @@ impl Machine {
             }
             Event::Wake { kind, own_name, at } => self.wake(kind, own_name, at, out),
             Event::BargeIn { at } => self.barge_in(at, now, out),
+            Event::ResumeAfterFastEnd { job, at } => self.resume_after_fast_end(job, at, now, out),
             Event::FollowUpTimeout => {
                 if matches!(self.phase, Phase::FollowUp { .. }) {
                     // Nobody answered: say goodbye softly.
@@ -4454,5 +4575,174 @@ mod tests {
         let phase = s.m.phase.clone();
         assert!(s.at(1000, Event::BargeIn { at: s.t(900) }).is_empty());
         assert_eq!(s.m.phase, phase, "the notice goes on");
+    }
+
+    // ---- fast end of turn ----
+
+    fn phrases() -> EndPhrases {
+        policy(HotkeyMode::Toggle).end_phrases
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_finished_confident_transcript_ends_the_recording_once_quiet_long_enough() {
+        let p = phrases();
+        let d =
+            |text, conf, silence| fast_end_decision(text, conf, MIN_CONFIDENCE, &p, ms(silence));
+        assert_eq!(d("What time is it", 0.9, 700), FastEnd::Now);
+        assert_eq!(d("What time is it", 0.9, 500), FastEnd::Now);
+        // Not quiet long enough yet: wait for the rest of the minimum.
+        assert_eq!(d("What time is it", 0.9, 450), FastEnd::After(ms(50)));
+        assert_eq!(
+            d("What time is it", 0.9, 0),
+            FastEnd::After(FAST_END_MIN_SILENCE)
+        );
+    }
+
+    #[test]
+    fn nothing_that_the_normal_path_would_doubt_ends_early() {
+        let p = phrases();
+        let d = |text, conf| fast_end_decision(text, conf, MIN_CONFIDENCE, &p, ms(900));
+        // Unfinished: the recording waits longer instead.
+        assert_eq!(d("Can you check the weather for", 0.9), FastEnd::No);
+        assert_eq!(d("so,", 0.9), FastEnd::No);
+        // Empty or not understood well enough.
+        assert_eq!(d("", 0.9), FastEnd::No);
+        assert_eq!(d("   ", 0.9), FastEnd::No);
+        assert_eq!(d("What time is it", MIN_CONFIDENCE - 0.01), FastEnd::No);
+        // The follow-up threshold is the caller's `min_confidence`.
+        assert_eq!(
+            fast_end_decision("yes", 0.3, FOLLOW_UP_MIN_CONFIDENCE, &p, ms(900)),
+            FastEnd::No
+        );
+        // An end phrase is final even when it ends on a word that could dangle.
+        assert_eq!(d("Thanks", 0.9), FastEnd::Now);
+        assert_eq!(d("That's all", 0.9), FastEnd::Now);
+    }
+
+    #[test]
+    fn carrying_on_merges_only_before_anything_was_said_or_done() {
+        assert!(merges_after_fast_end(ms(0), false, false));
+        assert!(merges_after_fast_end(FAST_END_RESUME_WINDOW, false, false));
+        assert!(!merges_after_fast_end(
+            FAST_END_RESUME_WINDOW + ms(1),
+            false,
+            false
+        ));
+        assert!(
+            !merges_after_fast_end(ms(800), true, false),
+            "she already spoke"
+        );
+        assert!(
+            !merges_after_fast_end(ms(800), false, true),
+            "a tool already started"
+        );
+    }
+
+    #[test]
+    fn only_hands_free_recordings_can_end_early() {
+        let mut s = Sim::new(HotkeyMode::Hold);
+        assert_eq!(s.m.fast_end_min_confidence(), None, "idle");
+        s.input(0, Input::HotkeyDown);
+        s.at(5, Event::CaptureStarted);
+        assert_eq!(s.m.fast_end_min_confidence(), None, "key held");
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        started(&mut s);
+        assert_eq!(s.m.fast_end_min_confidence(), Some(MIN_CONFIDENCE));
+        s.m.barge_off = true;
+        // Barge-in turned off (false triggers): the take-back cannot work, so no fast end.
+        assert_eq!(s.m.fast_end_min_confidence(), None);
+    }
+
+    /// A turn that began from a transcript, with nothing played yet.
+    fn turn_running(s: &mut Sim, text: &str) -> JobId {
+        started(s);
+        s.heard(100, text, 0.9);
+        assert!(matches!(
+            s.m.phase,
+            Phase::Responding {
+                speaking: false,
+                ..
+            }
+        ));
+        s.job()
+    }
+
+    #[test]
+    fn carrying_on_after_a_fast_end_takes_the_turn_back_and_listens_for_the_rest() {
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        let job = turn_running(&mut s, "Remind me tomorrow");
+        assert!(s.m.can_resume_after_fast_end(job));
+        let a = s.at(900, Event::ResumeAfterFastEnd { job, at: s.t(850) });
+        assert_eq!(
+            a.iter()
+                .filter(|x| matches!(
+                    x,
+                    Action::CancelJob | Action::RestoreFastEnd { .. } | Action::StartCapture { .. }
+                ))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![
+                Action::CancelJob,
+                Action::RestoreFastEnd { job },
+                Action::StartCapture {
+                    preroll_from: Some(s.t(850))
+                },
+            ]
+        );
+        assert_eq!(a.last(), Some(&Action::ArmContinueTimeout));
+        assert!(matches!(s.m.phase, Phase::Listening { hold: false, .. }));
+        assert!(s.m.continuing);
+        // The rest arrives: one turn, for the joined request (the shell merges the parts).
+        s.at(950, Event::CaptureStarted);
+        let a = s.heard(1000, "at five", 0.9);
+        assert_eq!(
+            a.iter()
+                .filter(|x| matches!(x, Action::StartTurn { .. }))
+                .count(),
+            1
+        );
+        assert!(!a.iter().any(|x| matches!(x, Action::Speak { .. })));
+    }
+
+    #[test]
+    fn noise_after_a_fast_end_answers_the_first_part_after_all() {
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        let job = turn_running(&mut s, "What time is it");
+        s.at(900, Event::ResumeAfterFastEnd { job, at: s.t(850) });
+        s.at(950, Event::CaptureStarted);
+        s.at(1000, Event::SpeechStarted);
+        s.at(1100, Event::SpeechEnded);
+        let a = s.captured(1110, 40);
+        assert!(has_turn(&a), "{a:?}");
+        assert!(!a.iter().any(|x| matches!(x, Action::Speak { .. })));
+        assert_eq!(s.m.misses, 0);
+    }
+
+    #[test]
+    fn a_reply_that_is_already_playing_or_a_notice_cannot_be_taken_back() {
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        let job = turn_running(&mut s, "What time is it");
+        s.at(
+            600,
+            Event::JobProgress {
+                job,
+                state: AssistantState::Speaking,
+            },
+        );
+        assert!(!s.m.can_resume_after_fast_end(job));
+        let phase = s.m.phase.clone();
+        assert!(
+            s.at(900, Event::ResumeAfterFastEnd { job, at: s.t(850) })
+                .is_empty()
+        );
+        assert_eq!(s.m.phase, phase);
+        // Another job's id does not match either.
+        let mut s = Sim::new(HotkeyMode::Toggle);
+        let job = turn_running(&mut s, "What time is it");
+        assert!(!s.m.can_resume_after_fast_end(job + 1));
     }
 }

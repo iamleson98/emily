@@ -17,9 +17,11 @@ const FORCE_CLAUSE_MIN_CHARS: usize = 100;
 /// Text with no whitespace at all (e.g. unpunctuated CJK) is hard-split beyond this length.
 const HARD_SPLIT_CHARS: usize = 400;
 /// The first chunk may end at a clause break (`, ; :` or a dash, followed by a space) once it has
-/// this many characters. Measured: Kokoro synthesis costs about 12 ms per character, so 50 instead of 80 saves ~0.3 s
-/// to first audio; earlier breaks start to sound like a sentence end.
-const FIRST_CLAUSE_MIN_CHARS: usize = 50;
+/// this many characters. Measured: Kokoro synthesis costs about 12 ms per character (plus a
+/// ~0.15 s base), so 32 instead of 50 saves ~0.2 s of synthesis and a few tokens of waiting;
+/// the next chunk is synthesised while this one plays. Earlier breaks ("Well, ...") sound like
+/// a sentence end.
+const FIRST_CLAUSE_MIN_CHARS: usize = 32;
 /// Where the soft cut may fall at the earliest (it has no punctuation to lean on).
 const FIRST_SOFT_CUT_MIN_CHARS: usize = 80;
 /// Same for CJK clause marks (`，；：、`), where a character carries much more speech.
@@ -750,12 +752,12 @@ mod tests {
     }
 
     #[test]
-    fn early_flush_needs_50_chars_and_following_space() {
+    fn early_flush_needs_32_chars_and_following_space() {
         assert_eq!(
             chunks(&["Yes, of course. Sure."]),
             ["Yes, of course.", "Sure."]
         );
-        // 50+ chars but the colon is in a time, not followed by a space.
+        // 32+ chars but the colon is in a time, not followed by a space.
         assert_eq!(
             chunks(&[
                 "The meeting about the quarterly planning for all teams is at exactly 12:30 tomorrow. Ok."
@@ -776,13 +778,25 @@ mod tests {
 
     #[test]
     fn short_first_clause_does_not_split() {
-        // Under 50 chars a comma, semicolon, colon or dash is not a break.
-        let text = "Well, it is sunny; clear skies - and warm: good, so ok.";
-        assert_eq!(chunks(&[text]), [text]);
+        // Under 32 chars a comma, semicolon, colon or dash is not a break.
+        let text = "Well, it is sunny; clear skies. Ok.";
+        assert_eq!(chunks(&[text]), ["Well, it is sunny; clear skies.", "Ok."]);
+        let text = "Well, it is sunny; ok: yes, so go";
+        assert_eq!(chunks(&[text]), ["Well, it is sunny; ok: yes, so go"]);
+        // From 32 chars on, the first clause break is a cut.
+        let out = chunks(&["Sure, I can check the weather in Hanoi, if you like. Ok."]);
+        assert_eq!(
+            out,
+            [
+                "Sure, I can check the weather in Hanoi,",
+                "if you like.",
+                "Ok."
+            ]
+        );
     }
 
     #[test]
-    fn first_chunk_breaks_at_a_dash_after_50_chars() {
+    fn first_chunk_breaks_at_a_dash_after_32_chars() {
         let head =
             "The forecast for the whole week across the northern region looks calm and bright";
         for dash in [" -", "—", "–"] {

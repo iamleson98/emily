@@ -270,6 +270,7 @@ idle_unload_secs = 300         # unload the speech models after this long withou
 # interruptions until the next conversation (the log says so).
 echo_cancel = true             # false = plain microphone and speakers; only "stop"/"Hey Emily" interrupt
 barge_in = true                # talk over Emily to interrupt her (needs echo_cancel)
+fast_end = true                # answer once you have been quiet ~0.5 s and she has understood (needs barge_in)
 only_my_voice = true           # after `emily voice enroll`, ignore other voices (videos, TV, people)
 
 [agent]

@@ -290,6 +290,7 @@ mod tests {
             extended: false,
             voice: None,
             ignored_ms: 0,
+            trailing_silence_ms: 0,
         }
     }
 
@@ -326,6 +327,7 @@ mod tests {
             extended: false,
             voice: None,
             ignored_ms: 0,
+            trailing_silence_ms: 0,
         };
         assert_eq!(judge_clip(&empty), Err(Unusable::NoSpeech));
     }

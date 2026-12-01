@@ -122,6 +122,17 @@ pub struct WhisperStt {
 impl WhisperStt {
     /// Load a ggml model. `threads == 0` picks `min(cores, 8)`; `gpu` enables Metal.
     pub fn load(model_path: &Path, threads: u32, gpu: bool) -> Result<Self, SttError> {
+        Self::load_tuned(model_path, threads, gpu, gpu)
+    }
+
+    /// Like [`load`](Self::load) with flash attention chosen explicitly. Flash attention gives
+    /// the same text, measurably faster on Metal; `load` enables it whenever the GPU is used.
+    pub fn load_tuned(
+        model_path: &Path,
+        threads: u32,
+        gpu: bool,
+        flash_attn: bool,
+    ) -> Result<Self, SttError> {
         if !model_path.is_file() {
             return Err(SttError::ModelMissing(model_path.to_path_buf()));
         }
@@ -133,6 +144,7 @@ impl WhisperStt {
 
         let mut params = WhisperContextParameters::default();
         params.use_gpu(gpu);
+        params.flash_attn(flash_attn);
         let started = Instant::now();
         let ctx = WhisperContext::new_with_params(model_path, params)
             .map_err(|e| load_err(e.to_string()))?;
@@ -142,6 +154,7 @@ impl WhisperStt {
             model = %model_path.display(),
             threads,
             gpu,
+            flash_attn,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "whisper model loaded"
         );

@@ -75,6 +75,7 @@ pub async fn complete(
             StreamEvent::Thinking { text, signature } => {
                 parts.push(ContentPart::Thinking { text, signature })
             }
+            StreamEvent::ToolStart { .. } => {}
             StreamEvent::ToolCall { id, name, input } => {
                 parts.push(ContentPart::ToolUse { id, name, input })
             }

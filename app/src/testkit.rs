@@ -176,6 +176,10 @@ pub fn tool_round(preamble: &[&str]) -> Vec<StreamEvent> {
         .iter()
         .map(|d| StreamEvent::TextDelta((*d).to_owned()))
         .collect();
+    events.push(StreamEvent::ToolStart {
+        id: "t1".into(),
+        name: "weather".into(),
+    });
     events.push(StreamEvent::ToolCall {
         id: "t1".into(),
         name: "weather".into(),

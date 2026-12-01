@@ -637,10 +637,19 @@ impl Tool for RunCommand {
     }
 
     fn spoken_hint(&self, input: &Value) -> Option<String> {
-        // Only read-only commands run right away; otherwise the user is about to be asked.
-        let command = input.get("command").and_then(Value::as_str)?;
-        (classify(command) == Verdict::ReadOnly)
-            .then(|| format!("Checking that on your {}.", computer()))
+        // Only read-only commands run right away; otherwise the user is about to be asked. With
+        // no command at all (listing the hints for the phrase cache) the phrase is returned, so
+        // it is synthesised at start-up like the others.
+        let hint = || format!("Checking that on your {}.", computer());
+        match input.get("command").and_then(Value::as_str) {
+            Some(command) => (classify(command) == Verdict::ReadOnly).then(hint),
+            None => Some(hint()),
+        }
+    }
+
+    fn early_hint(&self) -> Option<String> {
+        // Only read-only commands get the hint, and that depends on the command.
+        None
     }
 
     fn timeout(&self) -> Duration {
@@ -1094,6 +1103,8 @@ mod tests {
             })
         );
         assert_eq!(tool.spoken_hint(&call_input("touch x")), None);
+        // Listed for the phrase cache without a command: the phrase exists.
+        assert!(tool.spoken_hint(&json!({})).is_some());
     }
 
     #[cfg(unix)]

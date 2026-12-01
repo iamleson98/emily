@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use emily_agent::agent::UserTurn;
 use emily_agent::{JobEvent, JobOutcome, JobStatus, QuestionPlayed, TimerEvent};
 use emily_audio::{
-    AudioError, BargeInWatcher, Capture, CaptureEvent, CaptureOptions, Cue, MicHub, Utterance,
-    Verdict, VoiceGate,
+    AudioError, BargeInWatcher, Capture, CaptureEvent, CaptureOptions, Cue, EndpointConfig, MicHub,
+    Utterance, Verdict, VoiceGate,
 };
 use emily_core::config::AssistantMode;
 use emily_core::{AssistantState, Config};
@@ -38,8 +38,8 @@ use tokio_util::sync::CancellationToken;
 
 pub use machine::Input;
 use machine::{
-    Action, CONTINUE_WAIT, Event, JobId, Machine, NO_SPEECH_TIMEOUT, PAUSE_AFTER, Phase, Policy,
-    UNFINISHED_PAUSE, WakeDesire, WakeKind,
+    Action, CONTINUE_WAIT, Event, FastEnd, JobId, Machine, NO_SPEECH_TIMEOUT, PAUSE_AFTER, Phase,
+    Policy, UNFINISHED_PAUSE, WakeDesire, WakeKind, fast_end_decision, merges_after_fast_end,
 };
 
 use self::backoff::{Backoff, Failure};
@@ -103,6 +103,7 @@ pub fn input_channel() -> (InputSender, InputReceiver) {
 }
 
 /// What a recogniser run produced.
+#[derive(Clone)]
 struct Heard {
     text: String,
     confidence: f32,
@@ -155,6 +156,34 @@ struct Early {
     awaiting: Option<(JobId, bool)>,
     /// The end silence was extended because the transcript looked unfinished.
     extended: bool,
+    /// When the voice really stopped (the pause was raised `PAUSE_AFTER` plus the recorder's
+    /// hangover later).
+    voice_end: Instant,
+    /// The recording was told to end now because of this transcript.
+    ended: bool,
+}
+
+/// What the user can still undo about a reply: set by the turn task as it goes (see
+/// [`merges_after_fast_end`]).
+#[derive(Default)]
+struct TurnFlags {
+    /// Some of the reply has started playing.
+    spoke: AtomicBool,
+    /// A tool has started (it may have had an effect).
+    tool_started: AtomicBool,
+    /// The user carried on talking: when the turn ends cancelled, take its exchange back out of
+    /// the conversation.
+    take_back: AtomicBool,
+}
+
+/// The turn that followed a fast end of turn, kept for a short while in case the user carries on.
+struct FastEndTurn {
+    job: JobId,
+    /// What was understood (the first part of the request, if they do carry on).
+    heard: Heard,
+    /// When the recording ended.
+    ended_at: Instant,
+    flags: Arc<TurnFlags>,
 }
 
 /// Can the early transcript (of capture `early_serial`, pause `early_id`) stand in for the
@@ -492,6 +521,10 @@ fn follow_up_window(configured: Duration, awaiting_yes: bool) -> Duration {
 struct JobTiming {
     /// When the user stopped speaking (the release or the VAD endpoint).
     end_of_speech: Instant,
+    /// When the voice really stopped: `end_of_speech` minus the silence that was waited out.
+    voice_end: Instant,
+    /// The recording ended early because the transcript was already in.
+    fast_end: bool,
     speech_ms: u32,
     stt_ms: u64,
     stt_confidence: f32,
@@ -526,6 +559,13 @@ pub struct Orchestrator {
     stt_cancel: Option<Arc<AtomicBool>>,
     /// The speculative transcription of the current capture's last pause, if any.
     early: Option<Early>,
+    /// When to look again at ending the recording early (the voice has not been quiet long
+    /// enough yet).
+    fast_end_deadline: Option<tokio::time::Instant>,
+    /// The capture (`next_capture_generation`) and pause the recording was told to end for.
+    fast_ending: Option<(u64, u32)>,
+    /// The latest turn that began with a fast end of turn.
+    fast_end: Option<FastEndTurn>,
     tasks: JoinSet<()>,
     consolidations: JoinSet<()>,
     last_published: Option<AssistantState>,
@@ -640,6 +680,9 @@ impl Orchestrator {
             job: None,
             stt_cancel: None,
             early: None,
+            fast_end_deadline: None,
+            fast_ending: None,
+            fast_end: None,
             tasks: JoinSet::new(),
             consolidations: JoinSet::new(),
             last_published: None,
@@ -729,6 +772,7 @@ impl Orchestrator {
                             continue;
                         }
                         CaptureEvent::Resumed => {
+                            self.fast_end_deadline = None;
                             if self.cancel_early() {
                                 tracing::info!("early transcript discarded: speech resumed");
                             }
@@ -748,6 +792,7 @@ impl Orchestrator {
                     self.follow_up_deadline = None;
                     self.step(Event::FollowUpTimeout, Instant::now()).await;
                 }
+                () = sleep_until_opt(self.fast_end_deadline) => self.consider_fast_end(),
                 () = sleep_until_opt(self.level_deadline) => self.report_level(),
                 () = sleep_until_opt(self.wake_retry_at) => self.retry_wake(),
                 event = wake_event(&mut self.wake) => self.on_wake_event(event).await,
@@ -897,6 +942,28 @@ impl Orchestrator {
         if !self.echo.engaged || !self.machine.barge_in_allowed() {
             tracing::debug!(speech_ms, "ignoring a barge-in outside a reply");
             return;
+        }
+        // Carrying on right after a fast end, before anything was said or done, is the rest of
+        // the same request, not an interruption.
+        if let Some(turn) = self.fast_end.take() {
+            let spoke = turn.flags.spoke.load(Ordering::SeqCst);
+            let tool_started = turn.flags.tool_started.load(Ordering::SeqCst);
+            let resumed_after = at.saturating_duration_since(turn.ended_at);
+            if self.machine.can_resume_after_fast_end(turn.job)
+                && merges_after_fast_end(resumed_after, spoke, tool_started)
+            {
+                turn.flags.take_back.store(true, Ordering::SeqCst);
+                let job = turn.job;
+                tracing::info!(
+                    speech_ms,
+                    resumed_after_ms = resumed_after.as_millis() as u64,
+                    "speech right after a fast end: the same request goes on"
+                );
+                self.fast_end = Some(turn);
+                self.step(Event::ResumeAfterFastEnd { job, at }, now).await;
+                return;
+            }
+            tracing::debug!(spoke, tool_started, "too late to take the turn back");
         }
         tracing::info!(speech_ms, "barge-in");
         self.step(Event::BargeIn { at }, now).await;
@@ -1603,6 +1670,11 @@ impl Orchestrator {
                 self.held = merge_heard(self.held.take(), this);
             }
             Action::DropHeld => self.held = None,
+            Action::RestoreFastEnd { job } => {
+                if let Some(turn) = self.fast_end.take().filter(|t| t.job == job) {
+                    self.held = merge_heard(self.held.take(), Some(turn.heard));
+                }
+            }
             Action::ShowFollowUp => {
                 // The display is about to leave the last published state, so a later
                 // "Listening" must not be swallowed as a repeat.
@@ -1918,8 +1990,19 @@ impl Orchestrator {
                 if silent_input {
                     tracing::warn!("the microphone delivered only silence; is access denied?");
                 }
+                let fast_end = utterance.pause_id.is_some()
+                    && self.fast_ending
+                        == Some((
+                            self.next_capture_generation,
+                            utterance.pause_id.unwrap_or(0),
+                        ));
+                self.fast_ending = None;
+                self.fast_end_deadline = None;
+                let quiet = Duration::from_millis(u64::from(utterance.trailing_silence_ms));
                 self.timing = Some(JobTiming {
                     end_of_speech,
+                    voice_end: end_of_speech.checked_sub(quiet).unwrap_or(end_of_speech),
+                    fast_end,
                     speech_ms,
                     stt_ms: 0,
                     stt_confidence: 0.0,
@@ -1985,6 +2068,8 @@ impl Orchestrator {
         let serial = self.next_capture_generation;
         let inputs = self.stt_inputs();
         let cancel = Arc::new(AtomicBool::new(false));
+        let quiet =
+            PAUSE_AFTER + Duration::from_millis(u64::from(EndpointConfig::default().hangover_ms));
         self.early = Some(Early {
             serial,
             id,
@@ -1992,6 +2077,10 @@ impl Orchestrator {
             done: None,
             awaiting: None,
             extended: false,
+            voice_end: Instant::now()
+                .checked_sub(quiet)
+                .unwrap_or_else(Instant::now),
+            ended: false,
         });
         let tx = self.msgs_tx.clone();
         self.tasks.spawn(async move {
@@ -2065,6 +2154,72 @@ impl Orchestrator {
             early.extended = true;
             live.capture.extend_end_silence(id, UNFINISHED_PAUSE);
             tracing::info!("early transcript looks unfinished; waiting longer for the rest");
+        }
+        self.consider_fast_end();
+    }
+
+    /// The early transcript of the current pause is in (or the voice has been quiet a bit
+    /// longer): if it is good and finished, end the recording now instead of waiting out
+    /// `audio.end_silence_ms`. Only for a hands-free recording, and only where talking again
+    /// is noticed (barge-in), which is what makes a wrong guess recoverable.
+    fn consider_fast_end(&mut self) {
+        self.fast_end_deadline = None;
+        if !self.rt.cfg.audio.use_fast_end() || self.rt.player.is_none() {
+            return;
+        }
+        let Some(min_confidence) = self.machine.fast_end_min_confidence() else {
+            return;
+        };
+        // Already on the echo canceller but nobody is listening for the user: no take-back.
+        if self.echo.engaged && self.echo.watcher.is_none() {
+            return;
+        }
+        let CaptureSlot::Live(live) = &self.capture else {
+            return;
+        };
+        let serial = self.next_capture_generation;
+        let Some(early) = self
+            .early
+            .as_mut()
+            .filter(|e| e.serial == serial && e.awaiting.is_none() && !e.extended && !e.ended)
+        else {
+            return;
+        };
+        let Some((Some(heard), _)) = &early.done else {
+            return;
+        };
+        // A "yes" to a waiting question runs its action as soon as the turn starts: not
+        // something to take back.
+        let confirming = self.rt.agent.as_ref().is_none_or(|a| match a.try_lock() {
+            Ok(agent) => agent.has_pending_confirmation(),
+            Err(_) => true,
+        });
+        if confirming {
+            return;
+        }
+        let now = Instant::now();
+        let silence = now.saturating_duration_since(early.voice_end);
+        match fast_end_decision(
+            &heard.text,
+            heard.confidence,
+            min_confidence,
+            &self.machine.policy.end_phrases,
+            silence,
+        ) {
+            FastEnd::No => {}
+            FastEnd::After(wait) => {
+                self.fast_end_deadline = Some(tokio::time::Instant::now() + wait);
+            }
+            FastEnd::Now => {
+                early.ended = true;
+                live.capture.end_now(early.id);
+                self.fast_ending = Some((serial, early.id));
+                tracing::info!(
+                    quiet_ms = silence.as_millis() as u64,
+                    stt_ms = heard.stt_ms,
+                    "fast end of turn: the transcript is in and looks finished"
+                );
+            }
         }
     }
 
@@ -2220,6 +2375,8 @@ impl Orchestrator {
 
         let mut timing = self.timing.take().unwrap_or(JobTiming {
             end_of_speech: Instant::now(),
+            voice_end: Instant::now(),
+            fast_end: false,
             speech_ms: 0,
             stt_ms: 0,
             stt_confidence: 0.0,
@@ -2228,6 +2385,14 @@ impl Orchestrator {
         timing.stt_ms = heard.stt_ms;
         timing.stt_confidence = heard.confidence;
         timing.language = heard.language.clone();
+        let flags = Arc::new(TurnFlags::default());
+        // A turn that began with a fast end is remembered a while: the user may carry on.
+        self.fast_end = timing.fast_end.then(|| FastEndTurn {
+            job,
+            heard: heard.clone(),
+            ended_at: timing.end_of_speech,
+            flags: Arc::clone(&flags),
+        });
 
         let cancel = CancellationToken::new();
         let gate = PlayGate::new(Arc::new(player) as Arc<dyn AudioOut>);
@@ -2252,6 +2417,7 @@ impl Orchestrator {
             tx: self.msgs_tx.clone(),
             ui: Arc::clone(&self.ui),
             timing,
+            flags,
             provider_id: self.rt.fast_provider_id.clone(),
             earcons: self.rt.cfg.audio.earcons,
         };
@@ -2527,6 +2693,7 @@ struct TurnCtx {
     tx: UnboundedSender<TaskMsg>,
     ui: Arc<dyn UiSink>,
     timing: JobTiming,
+    flags: Arc<TurnFlags>,
     provider_id: String,
     earcons: bool,
 }
@@ -2557,6 +2724,7 @@ struct TurnProgress {
     running_tool: RunningTool,
     /// Cleared when a tool starts, so a report from an earlier tool is not repeated.
     latest_progress: LatestProgress,
+    flags: Arc<TurnFlags>,
 }
 
 impl TurnProgress {
@@ -2578,6 +2746,7 @@ impl TurnObserver for TurnProgress {
     }
 
     fn tool_started(&mut self, name: &str) {
+        self.flags.tool_started.store(true, Ordering::SeqCst);
         *lock(&self.running_tool) = Some((name.to_owned(), Instant::now()));
         *lock(&self.latest_progress) = None;
         self.thinking(Some(name.to_owned()));
@@ -2709,6 +2878,7 @@ async fn run_turn_job(ctx: TurnCtx) {
         tx,
         ui,
         timing,
+        flags,
         provider_id,
         earcons,
     } = ctx;
@@ -2724,7 +2894,9 @@ async fn run_turn_job(ctx: TurnCtx) {
         let marks = Arc::clone(&marks);
         let tx = tx.clone();
         let audio_started = Arc::clone(&audio_started);
+        let flags = Arc::clone(&flags);
         SpeechSink::start(tts, Arc::clone(&gate), cancel.clone(), move || {
+            flags.spoke.store(true, Ordering::SeqCst);
             let _ = marks.first_audio.set(Instant::now());
             let _ = tx.send(TaskMsg::Progress {
                 job,
@@ -2764,6 +2936,7 @@ async fn run_turn_job(ctx: TurnCtx) {
         gate: Arc::clone(&gate),
         running_tool,
         latest_progress: Arc::clone(&latest_progress),
+        flags: Arc::clone(&flags),
     };
     let user_text = turn.text.clone();
 
@@ -2840,7 +3013,13 @@ async fn run_turn_job(ctx: TurnCtx) {
     // what was actually heard, not the whole reply. (A reply cut off mid-generation is already
     // stored as what was produced, marked interrupted, by the agent itself.)
     let mut interrupted = false;
-    if cancelled
+    let taken_back = cancelled && flags.take_back.load(Ordering::SeqCst);
+    if taken_back {
+        // The user carried on before anything was said or done: the request will come again,
+        // whole, so this exchange must not stay in the conversation.
+        let removed = agent.discard_last_exchange();
+        tracing::info!(removed, "turn taken back: the user carried on talking");
+    } else if cancelled
         && matches!(run.result, Ok(emily_agent::TurnOutcome::Completed { .. }))
         && let Some(prefix) = interrupted_prefix(&gate.playback(), run.reply_sentences)
     {
@@ -2853,6 +3032,8 @@ async fn run_turn_job(ctx: TurnCtx) {
         t.saturating_duration_since(timing.end_of_speech)
             .as_millis() as u64
     };
+    // The honest clock: from when the voice stopped, not from when the recording ended.
+    let since_voice = |t: Instant| t.saturating_duration_since(timing.voice_end).as_millis() as u64;
     tracing::info!(
         speech_ms = timing.speech_ms,
         stt_ms = timing.stt_ms,
@@ -2861,6 +3042,11 @@ async fn run_turn_job(ctx: TurnCtx) {
         first_token_ms = run.first_token.map(since),
         first_audio_ms = marks.first_audio.get().copied().map(since),
         total_ms = since(Instant::now()),
+        recording_ended_after_voice_ms = since_voice(timing.end_of_speech),
+        first_token_since_voice_end_ms = run.first_token.map(since_voice),
+        first_audio_since_voice_end_ms = marks.first_audio.get().copied().map(since_voice),
+        total_since_voice_end_ms = since_voice(Instant::now()),
+        fast_end = timing.fast_end,
         tools = ?run.tools,
         cancelled,
         interrupted,
@@ -3027,6 +3213,7 @@ mod tests {
             extended: false,
             voice: None,
             ignored_ms: 0,
+            trailing_silence_ms: 0,
         }
     }
 
@@ -3626,8 +3813,11 @@ mod tests {
             cancel: cancel.clone(),
             tx,
             ui: Arc::new(RecordingUi::default()),
+            flags: Arc::default(),
             timing: JobTiming {
                 end_of_speech: Instant::now(),
+                voice_end: Instant::now(),
+                fast_end: false,
                 speech_ms: 1000,
                 stt_ms: 200,
                 stt_confidence: 0.9,
@@ -4104,6 +4294,70 @@ mod tests {
         o.on_task_msg(TaskMsg::BargeIn { at, speech_ms: 360 }).await;
         assert!(matches!(o.machine.phase, Phase::Listening { .. }));
         assert!(o.job.is_none(), "the turn was cancelled");
+    }
+
+    /// A turn that began with a fast end of turn, with nothing played yet.
+    async fn after_a_fast_end() -> (Orchestrator, Arc<TurnFlags>, Instant) {
+        let (mut o, _ui) = orchestrator().await;
+        let gate = gate_saying(&["It will be sunny all week."]);
+        o.job = Some(job_handle(5, &gate));
+        o.machine.phase = Phase::Responding {
+            job: 5,
+            speaking: false,
+        };
+        o.echo.engaged = true;
+        let flags = Arc::new(TurnFlags::default());
+        let ended_at = Instant::now();
+        o.fast_end = Some(FastEndTurn {
+            job: 5,
+            heard: Heard {
+                text: "Remind me tomorrow".into(),
+                confidence: 0.9,
+                language: None,
+                stt_ms: 300,
+            },
+            ended_at,
+            flags: Arc::clone(&flags),
+        });
+        (o, flags, ended_at)
+    }
+
+    #[tokio::test]
+    async fn carrying_on_right_after_a_fast_end_keeps_the_first_part_and_drops_the_turn() {
+        let (mut o, flags, ended_at) = after_a_fast_end().await;
+        let at = ended_at + Duration::from_millis(900);
+        o.on_task_msg(TaskMsg::BargeIn { at, speech_ms: 360 }).await;
+        assert!(matches!(o.machine.phase, Phase::Listening { .. }));
+        assert!(o.job.is_none(), "the turn was cancelled");
+        assert!(
+            flags.take_back.load(Ordering::SeqCst),
+            "and takes its exchange back"
+        );
+        assert_eq!(
+            o.held.as_ref().map(|h| h.text.as_str()),
+            Some("Remind me tomorrow")
+        );
+        assert!(o.fast_end.is_none());
+    }
+
+    #[tokio::test]
+    async fn carrying_on_after_she_spoke_or_a_tool_started_is_an_ordinary_barge_in() {
+        for (spoke, tool) in [(true, false), (false, true)] {
+            let (mut o, flags, ended_at) = after_a_fast_end().await;
+            flags.spoke.store(spoke, Ordering::SeqCst);
+            flags.tool_started.store(tool, Ordering::SeqCst);
+            let at = ended_at + Duration::from_millis(900);
+            o.on_task_msg(TaskMsg::BargeIn { at, speech_ms: 360 }).await;
+            assert!(matches!(o.machine.phase, Phase::Listening { .. }));
+            assert!(!flags.take_back.load(Ordering::SeqCst));
+            assert!(o.held.is_none(), "{spoke} {tool}");
+        }
+        // Too late is ordinary too.
+        let (mut o, flags, ended_at) = after_a_fast_end().await;
+        let at = ended_at + Duration::from_secs(4);
+        o.on_task_msg(TaskMsg::BargeIn { at, speech_ms: 360 }).await;
+        assert!(!flags.take_back.load(Ordering::SeqCst));
+        assert!(o.held.is_none());
     }
 
     #[tokio::test]

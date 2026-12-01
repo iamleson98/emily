@@ -186,6 +186,14 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// The hint to speak as soon as the model names this tool, before its arguments are known.
+    /// Only for tools whose hint does not depend on the arguments; the default asks
+    /// [`Tool::spoken_hint`] with no arguments, so a tool whose hint changes with them (or that
+    /// only speaks for some calls) overrides this with `None`.
+    fn early_hint(&self) -> Option<String> {
+        self.spoken_hint(&serde_json::json!({}))
+    }
+
     /// Upper bound on one call; the agent aborts the call when it elapses.
     fn timeout(&self) -> Duration {
         DEFAULT_TOOL_TIMEOUT
