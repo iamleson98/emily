@@ -25,6 +25,7 @@ mod calibrate;
 mod detector;
 mod error;
 mod ffi;
+mod gate;
 mod keywords;
 mod listener;
 pub mod models;

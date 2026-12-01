@@ -28,6 +28,50 @@ pub const PAUSE_CUT_MS: u32 = 10;
 
 const _: () = assert!(PAUSE_SENTENCE_MS > PAUSE_CLAUSE_MS && PAUSE_CLAUSE_MS > PAUSE_CUT_MS);
 
+/// Loudness of the spoken parts that [`match_loudness`] brings a voice to (RMS of the voiced
+/// 20 ms frames, dBFS). Kokoro's `af_heart` speaks at about -22; a levelled voice sits a little
+/// above it, so a Japanese word in an English sentence is never the weaker part.
+pub const VOICE_LEVEL_DB: f32 = -19.5;
+/// [`match_loudness`] never lets a peak go above this (dBFS): no clipping.
+const PEAK_LIMIT_DB: f32 = -1.0;
+/// [`match_loudness`] never raises a chunk by more than this (dB), so a nearly silent chunk
+/// is not blown up into noise.
+const MAX_GAIN_DB: f32 = 12.0;
+/// Frames quieter than this fraction of the chunk's peak are pauses, left out of the level.
+const VOICED_RELATIVE: f32 = 0.05;
+
+/// Scale `speech` so its voiced parts are as loud as [`VOICE_LEVEL_DB`], with the peak kept
+/// under [`PEAK_LIMIT_DB`]. For voices that speak noticeably softer than Kokoro (VOICEVOX's
+/// No.7 says a short word like 「こんにちは」 about 5 dB lower), so a Japanese word in an English
+/// sentence is as easy to hear as the words around it. One gain for the whole chunk: the
+/// voice's own dynamics are kept.
+pub fn match_loudness(mut speech: Speech) -> Speech {
+    let frame = (speech.sample_rate as usize / 50).max(1);
+    let peak = speech.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    if peak <= SILENCE_FLOOR {
+        return speech;
+    }
+    let voiced: Vec<f32> = speech
+        .samples
+        .chunks(frame)
+        .map(|f| f.iter().map(|s| s * s).sum::<f32>() / f.len() as f32)
+        .filter(|ms| ms.sqrt() >= peak * VOICED_RELATIVE)
+        .collect();
+    if voiced.is_empty() {
+        return speech;
+    }
+    let level_db = 10.0 * (voiced.iter().sum::<f32>() / voiced.len() as f32).log10();
+    let wanted = (VOICE_LEVEL_DB - level_db).min(MAX_GAIN_DB);
+    let headroom = PEAK_LIMIT_DB - 20.0 * peak.log10();
+    let gain = 10f32.powf(wanted.min(headroom) / 20.0);
+    if (gain - 1.0).abs() > 0.01 {
+        for s in &mut speech.samples {
+            *s *= gain;
+        }
+    }
+    speech
+}
+
 /// How a chunk of text ends, which decides the pause after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseKind {
@@ -173,6 +217,64 @@ mod tests {
 
     fn ms(n: usize) -> u32 {
         (n as u64 * 1000 / u64::from(RATE)) as u32
+    }
+
+    /// A 220 Hz tone at `db` dBFS RMS with a quiet gap, like a word and a pause.
+    fn word(db: f32) -> Speech {
+        let amp = 10f32.powf(db / 20.0) * std::f32::consts::SQRT_2;
+        let mut samples: Vec<f32> = (0..12_000)
+            .map(|i| amp * (i as f32 * 2.0 * std::f32::consts::PI * 220.0 / 24_000.0).sin())
+            .collect();
+        samples.extend(std::iter::repeat_n(0.0, 6_000));
+        Speech {
+            samples,
+            sample_rate: 24_000,
+        }
+    }
+
+    fn voiced_db(s: &Speech) -> f32 {
+        let ms = s.samples[..12_000].iter().map(|x| x * x).sum::<f32>() / 12_000.0;
+        10.0 * ms.log10()
+    }
+
+    #[test]
+    fn a_soft_voice_is_brought_up_to_the_common_level() {
+        let out = match_loudness(word(-27.0));
+        assert!(
+            (voiced_db(&out) - VOICE_LEVEL_DB).abs() < 0.3,
+            "{}",
+            voiced_db(&out)
+        );
+    }
+
+    #[test]
+    fn a_loud_voice_comes_down_and_the_pause_does_not_count() {
+        let out = match_loudness(word(-15.0));
+        assert!((voiced_db(&out) - VOICE_LEVEL_DB).abs() < 0.3);
+    }
+
+    #[test]
+    fn loudness_never_clips_or_blows_up_near_silence() {
+        // A spiky chunk: raising its level would push the peak over the limit.
+        let mut spiky = word(-40.0);
+        spiky.samples[100] = 0.5;
+        let out = match_loudness(spiky);
+        let peak = out.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(20.0 * peak.log10() <= PEAK_LIMIT_DB + 0.01);
+        // Near silence and empty audio are left alone.
+        let hiss = Speech {
+            samples: vec![1.0e-5; 4_800],
+            sample_rate: 24_000,
+        };
+        assert_eq!(match_loudness(hiss.clone()).samples, hiss.samples);
+        assert!(
+            match_loudness(Speech {
+                samples: vec![],
+                sample_rate: 24_000
+            })
+            .samples
+            .is_empty()
+        );
     }
 
     #[test]
