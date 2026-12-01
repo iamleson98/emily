@@ -13,6 +13,11 @@ const TEXTS: &[&str] = &[
     "The weather in Tokyo is sunny,",
     "Right now the weather in Tokyo is sunny and warm, with a light breeze coming in from the bay.",
     "The meeting with the design team is scheduled for tomorrow morning at nine, and it should last about an hour.",
+    // Cuts of one reply at growing lengths: the cost of a long first chunk.
+    "Honestly, I think that is a really good idea and",
+    "Honestly, I think that is a really good idea, and I would start with the smaller project first",
+    "Honestly, I think that is a really good idea, and I would start with the smaller project first because it gives you a quick win and some momentum before the",
+    "Honestly, I think that is a really good idea, and I would start with the smaller project first because it gives you a quick win and some momentum before the bigger one, which will take a few weeks of steady work and probably a couple of surprises along the way.",
 ];
 
 fn rss_mb() -> f64 {

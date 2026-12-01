@@ -22,12 +22,19 @@ const HARD_SPLIT_CHARS: usize = 400;
 /// ("Well, ...") sound like a sentence end.
 const FIRST_CLAUSE_MIN_CHARS: usize = 32;
 /// Where the soft cut may fall at the earliest (it has no punctuation to lean on).
-const FIRST_SOFT_CUT_MIN_CHARS: usize = 80;
+const FIRST_SOFT_CUT_MIN_CHARS: usize = 40;
 /// Same for CJK clause marks (`，；：、`), where a character carries much more speech.
 const FIRST_CJK_CLAUSE_MIN_CHARS: usize = 30;
 /// Fallback: if the first chunk has no sentence or clause boundary by this many characters, cut
 /// it at a word boundary (at least [`FIRST_SOFT_CUT_MIN_CHARS`] in) so speech does start.
-const FIRST_SOFT_CUT_CHARS: usize = 160;
+/// Measured on the full Kokoro model (6 threads): 6 ms per character, so 90 characters cost
+/// about 0.5 s before the first sound, where 160 cost about 1 s and more under load.
+const FIRST_SOFT_CUT_CHARS: usize = 90;
+/// Words a soft cut prefers to fall in front of: a phrase boundary, so the cut sounds like a
+/// breath and not like a word chopped out of a phrase.
+const SOFT_CUT_BEFORE: &[&str] = &[
+    "and", "but", "or", "so", "because", "which", "that", "while", "when", "if", "with", "then",
+];
 
 /// Words whose trailing period does not end a sentence.
 const ABBREVIATIONS: &[&str] = &[
@@ -52,7 +59,7 @@ enum Seg {
 /// list markers (`1.`), ellipses and URLs never end a chunk. Fenced code blocks are dropped, even
 /// when the fence is split across deltas. A sentence that runs past about 300 characters is
 /// split at its last clause break, or on a space if it has none. The first chunk, which has no
-/// earlier audio to hide behind, is cut on a word boundary at 160 characters instead.
+/// earlier audio to hide behind, is cut on a word boundary at 90 characters instead.
 ///
 /// Chunks are returned as written (markdown included); run them through
 /// [`sanitize_for_speech`] before synthesis.
@@ -188,6 +195,25 @@ fn is_closer(c: char) -> bool {
     )
 }
 
+/// Where to cut an unpunctuated first chunk, from the characters `window` (the part of `buf`
+/// where a cut may fall): in front of the last conjunction or similar word that lies wholly in
+/// the window, else at the last space. Returns the byte offset of that space.
+fn soft_cut_point(buf: &str, window: &[(usize, char)]) -> Option<usize> {
+    let end = window.last().map_or(0, |&(p, c)| p + c.len_utf8());
+    let mut last_space = None;
+    let mut last_phrase = None;
+    for &(p, c) in window.iter().filter(|(_, c)| c.is_whitespace()) {
+        last_space = Some(p);
+        let word = buf[p + c.len_utf8()..end].split_whitespace().next();
+        // A word touching the window's end may still be growing: only complete ones count.
+        let complete = word.is_some_and(|w| p + c.len_utf8() + w.len() < end);
+        if complete && word.is_some_and(|w| SOFT_CUT_BEFORE.contains(&w.to_lowercase().as_str())) {
+            last_phrase = Some(p);
+        }
+    }
+    last_phrase.or(last_space)
+}
+
 /// Find the end (byte offset, exclusive) of the first complete chunk in `buf`, if any.
 /// `buf` has no leading whitespace.
 fn find_boundary(buf: &str, first: bool) -> Option<usize> {
@@ -204,11 +230,7 @@ fn find_boundary(buf: &str, first: bool) -> Option<usize> {
             return Some(pos);
         }
         if first && i == FIRST_SOFT_CUT_CHARS {
-            if let Some(&(p, _)) = chars[FIRST_SOFT_CUT_MIN_CHARS..i]
-                .iter()
-                .rev()
-                .find(|(_, ch)| ch.is_whitespace())
-            {
+            if let Some(p) = soft_cut_point(buf, &chars[FIRST_SOFT_CUT_MIN_CHARS..i]) {
                 return Some(p);
             }
             soft_cut_pending = true;
@@ -548,10 +570,23 @@ mod tests {
         let out = chunks(&[text]);
         assert!(out.len() >= 2, "{out:?}");
         let first = &out[0];
-        assert!((80..=160).contains(&first.chars().count()), "{first:?}");
+        assert!((40..=90).contains(&first.chars().count()), "{first:?}");
         assert!(text.starts_with(first.as_str()));
         // Only the first chunk is cut early: the rest waits for the sentence end.
         assert_eq!(out[1], text[first.len()..].trim());
+        for size in 1..=9 {
+            assert_eq!(chunks_streamed(text, size), out, "delta size {size}");
+        }
+    }
+
+    #[test]
+    fn soft_cut_prefers_to_fall_before_a_conjunction() {
+        let text = "I think that is a really good idea and I would start with the smaller project first because it gives you a quick win.";
+        let out = chunks(&[text]);
+        assert_eq!(
+            out[0],
+            "I think that is a really good idea and I would start"
+        );
         for size in 1..=9 {
             assert_eq!(chunks_streamed(text, size), out, "delta size {size}");
         }
@@ -565,10 +600,10 @@ mod tests {
         for c in &out {
             assert!(!c.ends_with("https://example.com/a/very"), "{c:?}");
         }
-        // No whitespace inside the first 160 chars after position 80: wait for the next space.
-        let long_token = format!("{} tail words follow here.", "x".repeat(170));
+        // No whitespace inside the first 90 chars after position 40: wait for the next space.
+        let long_token = format!("{} tail words follow here.", "x".repeat(100));
         let out = chunks(&[&long_token]);
-        assert_eq!(out[0], "x".repeat(170));
+        assert_eq!(out[0], "x".repeat(100));
     }
 
     #[test]
@@ -791,7 +826,7 @@ mod tests {
                 "Ok."
             ]
         );
-        let lead = "The three things you really need to know before the big trip next month with the family are";
+        let lead = "The three things you really need to know before the trip next month are";
         let mut c = SentenceChunker::new();
         assert!(
             c.push(&format!("{lead} these:")).is_empty(),
@@ -833,7 +868,9 @@ mod tests {
         let text = format!(
             "{head} and well-known sunny spots stay warm all the way through the evening hours."
         );
-        assert_eq!(chunks(&[&text]).len(), 1);
+        let out = chunks(&[&text]);
+        assert!(out.iter().all(|c| !c.ends_with("well")), "{out:?}");
+        assert_eq!(out.join(" "), text);
     }
 
     #[test]
@@ -871,7 +908,7 @@ mod tests {
 
     #[test]
     fn long_run_without_punctuation_is_split_on_space() {
-        let text = "word ".repeat(120); // 600 chars, no punctuation; first chunk cut at 160
+        let text = "word ".repeat(120); // 600 chars, no punctuation; first chunk cut at 90
         let out = chunks(&[text.trim_end()]);
         assert!(out.len() >= 2, "{out:?}");
         assert!(out[0].chars().count() <= FIRST_SOFT_CUT_CHARS, "{out:?}");

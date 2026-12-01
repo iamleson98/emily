@@ -86,7 +86,8 @@ pub enum CaptureEvent {
     MaxDurationReached,
     /// `pause_after` of non-speech followed speech (once per pause). `audio` is exactly what
     /// [`Capture::finish`] would return if the speaker stayed silent from here on (trimmed,
-    /// 16 kHz mono); in that case [`Utterance::pause_id`] equals `id`.
+    /// 16 kHz mono; the final recording may carry a little more trailing quiet); in that case
+    /// [`Utterance::pause_id`] equals `id`.
     Paused {
         /// Identifies this pause within the capture (1, 2, ...), for
         /// [`Capture::extend_end_silence`] and [`Utterance::pause_id`].
@@ -490,6 +491,18 @@ impl<C: SpeechClassifier> HubWorker<C> {
     }
 }
 
+/// What a [`CaptureEvent::Paused`] snapshot covered, to tell later whether the final recording
+/// holds the same speech.
+struct PausedSnapshot {
+    id: u32,
+    /// The sample range of the snapshot.
+    range: Range<usize>,
+    /// Frames of another voice inside it.
+    others: usize,
+    /// The last frame of the user's speech at that moment.
+    last_speech_frame: Option<usize>,
+}
+
 /// Resample → frame → classify → endpoint → accumulate. Hardware-free and generic over the
 /// classifier so it can be exercised with synthetic audio.
 struct Pipeline<C> {
@@ -509,9 +522,8 @@ struct Pipeline<C> {
     /// Consecutive smoothed non-speech frames while speaking.
     silence_run: u32,
     pauses: u32,
-    /// The pause in force: its id and the sample range its snapshot covers.
-    /// (id, sample range, frames of another voice inside it).
-    paused: Option<(u32, Range<usize>, usize)>,
+    /// The pause in force.
+    paused: Option<PausedSnapshot>,
     /// The end silence was extended for the pause in force.
     extended: bool,
     extension: Arc<AtomicU64>,
@@ -600,7 +612,7 @@ impl<C: SpeechClassifier> Pipeline<C> {
             return;
         }
         let (id, ms) = ((raw >> 32) as u32, raw as u32);
-        if self.paused.as_ref().is_some_and(|(p, _, _)| *p == id) {
+        if self.paused.as_ref().is_some_and(|p| p.id == id) {
             if ms == END_NOW {
                 // The next non-speech frame ends it; a speech frame instead resumes the pause
                 // (which restores the normal end silence), so a late request cannot cut in.
@@ -637,7 +649,12 @@ impl<C: SpeechClassifier> Pipeline<C> {
             self.pauses += 1;
             let audio = self.kept_audio(&range);
             let others = self.ignored_in(&range);
-            self.paused = Some((self.pauses, range, others));
+            self.paused = Some(PausedSnapshot {
+                id: self.pauses,
+                range,
+                others,
+                last_speech_frame: self.flags.iter().rposition(|&f| f),
+            });
             self.flush_start(emit);
             emit(CaptureEvent::Paused {
                 id: self.pauses,
@@ -809,6 +826,19 @@ impl<C: SpeechClassifier> Pipeline<C> {
         self.flush_start(emit);
     }
 
+    /// Does the snapshot of a pause hold exactly the speech of the final `range`? The snapshot
+    /// is taken moments after the voice stops, so it carries less trailing quiet than the
+    /// final recording (up to `PAD_MS` of it); that quiet is not speech, so it does not make
+    /// the early transcript any less valid. Same start, same last speech frame and the same
+    /// frames of other voices inside the snapshot are what count.
+    fn snapshot_covers_same_speech(&self, p: &PausedSnapshot, range: &Range<usize>) -> bool {
+        p.range.start == range.start
+            && p.range.end <= range.end
+            && p.last_speech_frame == self.flags.iter().rposition(|&f| f)
+            && p.others == self.ignored_in(&p.range)
+            && self.ignored_in(range) == p.others
+    }
+
     /// `samples[range]` without the frames of another voice.
     fn kept_audio(&self, range: &Range<usize>) -> Vec<f32> {
         if self.ignored_in(range) == 0 {
@@ -892,10 +922,8 @@ impl<C: SpeechClassifier> Pipeline<C> {
             let matched = self
                 .paused
                 .as_ref()
-                .filter(|(_, snapshot, others)| {
-                    *snapshot == range && *others == self.ignored_in(&range)
-                })
-                .map(|(id, _, _)| *id);
+                .filter(|p| self.snapshot_covers_same_speech(p, &range))
+                .map(|p| p.id);
             let speech_ms = if self.voice.is_some() {
                 let kept = self.flags.iter().filter(|&&f| f).count() as u32 * FRAME_MS;
                 self.endpointer.speech_ms().min(kept)
@@ -1109,6 +1137,29 @@ mod tests {
 
     fn end_now_request(id: u32) -> u64 {
         (u64::from(id) << 32) | u64::from(END_NOW)
+    }
+
+    #[test]
+    fn a_quick_pause_snapshot_still_matches_the_final_recording() {
+        // The snapshot is taken long before PAD_MS of quiet has passed; the final recording has
+        // the full padding but the same speech, so the early transcript still stands for it.
+        let mut p = Pipeline::new(
+            16_000,
+            &pause_opts(Some(32), 1500),
+            Energy,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        feed(&mut p, &tone(2_000), &mut events);
+        feed(&mut p, &silence(1_800), &mut events);
+        let snapshot = events.iter().find_map(|e| match e {
+            CaptureEvent::Paused { audio, .. } => Some(audio.len()),
+            _ => None,
+        });
+        let u = p.finish(&mut |_| {});
+        assert_eq!(u.pause_id, Some(1), "{events:?}");
+        assert!(u.samples.len() > snapshot.unwrap());
     }
 
     #[test]

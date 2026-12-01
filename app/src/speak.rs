@@ -400,6 +400,7 @@ async fn tts_worker(
         let engine = Arc::clone(&tts);
         let Sentence { text, reply } = sentence;
         let spoken_text = text.clone();
+        let synth_started = Instant::now();
         let mut job = tokio::task::spawn_blocking(move || engine.synthesize(&text));
         let finished = tokio::select! {
             biased;
@@ -411,6 +412,8 @@ async fn tts_worker(
                 if speech.samples.is_empty() {
                     continue;
                 }
+                let synth_ms = synth_started.elapsed().as_millis() as u64;
+                let gate_started = Instant::now();
                 // Synthesis above overlapped with whatever the gate waits for (the echo
                 // canceller opening); the sound itself must not be queued before it is on.
                 tokio::select! {
@@ -418,11 +421,19 @@ async fn tts_worker(
                     () = cancel.cancelled() => break,
                     () = gate.wait_ready() => {}
                 }
+                let chars = spoken_text.chars().count();
                 if !gate.enqueue_text(speech, spoken_text, reply) {
                     break;
                 }
                 report.spoken += 1;
                 if armed.swap(false, Ordering::SeqCst) {
+                    // The one line that says where the time to the first sound went.
+                    tracing::info!(
+                        chars,
+                        synth_ms,
+                        gate_wait_ms = gate_started.elapsed().as_millis() as u64,
+                        "first sentence queued"
+                    );
                     on_audio();
                 }
             }
