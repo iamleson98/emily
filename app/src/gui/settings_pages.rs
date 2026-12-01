@@ -1,0 +1,827 @@
+//! The pages of the Settings window: which rows each page has, and in which sections.
+//!
+//! A [`Page`] is a name, an icon and a function that builds its sections when the page is on
+//! screen (only the open page is built). A [`Section`] is a small heading and a card of rows.
+//! The rows themselves come from [`settings_rows`](super::settings_rows).
+
+use std::rc::Rc;
+
+use emily_core::config::SearchProvider;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{ActiveTheme as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{App, Entity, ParentElement as _, SharedString, Styled as _, div};
+
+use super::Requester;
+use super::protocol::{GuiKind, Link, Request};
+use super::settings::SettingsForm;
+use super::settings_model::{Brain, SettingsModel};
+use super::settings_rows::{
+    Row, button_row, choose, custom, dropdown, edit, enum_dropdown, key_row, request_row,
+    setup_row, slider, switch, text, toggle,
+};
+use gpui_kit::component::Disableable as _;
+
+/// A small heading over a card of rows.
+pub(super) struct Section {
+    /// The heading (none: the card stands alone).
+    pub title: Option<SharedString>,
+    /// A line of explanation under the heading.
+    pub note: Option<SharedString>,
+    /// The rows, top to bottom.
+    pub items: Vec<Row>,
+}
+
+impl Section {
+    fn new(title: &str, items: Vec<Row>) -> Self {
+        Self {
+            title: Some(title.to_owned().into()),
+            note: None,
+            items,
+        }
+    }
+
+    fn note(mut self, note: impl Into<SharedString>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+}
+
+/// Builds the sections of a page from the model, the backend and the app.
+pub(super) type BuildSections =
+    fn(&Entity<SettingsModel>, &Rc<dyn Requester>, &App) -> Vec<Section>;
+
+/// A page of the sidebar.
+pub(super) struct Page {
+    /// Its name, in the sidebar and as the page title.
+    pub title: &'static str,
+    /// Its icon in the sidebar.
+    pub icon: IconName,
+    /// Builds the sections of the page.
+    pub build: BuildSections,
+}
+
+/// Every page, in the order of the sidebar.
+pub(super) const PAGES: [Page; 7] = [
+    Page {
+        title: "General",
+        icon: IconName::User,
+        build: general,
+    },
+    Page {
+        title: "Listening",
+        icon: IconName::Mic,
+        build: listening,
+    },
+    Page {
+        title: "Voice",
+        icon: IconName::AudioLines,
+        build: voice,
+    },
+    Page {
+        title: "What I may do",
+        icon: IconName::ShieldCheck,
+        build: abilities,
+    },
+    Page {
+        title: "My brain",
+        icon: IconName::Brain,
+        build: brain,
+    },
+    Page {
+        title: "Plugins",
+        icon: IconName::Puzzle,
+        build: plugins,
+    },
+    Page {
+        title: "This computer",
+        icon: IconName::Monitor,
+        build: computer,
+    },
+];
+
+fn wake_phrase(model: &Entity<SettingsModel>, cx: &App) -> String {
+    model
+        .read(cx)
+        .init()
+        .map(|i| i.wake_phrase.clone())
+        .unwrap_or_default()
+}
+
+fn general(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
+    let phrase = wake_phrase(model, cx);
+    let (pick, open) = (Rc::clone(backend), Rc::clone(backend));
+    let login = {
+        let (reader, writer) = (model.clone(), model.clone());
+        toggle(
+            move |cx| reader.read(cx).login,
+            move |value, cx| {
+                writer.update(cx, |m, cx| {
+                    m.login = value;
+                    cx.notify();
+                });
+            },
+        )
+    };
+    vec![
+        Section::new(
+            "You",
+            vec![
+                Row::new("My name", text(model, |f| &f.name, |f, v| f.name = v)).description(
+                    format!("What I call myself. Wake phrase: \u{201C}{phrase}\u{201D}."),
+                ),
+                Row::new(
+                    "Where you live",
+                    text(model, |f| &f.home_location, |f, v| f.home_location = v),
+                )
+                .description("Used for the weather, for example London."),
+            ],
+        )
+        .note("To change the wake phrase, use the config file."),
+        Section::new(
+            "Files",
+            vec![
+                Row::new(
+                    "Workspace folder",
+                    text(model, |f| &f.workspace, |f, v| f.workspace = v),
+                )
+                .description("The only folder where I may read and write your files."),
+                button_row(
+                    "Choose a folder",
+                    "Pick the workspace folder in a dialog.",
+                    "Choose\u{2026}",
+                    move |_| pick.request(GuiKind::Settings, Request::PickFolder),
+                ),
+                button_row(
+                    "Open the folder",
+                    "Show it in the file manager.",
+                    "Open",
+                    move |_| open.request(GuiKind::Settings, Request::OpenWorkspace),
+                ),
+            ],
+        ),
+        Section::new(
+            "Startup",
+            vec![
+                Row::new("Start Emily when I log in", login)
+                    .description("Emily waits in the menu bar after you log in."),
+            ],
+        ),
+    ]
+}
+
+fn listening(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
+    let phrase = wake_phrase(model, cx);
+    let listen = [
+        ("wake", format!("Listen for \u{201C}{phrase}\u{201D}")),
+        ("click", "Only when I click or use the shortcut".to_owned()),
+        ("off", "Off".to_owned()),
+    ];
+    let listen: Vec<(&str, &str)> = listen.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    vec![
+        Section::new(
+            "Waking me up",
+            vec![
+                Row::new(
+                    "How should I listen?",
+                    enum_dropdown(model, &listen, |f| f.mode, |f, v| f.mode = v),
+                ),
+                Row::new(
+                    "Wake word sensitivity",
+                    slider(
+                        model,
+                        (0.0, 1.0, 0.05),
+                        |f| f.wake_sensitivity,
+                        |f, v| f.wake_sensitivity = v,
+                        |v| {
+                            if v < 0.34 {
+                                "Careful"
+                            } else if v < 0.67 {
+                                "Normal"
+                            } else {
+                                "Easy"
+                            }
+                            .to_owned()
+                        },
+                    ),
+                )
+                .description("Higher wakes me more easily, with more mistakes."),
+                request_row(
+                    backend,
+                    "Train the wake word",
+                    format!("Teach me how you say \u{201C}{phrase}\u{201D}."),
+                    "Train\u{2026}",
+                    || Request::TrainWake,
+                ),
+            ],
+        ),
+        Section::new(
+            "Shortcut",
+            vec![
+                Row::new("Shortcut", text(model, |f| &f.hotkey, |f, v| f.hotkey = v))
+                    .description("For example Alt+Space or Ctrl+Shift+K."),
+                Row::new(
+                    "Shortcut works like",
+                    enum_dropdown(
+                        model,
+                        &[
+                            ("hold", "Hold to talk"),
+                            ("toggle", "Press once, press again"),
+                        ],
+                        |f| f.hotkey_mode,
+                        |f, v| f.hotkey_mode = v,
+                    ),
+                ),
+                Row::new(
+                    "Show the floating orb while I talk",
+                    switch(model, |f| f.overlay, |f, v| f.overlay = v),
+                ),
+            ],
+        ),
+    ]
+}
+
+/// The voices the Japanese drop-down offers, as the config spells them.
+const JAPANESE_VOICES: [(&str, &str); 3] = [
+    ("voicevox:No.7/アナウンス", "VOICEVOX No.7, announcer"),
+    ("voicevox:No.7/ノーマル", "VOICEVOX No.7, normal"),
+    ("system:Kyoko", "macOS Kyoko"),
+];
+
+fn voice(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
+    let state = model.read(cx);
+    let voices = state.init().map(|i| i.voices.clone()).unwrap_or_default();
+    let has_voice = state.init().is_some_and(|i| i.has_voice);
+    let current_voice = state.form.voice.clone();
+    let current_mic = state.form.input_device.clone();
+    let mut mics = vec![(String::new(), "Default microphone".to_owned())];
+    mics.extend(state.mics.iter().map(|m| (m.clone(), m.clone())));
+    if !current_mic.is_empty() && !state.mics.contains(&current_mic) {
+        mics.push((current_mic.clone(), current_mic));
+    }
+    let voice_field = if voices.is_empty() {
+        text(model, |f| &f.voice, |f, v| f.voice = v)
+    } else {
+        let mut options: Vec<(String, String)> =
+            voices.into_iter().map(|v| (v.id, v.label)).collect();
+        if !options.iter().any(|(id, _)| *id == current_voice) {
+            options.push((current_voice.clone(), current_voice));
+        }
+        dropdown(
+            model,
+            options,
+            |f| f.voice.clone(),
+            |f, v| f.voice = v.to_owned(),
+        )
+    };
+    let mut japanese: Vec<(String, String)> = JAPANESE_VOICES
+        .iter()
+        .map(|(id, label)| ((*id).to_owned(), (*label).to_owned()))
+        .collect();
+    let current_ja = state.form.ja_voice.clone();
+    if !japanese.iter().any(|(id, _)| *id == current_ja) {
+        japanese.push((current_ja.clone(), current_ja));
+    }
+    let mut japanese_items = vec![
+        Row::new(
+            "Japanese voice",
+            dropdown(
+                model,
+                japanese,
+                |f| f.ja_voice.clone(),
+                |f, v| f.ja_voice = v.to_owned(),
+            ),
+        )
+        .description("Used for Japanese sentences."),
+        Row::new(
+            "Japanese speed",
+            slider(
+                model,
+                (0.5, 1.5, 0.05),
+                |f| f.japanese_speed,
+                |f, v| f.japanese_speed = v,
+                |v| format!("{v:.2}\u{d7}"),
+            ),
+        )
+        .description("How fast I read Japanese. Slower is easier to follow."),
+    ];
+    if let Some(installed) = state.voicevox_installed() {
+        let size = state
+            .init()
+            .and_then(|i| i.voicevox.as_ref())
+            .map(|v| v.size.clone())
+            .unwrap_or_default();
+        japanese_items.push(voicevox_row(model, backend, installed, &size));
+    }
+    japanese_items.push(
+        Row::new(
+            "Kanji-only text is",
+            dropdown(
+                model,
+                vec![
+                    ("ja".to_owned(), "Japanese".to_owned()),
+                    ("zh".to_owned(), "Chinese".to_owned()),
+                ],
+                |f| f.kanji_language.clone(),
+                |f, v| f.kanji_language = v.to_owned(),
+            ),
+        )
+        .description("Decides which voice reads words made only of kanji."),
+    );
+    vec![
+        Section::new(
+            "My voice",
+            vec![
+                Row::new("Voice", voice_field),
+                Row::new(
+                    "Speaking speed",
+                    slider(
+                        model,
+                        (0.5, 2.0, 0.05),
+                        |f| f.speed,
+                        |f, v| f.speed = v,
+                        |v| format!("{v:.2}\u{d7}"),
+                    ),
+                ),
+            ],
+        ),
+        Section::new("Japanese", japanese_items),
+        Section::new(
+            "Hearing you",
+            vec![
+                Row::new(
+                    "Microphone",
+                    dropdown(
+                        model,
+                        mics,
+                        |f| f.input_device.clone(),
+                        |f, v| f.input_device = v.to_owned(),
+                    ),
+                ),
+                Row::new(
+                    "Only listen to my voice",
+                    switch(model, |f| f.only_my_voice, |f, v| f.only_my_voice = v),
+                )
+                .description(if has_voice {
+                    "Your voice is saved."
+                } else {
+                    "Teach me your voice first, or this switch does nothing useful."
+                }),
+                setup_row(
+                    backend,
+                    "Teach me my voice",
+                    "I learn how you sound from a few sentences.",
+                    if has_voice {
+                        "Teach again\u{2026}"
+                    } else {
+                        "Teach me\u{2026}"
+                    },
+                    "voice",
+                ),
+            ],
+        ),
+    ]
+}
+
+/// The row that shows whether the VOICEVOX voice files are here, and downloads them.
+fn voicevox_row(
+    model: &Entity<SettingsModel>,
+    backend: &Rc<dyn Requester>,
+    installed: bool,
+    size: &str,
+) -> Row {
+    use super::events::ModelState;
+    let (model, backend) = (model.clone(), Rc::clone(backend));
+    Row::new(
+        "VOICEVOX voice files",
+        custom(move |_, _, cx| {
+            let progress = model.read(cx).voicevox_download.clone();
+            let (text, color, busy) = match (installed, progress) {
+                (true, _) => ("Installed".to_owned(), cx.theme().success, false),
+                (false, Some(ModelState::Downloading(pct))) => {
+                    (format!("Downloading\u{2026} {pct}%"), cx.theme().muted_foreground, true)
+                }
+                (false, Some(ModelState::Failed(why))) => (why, cx.theme().danger, false),
+                (false, _) => ("Not downloaded".to_owned(), cx.theme().warning, false),
+            };
+            let backend = Rc::clone(&backend);
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(div().text_sm().text_color(color).child(text))
+                .when(!installed, |row| {
+                    row.child(
+                        Button::new("download-voicevox")
+                            .label("Download")
+                            .disabled(busy)
+                            .on_click(move |_, _, _| {
+                                backend.request(GuiKind::Settings, Request::DownloadVoicevox);
+                            }),
+                    )
+                })
+        }),
+    )
+    .description(format!(
+        "The natural Japanese voices ({size}). Free for personal use; I say the credit \"VOICEVOX:<name>\" when one speaks."
+    ))
+}
+
+fn abilities(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
+    let search = model.read(cx).form.web_search;
+    let tool =
+        |title: &'static str, get: fn(&SettingsForm) -> bool, set: fn(&mut SettingsForm, bool)| {
+            Row::new(title, switch(model, get, set))
+        };
+    let mut commands = vec![
+        Row::new(
+            "Web search",
+            enum_dropdown(
+                model,
+                &[
+                    ("duck_duck_go", "DuckDuckGo (free, no key)"),
+                    ("tavily", "Tavily (needs a key)"),
+                    ("brave", "Brave Search (needs a key)"),
+                    ("none", "No web search"),
+                ],
+                |f| f.web_search,
+                |f, v| f.web_search = v,
+            ),
+        ),
+        Row::new(
+            "Commands in the terminal",
+            enum_dropdown(
+                model,
+                &[
+                    ("confirm", "Ask me before anything that changes things"),
+                    ("read_only", "Only commands that read, never change"),
+                    ("off", "Never run commands"),
+                ],
+                |f| f.run_command,
+                |f, v| f.run_command = v,
+            ),
+        )
+        .description("Safe ones run at once in the first choice."),
+        Row::new(
+            "Do what I say without asking",
+            switch(model, |f| f.trust, |f, v| f.trust = v),
+        )
+        .description("I still ask before sending messages or paying."),
+    ];
+    // The key row goes last: the rows before it keep their place when it comes and goes.
+    let key_service = match search {
+        SearchProvider::Tavily => Some(("tavily", "Tavily")),
+        SearchProvider::Brave => Some(("brave", "Brave Search")),
+        _ => None,
+    };
+    if let Some((id, label)) = key_service {
+        let ready = model.read(cx).search_key_ready(id);
+        commands.push(key_row(
+            model,
+            backend,
+            id.to_owned(),
+            label.to_owned(),
+            ready,
+        ));
+    }
+    vec![
+        Section::new(
+            "Tools",
+            vec![
+                tool("Weather", |f| f.tools.weather, |f, v| f.tools.weather = v),
+                tool(
+                    "Stock prices",
+                    |f| f.tools.stocks,
+                    |f, v| f.tools.stocks = v,
+                ),
+                tool(
+                    "Read web pages",
+                    |f| f.tools.fetch_url,
+                    |f, v| f.tools.fetch_url = v,
+                ),
+                tool(
+                    "Files in my workspace folder",
+                    |f| f.tools.files,
+                    |f, v| f.tools.files = v,
+                ),
+                tool(
+                    "Battery, memory and disk",
+                    |f| f.tools.system_status,
+                    |f, v| f.tools.system_status = v,
+                ),
+                tool(
+                    "Calendar, reminders, notes and mail drafts",
+                    |f| f.tools.mac_apps,
+                    |f, v| f.tools.mac_apps = v,
+                ),
+                tool(
+                    "Timers and alarms",
+                    |f| f.tools.timers,
+                    |f, v| f.tools.timers = v,
+                ),
+                tool(
+                    "Calculator and units",
+                    |f| f.tools.calculator,
+                    |f, v| f.tools.calculator = v,
+                ),
+                tool(
+                    "Currency rates",
+                    |f| f.tools.exchange_rates,
+                    |f, v| f.tools.exchange_rates = v,
+                ),
+            ],
+        )
+        .note("Switch off anything you do not want me to use."),
+        Section::new("Search and commands", commands),
+    ]
+}
+
+fn brain(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
+    vec![
+        brain_section(model, backend, cx, Brain::Fast, "For talking")
+            .note("A quick model for conversation."),
+        brain_section(model, backend, cx, Brain::Smart, "For hard jobs")
+            .note("A stronger model for hard jobs."),
+    ]
+}
+
+fn brain_section(
+    model: &Entity<SettingsModel>,
+    backend: &Rc<dyn Requester>,
+    cx: &App,
+    which: Brain,
+    title: &str,
+) -> Section {
+    let state = model.read(cx);
+    let provider = state.choice(which).provider.clone();
+    let mut options: Vec<(String, String)> = state
+        .init()
+        .map(|i| {
+            i.providers
+                .iter()
+                .map(|p| (p.id.clone(), p.label.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !options.iter().any(|(id, _)| *id == provider) {
+        options.push((provider.clone(), provider.clone()));
+    }
+    let info = state.provider(&provider).cloned();
+    let writer = model.clone();
+    let provider_field = {
+        let reader = model.clone();
+        choose(
+            options
+                .into_iter()
+                .map(|(v, l)| (SharedString::from(v), SharedString::from(l)))
+                .collect(),
+            move |cx| SharedString::from(reader.read(cx).choice(which).provider.clone()),
+            move |value, cx| {
+                writer.update(cx, |m, cx| {
+                    m.choose_provider(which, &value);
+                    cx.notify();
+                });
+            },
+        )
+    };
+    let model_field = match which {
+        Brain::Fast => text(model, |f| &f.fast.model, |f, v| f.fast.model = v),
+        Brain::Smart => text(model, |f| &f.smart.model, |f, v| f.smart.model = v),
+    };
+    let mut items = vec![
+        Row::new("Service", provider_field),
+        Row::new("Model", model_field),
+    ];
+    if let Some(info) = info.filter(|i| i.needs_key) {
+        if info.has_page {
+            let (backend, id) = (Rc::clone(backend), provider.clone());
+            items.push(button_row(
+                "Where do I get a key?",
+                "Opens the service's page in your browser.",
+                "Open the page",
+                move |_| {
+                    backend.request(
+                        GuiKind::Settings,
+                        Request::OpenProviderPage {
+                            provider: id.clone(),
+                        },
+                    );
+                },
+            ));
+        }
+        items.push(key_row(
+            model,
+            backend,
+            provider,
+            info.label,
+            state.key_ready(&info.id),
+        ));
+    }
+    Section::new(title, items)
+}
+
+fn plugins(model: &Entity<SettingsModel>, _backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
+    let state = model.read(cx);
+    let plugins = state.init().map(|i| i.plugins.clone()).unwrap_or_default();
+    let scorer = state.init().is_some_and(|i| i.scorer);
+    if plugins.is_empty() {
+        return vec![Section {
+            title: None,
+            note: Some("This build of Emily has no plugins.".into()),
+            items: Vec::new(),
+        }];
+    }
+    plugins
+        .into_iter()
+        .map(|plugin| {
+            let id = plugin.id.clone();
+            let enabled = state
+                .form
+                .plugins
+                .enabled
+                .get(&id)
+                .copied()
+                .unwrap_or(false);
+            let switch_field = {
+                let (reader, writer, id_read, id_write) =
+                    (model.clone(), model.clone(), id.clone(), id.clone());
+                toggle(
+                    move |cx| {
+                        reader
+                            .read(cx)
+                            .form
+                            .plugins
+                            .enabled
+                            .get(&id_read)
+                            .copied()
+                            .unwrap_or(false)
+                    },
+                    move |value, cx| {
+                        edit(&writer, cx, |form| {
+                            form.plugins.enabled.insert(id_write.clone(), value);
+                        });
+                    },
+                )
+            };
+            let mut items = vec![
+                Row::new(format!("{} is on", plugin.title), switch_field)
+                    .description(plugin.blurb.clone()),
+            ];
+            if id == "japanese" {
+                items.extend(japanese_tutor_rows(model, enabled, scorer));
+            }
+            Section::new(&plugin.title, items)
+        })
+        .collect()
+}
+
+/// The Japanese tutor's own settings, dimmed while it is switched off.
+fn japanese_tutor_rows(model: &Entity<SettingsModel>, enabled: bool, scorer: bool) -> [Row; 4] {
+    [
+        Row::new(
+            "New words per day",
+            slider(
+                model,
+                (1.0, 20.0, 1.0),
+                |f| f.plugins.japanese.new_per_day as f32,
+                |f, v| f.plugins.japanese.new_per_day = v.round() as u32,
+                |v| format!("{}", v.round() as u32),
+            ),
+        )
+        .description("How many new words a day's practice adds.")
+        .disabled(!enabled),
+        Row::new(
+            "Pause that ends my turn",
+            slider(
+                model,
+                (500.0, 4000.0, 100.0),
+                |f| f.plugins.japanese.pause_ms as f32,
+                |f, v| f.plugins.japanese.pause_ms = v.round() as u32,
+                |v| format!("{:.1} s", v / 1000.0),
+            ),
+        )
+        .description("How long you may be quiet while practising before I answer.")
+        .disabled(!enabled),
+        Row::new(
+            "Pronunciation strictness",
+            enum_dropdown(
+                model,
+                &[
+                    ("gentle", "Gentle"),
+                    ("normal", "Normal"),
+                    ("strict", "Strict"),
+                ],
+                |f| f.plugins.japanese.strictness,
+                |f, v| f.plugins.japanese.strictness = v,
+            ),
+        )
+        .description("How sure I must be before I correct a sound.")
+        .disabled(!enabled),
+        scorer_row(scorer).disabled(!enabled),
+    ]
+}
+
+/// Whether the pronunciation scorer's model is installed: a fact, not a setting.
+fn scorer_row(installed: bool) -> Row {
+    let row = Row::new(
+        "Pronunciation scoring",
+        custom(move |_, _, cx| {
+            let (text, color) = if installed {
+                ("On", cx.theme().success)
+            } else {
+                ("Off", cx.theme().muted_foreground)
+            };
+            div().text_sm().text_color(color).child(text)
+        }),
+    );
+    if installed {
+        row.description("I listen to how you say each sound, not only to the words.")
+    } else {
+        row.description("Not installed \u{2014} I\u{2019}ll grade from the transcript only.")
+    }
+}
+
+fn computer(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
+    let path = model
+        .read(cx)
+        .init()
+        .map(|i| i.config_path.clone())
+        .unwrap_or_default();
+    let help = Rc::clone(backend);
+    vec![
+        Section::new(
+            "Files and setup",
+            vec![
+                request_row(
+                    backend,
+                    "Config file",
+                    "Open it in a text editor.",
+                    "Open config file",
+                    || Request::OpenConfig,
+                ),
+                request_row(
+                    backend,
+                    "Read the config again",
+                    "After you changed it by hand.",
+                    "Reload",
+                    || Request::ReloadConfig,
+                ),
+                request_row(
+                    backend,
+                    "Memory",
+                    "The folder where I keep what I remember.",
+                    "Open memory folder",
+                    || Request::OpenMemory,
+                ),
+                setup_row(
+                    backend,
+                    "Setup",
+                    "Go through the first-run steps again.",
+                    "Run Setup again\u{2026}",
+                    "welcome",
+                ),
+                button_row(
+                    "Help",
+                    "Read how Emily works in your browser.",
+                    "Open help",
+                    move |_| {
+                        help.request(GuiKind::Settings, Request::OpenLink { link: Link::Help });
+                    },
+                ),
+            ],
+        )
+        .note(format!(
+            "The config file is at {path}. Your own notes in it are kept when you save here."
+        )),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_page_has_a_name_and_the_sidebar_order_is_stable() {
+        let names: Vec<&str> = PAGES.iter().map(|p| p.title).collect();
+        assert_eq!(
+            names,
+            [
+                "General",
+                "Listening",
+                "Voice",
+                "What I may do",
+                "My brain",
+                "Plugins",
+                "This computer"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_japanese_voice_choices_are_valid_config_spellings() {
+        for (id, label) in JAPANESE_VOICES {
+            assert!(id.contains(':'), "{id}");
+            assert!(!label.is_empty());
+        }
+    }
+}

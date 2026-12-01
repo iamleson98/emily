@@ -6,6 +6,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod app_icon;
+mod assets;
 mod calibrate;
 mod cli;
 mod errors;
@@ -22,6 +23,7 @@ mod phrases;
 mod platform;
 mod plugins;
 mod runtime;
+mod shell;
 mod speak;
 #[cfg(test)]
 mod testkit;
@@ -67,6 +69,8 @@ fn sinks_for(command: &Command) -> Sinks {
         | Command::IconSet { .. }
         | Command::InstallLoginItem
         | Command::UninstallLoginItem => Sinks::ConsoleOnly,
+        #[cfg(feature = "preview")]
+        Command::PreviewSettings { .. } => Sinks::ConsoleOnly,
     }
 }
 
@@ -109,6 +113,8 @@ async fn run_async(command: Command, ctx: &Ctx) -> Result<ExitCode> {
         | Command::IconSet { .. }
         | Command::InstallLoginItem
         | Command::UninstallLoginItem => {}
+        #[cfg(feature = "preview")]
+        Command::PreviewSettings { .. } => {}
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -127,8 +133,8 @@ fn execute(command: Command, ctx: Ctx) -> Result<ExitCode> {
                 #[cfg(windows)]
                 platform::hide_own_console();
             }
-            // The tao event loop must own the main thread; it exits the process itself.
-            tray::run(build_runtime()?, ctx, args)?;
+            // The shell's event loop must own the main thread; it exits the process itself.
+            shell::run(build_runtime()?, ctx, args)?;
         }
         Command::Keys { cmd } => cli::keys::run(cmd, &ctx)?,
         Command::Config { cmd } => cli::config_cmd::run(cmd, &ctx)?,
@@ -137,6 +143,8 @@ fn execute(command: Command, ctx: Ctx) -> Result<ExitCode> {
         Command::Plugins => cli::plugins_cmd::run(&ctx)?,
         Command::Install(args) => cli::install_cmd::run(args)?,
         Command::IconSet { dir } => app_icon::write_iconset(&dir)?,
+        #[cfg(feature = "preview")]
+        Command::PreviewSettings { dir } => gui::preview::run(&dir)?,
         Command::InstallLoginItem => cli::login_item::install()?,
         Command::UninstallLoginItem => cli::login_item::uninstall()?,
         other => {

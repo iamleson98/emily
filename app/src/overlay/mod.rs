@@ -1,345 +1,377 @@
 //! The floating orb and text card shown while Emily is awake.
 //!
-//! A small borderless, transparent, always-on-top window under the menu bar at the top right of
-//! the screen, drawn by the system web view (`wry`) from a single embedded HTML page. Rust pushes
-//! what to show with `evaluate_script`; the page animates it. Everything here runs on the main
-//! thread, driven by the tray's event loop: it is fed [`UiEvent`]s and polled for timers.
+//! A small borderless, transparent window under the menu bar at the top right of the screen,
+//! drawn by gpui. It is made of pure parts, each tested on its own, and a thin shell around them:
 //!
-//! * [`model`] decides what to show and when (pure, tested).
-//! * [`protocol`] encodes the messages in both directions (pure, tested).
-//! * [`geometry`] places the window and decides whether the pointer is over the orb (pure).
-//! * This module owns the window and the web view.
+//! * [`model`] decides what to show and when (what a conversation looks like, when to fade out).
+//! * [`protocol`] is what it decides: the [`Frame`](protocol::Frame) to draw.
+//! * [`anim`], [`motion`] and [`orb`] decide what the picture looks like at a given time: fades,
+//!   the orb's animations, how far a long sentence has scrolled.
+//! * [`card_view`] and [`palette`] decide what the text card contains and in which colours.
+//! * [`geometry`] places the window and decides whether the pointer is over the orb.
+//! * [`view`] draws a frame and a look; [`native`] does what gpui cannot (click-through).
+//! * This module owns the window and the clock.
+//!
+//! Costs nothing while idle. No window exists until a conversation first needs one; a hidden
+//! window is off screen, so nothing draws it; and the window is destroyed after a minute of
+//! being hidden. There is no frame loop: the shell wakes this module at [`Overlay::next_wake`],
+//! and that is only a model deadline, a redraw about 30 times a second while the picture is
+//! moving, or a look at the pointer 20 times a second while the overlay is on screen.
 //!
 //! The window ignores the mouse except while the pointer is over the orb, so it never gets in
-//! the way of the apps underneath. A window that ignores the mouse receives no events at all,
-//! so the page cannot tell us when the pointer arrives; the pointer position is polled instead
-//! (about 20 times a second, and only while the overlay is on screen).
-//!
-//! The web view is created when a conversation first needs it and destroyed after a minute of
-//! being hidden, so an idle Emily holds no web content process.
+//! the way of the apps underneath. A window that ignores the mouse receives no events at all, so
+//! it cannot tell us when the pointer arrives; the pointer position is polled instead.
 
+pub mod anim;
+pub mod card_view;
 pub mod geometry;
 pub mod model;
+pub mod motion;
+pub mod native;
+pub mod orb;
+pub mod palette;
 pub mod protocol;
+pub mod view;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use tao::dpi::{LogicalPosition, LogicalSize};
-use tao::event_loop::EventLoopWindowTarget;
-#[cfg(target_os = "macos")]
-use tao::platform::macos::WindowBuilderExtMacOS;
-use tao::window::{Window, WindowBuilder};
-use wry::{NewWindowResponse, WebView, WebViewBuilder};
+use anyhow::{Context as _, Result};
+use gpui_kit::{
+    App, AppContext as _, Bounds, Pixels, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, point, px, size,
+};
 
+use self::anim::{Animation, FRAME_INTERVAL};
+use self::geometry::{Placement, WINDOW_SIZE};
 use self::model::{Cmd, OverlayModel};
-use self::protocol::{PageMessage, level_script, parse_page_message, pulse_script, update_script};
-use crate::orchestrator::{Input, InputSender};
+use self::view::OverlayView;
+use crate::orchestrator::InputSender;
 use crate::ui::UiEvent;
 
-/// Window size in points: [`geometry::WINDOW_SIZE`].
-const WINDOW: (f64, f64) = geometry::WINDOW_SIZE;
 /// How often the pointer is checked while the overlay is on screen.
 const POINTER_POLL: Duration = Duration::from_millis(50);
-/// The page, compiled in.
-const PAGE: &str = include_str!("overlay.html");
-/// The address a page loaded from an HTML string has: the only place the overlay may be, and the
-/// only origin its messages are believed from.
-const PAGE_URL: &str = "about:blank";
 
-/// May the overlay's web view navigate to `url`? Only to the page it was created with: a link
-/// in a reply, a redirect or a script must never turn the always-on-top window into a browser.
-pub fn allows_navigation(url: &str) -> bool {
-    url == PAGE_URL
-}
-
-/// Is `url` the overlay page? Messages posted by anything else (a frame or a page that got in
-/// despite the navigation guard) are ignored.
-pub fn is_page_origin(url: &str) -> bool {
-    url == PAGE_URL
-}
-
-/// The live window and its web view.
+/// The live window.
 struct Live {
-    window: Window,
-    webview: WebView,
-    /// The window currently lets the mouse through.
-    passthrough: bool,
+    handle: WindowHandle<OverlayView>,
+    /// The display it was placed on.
+    placement: Placement,
+    /// Its top-left corner, in points from the top left of the primary display.
+    origin: (f64, f64),
+    /// The primary display's pixels per point.
+    scale: f64,
+    /// The pointer is over the orb, so the window catches the mouse.
+    over: bool,
 }
 
-/// The overlay: model plus (when needed) a window.
+/// The overlay: what to show, and (when needed) a window to show it in.
 pub struct Overlay {
     model: OverlayModel,
+    anim: Animation,
     enabled: bool,
-    live: Option<Live>,
-    /// Set by the page when it has loaded; the first frame is drawn then.
-    page_ready: Arc<AtomicBool>,
-    /// The latest frame has been drawn on the current page.
-    drawn_once: bool,
     inputs: InputSender,
-    /// Wakes the event loop (a page message arrived).
-    wake: Arc<dyn Fn() + Send + Sync>,
+    live: Option<Live>,
+    /// The view has not been given the model's latest frame.
+    frame_dirty: bool,
+    /// When the pointer is looked at next (only while the overlay is on screen).
+    next_pointer: Option<Instant>,
+    /// When the picture is drawn next (only while it changes).
+    next_draw: Option<Instant>,
+    /// When it was last drawn.
+    last_draw: Option<Instant>,
     /// Creating the window failed; do not try again.
     broken: bool,
 }
 
 impl Overlay {
-    /// A hidden overlay. `wake` must make the event loop run once (the page posted a message).
-    pub fn new(enabled: bool, inputs: InputSender, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+    /// A hidden overlay. Clicks on the orb go to `inputs`.
+    pub fn new(enabled: bool, inputs: InputSender) -> Self {
         Self {
             model: OverlayModel::new(),
+            anim: Animation::new(Instant::now(), false),
             enabled,
-            live: None,
-            page_ready: Arc::new(AtomicBool::new(false)),
-            drawn_once: false,
             inputs,
-            wake,
+            live: None,
+            frame_dirty: false,
+            next_pointer: None,
+            next_draw: None,
+            last_draw: None,
             broken: false,
         }
     }
 
     /// Turn the overlay on or off (`assistant.overlay`, after a config reload).
-    pub fn set_enabled(&mut self, enabled: bool) {
+    pub fn set_enabled(&mut self, enabled: bool, cx: &mut App) {
         if self.enabled == enabled {
             return;
         }
         self.enabled = enabled;
         if !enabled {
-            self.live = None;
-            self.drawn_once = false;
-            self.page_ready.store(false, Ordering::SeqCst);
+            self.destroy(cx);
             self.model = OverlayModel::new();
         }
     }
 
-    /// Show what `event` says. Main thread only.
-    pub fn handle<T: 'static>(
-        &mut self,
-        target: &EventLoopWindowTarget<T>,
-        event: &UiEvent,
-        now: Instant,
-    ) {
+    /// Follow what `event` says.
+    pub fn handle(&mut self, event: &UiEvent, now: Instant, cx: &mut App) {
         if !self.enabled || self.broken {
             return;
         }
         let cmds = self.model.apply(event, now);
-        self.run(target, cmds);
+        self.run(cmds, now, cx);
     }
 
-    /// Run due timers and follow the pointer. Call on every pass of the event loop.
-    pub fn poll<T: 'static>(&mut self, target: &EventLoopWindowTarget<T>, now: Instant) {
+    /// Run due timers: the model's, the pointer check and the next redraw.
+    pub fn poll(&mut self, now: Instant, cx: &mut App) {
         if !self.enabled || self.broken {
             return;
         }
         let cmds = self.model.tick(now);
-        self.run(target, cmds);
-        if self.page_ready.load(Ordering::SeqCst) && !self.drawn_once && self.live.is_some() {
-            self.draw();
+        self.run(cmds, now, cx);
+        if self.next_pointer.is_some_and(|at| now >= at) {
+            self.follow_pointer(now, cx);
         }
-        self.follow_pointer();
+        if self.next_draw.is_some_and(|at| now >= at) {
+            self.draw(now, cx);
+        }
     }
 
-    /// When the event loop should wake next on the overlay's behalf.
-    pub fn next_wake(&self, now: Instant) -> Option<Instant> {
+    /// When [`Overlay::poll`] must run next: a deadline of the model, the next look at the
+    /// pointer while the overlay is on screen, the next redraw while the picture moves.
+    pub fn next_wake(&self) -> Option<Instant> {
         if !self.enabled || self.broken {
             return None;
         }
-        let pointer = (self.live.is_some() && self.model.on_screen()).then(|| now + POINTER_POLL);
-        [self.model.next_deadline(), pointer]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.model.next_deadline(),
+            self.next_pointer,
+            self.next_draw,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
-    fn run<T: 'static>(&mut self, target: &EventLoopWindowTarget<T>, cmds: Vec<Cmd>) {
+    fn run(&mut self, cmds: Vec<Cmd>, now: Instant, cx: &mut App) {
         for cmd in cmds {
             match cmd {
-                Cmd::Show => {
-                    if self.live.is_none() {
-                        match self.create(target) {
-                            Ok(live) => {
-                                self.live = Some(live);
-                                self.drawn_once = false;
-                            }
-                            Err(e) => {
-                                tracing::error!("could not create the overlay: {e:#}");
-                                self.broken = true;
-                                return;
-                            }
-                        }
-                    }
-                    if let Some(live) = &self.live {
-                        live.window.set_visible(true);
-                    }
-                    self.draw();
+                Cmd::Show => self.show(now, cx),
+                Cmd::Push => self.push(now),
+                Cmd::Level(level) => {
+                    self.anim.set_level(level, now);
+                    self.schedule_draw(now);
                 }
-                Cmd::Push => self.draw(),
-                Cmd::Level(level) => self.eval(&level_script(level)),
                 Cmd::Pulse => {
-                    // A page that has not loaded yet is about to appear anyway.
-                    if self.page_ready.load(Ordering::SeqCst) {
-                        self.eval(pulse_script());
-                    }
+                    self.anim.pulse(now);
+                    self.schedule_draw(now);
                 }
-                Cmd::Hide => {
-                    if let Some(live) = &mut self.live {
-                        live.window.set_visible(false);
-                        if !live.passthrough {
-                            let _ = live.window.set_ignore_cursor_events(true);
-                            live.passthrough = true;
-                        }
-                    }
-                }
+                Cmd::Hide => self.hide(cx),
                 Cmd::Destroy => {
-                    tracing::debug!("destroying the overlay web view");
-                    self.live = None;
-                    self.drawn_once = false;
-                    self.page_ready.store(false, Ordering::SeqCst);
+                    tracing::debug!("destroying the overlay window");
+                    self.destroy(cx);
                 }
             }
         }
     }
 
-    /// Draw the current frame, once the page can take it.
-    fn draw(&mut self) {
-        if !self.page_ready.load(Ordering::SeqCst) {
+    /// Put the window on screen, creating it if there is none.
+    fn show(&mut self, now: Instant, cx: &mut App) {
+        if !native::SUPPORTED {
             return;
         }
-        self.drawn_once = true;
-        let script = update_script(self.model.frame());
-        self.eval(&script);
+        let placement = primary_placement(cx);
+        // A display that came or went while the window was hidden: place it again.
+        if self.live.as_ref().is_some_and(|l| l.placement != placement) {
+            self.destroy(cx);
+        }
+        if self.live.is_none() {
+            match self.create(placement, now, cx) {
+                Ok(live) => self.live = Some(live),
+                Err(e) => {
+                    tracing::error!("could not create the overlay: {e:#}");
+                    self.broken = true;
+                    return;
+                }
+            }
+        }
+        self.anim.set_calm(cx.reduce_motion());
+        self.push(now);
+        // Give the view the first picture before the window is shown, so it never flashes the
+        // last one.
+        self.draw(now, cx);
+        if let Some(live) = &self.live {
+            let shown = live
+                .handle
+                .update(cx, |_, window, _| native::set_visible(window, true));
+            if !matches!(shown, Ok(true)) {
+                tracing::warn!("could not show the overlay window");
+            }
+        }
+        self.next_pointer = Some(now + POINTER_POLL);
     }
 
-    fn eval(&self, script: &str) {
-        if let Some(live) = &self.live
-            && let Err(e) = live.webview.evaluate_script(script)
-        {
-            tracing::debug!("overlay script failed: {e}");
+    /// The model's frame changed: draw it soon.
+    fn push(&mut self, now: Instant) {
+        self.anim.apply(self.model.frame(), now);
+        self.frame_dirty = true;
+        self.schedule_draw(now);
+    }
+
+    /// Take the window off screen. A window that is not on screen is not drawn, and nothing
+    /// here wakes up for it any more.
+    fn hide(&mut self, cx: &mut App) {
+        self.next_pointer = None;
+        self.next_draw = None;
+        if let Some(live) = &mut self.live {
+            live.over = false;
+            let _ = live.handle.update(cx, |_, window, _| {
+                native::set_passthrough(window, true);
+                native::set_visible(window, false);
+            });
+        }
+        // The pointer is no longer over the orb; the next conversation starts from rest.
+        self.anim.set_hover(false, Instant::now());
+    }
+
+    /// Remove the window and everything that goes with it.
+    fn destroy(&mut self, cx: &mut App) {
+        if let Some(live) = self.live.take() {
+            let _ = live
+                .handle
+                .update(cx, |_, window, _| window.remove_window());
+        }
+        self.anim = Animation::new(Instant::now(), cx.reduce_motion());
+        self.frame_dirty = false;
+        self.next_pointer = None;
+        self.next_draw = None;
+        self.last_draw = None;
+    }
+
+    /// Ask for a redraw, at most [`FRAME_INTERVAL`] after the last one.
+    fn schedule_draw(&mut self, now: Instant) {
+        if self.live.is_some() && self.next_draw.is_none() {
+            self.next_draw = Some(next_draw_time(now, self.last_draw));
+        }
+    }
+
+    /// Show the view the picture at `now`, and decide whether another one is due.
+    fn draw(&mut self, now: Instant, cx: &mut App) {
+        self.next_draw = None;
+        let Some(live) = &self.live else { return };
+        self.anim.step(now);
+        let anim = &self.anim;
+        let frame = self.frame_dirty.then(|| self.model.frame().clone());
+        let moving = live.handle.update(cx, |view, _, cx| {
+            if let Some(frame) = frame {
+                view.set_frame(frame);
+            }
+            let overflows = view.overflows();
+            view.set_look(anim.look(now, overflows));
+            cx.notify();
+            anim.is_moving(now, overflows)
+        });
+        let Ok(moving) = moving else {
+            // The window is gone (closed behind our back): start afresh at the next Show.
+            self.live = None;
+            return;
+        };
+        self.frame_dirty = false;
+        self.last_draw = Some(now);
+        if moving {
+            self.next_draw = Some(now + FRAME_INTERVAL);
         }
     }
 
     /// Let the mouse through everywhere except over the orb.
-    fn follow_pointer(&mut self) {
+    fn follow_pointer(&mut self, now: Instant, cx: &mut App) {
+        self.next_pointer = Some(now + POINTER_POLL);
         let Some(live) = &mut self.live else { return };
-        if !self.model.on_screen() {
+        let over = native::cursor_global(live.scale)
+            .is_some_and(|cursor| geometry::over_orb(cursor, live.origin));
+        if over == live.over {
             return;
         }
-        let (Ok(cursor), Ok(origin)) =
-            (live.window.cursor_position(), live.window.outer_position())
-        else {
-            return;
-        };
-        let primary_scale = live
-            .window
-            .primary_monitor()
-            .map_or(1.0, |m| m.scale_factor());
-        let over = geometry::over_orb(
-            (cursor.x / primary_scale, cursor.y / primary_scale),
-            (
-                f64::from(origin.x) / live.window.scale_factor(),
-                f64::from(origin.y) / live.window.scale_factor(),
-            ),
-        );
-        let want_passthrough = !over;
-        if want_passthrough != live.passthrough
-            && live
-                .window
-                .set_ignore_cursor_events(want_passthrough)
-                .is_ok()
-        {
-            live.passthrough = want_passthrough;
+        let changed = live
+            .handle
+            .update(cx, |_, window, _| native::set_passthrough(window, !over));
+        if matches!(changed, Ok(true)) {
+            live.over = over;
+            self.anim.set_hover(over, now);
+            self.schedule_draw(now);
         }
     }
 
-    fn create<T: 'static>(&self, target: &EventLoopWindowTarget<T>) -> Result<Live> {
-        let monitor = target.primary_monitor();
-        let origin = monitor
-            .as_ref()
-            .map_or(geometry::Placement::fallback(), |m| {
-                let scale = m.scale_factor();
-                let (pos, size) = (m.position(), m.size());
-                geometry::Placement {
-                    origin: (f64::from(pos.x) / scale, f64::from(pos.y) / scale),
-                    size: (
-                        f64::from(size.width) / scale,
-                        f64::from(size.height) / scale,
-                    ),
-                }
-            });
-        let (x, y) = geometry::top_right(&origin, WINDOW);
-        let window = WindowBuilder::new()
-            .with_title("Emily")
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_always_on_top(true)
-            .with_visible_on_all_workspaces(true)
-            .with_focusable(false)
-            .with_focused(false)
-            .with_visible(false)
-            .with_inner_size(LogicalSize::new(WINDOW.0, WINDOW.1))
-            .with_position(LogicalPosition::new(x, y));
-        // No drop shadow around the transparent window (a macOS-only window option).
-        #[cfg(target_os = "macos")]
-        let window = window.with_has_shadow(false);
-        let window = window
-            .build(target)
-            .context("could not create the overlay window")?;
-        window
-            .set_ignore_cursor_events(true)
-            .context("could not make the overlay click-through")?;
-
-        self.page_ready.store(false, Ordering::SeqCst);
-        let ready = Arc::clone(&self.page_ready);
-        let wake = Arc::clone(&self.wake);
+    fn create(&self, placement: Placement, now: Instant, cx: &mut App) -> Result<Live> {
+        let origin = geometry::top_right(&placement, WINDOW_SIZE);
+        let bounds = Bounds::new(
+            point(px(origin.0 as f32), px(origin.1 as f32)),
+            size(px(WINDOW_SIZE.0 as f32), px(WINDOW_SIZE.1 as f32)),
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            // A pop-up panel: on every Space, above other windows, without taking the focus. It
+            // is put on screen by `native::set_visible` once it has its first picture.
+            kind: WindowKind::PopUp,
+            focus: false,
+            show: false,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            display_id: cx.primary_display().map(|d| d.id()),
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..WindowOptions::default()
+        };
+        let frame = self.model.frame().clone();
+        let look = Animation::new(now, cx.reduce_motion()).look(now, false);
         let inputs = self.inputs.clone();
-        let webview = WebViewBuilder::new()
-            .with_transparent(true)
-            .with_accept_first_mouse(true)
-            .with_hotkeys_zoom(false)
-            .with_html(PAGE)
-            .with_navigation_handler(|url| {
-                let allowed = allows_navigation(&url);
-                if !allowed {
-                    tracing::warn!("blocked the overlay from navigating to {url}");
-                }
-                allowed
+        let handle = cx
+            .open_window(options, move |window, cx| {
+                cx.new(|cx| OverlayView::new(frame, look, inputs, window, cx))
             })
-            .with_new_window_req_handler(|url, _| {
-                tracing::warn!("blocked the overlay from opening a window for {url}");
-                NewWindowResponse::Deny
+            .context("could not create the overlay window")?;
+        let scale = handle
+            .update(cx, |_, window, _| {
+                native::prepare(window);
+                f64::from(window.scale_factor())
             })
-            // Dropping a file on the orb must not make the web view open it.
-            .with_drag_drop_handler(|_| true)
-            .with_ipc_handler(move |request| {
-                if !is_page_origin(&request.uri().to_string()) {
-                    tracing::warn!("ignored an overlay message from {}", request.uri());
-                    return;
-                }
-                match parse_page_message(request.body()) {
-                    Some(PageMessage::Ready) => {
-                        ready.store(true, Ordering::SeqCst);
-                        wake();
-                    }
-                    Some(PageMessage::Stop) => {
-                        inputs.send(Input::Cancel);
-                    }
-                    Some(PageMessage::Start) => {
-                        inputs.send(Input::Toggle);
-                    }
-                    None => tracing::debug!("unknown overlay message"),
-                }
-            })
-            .build(&window)
-            .context("could not create the overlay web view")?;
+            .context("could not set up the overlay window")?;
         Ok(Live {
-            window,
-            webview,
-            passthrough: true,
+            handle,
+            placement,
+            origin,
+            scale,
+            over: false,
         })
     }
+}
+
+/// When to redraw, if something changed at `now` and the last redraw was at `last`.
+fn next_draw_time(now: Instant, last: Option<Instant>) -> Instant {
+    match last {
+        Some(last) => now.max(last + FRAME_INTERVAL),
+        None => now,
+    }
+}
+
+/// A rectangle in points.
+fn points(bounds: Bounds<Pixels>) -> Placement {
+    Placement {
+        origin: (
+            f64::from(bounds.origin.x.as_f32()),
+            f64::from(bounds.origin.y.as_f32()),
+        ),
+        size: (
+            f64::from(bounds.size.width.as_f32()),
+            f64::from(bounds.size.height.as_f32()),
+        ),
+    }
+}
+
+/// The primary display, where the overlay goes.
+fn primary_placement(cx: &App) -> Placement {
+    cx.primary_display()
+        .map_or_else(Placement::fallback, |d| points(d.bounds()))
 }
 
 #[cfg(test)]
@@ -347,32 +379,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_overlay_may_only_stay_on_its_own_page() {
-        assert!(allows_navigation("about:blank"));
-        for url in [
-            "https://example.com/",
-            "http://localhost:8080/",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "data:text/html,<h1>x</h1>",
-            "about:blank#x",
-            "about:srcdoc",
-            "",
-        ] {
-            assert!(!allows_navigation(url), "{url}");
-        }
+    fn redraws_are_at_most_thirty_a_second() {
+        let t0 = Instant::now();
+        // The first picture is drawn at once.
+        assert_eq!(next_draw_time(t0, None), t0);
+        // A change right after a draw waits for the frame interval.
+        let soon = t0 + Duration::from_millis(5);
+        assert_eq!(next_draw_time(soon, Some(t0)), t0 + FRAME_INTERVAL);
+        // A change long after a draw is drawn at once.
+        let later = t0 + Duration::from_secs(5);
+        assert_eq!(next_draw_time(later, Some(t0)), later);
+        assert!(FRAME_INTERVAL >= Duration::from_millis(33));
     }
 
     #[test]
-    fn only_the_overlay_page_may_talk_to_the_app() {
-        assert!(is_page_origin("about:blank"));
-        for url in [
-            "https://evil.example/",
-            "file:///tmp/x.html",
-            "about:srcdoc",
-            "",
-        ] {
-            assert!(!is_page_origin(url), "{url}");
-        }
+    fn the_pointer_is_checked_about_twenty_times_a_second() {
+        assert_eq!(POINTER_POLL, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_display_becomes_a_placement_in_points() {
+        let bounds = Bounds::new(point(px(-1920.0), px(0.0)), size(px(1920.0), px(1080.0)));
+        assert_eq!(
+            points(bounds),
+            Placement {
+                origin: (-1920.0, 0.0),
+                size: (1920.0, 1080.0)
+            }
+        );
     }
 }

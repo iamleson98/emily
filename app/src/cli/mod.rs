@@ -131,6 +131,13 @@ pub enum Command {
         /// The folder to create.
         dir: PathBuf,
     },
+    /// Developer tool: draw the Settings window into PNG files, without opening a window.
+    #[cfg(feature = "preview")]
+    #[command(hide = true)]
+    PreviewSettings {
+        /// The folder to write the pictures to.
+        dir: PathBuf,
+    },
 }
 
 /// Arguments of `emily install`.
