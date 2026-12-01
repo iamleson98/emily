@@ -7,7 +7,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::events::{GuiEvent, Outcome, ProviderInfo, SettingsInit};
+use super::events::{GuiEvent, ModelState, Outcome, ProviderInfo, SettingsInit};
 use super::settings::{ModelChoice, SettingsForm};
 
 /// The name a choice (a mode, a search service, ...) has in the config file: what a drop-down
@@ -100,6 +100,8 @@ pub struct SettingsModel {
     pub fatal: Option<String>,
     /// The latest answer about a key, with the service it was for.
     pub key_note: Option<(String, Outcome)>,
+    /// How far the VOICEVOX download has come (`None` before one was asked for).
+    pub voicevox_download: Option<ModelState>,
 }
 
 impl Default for SettingsModel {
@@ -123,12 +125,33 @@ impl SettingsModel {
             status: StatusLine::empty(),
             fatal: None,
             key_note: None,
+            voicevox_download: None,
         }
     }
 
     /// The facts from the program, once they have arrived.
     pub fn init(&self) -> Option<&SettingsInit> {
         self.init.as_ref()
+    }
+
+    /// The line next to the Save button: the answer to the latest action, or, while nothing
+    /// else needs saying, whether there is something to save.
+    pub fn footer(&self) -> StatusLine {
+        if self.saving {
+            return StatusLine::new("Saving\u{2026}", Tone::Muted);
+        }
+        match self.status.tone {
+            Tone::Bad | Tone::Warn => self.status.clone(),
+            _ if self.is_dirty() => StatusLine::new("Unsaved changes", Tone::Muted),
+            _ => self.status.clone(),
+        }
+    }
+
+    /// The Japanese voice is on this computer (or has just been downloaded). `None` where this
+    /// platform has no build of it.
+    pub fn voicevox_installed(&self) -> Option<bool> {
+        let info = self.init.as_ref()?.voicevox.as_ref()?;
+        Some(info.installed || self.voicevox_download == Some(ModelState::Done))
     }
 
     /// Something changed since the last save.
@@ -239,6 +262,12 @@ impl SettingsModel {
                     );
                 }
             }
+            GuiEvent::Model { id, state } if id == emily_tts::voicevox::install::ID => {
+                self.voicevox_download = Some(state);
+            }
+            GuiEvent::ModelsDone(outcome) if !outcome.ok => {
+                self.status = StatusLine::new(outcome.message, Tone::Bad);
+            }
             GuiEvent::KeyResult { provider, outcome } => {
                 if outcome.ok {
                     self.mark_key_saved(&provider);
@@ -284,6 +313,8 @@ mod tests {
         SettingsInit {
             settings: super::super::settings::read(&emily_core::Config::default()),
             voices: Vec::new(),
+            voicevox: None,
+            plugins: Vec::new(),
             providers: vec![provider("deepseek", true), provider("groq", false)],
             search_keys: vec![SearchKey {
                 id: "tavily".into(),
@@ -350,6 +381,56 @@ mod tests {
 
         m.login = true;
         assert_eq!(m.begin_save().expect("save").login, Some(true));
+    }
+
+    #[test]
+    fn the_footer_says_unsaved_only_when_there_is_something_to_save() {
+        let mut m = loaded();
+        assert_eq!(m.footer().text, "");
+        m.form.name = "Ada".into();
+        assert_eq!(m.footer().text, "Unsaved changes");
+        m.begin_save();
+        assert_eq!(m.footer().text, "Saving\u{2026}");
+        m.apply(GuiEvent::Saved {
+            outcome: Outcome::done(),
+            changed: true,
+        });
+        assert_eq!(m.footer().tone, Tone::Good);
+        // A problem is shown even while edits wait.
+        m.form.name = "Bob".into();
+        m.apply(GuiEvent::Notice("Config file read again.".into()));
+        assert_eq!(m.footer().text, "Config file read again.");
+    }
+
+    #[test]
+    fn the_japanese_voice_is_installed_after_its_download_finishes() {
+        use crate::gui::events::VoicevoxInfo;
+        let mut m = SettingsModel::new();
+        assert_eq!(m.voicevox_installed(), None, "no facts yet");
+        let mut facts = init();
+        facts.voicevox = Some(VoicevoxInfo {
+            installed: false,
+            size: "1.2 GB".into(),
+        });
+        m.apply(GuiEvent::SettingsInit(Box::new(facts)));
+        assert_eq!(m.voicevox_installed(), Some(false));
+        m.apply(GuiEvent::Model {
+            id: "voicevox".into(),
+            state: ModelState::Downloading(40),
+        });
+        // Other models do not count.
+        m.apply(GuiEvent::Model {
+            id: "kokoro".into(),
+            state: ModelState::Done,
+        });
+        assert_eq!(m.voicevox_installed(), Some(false));
+        m.apply(GuiEvent::Model {
+            id: "voicevox".into(),
+            state: ModelState::Done,
+        });
+        assert_eq!(m.voicevox_installed(), Some(true));
+        m.apply(GuiEvent::ModelsDone(Outcome::failure("offline")));
+        assert_eq!(m.status.tone, Tone::Bad);
     }
 
     #[test]

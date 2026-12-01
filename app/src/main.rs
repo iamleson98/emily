@@ -6,6 +6,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod app_icon;
+mod assets;
 mod calibrate;
 mod cli;
 mod errors;

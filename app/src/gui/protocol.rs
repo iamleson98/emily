@@ -177,6 +177,8 @@ pub enum Request {
     OpenConfig,
     /// Settings window: open the workspace folder.
     OpenWorkspace,
+    /// Settings window: download the VOICEVOX Japanese voice.
+    DownloadVoicevox,
     /// Settings window: open the folder where Emily keeps her memory.
     OpenMemory,
     /// Settings window: start spoken wake-word training (Emily asks for the phrase aloud).
@@ -208,6 +210,7 @@ impl Request {
             | Self::OpenConfig
             | Self::OpenWorkspace
             | Self::OpenMemory
+            | Self::DownloadVoicevox
             | Self::TrainWake
             | Self::ReloadConfig
             | Self::OpenSetup { .. } => kind == GuiKind::Settings,
@@ -300,6 +303,8 @@ mod tests {
         assert!(save.allowed_in(GuiKind::Settings));
         assert!(!save.allowed_in(GuiKind::Setup));
         assert!(!Request::PickFolder.allowed_in(GuiKind::Setup));
+        assert!(Request::DownloadVoicevox.allowed_in(GuiKind::Settings));
+        assert!(!Request::DownloadVoicevox.allowed_in(GuiKind::Setup));
         assert!(Request::TrainWake.allowed_in(GuiKind::Settings));
         assert!(!Request::TrainWake.allowed_in(GuiKind::Setup));
         assert!(Request::OpenMemory.allowed_in(GuiKind::Settings));

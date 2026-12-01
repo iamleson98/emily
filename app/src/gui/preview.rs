@@ -18,19 +18,21 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::platform::{current_headless_renderer, current_platform};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, HeadlessAppContext, WindowBounds, WindowOptions,
-    assets::Assets, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, HeadlessAppContext, WindowBounds, WindowOptions, px,
+    size,
 };
 
 use super::Requester;
-use super::events::{GuiEvent, ProviderInfo, SearchKey, SettingsInit, VoiceInfo};
+use super::events::{
+    GuiEvent, PluginInfo, ProviderInfo, SearchKey, SettingsInit, VoiceInfo, VoicevoxInfo,
+};
 use super::protocol::{GuiKind, Request};
 use super::settings::read;
-use super::settings_view::SettingsView;
+use super::settings_view::{SettingsView, apply_accent};
 
 /// The window size and the number of pages in the sidebar.
 const WINDOW: (f32, f32) = (900.0, 660.0);
-const PAGES: usize = 6;
+const PAGES: usize = 7;
 
 /// A backend that does nothing: no key store, no microphone, no files.
 struct Silent;
@@ -56,6 +58,7 @@ fn made_up_facts() -> SettingsInit {
     let mut settings = read(&emily_core::Config::default());
     settings.home_location = "London".into();
     settings.workspace = "/Users/ada/Emily".into();
+    settings.plugins.enabled.insert("japanese".into(), true);
     SettingsInit {
         settings,
         voices: vec![
@@ -68,6 +71,15 @@ fn made_up_facts() -> SettingsInit {
                 label: "George (UK, man)".into(),
             },
         ],
+        voicevox: Some(VoicevoxInfo {
+            installed: false,
+            size: "1.2 GB".into(),
+        }),
+        plugins: vec![PluginInfo {
+            id: "japanese".into(),
+            title: "Japanese tutor".into(),
+            blurb: "Practise Japanese words with their reading and pitch accent.".into(),
+        }],
         providers: vec![
             provider("deepseek", "DeepSeek", true),
             provider("anthropic", "Anthropic", false),
@@ -95,7 +107,7 @@ fn made_up_facts() -> SettingsInit {
 fn shoot(dir: &std::path::Path, page: usize, mode: ThemeMode, name: &str) -> Result<()> {
     let mut cx = HeadlessAppContext::with_platform(
         current_platform(true).text_system(),
-        Arc::new(Assets),
+        Arc::new(crate::assets::Assets),
         current_headless_renderer,
     );
     cx.update(gpui_kit::init);
@@ -121,6 +133,7 @@ fn shoot(dir: &std::path::Path, page: usize, mode: ThemeMode, name: &str) -> Res
             view.on_event(GuiEvent::SettingsInit(Box::new(made_up_facts())), cx);
         });
         Theme::change(mode, None, cx);
+        apply_accent(cx);
     });
     cx.run_until_parked();
     // Two frames: the first lays the page out, the second draws what the layout settled on.

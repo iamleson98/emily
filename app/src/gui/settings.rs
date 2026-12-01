@@ -8,6 +8,7 @@
 //! config (the existing parser and checks) before anything is written; the write itself goes
 //! through a temporary file, so a crash cannot leave half a config behind.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -49,6 +50,37 @@ pub struct ToolSwitches {
     pub exchange_rates: bool,
 }
 
+/// The Japanese tutor's own settings (`[plugins.japanese]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JapaneseSettings {
+    /// New words added to a day's practice (1 to 20).
+    pub new_per_day: u32,
+    /// How long a pause ends the person's turn while practising, in milliseconds (500 to 4000).
+    pub pause_ms: u32,
+}
+
+/// What the Japanese tutor uses when the config says nothing. These must match
+/// `plugins/japanese/src/config.rs`; a test checks it when the plugin is built in.
+impl Default for JapaneseSettings {
+    fn default() -> Self {
+        Self {
+            new_per_day: 5,
+            pause_ms: 1200,
+        }
+    }
+}
+
+/// The plugins that are compiled into this build, and their simple settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginsForm {
+    /// Each compiled-in plugin and whether it is switched on (`[plugins.<id>] enabled`).
+    pub enabled: BTreeMap<String, bool>,
+    /// The Japanese tutor's settings.
+    pub japanese: JapaneseSettings,
+}
+
 /// A provider and a model name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,6 +113,10 @@ pub struct SettingsForm {
     pub hotkey_mode: HotkeyMode,
     /// The voice (a Kokoro voice name, or a system voice name).
     pub voice: String,
+    /// The voice for Japanese, as `backend:voice` (`voicevox:No.7/アナウンス`).
+    pub ja_voice: String,
+    /// Language of text made only of kanji: `ja` or `zh`.
+    pub kanji_language: String,
     /// Speaking speed, 0.5 to 2.
     pub speed: f32,
     /// Microphone name; empty is the system default.
@@ -99,6 +135,8 @@ pub struct SettingsForm {
     pub fast: ModelChoice,
     /// Model for heavy work.
     pub smart: ModelChoice,
+    /// The plugins.
+    pub plugins: PluginsForm,
 }
 
 /// Fill the form from a config.
@@ -125,6 +163,8 @@ pub fn read(cfg: &Config) -> SettingsForm {
         hotkey: cfg.hotkey.key.clone(),
         hotkey_mode: cfg.hotkey.mode,
         voice: cfg.tts.voice.clone(),
+        ja_voice: cfg.tts.voices.get("ja").cloned().unwrap_or_default(),
+        kanji_language: cfg.tts.kanji_language.clone(),
         speed: cfg.tts.speed,
         input_device: cfg.audio.input_device.clone(),
         only_my_voice: cfg.audio.only_my_voice,
@@ -144,6 +184,30 @@ pub fn read(cfg: &Config) -> SettingsForm {
         trust: cfg.agent.trust,
         fast: choice(&cfg.llm.fast_profile),
         smart: choice(&cfg.llm.smart_profile),
+        plugins: PluginsForm {
+            enabled: crate::plugins::compiled(cfg)
+                .into_iter()
+                .map(|(id, on)| (id.to_owned(), on))
+                .collect(),
+            japanese: japanese_settings(cfg),
+        },
+    }
+}
+
+/// The tutor's numbers from `[plugins.japanese]`, or its defaults.
+fn japanese_settings(cfg: &Config) -> JapaneseSettings {
+    let default = JapaneseSettings::default();
+    let table = cfg.plugins.get("japanese");
+    let number = |key: &str, fallback: u32| {
+        table
+            .and_then(|t| t.get(key))
+            .and_then(toml::Value::as_integer)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(fallback)
+    };
+    JapaneseSettings {
+        new_per_day: number("new_per_day", default.new_per_day),
+        pause_ms: number("pause_ms", default.pause_ms),
     }
 }
 
@@ -167,6 +231,16 @@ pub fn check(form: &SettingsForm) -> Result<()> {
     plain_text("The workspace folder", &form.workspace, MAX_PATH, true)?;
     plain_text("The shortcut", &form.hotkey, 60, true)?;
     plain_text("The voice", &form.voice, 80, true)?;
+    plain_text("The Japanese voice", &form.ja_voice, 80, true)?;
+    if !matches!(form.kanji_language.as_str(), "ja" | "zh") {
+        bail!("Kanji-only text must be read as Japanese or Chinese.");
+    }
+    if !(1..=20).contains(&form.plugins.japanese.new_per_day) {
+        bail!("New words per day must be between 1 and 20.");
+    }
+    if !(500..=4000).contains(&form.plugins.japanese.pause_ms) {
+        bail!("The pause must be between 500 and 4000 milliseconds.");
+    }
     plain_text("The microphone", &form.input_device, MAX_TEXT, false)?;
     for (what, choice) in [("fast", &form.fast), ("heavy-work", &form.smart)] {
         plain_text(
@@ -362,6 +436,21 @@ pub fn apply(doc: &mut DocumentMut, form: &SettingsForm) -> Result<bool> {
         changed = true;
     }
     changed |= put_text(doc, &["tts", "voice"], &before.voice, form.voice.trim())?;
+    if before.ja_voice != form.ja_voice.trim() {
+        keep_default_voices(doc, &current)?;
+        put(
+            doc,
+            &["tts", "voices", "ja"],
+            Value::from(form.ja_voice.trim()),
+        )?;
+        changed = true;
+    }
+    changed |= put_text(
+        doc,
+        &["tts", "kanji_language"],
+        &before.kanji_language,
+        &form.kanji_language,
+    )?;
     if !close(before.speed, form.speed) {
         put(doc, &["tts", "speed"], number(form.speed))?;
         changed = true;
@@ -411,6 +500,7 @@ pub fn apply(doc: &mut DocumentMut, form: &SettingsForm) -> Result<bool> {
     }
 
     changed |= put_flag(doc, &["agent", "trust"], before.trust, form.trust)?;
+    changed |= apply_plugins(doc, &before.plugins, &form.plugins)?;
 
     for (profile, was, now) in [
         (&current.llm.fast_profile, &before.fast, trimmed(&form.fast)),
@@ -423,6 +513,59 @@ pub fn apply(doc: &mut DocumentMut, form: &SettingsForm) -> Result<bool> {
         if *was != now {
             put_profile(doc, &current, profile, was, &now)?;
             changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// A `[tts.voices]` table in the file replaces the built-in per-language voices instead of
+/// adding to them. Before the first language is written into a file that has no such table, put
+/// the voices in effect there, so the languages the person did not touch keep their voice.
+fn keep_default_voices(doc: &mut DocumentMut, current: &Config) -> Result<()> {
+    let has_table = doc
+        .get("tts")
+        .and_then(Item::as_table_like)
+        .and_then(|t| t.get("voices"))
+        .is_some();
+    if has_table {
+        return Ok(());
+    }
+    for (language, voice) in &current.tts.voices {
+        put(
+            doc,
+            &["tts", "voices", language],
+            Value::from(voice.as_str()),
+        )?;
+    }
+    Ok(())
+}
+
+/// Write the plugin switches and the Japanese tutor's numbers that differ. Only plugins this
+/// build has are touched; a number is written only when the tutor is compiled in.
+fn apply_plugins(doc: &mut DocumentMut, was: &PluginsForm, now: &PluginsForm) -> Result<bool> {
+    let mut changed = false;
+    for (id, before) in &was.enabled {
+        if let Some(after) = now.enabled.get(id) {
+            changed |= put_flag(doc, &["plugins", id, "enabled"], *before, *after)?;
+        }
+    }
+    if was.enabled.contains_key("japanese") {
+        for (key, before, after) in [
+            (
+                "new_per_day",
+                was.japanese.new_per_day,
+                now.japanese.new_per_day,
+            ),
+            ("pause_ms", was.japanese.pause_ms, now.japanese.pause_ms),
+        ] {
+            if before != after {
+                put(
+                    doc,
+                    &["plugins", "japanese", key],
+                    Value::from(i64::from(after)),
+                )?;
+                changed = true;
+            }
         }
     }
     Ok(changed)
@@ -541,6 +684,72 @@ max_tokens = 4000
         let text = std::fs::read_to_string(&path).expect("read");
         assert_eq!(changed, text != original);
         (text, Config::load_from(&path).expect("load"))
+    }
+
+    #[test]
+    fn the_japanese_voice_and_kanji_language_are_written_and_the_rest_kept() {
+        let (text, cfg) = saved(ORIGINAL, |f| {
+            f.ja_voice = "voicevox:No.7/ノーマル".into();
+            f.kanji_language = "zh".into();
+        });
+        assert_eq!(cfg.tts.voices["ja"], "voicevox:No.7/ノーマル");
+        // The Chinese voice of the defaults is untouched.
+        assert!(cfg.tts.voices.contains_key("zh"));
+        assert_eq!(cfg.tts.kanji_language, "zh");
+        assert!(text.contains("# my servers"), "{text}");
+        let (_, back) = saved(&text, |f| f.kanji_language = "ja".into());
+        assert_eq!(back.tts.kanji_language, "ja");
+    }
+
+    #[test]
+    fn a_plugin_switch_and_the_tutor_numbers_are_written_to_their_own_table() {
+        let form = form_of(ORIGINAL);
+        assert_eq!(form.plugins.japanese, JapaneseSettings::default());
+        let compiled = !form.plugins.enabled.is_empty();
+        let (text, cfg) = saved(ORIGINAL, |f| {
+            f.plugins.enabled.insert("japanese".into(), false);
+            f.plugins.japanese.new_per_day = 9;
+            f.plugins.japanese.pause_ms = 2000;
+        });
+        if compiled {
+            let table = &cfg.plugins["japanese"];
+            assert_eq!(table["enabled"].as_bool(), Some(false));
+            assert_eq!(table["new_per_day"].as_integer(), Some(9));
+            assert_eq!(table["pause_ms"].as_integer(), Some(2000));
+            assert!(text.contains("# my servers"), "{text}");
+        } else {
+            // This build has no plugins: nothing in `[plugins]` is touched.
+            assert!(cfg.plugins.is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn plugin_numbers_and_languages_are_checked() {
+        let base = form_of(ORIGINAL);
+        for change in [
+            (|f: &mut SettingsForm| f.plugins.japanese.new_per_day = 0) as fn(&mut SettingsForm),
+            |f| f.plugins.japanese.new_per_day = 21,
+            |f| f.plugins.japanese.pause_ms = 499,
+            |f| f.plugins.japanese.pause_ms = 4001,
+            |f| f.kanji_language = "fr".into(),
+            |f| f.ja_voice = "  ".into(),
+        ] {
+            let mut form = base.clone();
+            change(&mut form);
+            assert!(check(&form).is_err());
+        }
+        assert!(check(&base).is_ok());
+    }
+
+    #[cfg(feature = "plugin-japanese")]
+    #[test]
+    fn the_tutor_defaults_here_match_the_plugins_own() {
+        let theirs = emily_japanese::Config::default();
+        let ours = JapaneseSettings::default();
+        assert_eq!(
+            (ours.new_per_day, ours.pause_ms),
+            (theirs.new_per_day, theirs.pause_ms)
+        );
     }
 
     #[test]

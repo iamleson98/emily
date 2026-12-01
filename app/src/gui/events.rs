@@ -122,6 +122,26 @@ pub struct SearchKey {
     pub ready: bool,
 }
 
+/// The VOICEVOX Japanese voice, on platforms that have a build of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoicevoxInfo {
+    /// It is downloaded.
+    pub installed: bool,
+    /// Its download size, in plain words.
+    pub size: String,
+}
+
+/// A plugin this build has, as the Settings window shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginInfo {
+    /// Its id in the config.
+    pub id: String,
+    /// Its name in plain words.
+    pub title: String,
+    /// What it does, in one sentence.
+    pub blurb: String,
+}
+
 /// Everything the Settings window needs to draw itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsInit {
@@ -129,6 +149,10 @@ pub struct SettingsInit {
     pub settings: SettingsForm,
     /// Voices of the speech engine (empty when it has no list).
     pub voices: Vec<VoiceInfo>,
+    /// The Japanese voice (VOICEVOX), when this platform has it.
+    pub voicevox: Option<VoicevoxInfo>,
+    /// The plugins this build has.
+    pub plugins: Vec<PluginInfo>,
     /// The AI services.
     pub providers: Vec<ProviderInfo>,
     /// The web-search keys.

@@ -20,8 +20,8 @@ use emily_core::secrets;
 use emily_llm::{ChatRequest, LlmError, LlmProvider, Message};
 
 use super::events::{
-    DeviceCode, EnrollEnd, GuiEvent, ModelState, Outcome, ProviderInfo, SearchKey, SettingsInit,
-    SetupInit, VoiceInfo, WakeResult,
+    DeviceCode, EnrollEnd, GuiEvent, ModelState, Outcome, PluginInfo, ProviderInfo, SearchKey,
+    SettingsInit, SetupInit, VoiceInfo, VoicevoxInfo, WakeResult,
 };
 use super::protocol::{GuiKind, Link, Request, Secret, level_of, plausible_key, provider_key_page};
 use super::settings::{self, SettingsForm};
@@ -397,7 +397,10 @@ impl Backend {
                     ));
                 }
             }
-            Request::DownloadModels => self.download_models(emit),
+            Request::DownloadModels => self.download_models(emit, None),
+            Request::DownloadVoicevox => {
+                self.download_models(emit, Some(emily_tts::voicevox::install::ID.to_owned()))
+            }
             Request::Started => self.update_progress(|p| p.started = true),
             Request::StepDone { step } => {
                 if let Some(id) = step_by_name(&step) {
@@ -592,6 +595,8 @@ impl Backend {
         Ok(GuiEvent::SettingsInit(Box::new(SettingsInit {
             settings: form,
             voices,
+            voicevox: voicevox_info(),
+            plugins: plugin_infos(&cfg),
             providers,
             search_keys,
             wake_phrase: crate::tray::title_case(&cfg.assistant.wake_phrase),
@@ -673,14 +678,15 @@ impl Backend {
 
     // ----- models -----
 
-    fn download_models(&self, emit: Emitter) {
+    /// Download the models Emily needs, or just `only` (one catalog id).
+    fn download_models(&self, emit: Emitter, only: Option<String>) {
         if self.downloading.swap(true, Ordering::SeqCst) {
             return;
         }
         let flag = Arc::clone(&self.downloading);
         let config_path = self.config_path.clone();
         self.rt.spawn(async move {
-            let result = run_downloads(&emit, &config_path).await;
+            let result = run_downloads(&emit, &config_path, only.as_deref()).await;
             flag.store(false, Ordering::SeqCst);
             match result {
                 Ok(()) => {
@@ -866,6 +872,38 @@ impl Backend {
     }
 }
 
+/// The VOICEVOX voice for the Settings window: `None` where there is no build of it.
+fn voicevox_info() -> Option<VoicevoxInfo> {
+    use emily_tts::voicevox::install;
+    install::build()?;
+    let installed = emily_core::paths::models_dir().is_ok_and(|dir| install::is_installed(&dir));
+    Some(VoicevoxInfo {
+        installed,
+        size: models::human_size(install::total_size()),
+    })
+}
+
+/// The plugins this build has, named for people.
+fn plugin_infos(cfg: &Config) -> Vec<PluginInfo> {
+    crate::plugins::compiled(cfg)
+        .into_iter()
+        .map(|(id, _)| {
+            let (title, blurb) = match id {
+                "japanese" => (
+                    "Japanese tutor",
+                    "Practise Japanese words with their reading and pitch accent.",
+                ),
+                other => (other, ""),
+            };
+            PluginInfo {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                blurb: blurb.to_owned(),
+            }
+        })
+        .collect()
+}
+
 fn keystore_name() -> &'static str {
     if cfg!(target_os = "macos") {
         "the macOS Keychain"
@@ -915,11 +953,14 @@ fn open_folder(emit: &Emitter, dir: &Path) {
     }
 }
 
-async fn run_downloads(emit: &Emitter, config_path: &Path) -> Result<()> {
+async fn run_downloads(emit: &Emitter, config_path: &Path, only: Option<&str>) -> Result<()> {
     let cfg = Config::load_from(config_path)?;
     let dir = emily_core::paths::models_dir()?;
     let catalog = models::catalog();
-    for id in models::default_ids(&cfg) {
+    for id in models::default_ids(&cfg)
+        .into_iter()
+        .filter(|id| only.is_none_or(|wanted| wanted == id))
+    {
         let Some(entry) = catalog.iter().find(|e| e.id == id) else {
             continue;
         };

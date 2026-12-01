@@ -458,6 +458,7 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
     let quit_inputs = inputs.clone();
     let quit_finished = Arc::clone(&finished);
     gpui_kit::application()
+        .with_assets(crate::assets::Assets)
         // Closing the last window must not quit a menu-bar app (Windows would).
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
