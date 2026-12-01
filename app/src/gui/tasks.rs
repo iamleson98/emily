@@ -345,6 +345,11 @@ impl Backend {
         *locked(&self.start_at) = step;
     }
 
+    /// The step the next Setup window should open at, if one was asked for (it is used up).
+    pub fn take_start_at(&self) -> Option<String> {
+        locked(&self.start_at).take()
+    }
+
     /// A window closed: stop what it was doing.
     pub fn window_closed(&self) {
         self.stop_audio();

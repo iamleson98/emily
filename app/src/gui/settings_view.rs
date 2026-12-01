@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, FontWeight, Hsla,
@@ -24,6 +24,7 @@ use gpui_kit::{
 
 use super::Requester;
 use super::events::GuiEvent;
+use super::look::{accent, apply_look};
 use super::protocol::{GuiKind, Request};
 use super::settings_model::{SettingsModel, Tone};
 use super::settings_pages::{PAGES, Section};
@@ -76,11 +77,6 @@ impl SettingsWindow {
 
 // ----- the look -----
 
-/// Emily's accent: the violet of the orb.
-fn accent(dark: bool) -> Hsla {
-    rgb(if dark { 0x8478ff } else { 0x6a5cff }).into()
-}
-
 /// The colours of the frame, for the light or the dark look.
 struct Look {
     /// Behind everything.
@@ -114,41 +110,6 @@ fn look(dark: bool) -> Look {
             secondary: color(0x6c6c72),
         }
     }
-}
-
-/// Follow the system's light or dark look and put Emily's accent on the controls.
-fn apply_look(window: &mut Window, cx: &mut App) {
-    Theme::sync_system_appearance(Some(window), cx);
-    apply_accent(cx);
-}
-
-/// Put Emily's accent and text size on the theme in force (after any change of its mode).
-pub(super) fn apply_accent(cx: &mut App) {
-    let theme = Theme::global_mut(cx);
-    let accent = accent(theme.is_dark());
-    let white: Hsla = rgb(0xffffff).into();
-    theme.font_size = px(14.);
-    // Each colour lives twice in the theme: as a field and as a token the buttons read.
-    macro_rules! paint {
-        ($($field:ident = $color:expr),+ $(,)?) => {$(
-            let color: Hsla = $color;
-            theme.$field = color;
-            theme.tokens.$field = color.into();
-        )+};
-    }
-    paint!(
-        primary = accent,
-        primary_hover = accent.opacity(0.9),
-        primary_active = accent.opacity(0.8),
-        primary_foreground = white,
-        button_primary = accent,
-        button_primary_hover = accent.opacity(0.9),
-        button_primary_active = accent.opacity(0.8),
-        button_primary_foreground = white,
-        ring = accent,
-        switch = accent,
-        slider_bar = accent,
-    );
 }
 
 // ----- the view -----

@@ -6,26 +6,22 @@
 //! * [`status`] decides what is missing and which step comes next (pure, tested).
 //! * [`tasks`] does the work behind the buttons: keys, downloads, microphone, voice.
 //!
-//! The windows themselves are being moved from a web view to gpui; until they are back, `Gui`
-//! cannot open them.
+//! * [`settings_model`] / [`setup_model`] hold what each window knows and decides (pure,
+//!   tested); `settings_view` / `setup_view` draw them with gpui.
 
-// Nothing calls the backend until the gpui windows are back (they are its only users), so for
-// now most of it is unused. The marks come off with the windows.
-#[allow(dead_code)]
 pub mod events;
+mod look;
 #[cfg(feature = "preview")]
 pub mod preview;
-#[allow(dead_code)]
 pub mod protocol;
-#[allow(dead_code)]
 pub mod settings;
 pub mod settings_model;
 mod settings_pages;
 mod settings_rows;
 mod settings_view;
-#[allow(dead_code)]
+pub mod setup_model;
+mod setup_view;
 pub mod status;
-#[allow(dead_code)]
 pub mod tasks;
 
 use std::rc::Rc;
@@ -34,12 +30,12 @@ use std::sync::Arc;
 pub use self::events::GuiEvent;
 pub use self::protocol::{GuiKind, level_of};
 use self::settings_view::SettingsWindow;
+use self::setup_view::SetupWindow;
 use self::tasks::Backend;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use gpui_kit::App;
 
 /// What the windows (and their background work) ask the shell to do.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum GuiMsg {
     /// Tell the window of this kind about something.
@@ -55,7 +51,6 @@ pub enum GuiMsg {
 }
 
 /// How the work behind a window talks back to it.
-#[allow(dead_code)]
 #[derive(Clone)]
 pub struct Emitter {
     kind: GuiKind,
@@ -95,7 +90,13 @@ pub trait Requester {
 
 impl Requester for Arc<Backend> {
     fn request(&self, kind: GuiKind, request: protocol::Request) {
-        self.handle(kind, request);
+        // Each window may only send its own requests (a bug in one must not move the other's
+        // progress or save settings from the wrong place).
+        if request.allowed_in(kind) {
+            self.handle(kind, request);
+        } else {
+            tracing::warn!("the {kind:?} window may not send {request:?}");
+        }
     }
 
     fn window_closed(&self) {
@@ -108,6 +109,7 @@ impl Requester for Arc<Backend> {
 pub struct Gui {
     backend: Arc<Backend>,
     settings: Option<SettingsWindow>,
+    setup: Option<SetupWindow>,
 }
 
 impl Gui {
@@ -116,6 +118,7 @@ impl Gui {
         Self {
             backend,
             settings: None,
+            setup: None,
         }
     }
 
@@ -138,25 +141,49 @@ impl Gui {
                 }
                 Ok(())
             }
-            GuiKind::Setup => bail!("the Setup window is not available yet"),
+            GuiKind::Setup => {
+                // A new window starts where the backend says (`set_start_at`, read when it
+                // answers `Request::Ready`).
+                if let Some(window) = self.setup.as_ref().filter(|w| w.is_open(cx)) {
+                    window.activate(cx);
+                    // Asked to start at a step (from Settings): go there now.
+                    if let Some(step) = self.backend.take_start_at() {
+                        window.deliver(GuiEvent::Goto(step), cx);
+                    }
+                } else {
+                    self.setup = Some(SetupWindow::open(cx, Rc::new(Arc::clone(&self.backend)))?);
+                }
+                Ok(())
+            }
         }
     }
 
     /// Hand an event from the background work to the window of `kind` (ignored when closed).
     pub fn deliver(&mut self, kind: GuiKind, event: GuiEvent, cx: &mut App) {
-        if kind == GuiKind::Settings
-            && let Some(window) = self.settings.as_ref().filter(|w| w.is_open(cx))
-        {
-            window.deliver(event, cx);
+        match kind {
+            GuiKind::Settings => {
+                if let Some(window) = self.settings.as_ref().filter(|w| w.is_open(cx)) {
+                    window.deliver(event, cx);
+                }
+            }
+            GuiKind::Setup => {
+                if let Some(window) = self.setup.as_ref().filter(|w| w.is_open(cx)) {
+                    window.deliver(event, cx);
+                }
+            }
         }
     }
 
     /// Close the window of `kind`.
     pub fn close(&mut self, kind: GuiKind, cx: &mut App) {
-        if kind == GuiKind::Settings {
-            self.settings = None;
+        match kind {
+            GuiKind::Settings => self.settings = None,
+            GuiKind::Setup => {
+                if let Some(window) = self.setup.take() {
+                    window.close(cx);
+                }
+            }
         }
-        let _ = cx;
         self.backend.window_closed();
     }
 }
