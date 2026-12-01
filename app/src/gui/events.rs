@@ -4,6 +4,8 @@
 //! (key checks, downloads, the microphone, the voice) answers and reports progress with these
 //! typed events. They carry plain data, never markup, and each window picks the ones it needs.
 
+use emily_plugin::{Manifest, Status as PluginStatus};
+
 use super::settings::SettingsForm;
 use super::status::{Status, StepInfo};
 
@@ -134,12 +136,10 @@ pub struct VoicevoxInfo {
 /// A plugin this build has, as the Settings window shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginInfo {
-    /// Its id in the config.
-    pub id: String,
-    /// Its name in plain words.
-    pub title: String,
-    /// What it does, in one sentence.
-    pub blurb: String,
+    /// What the plugin says about itself: name, blurb and settings.
+    pub manifest: &'static Manifest,
+    /// Its read-only status lines.
+    pub status: Vec<PluginStatus>,
 }
 
 /// Everything the Settings window needs to draw itself.
@@ -153,8 +153,6 @@ pub struct SettingsInit {
     pub voicevox: Option<VoicevoxInfo>,
     /// The plugins this build has.
     pub plugins: Vec<PluginInfo>,
-    /// The pronunciation scorer's model files are installed.
-    pub scorer: bool,
     /// The AI services.
     pub providers: Vec<ProviderInfo>,
     /// The web-search keys.

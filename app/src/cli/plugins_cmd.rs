@@ -14,10 +14,15 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         println!("No plugins are compiled into this build.");
         return Ok(());
     }
-    for (id, enabled) in compiled {
-        println!("{id}: {}", if enabled { "enabled" } else { "disabled" });
+    for (manifest, enabled) in compiled {
+        let state = if enabled { "enabled" } else { "disabled" };
+        println!("{} ({}): {state}", manifest.title, manifest.id);
     }
-    let set = plugins::build(&cfg, CardSink::none())?;
+    let built = plugins::build(&cfg, CardSink::none())?;
+    for failure in &built.failures {
+        println!("Could not start {failure}");
+    }
+    let set = built.set;
     let tools: Vec<String> = set.tools().iter().map(|tool| tool.spec().name).collect();
     if !tools.is_empty() {
         println!("Tools: {}", tools.join(", "));

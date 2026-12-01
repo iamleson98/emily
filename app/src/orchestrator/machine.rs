@@ -1288,15 +1288,9 @@ impl Machine {
                     self.speak_next_announcement(out);
                 }
             }
-            Event::Input(Input::ReloadConfig) => {
-                if self.phase == Phase::Idle {
-                    out.push(Action::Reload);
-                } else {
-                    out.push(Action::Notify(
-                        "Busy right now; reload the config when Emily is idle.".into(),
-                    ));
-                }
-            }
+            // Always rebuild: a finished reload is parked until Emily is idle, so a save made
+            // during a conversation still takes effect afterwards.
+            Event::Input(Input::ReloadConfig) => out.push(Action::Reload),
             Event::Wake { kind, own_name, at } => self.wake(kind, own_name, at, out),
             Event::BargeIn { at } => self.barge_in(at, now, out),
             Event::ResumeAfterFastEnd { job, at } => self.resume_after_fast_end(job, at, now, out),
@@ -2293,12 +2287,11 @@ mod tests {
     }
 
     #[test]
-    fn reload_only_when_idle() {
+    fn reload_is_started_even_when_busy() {
         let mut s = Sim::new(HotkeyMode::Hold);
         assert_eq!(s.input(0, Input::ReloadConfig), vec![Action::Reload]);
         s.press_and_open(1);
-        let a = s.input(2, Input::ReloadConfig);
-        assert!(matches!(a.as_slice(), [Action::Notify(_)]));
+        assert_eq!(s.input(2, Input::ReloadConfig), vec![Action::Reload]);
     }
 
     #[test]
@@ -3304,7 +3297,7 @@ mod tests {
         let job = s.through_a_reply();
         s.at(5000, Event::JobFinished { job });
         let a = s.input(5100, Input::ReloadConfig);
-        assert!(matches!(a.as_slice(), [Action::Notify(_)]));
+        assert_eq!(a, vec![Action::Reload]);
         let a = s.input(5200, Input::Shutdown);
         assert_eq!(
             a,

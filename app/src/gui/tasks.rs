@@ -602,7 +602,6 @@ impl Backend {
             voices,
             voicevox: voicevox_info(),
             plugins: plugin_infos(&cfg),
-            scorer: scorer_installed(),
             providers,
             search_keys,
             wake_phrase: crate::tray::title_case(&cfg.assistant.wake_phrase),
@@ -889,39 +888,20 @@ fn voicevox_info() -> Option<VoicevoxInfo> {
     })
 }
 
-/// The Japanese pronunciation scorer's model files are in the models folder.
-fn scorer_installed() -> bool {
-    #[cfg(feature = "plugin-japanese")]
-    {
-        use emily_japanese::score::{DIR, MODEL_FILE, VOCAB_FILE};
-        !cfg!(windows)
-            && emily_core::paths::models_dir().is_ok_and(|dir| {
-                dir.join(DIR).join(MODEL_FILE).is_file() && dir.join(DIR).join(VOCAB_FILE).is_file()
-            })
-    }
-    #[cfg(not(feature = "plugin-japanese"))]
-    {
-        false
-    }
-}
-
-/// The plugins this build has, named for people.
+/// The plugins this build has, with their status lines.
 fn plugin_infos(cfg: &Config) -> Vec<PluginInfo> {
+    let mut statuses = emily_core::paths::models_dir()
+        .map(|dir| crate::plugins::statuses(&dir))
+        .unwrap_or_default();
     crate::plugins::compiled(cfg)
         .into_iter()
-        .map(|(id, _)| {
-            let (title, blurb) = match id {
-                "japanese" => (
-                    "Japanese tutor",
-                    "Practise Japanese words with their reading and pitch accent.",
-                ),
-                other => (other, ""),
-            };
-            PluginInfo {
-                id: id.to_owned(),
-                title: title.to_owned(),
-                blurb: blurb.to_owned(),
-            }
+        .map(|(manifest, _)| PluginInfo {
+            manifest,
+            status: statuses
+                .iter_mut()
+                .find(|(id, _)| *id == manifest.id)
+                .map(|(_, lines)| std::mem::take(lines))
+                .unwrap_or_default(),
         })
         .collect()
 }

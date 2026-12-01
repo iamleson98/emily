@@ -608,6 +608,9 @@ pub struct Orchestrator {
     models_dir: Option<PathBuf>,
     /// A reload is building its runtime in the background.
     reload_in_flight: bool,
+    /// Another save came while one reload was building: build once more when it is done, so
+    /// the newest file wins.
+    reload_again: bool,
     /// A finished reload waiting for the machine to go idle.
     parked: Option<Box<Runtime>>,
     shutdown_requested: bool,
@@ -703,6 +706,7 @@ impl Orchestrator {
             next_training: 0,
             models_dir: emily_core::paths::models_dir().ok(),
             reload_in_flight: false,
+            reload_again: false,
             parked: None,
             shutdown_requested: false,
             terminal: false,
@@ -905,6 +909,9 @@ impl Orchestrator {
             TaskMsg::Reloaded(result) => {
                 self.reload_in_flight = false;
                 self.on_reloaded(result);
+                if std::mem::take(&mut self.reload_again) {
+                    self.start_reload();
+                }
             }
             TaskMsg::BargeIn { at, speech_ms } => self.on_barge_in(at, speech_ms, now).await,
             TaskMsg::ResumeSpeech(found) => self.on_resume_speech(found, now).await,
@@ -2356,11 +2363,14 @@ impl Orchestrator {
     }
 
     /// Rebuild the runtime in the background from the new config, sharing every component whose
-    /// settings did not change. At most one reload runs at a time.
+    /// settings did not change. At most one reload runs at a time; a request that comes while
+    /// one builds is remembered and runs right after it, so a newer save is never dropped.
     fn start_reload(&mut self) {
         if self.reload_in_flight {
-            self.ui
-                .emit(UiEvent::Notice("Already reloading the config.".into()));
+            self.reload_again = true;
+            self.ui.emit(UiEvent::Notice(
+                "Already reloading the config; I'll load it again after.".into(),
+            ));
             return;
         }
         self.reload_in_flight = true;
@@ -3648,7 +3658,8 @@ mod tests {
     // ---- reload (#9) ------------------------------------------------------------------------
 
     #[tokio::test]
-    async fn only_one_reload_runs_at_a_time_and_a_finished_one_is_applied_when_idle() {
+    async fn one_reload_runs_at_a_time_a_second_save_runs_after_it_and_a_finished_one_is_applied_when_idle()
+     {
         let (mut o, ui) = orchestrator().await;
         o.last_user_text = Some("what is the weather".into());
         let before = Arc::clone(&o.rt.cfg);
@@ -3658,10 +3669,17 @@ mod tests {
         assert!(o.reload_in_flight);
         assert_eq!(
             ui.notices(),
-            vec!["Reloading config…", "Already reloading the config."]
+            vec![
+                "Reloading config…",
+                "Already reloading the config; I'll load it again after."
+            ]
         );
+        assert!(o.reload_again);
 
-        pump(&mut o).await; // the one reload finishes
+        pump(&mut o).await; // the first reload finishes and the second one starts
+        assert!(o.reload_in_flight, "the newer save is loaded too");
+        assert!(!o.reload_again);
+        pump(&mut o).await; // the second finishes
         assert!(!o.reload_in_flight);
         assert!(o.parked.is_none());
         assert!(!Arc::ptr_eq(&before, &o.rt.cfg), "the new runtime is live");

@@ -65,7 +65,6 @@ fn made_up_facts() -> SettingsInit {
     let mut settings = read(&emily_core::Config::default());
     settings.home_location = "London".into();
     settings.workspace = "/Users/ada/Emily".into();
-    settings.plugins.enabled.insert("japanese".into(), true);
     SettingsInit {
         settings,
         voices: vec![
@@ -82,12 +81,17 @@ fn made_up_facts() -> SettingsInit {
             installed: false,
             size: "1.2 GB".into(),
         }),
-        plugins: vec![PluginInfo {
-            id: "japanese".into(),
-            title: "Japanese tutor".into(),
-            blurb: "Practise Japanese words with their reading and pitch accent.".into(),
-        }],
-        scorer: false,
+        plugins: crate::plugins::compiled(&emily_core::Config::default())
+            .into_iter()
+            .map(|(manifest, _)| PluginInfo {
+                manifest,
+                status: crate::plugins::statuses(std::path::Path::new("/nonexistent"))
+                    .into_iter()
+                    .find(|(id, _)| *id == manifest.id)
+                    .map(|(_, lines)| lines)
+                    .unwrap_or_default(),
+            })
+            .collect(),
         providers: vec![
             provider("deepseek", "DeepSeek", true),
             provider("anthropic", "Anthropic", false),

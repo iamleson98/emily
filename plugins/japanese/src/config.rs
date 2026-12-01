@@ -3,6 +3,11 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+/// Smallest and largest `new_per_day`.
+pub(crate) const NEW_PER_DAY: (i64, i64) = (1, 20);
+/// Smallest and largest `pause_ms`.
+pub(crate) const PAUSE_MS: (i64, i64) = (500, 4000);
+
 /// Settings of the tutor. Every key is optional.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -60,15 +65,17 @@ impl Config {
         let config: Self = value
             .try_into()
             .context("invalid [plugins.japanese] settings")?;
-        if !(1..=20).contains(&config.new_per_day) {
+        let (low, high) = NEW_PER_DAY;
+        if !(low..=high).contains(&i64::from(config.new_per_day)) {
             bail!(
-                "[plugins.japanese] new_per_day must be between 1 and 20 (it is {})",
+                "[plugins.japanese] new_per_day must be between {low} and {high} (it is {})",
                 config.new_per_day
             );
         }
-        if !(500..=4000).contains(&config.pause_ms) {
+        let (low, high) = PAUSE_MS;
+        if !(low..=high).contains(&i64::from(config.pause_ms)) {
             bail!(
-                "[plugins.japanese] pause_ms must be between 500 and 4000 (it is {})",
+                "[plugins.japanese] pause_ms must be between {low} and {high} (it is {})",
                 config.pause_ms
             );
         }

@@ -50,52 +50,17 @@ pub struct ToolSwitches {
     pub exchange_rates: bool,
 }
 
-/// How sure the pronunciation scorer must be before it corrects a sound
-/// (`[plugins.japanese] strictness`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Strictness {
-    /// Correct only clear mistakes.
-    Gentle,
-    /// The tuned default.
-    #[default]
-    Normal,
-    /// Correct smaller slips too.
-    Strict,
-}
+/// A plugin setting's value in the form.
+pub use emily_plugin::Value as PluginValue;
 
-/// The Japanese tutor's own settings (`[plugins.japanese]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct JapaneseSettings {
-    /// New words added to a day's practice (1 to 20).
-    pub new_per_day: u32,
-    /// How long a pause ends the person's turn while practising, in milliseconds (500 to 4000).
-    pub pause_ms: u32,
-    /// How sure I must be before I correct a sound.
-    pub strictness: Strictness,
-}
-
-/// What the Japanese tutor uses when the config says nothing. These must match
-/// `plugins/japanese/src/config.rs`; a test checks it when the plugin is built in.
-impl Default for JapaneseSettings {
-    fn default() -> Self {
-        Self {
-            new_per_day: 5,
-            pause_ms: 1200,
-            strictness: Strictness::Normal,
-        }
-    }
-}
-
-/// The plugins that are compiled into this build, and their simple settings.
+/// The plugins that are compiled into this build, and their settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginsForm {
     /// Each compiled-in plugin and whether it is switched on (`[plugins.<id>] enabled`).
     pub enabled: BTreeMap<String, bool>,
-    /// The Japanese tutor's settings.
-    pub japanese: JapaneseSettings,
+    /// Each plugin's settings by plugin id, then by config key, as its manifest lists them.
+    pub values: BTreeMap<String, BTreeMap<String, PluginValue>>,
 }
 
 /// A provider and a model name.
@@ -204,36 +169,49 @@ pub fn read(cfg: &Config) -> SettingsForm {
         trust: cfg.agent.trust,
         fast: choice(&cfg.llm.fast_profile),
         smart: choice(&cfg.llm.smart_profile),
-        plugins: PluginsForm {
-            enabled: crate::plugins::compiled(cfg)
-                .into_iter()
-                .map(|(id, on)| (id.to_owned(), on))
-                .collect(),
-            japanese: japanese_settings(cfg),
-        },
+        plugins: plugins_form(cfg),
     }
 }
 
-/// The tutor's numbers from `[plugins.japanese]`, or its defaults.
-fn japanese_settings(cfg: &Config) -> JapaneseSettings {
-    let default = JapaneseSettings::default();
-    let table = cfg.plugins.get("japanese");
-    let number = |key: &str, fallback: u32| {
-        table
-            .and_then(|t| t.get(key))
-            .and_then(toml::Value::as_integer)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(fallback)
+/// The plugin switches and settings from the config: each value as written if it is valid for
+/// its manifest, else the manifest's default.
+fn plugins_form(cfg: &Config) -> PluginsForm {
+    let mut form = PluginsForm {
+        enabled: BTreeMap::new(),
+        values: BTreeMap::new(),
     };
-    JapaneseSettings {
-        new_per_day: number("new_per_day", default.new_per_day),
-        pause_ms: number("pause_ms", default.pause_ms),
-        strictness: table
-            .and_then(|t| t.get("strictness"))
-            .and_then(toml::Value::as_str)
-            .and_then(|word| serde_json::from_value(serde_json::Value::from(word)).ok())
-            .unwrap_or(default.strictness),
+    for (manifest, on) in crate::plugins::compiled(cfg) {
+        form.enabled.insert(manifest.id.to_owned(), on);
+        let table = cfg.plugins.get(manifest.id);
+        let values = manifest
+            .settings
+            .iter()
+            .map(|setting| {
+                let value = table
+                    .and_then(|t| t.get(setting.key))
+                    .and_then(|v| setting.from_toml(v))
+                    .unwrap_or_else(|| setting.default_value());
+                (setting.key.to_owned(), value)
+            })
+            .collect();
+        form.values.insert(manifest.id.to_owned(), values);
     }
+    form
+}
+
+/// Check every plugin setting against its manifest.
+fn check_plugins(form: &PluginsForm) -> Result<()> {
+    for manifest in crate::plugins::manifests() {
+        let Some(values) = form.values.get(manifest.id) else {
+            continue;
+        };
+        for setting in manifest.settings {
+            if let Some(value) = values.get(setting.key) {
+                setting.check(value).map_err(|e| anyhow::anyhow!(e))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn plain_text(what: &str, value: &str, max: usize, required: bool) -> Result<()> {
@@ -260,12 +238,7 @@ pub fn check(form: &SettingsForm) -> Result<()> {
     if !matches!(form.kanji_language.as_str(), "ja" | "zh") {
         bail!("Kanji-only text must be read as Japanese or Chinese.");
     }
-    if !(1..=20).contains(&form.plugins.japanese.new_per_day) {
-        bail!("New words per day must be between 1 and 20.");
-    }
-    if !(500..=4000).contains(&form.plugins.japanese.pause_ms) {
-        bail!("The pause must be between 500 and 4000 milliseconds.");
-    }
+    check_plugins(&form.plugins)?;
     if !(0.5..=1.5).contains(&form.japanese_speed) {
         bail!("The Japanese speed must be between 0.5 and 1.5.");
     }
@@ -572,8 +545,8 @@ fn keep_default_voices(doc: &mut DocumentMut, current: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Write the plugin switches and the Japanese tutor's numbers that differ. Only plugins this
-/// build has are touched; a number is written only when the tutor is compiled in.
+/// Write the plugin switches and setting values that differ. Only plugins this build has are
+/// touched (`was` lists exactly those).
 fn apply_plugins(doc: &mut DocumentMut, was: &PluginsForm, now: &PluginsForm) -> Result<bool> {
     let mut changed = false;
     for (id, before) in &was.enabled {
@@ -581,30 +554,20 @@ fn apply_plugins(doc: &mut DocumentMut, was: &PluginsForm, now: &PluginsForm) ->
             changed |= put_flag(doc, &["plugins", id, "enabled"], *before, *after)?;
         }
     }
-    if was.enabled.contains_key("japanese") {
-        for (key, before, after) in [
-            (
-                "new_per_day",
-                was.japanese.new_per_day,
-                now.japanese.new_per_day,
-            ),
-            ("pause_ms", was.japanese.pause_ms, now.japanese.pause_ms),
-        ] {
-            if before != after {
-                put(
-                    doc,
-                    &["plugins", "japanese", key],
-                    Value::from(i64::from(after)),
-                )?;
-                changed = true;
-            }
-        }
-        if was.japanese.strictness != now.japanese.strictness {
-            put(
-                doc,
-                &["plugins", "japanese", "strictness"],
-                Value::from(name_of(&now.japanese.strictness)?),
-            )?;
+    for (id, before) in &was.values {
+        let Some(after) = now.values.get(id) else {
+            continue;
+        };
+        for (key, old) in before {
+            let Some(new) = after.get(key).filter(|new| *new != old) else {
+                continue;
+            };
+            let value = match new {
+                PluginValue::Number(n) => Value::from(*n),
+                PluginValue::Choice(word) => Value::from(word.as_str()),
+                PluginValue::Toggle(on) => Value::from(*on),
+            };
+            put(doc, &["plugins", id, key], value)?;
             changed = true;
         }
     }
@@ -741,38 +704,78 @@ max_tokens = 4000
         assert_eq!(back.tts.kanji_language, "ja");
     }
 
-    #[test]
-    fn a_plugin_switch_and_the_tutor_numbers_are_written_to_their_own_table() {
-        let form = form_of(ORIGINAL);
-        assert_eq!(form.plugins.japanese, JapaneseSettings::default());
-        let compiled = !form.plugins.enabled.is_empty();
-        let (text, cfg) = saved(ORIGINAL, |f| {
-            f.plugins.enabled.insert("japanese".into(), false);
-            f.plugins.japanese.new_per_day = 9;
-            f.plugins.japanese.pause_ms = 2000;
-            f.plugins.japanese.strictness = Strictness::Strict;
-        });
-        if compiled {
-            let table = &cfg.plugins["japanese"];
-            assert_eq!(table["enabled"].as_bool(), Some(false));
-            assert_eq!(table["new_per_day"].as_integer(), Some(9));
-            assert_eq!(table["pause_ms"].as_integer(), Some(2000));
-            assert_eq!(table["strictness"].as_str(), Some("strict"));
-            assert!(text.contains("# my servers"), "{text}");
-        } else {
-            // This build has no plugins: nothing in `[plugins]` is touched.
-            assert!(cfg.plugins.is_empty(), "{text}");
-        }
+    /// Set one plugin value in a form.
+    fn set_value(form: &mut SettingsForm, id: &str, key: &str, value: PluginValue) {
+        form.plugins
+            .values
+            .get_mut(id)
+            .and_then(|v| v.get_mut(key))
+            .map(|slot| *slot = value)
+            .expect("a setting of a compiled plugin");
     }
 
     #[test]
-    fn plugin_numbers_and_languages_are_checked() {
+    fn a_plugin_switch_and_its_values_are_written_to_its_own_table() {
+        let form = form_of(ORIGINAL);
+        assert_eq!(form.plugins.values["demo"]["count"], PluginValue::Number(3));
+        assert_eq!(
+            form.plugins.values["demo"]["mode"],
+            PluginValue::Choice("slow".into())
+        );
+        let (text, cfg) = saved(ORIGINAL, |f| {
+            f.plugins.enabled.insert("demo".into(), true);
+            set_value(f, "demo", "count", PluginValue::Number(7));
+            set_value(f, "demo", "mode", PluginValue::Choice("fast".into()));
+            set_value(f, "demo", "loud", PluginValue::Toggle(true));
+        });
+        let table = &cfg.plugins["demo"];
+        assert_eq!(table["enabled"].as_bool(), Some(true));
+        assert_eq!(table["count"].as_integer(), Some(7));
+        assert_eq!(table["mode"].as_str(), Some("fast"));
+        assert_eq!(table["loud"].as_bool(), Some(true));
+        assert!(text.contains("# my servers"), "{text}");
+    }
+
+    #[test]
+    fn an_unchanged_form_writes_nothing_to_plugins() {
+        let (text, cfg) = saved(ORIGINAL, |_| {});
+        assert_eq!(text, ORIGINAL);
+        assert!(cfg.plugins.is_empty());
+        // Changing one value writes only that value.
+        let (_, cfg) = saved(ORIGINAL, |f| {
+            set_value(f, "demo", "mode", PluginValue::Choice("fast".into()));
+        });
+        let table = cfg.plugins["demo"].as_table().expect("table");
+        assert_eq!(table.len(), 1);
+        assert_eq!(table["mode"].as_str(), Some("fast"));
+    }
+
+    #[test]
+    fn values_in_the_config_fill_the_form_and_bad_ones_fall_back() {
+        let form = form_of("[plugins.demo]\ncount = 5\nmode = \"fast\"\nloud = \"yes\"");
+        let values = &form.plugins.values["demo"];
+        assert_eq!(values["count"], PluginValue::Number(5));
+        assert_eq!(values["mode"], PluginValue::Choice("fast".into()));
+        assert_eq!(values["loud"], PluginValue::Toggle(false));
+        // Out of range or not a step from the minimum: the default.
+        let form = form_of("[plugins.demo]\ncount = 4\nmode = \"sideways\"");
+        assert_eq!(form.plugins.values["demo"]["count"], PluginValue::Number(3));
+        assert_eq!(
+            form.plugins.values["demo"]["mode"],
+            PluginValue::Choice("slow".into())
+        );
+    }
+
+    #[test]
+    fn plugin_values_and_languages_are_checked() {
         let base = form_of(ORIGINAL);
         for change in [
-            (|f: &mut SettingsForm| f.plugins.japanese.new_per_day = 0) as fn(&mut SettingsForm),
-            |f| f.plugins.japanese.new_per_day = 21,
-            |f| f.plugins.japanese.pause_ms = 499,
-            |f| f.plugins.japanese.pause_ms = 4001,
+            (|f: &mut SettingsForm| set_value(f, "demo", "count", PluginValue::Number(0)))
+                as fn(&mut SettingsForm),
+            |f| set_value(f, "demo", "count", PluginValue::Number(10)),
+            |f| set_value(f, "demo", "count", PluginValue::Number(2)),
+            |f| set_value(f, "demo", "mode", PluginValue::Choice("sideways".into())),
+            |f| set_value(f, "demo", "loud", PluginValue::Number(1)),
             |f| f.japanese_speed = 0.4,
             |f| f.japanese_speed = 1.6,
             |f| f.kanji_language = "fr".into(),
@@ -783,33 +786,10 @@ max_tokens = 4000
             assert!(check(&form).is_err());
         }
         assert!(check(&base).is_ok());
-    }
-
-    #[cfg(feature = "plugin-japanese")]
-    #[test]
-    fn the_tutor_defaults_here_match_the_plugins_own() {
-        let theirs = emily_japanese::Config::default();
-        let ours = JapaneseSettings::default();
-        assert_eq!(
-            (ours.new_per_day, ours.pause_ms),
-            (theirs.new_per_day, theirs.pause_ms)
-        );
-        // The words of the strictness drop-down are the ones the plugin reads.
-        for (ours, word) in [
-            (Strictness::Gentle, "gentle"),
-            (Strictness::Normal, "normal"),
-            (Strictness::Strict, "strict"),
-        ] {
-            assert_eq!(name_of(&ours).unwrap(), word);
-            let text = format!("strictness = \"{word}\"");
-            let theirs = emily_japanese::Config::from_value(toml::from_str(&text).unwrap());
-            assert!(theirs.is_ok(), "{word}");
-        }
-        assert_eq!(
-            emily_japanese::Strictness::default().margin(),
-            emily_japanese::Config::default().strictness.margin()
-        );
-        assert_eq!(JapaneseSettings::default().strictness, Strictness::Normal);
+        let mut form = base;
+        set_value(&mut form, "demo", "count", PluginValue::Number(0));
+        let message = check(&form).unwrap_err().to_string();
+        assert!(message.starts_with("Count"), "{message}");
     }
 
     #[test]

@@ -591,7 +591,7 @@ impl Runtime {
             .unwrap_or_else(|| open_timers(&cfg, needs));
 
         let card_relay = old.map(|r| r.card_relay.clone()).unwrap_or_default();
-        let (plugins, plugin_problem) = build_plugins(&cfg, needs, old, &card_relay);
+        let (plugins, plugin_problems) = build_plugins(&cfg, needs, old, &card_relay);
 
         let (stt, tts, player, agent) = tokio::join!(
             async {
@@ -653,7 +653,7 @@ impl Runtime {
             },
         );
 
-        let mut problems: Vec<Problem> = plugin_problem.into_iter().collect();
+        let mut problems: Vec<Problem> = plugin_problems;
         let (stt, stt_is_new) = match stt {
             Some(Ok((s, fresh))) => (Some(s), fresh),
             Some(Err(p)) => {
@@ -1092,24 +1092,31 @@ fn open_timers(cfg: &Config, needs: Needs) -> TimerRegistry {
 
 /// The plugins the config enables, built once and kept across reloads that do not change
 /// `[plugins]`. Only a run with an agent needs them. A plugin that cannot be built is a
-/// warning, not a failure: Emily starts without plugins.
+/// warning, not a failure: the other plugins and Emily still start.
 fn build_plugins(
     cfg: &Config,
     needs: Needs,
     old: Option<&Reuse>,
     relay: &CardRelay,
-) -> (Arc<PluginSet>, Option<Problem>) {
+) -> (Arc<PluginSet>, Vec<Problem>) {
     if !needs.agent {
-        return (Arc::default(), None);
+        return (Arc::default(), Vec::new());
     }
     if let Some(old) = old.filter(|r| r.cfg.plugins == cfg.plugins) {
-        return (Arc::clone(&old.plugins), None);
+        return (Arc::clone(&old.plugins), Vec::new());
     }
     match plugins::build(cfg, relay.sink()) {
-        Ok(set) => (Arc::new(set), None),
+        Ok(built) => {
+            let problems = built
+                .failures
+                .into_iter()
+                .map(|message| Problem::warning("plugin", message))
+                .collect();
+            (Arc::new(built.set), problems)
+        }
         Err(e) => (
             Arc::default(),
-            Some(Problem::warning("plugin", format!("{e:#}"))),
+            vec![Problem::warning("plugin", format!("{e:#}"))],
         ),
     }
 }

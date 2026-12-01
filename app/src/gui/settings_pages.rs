@@ -15,10 +15,12 @@ use gpui_kit::{App, Entity, ParentElement as _, SharedString, Styled as _, div};
 
 use super::Requester;
 use super::protocol::{GuiKind, Link, Request};
-use super::settings::SettingsForm;
+use emily_plugin::{Setting, SettingKind, Status as PluginStatus};
+
+use super::settings::{PluginValue, SettingsForm};
 use super::settings_model::{Brain, SettingsModel};
 use super::settings_rows::{
-    Row, button_row, choose, custom, dropdown, edit, enum_dropdown, key_row, request_row,
+    Control, Row, button_row, choose, custom, dropdown, edit, enum_dropdown, key_row, request_row,
     setup_row, slider, switch, text, toggle,
 };
 use gpui_kit::component::Disableable as _;
@@ -623,7 +625,6 @@ fn brain_section(
 fn plugins(model: &Entity<SettingsModel>, _backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
     let state = model.read(cx);
     let plugins = state.init().map(|i| i.plugins.clone()).unwrap_or_default();
-    let scorer = state.init().is_some_and(|i| i.scorer);
     if plugins.is_empty() {
         return vec![Section {
             title: None,
@@ -634,111 +635,136 @@ fn plugins(model: &Entity<SettingsModel>, _backend: &Rc<dyn Requester>, cx: &App
     plugins
         .into_iter()
         .map(|plugin| {
-            let id = plugin.id.clone();
+            let manifest = plugin.manifest;
             let enabled = state
                 .form
                 .plugins
                 .enabled
-                .get(&id)
+                .get(manifest.id)
                 .copied()
                 .unwrap_or(false);
-            let switch_field = {
-                let (reader, writer, id_read, id_write) =
-                    (model.clone(), model.clone(), id.clone(), id.clone());
-                toggle(
-                    move |cx| {
-                        reader
-                            .read(cx)
-                            .form
-                            .plugins
-                            .enabled
-                            .get(&id_read)
-                            .copied()
-                            .unwrap_or(false)
-                    },
-                    move |value, cx| {
-                        edit(&writer, cx, |form| {
-                            form.plugins.enabled.insert(id_write.clone(), value);
-                        });
-                    },
-                )
-            };
             let mut items = vec![
-                Row::new(format!("{} is on", plugin.title), switch_field)
-                    .description(plugin.blurb.clone()),
+                Row::new(
+                    format!("{} is on", manifest.title),
+                    plugin_switch(model, manifest.id),
+                )
+                .description(manifest.blurb),
             ];
-            if id == "japanese" {
-                items.extend(japanese_tutor_rows(model, enabled, scorer));
-            }
-            Section::new(&plugin.title, items)
+            items.extend(
+                manifest
+                    .settings
+                    .iter()
+                    .map(|setting| setting_row(model, manifest.id, setting).disabled(!enabled)),
+            );
+            items.extend(
+                plugin
+                    .status
+                    .iter()
+                    .map(|status| status_row(status).disabled(!enabled)),
+            );
+            Section::new(manifest.title, items)
         })
         .collect()
 }
 
-/// The Japanese tutor's own settings, dimmed while it is switched off.
-fn japanese_tutor_rows(model: &Entity<SettingsModel>, enabled: bool, scorer: bool) -> [Row; 4] {
-    [
-        Row::new(
-            "New words per day",
-            slider(
-                model,
-                (1.0, 20.0, 1.0),
-                |f| f.plugins.japanese.new_per_day as f32,
-                |f, v| f.plugins.japanese.new_per_day = v.round() as u32,
-                |v| format!("{}", v.round() as u32),
-            ),
-        )
-        .description("How many new words a day's practice adds.")
-        .disabled(!enabled),
-        Row::new(
-            "Pause that ends my turn",
-            slider(
-                model,
-                (500.0, 4000.0, 100.0),
-                |f| f.plugins.japanese.pause_ms as f32,
-                |f, v| f.plugins.japanese.pause_ms = v.round() as u32,
-                |v| format!("{:.1} s", v / 1000.0),
-            ),
-        )
-        .description("How long you may be quiet while practising before I answer.")
-        .disabled(!enabled),
-        Row::new(
-            "Pronunciation strictness",
-            enum_dropdown(
-                model,
-                &[
-                    ("gentle", "Gentle"),
-                    ("normal", "Normal"),
-                    ("strict", "Strict"),
-                ],
-                |f| f.plugins.japanese.strictness,
-                |f, v| f.plugins.japanese.strictness = v,
-            ),
-        )
-        .description("How sure I must be before I correct a sound.")
-        .disabled(!enabled),
-        scorer_row(scorer).disabled(!enabled),
-    ]
+/// The on/off switch of the plugin `id`.
+fn plugin_switch(model: &Entity<SettingsModel>, id: &'static str) -> Control {
+    let (reader, writer) = (model.clone(), model.clone());
+    toggle(
+        move |cx| {
+            reader
+                .read(cx)
+                .form
+                .plugins
+                .enabled
+                .get(id)
+                .copied()
+                .unwrap_or(false)
+        },
+        move |value, cx| {
+            edit(&writer, cx, |form| {
+                form.plugins.enabled.insert(id.to_owned(), value);
+            });
+        },
+    )
 }
 
-/// Whether the pronunciation scorer's model is installed: a fact, not a setting.
-fn scorer_row(installed: bool) -> Row {
-    let row = Row::new(
-        "Pronunciation scoring",
+/// One row for a plugin setting, as its kind says: a slider, a drop-down or a switch.
+fn setting_row(model: &Entity<SettingsModel>, id: &'static str, setting: &'static Setting) -> Row {
+    let key = setting.key;
+    let value = move |form: &SettingsForm| form.plugins.values.get(id)?.get(key).cloned();
+    let store = move |form: &mut SettingsForm, new: PluginValue| {
+        if let Some(slot) = form
+            .plugins
+            .values
+            .entry(id.to_owned())
+            .or_default()
+            .get_mut(key)
+        {
+            *slot = new;
+        }
+    };
+    let control = match &setting.kind {
+        SettingKind::Number {
+            min,
+            max,
+            step,
+            default,
+            unit,
+        } => {
+            let (default, unit) = (*default, *unit);
+            slider(
+                model,
+                (*min as f32, *max as f32, *step as f32),
+                move |form| match value(form) {
+                    Some(PluginValue::Number(n)) => n as f32,
+                    _ => default as f32,
+                },
+                move |form, v| store(form, PluginValue::Number(v.round() as i64)),
+                move |v| unit.show(v.round() as i64),
+            )
+        }
+        SettingKind::Choice { options, default } => dropdown(
+            model,
+            options
+                .iter()
+                .map(|(word, label)| ((*word).to_owned(), (*label).to_owned()))
+                .collect(),
+            move |form| match value(form) {
+                Some(PluginValue::Choice(word)) => word,
+                _ => (*default).to_owned(),
+            },
+            move |form, word| store(form, PluginValue::Choice(word.to_owned())),
+        ),
+        SettingKind::Toggle { default } => {
+            let (reader, writer, default) = (model.clone(), model.clone(), *default);
+            toggle(
+                move |cx| match value(&reader.read(cx).form) {
+                    Some(PluginValue::Toggle(on)) => on,
+                    _ => default,
+                },
+                move |on, cx| edit(&writer, cx, |form| store(form, PluginValue::Toggle(on))),
+            )
+        }
+    };
+    Row::new(setting.label, control).description(setting.description)
+}
+
+/// A read-only line about a plugin: a fact, not a setting.
+fn status_row(status: &PluginStatus) -> Row {
+    let (value, on) = (status.value.clone(), status.on);
+    Row::new(
+        status.label.clone(),
         custom(move |_, _, cx| {
-            let (text, color) = if installed {
-                ("On", cx.theme().success)
+            let color = if on {
+                cx.theme().success
             } else {
-                ("Off", cx.theme().muted_foreground)
+                cx.theme().muted_foreground
             };
-            div().text_sm().text_color(color).child(text)
+            div().text_sm().text_color(color).child(value.clone())
         }),
-    );
-    if installed {
-        row.description("I listen to how you say each sound, not only to the words.")
-    } else {
-        row.description("Not installed \u{2014} I\u{2019}ll grade from the transcript only.")
-    }
+    )
+    .description(status.description.clone())
 }
 
 fn computer(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {

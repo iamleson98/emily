@@ -305,14 +305,16 @@ struct SliderKept {
 pub(super) fn slider(
     model: &Entity<SettingsModel>,
     range: (f32, f32, f32),
-    get: fn(&SettingsForm) -> f32,
-    set: fn(&mut SettingsForm, f32),
-    describe: fn(f32) -> String,
+    get: impl Fn(&SettingsForm) -> f32 + 'static,
+    set: impl Fn(&mut SettingsForm, f32) + 'static,
+    describe: impl Fn(f32) -> String + 'static,
 ) -> Control {
     let model = model.clone();
+    let set = Rc::new(set);
     custom(move |slot, window, cx| {
         let current = get(&model.read(cx).form);
-        let kept = window.use_keyed_state(slot.key.clone(), cx, |_, cx| {
+        let (set, writer) = (Rc::clone(&set), model.clone());
+        let kept = window.use_keyed_state(slot.key.clone(), cx, move |_, cx| {
             let state = cx.new(|_| {
                 SliderState::new()
                     .min(range.0)
@@ -320,7 +322,6 @@ pub(super) fn slider(
                     .step(range.2)
                     .default_value(current)
             });
-            let writer = model.clone();
             let subscription = cx.subscribe(&state, move |_, _, event: &SliderEvent, cx| {
                 if let SliderEvent::Change(value) = event {
                     let value = value.start();

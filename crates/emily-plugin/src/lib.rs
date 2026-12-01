@@ -17,6 +17,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod card;
+mod manifest;
 mod set;
 
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ use emily_agent::Tool;
 use futures::future::BoxFuture;
 
 pub use card::{Card, CardSink, Segment, Tone};
+pub use manifest::{Manifest, Setting, SettingKind, Status, Unit, Value};
 pub use set::PluginSet;
 
 /// One optional ability. Every hook has a do-nothing default, so a plugin implements only what

@@ -33,13 +33,16 @@ pub mod score;
 mod session;
 mod tool;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::Local;
 use emily_agent::Tool;
-use emily_plugin::{CardSink, ListenPolicy, Plugin, PluginContext, TurnInput, TurnReply};
+use emily_plugin::{
+    CardSink, ListenPolicy, Manifest, Plugin, PluginContext, Setting, SettingKind, Status,
+    TurnInput, TurnReply, Unit,
+};
 use emily_tts::voicevox::VoiceStyle;
 use futures::future::BoxFuture;
 
@@ -50,6 +53,79 @@ pub use tool::{JapaneseTool, TEACHING_RULES};
 use progress::Progress;
 use score::{Checker, Scorer};
 use session::Shared;
+
+/// What the tutor tells the app about itself: the Settings window is drawn from this. The
+/// limits are the ones [`Config::from_value`] checks.
+pub const MANIFEST: Manifest = Manifest {
+    id: "japanese",
+    title: "Japanese tutor",
+    blurb: "Practise Japanese words with their reading and pitch accent.",
+    enabled_by_default: true,
+    settings: &[
+        Setting {
+            key: "new_per_day",
+            label: "New words per day",
+            description: "How many new words a day's practice adds.",
+            kind: SettingKind::Number {
+                min: config::NEW_PER_DAY.0,
+                max: config::NEW_PER_DAY.1,
+                step: 1,
+                default: 5,
+                unit: Unit::Plain,
+            },
+        },
+        Setting {
+            key: "pause_ms",
+            label: "Pause that ends my turn",
+            description: "How long you may be quiet while practising before I answer.",
+            kind: SettingKind::Number {
+                min: config::PAUSE_MS.0,
+                max: config::PAUSE_MS.1,
+                step: 100,
+                default: 1200,
+                unit: Unit::Millis,
+            },
+        },
+        Setting {
+            key: "strictness",
+            label: "Pronunciation strictness",
+            description: "How sure I must be before I correct a sound.",
+            kind: SettingKind::Choice {
+                options: &[
+                    ("gentle", "Gentle"),
+                    ("normal", "Normal"),
+                    ("strict", "Strict"),
+                ],
+                default: "normal",
+            },
+        },
+    ],
+};
+
+/// The tutor's status lines: whether pronunciation scoring is installed in `models_dir`.
+pub fn status(models_dir: &Path) -> Vec<Status> {
+    let dir = models_dir.join(score::DIR);
+    let installed = !cfg!(windows)
+        && dir.join(score::MODEL_FILE).is_file()
+        && dir.join(score::VOCAB_FILE).is_file();
+    let (value, description) = if installed {
+        (
+            "On",
+            "I listen to how you say each sound, not only to the words.",
+        )
+    } else {
+        (
+            "Off",
+            "Not installed — I'll grade from the transcript only.",
+        )
+    };
+    vec![Status {
+        label: "Pronunciation scoring".into(),
+        on: installed,
+        value: value.into(),
+        description: description.into(),
+    }]
+}
 
 /// The Japanese tutor plugin.
 pub struct JapanesePlugin {
@@ -249,5 +325,74 @@ mod tests {
         assert_eq!(reading.romaji.as_deref(), Some("ame"));
         assert_eq!(reading.pitch().as_deref(), Some("high-low (A-me)"));
         assert_eq!(reading.credit.as_deref(), Some("VOICEVOX:No.7"));
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+    use emily_plugin::Value;
+
+    fn parse(text: &str) -> Result<Config> {
+        Config::from_value(toml::from_str::<toml::Value>(text).unwrap())
+    }
+
+    fn setting(key: &str) -> &'static Setting {
+        MANIFEST.setting(key).unwrap()
+    }
+
+    #[test]
+    fn the_manifest_defaults_are_the_configs_defaults() {
+        let config = Config::default();
+        assert_eq!(
+            setting("new_per_day").default_value(),
+            Value::Number(config.new_per_day.into())
+        );
+        assert_eq!(
+            setting("pause_ms").default_value(),
+            Value::Number(config.pause_ms.into())
+        );
+        assert_eq!(
+            setting("strictness").default_value(),
+            Value::Choice("normal".into())
+        );
+        assert_eq!(config.strictness, config::Strictness::Normal);
+    }
+
+    #[test]
+    fn the_manifest_limits_are_the_configs_limits() {
+        for key in ["new_per_day", "pause_ms"] {
+            let SettingKind::Number { min, max, .. } = setting(key).kind else {
+                panic!("{key} is a number");
+            };
+            for ok in [min, max] {
+                assert!(parse(&format!("{key} = {ok}")).is_ok(), "{key} = {ok}");
+            }
+            for bad in [min - 1, max + 1] {
+                assert!(parse(&format!("{key} = {bad}")).is_err(), "{key} = {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_choice_word_is_accepted_by_the_config() {
+        let SettingKind::Choice { options, .. } = setting("strictness").kind else {
+            panic!("strictness is a choice");
+        };
+        for (word, _) in options {
+            assert!(parse(&format!("strictness = \"{word}\"")).is_ok(), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_scoring_status_follows_the_model_files() {
+        let models = tempfile::tempdir().unwrap();
+        assert!(!status(models.path())[0].on);
+        let dir = models.path().join(score::DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(score::MODEL_FILE), "x").unwrap();
+        std::fs::write(dir.join(score::VOCAB_FILE), "{}").unwrap();
+        let lines = status(models.path());
+        assert_eq!(lines[0].on, !cfg!(windows));
     }
 }
