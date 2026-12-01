@@ -172,6 +172,7 @@ Japanese is spoken by [VOICEVOX](https://voicevox.hiroshiba.jp/) (neural, runs l
 - **Not installed?** Japanese falls back to `system:Kyoko` (one warning in the log per failure pause), so nothing breaks.
 - **Other voices:** `ja = "voicevox:冥鳴ひまり"` (the speaker's ノーマル style), `ja = "voicevox:No.7/読み聞かせ"`, or a numeric style id `ja = "voicevox:30"`. Only the voice model that has the style is loaded; extra `.vvm` voice files can be put in `voices/`. Back to the old voice: `ja = "system:Kyoko"`.
 - **Kanji without kana:** `[tts] kanji_language = "ja"` (default) sends kanji-only text, such as "The word 日本 means Japan", to the `ja` voice; set `"zh"` to send it to the `zh` voice. Sentences with kana are always Japanese.
+- **Japanese speed:** `[tts] japanese_speed = 1.0` (0.5–1.5) sets how fast the VOICEVOX voice speaks, separately from `speed`, so a fast English voice does not rush a learner's Japanese.
 - **Hardened builds:** `scripts/bundle.sh` signs Developer-ID builds with `scripts/entitlements.plist` (`disable-library-validation`) so the hardened runtime can load the downloaded VOICEVOX libraries.
 - **For plugins:** `emily_tts::voicevox::shared(models_dir, style)` gives the one shared engine, which also offers `analyze` (reading and pitch accent of any text) and `synthesize_phrases` (say a word with an exact accent).
 

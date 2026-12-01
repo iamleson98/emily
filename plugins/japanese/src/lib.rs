@@ -9,7 +9,12 @@
 //! rules and today's items and switches practice on, `show` puts a word on the card, `lookup`
 //! searches the pack, `result` records an attempt, `stop` switches practice off. The tool and
 //! the [`JapanesePlugin`] share one [`Shared`] state, so the listening policy and the note for
-//! the model always match what the tool did. Pronunciation scoring comes in part 2.
+//! the model always match what the tool did.
+//!
+//! Part 2: with the scoring model installed (`<models>/ja-scorer`, see [`score`]), `start`
+//! begins a [`drill`] that runs by itself. The plugin claims the learner's attempts and drill
+//! commands ([`heard`]), grades each attempt from the audio, says what to fix, and records the
+//! recall pass. Questions still go to the model, which the note keeps up to date.
 //!
 //! Settings are in `[plugins.japanese]` (see [`Config`]). Without VOICEVOX installed the tutor
 //! still works: readings come from the pack and no pitch is shown.
@@ -18,9 +23,13 @@
 
 mod config;
 mod content;
+pub mod drill;
+pub mod heard;
+mod hints;
 mod progress;
 mod reading;
 mod romaji;
+pub mod score;
 mod session;
 mod tool;
 
@@ -30,14 +39,16 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::Local;
 use emily_agent::Tool;
-use emily_plugin::{CardSink, ListenPolicy, Plugin, PluginContext};
+use emily_plugin::{CardSink, ListenPolicy, Plugin, PluginContext, TurnInput, TurnReply};
 use emily_tts::voicevox::VoiceStyle;
+use futures::future::BoxFuture;
 
-pub use config::Config;
+pub use config::{Config, Strictness};
 pub use reading::{Analyzer, VoicevoxAnalyzer};
 pub use tool::{JapaneseTool, TEACHING_RULES};
 
 use progress::Progress;
+use score::{Checker, Scorer};
 use session::Shared;
 
 /// The Japanese tutor plugin.
@@ -51,6 +62,12 @@ impl JapanesePlugin {
     /// load the first time they are needed.
     pub fn new(context: PluginContext) -> Result<Self> {
         let config = Config::from_value(context.config)?;
+        let scorer = Scorer::new(&context.models_dir);
+        if !scorer.available() {
+            tracing::info!(
+                "Japanese scoring model not installed: attempts are judged by the model"
+            );
+        }
         let analyzer =
             VoicevoxAnalyzer::new(context.models_dir, VoiceStyle::parse(config.voice_spec()));
         Ok(Self::from_parts(
@@ -58,6 +75,7 @@ impl JapanesePlugin {
             context.data_dir.join("progress.json"),
             context.ui,
             Arc::new(analyzer),
+            Arc::new(scorer),
             || Local::now().date_naive(),
         ))
     }
@@ -68,6 +86,7 @@ impl JapanesePlugin {
         progress_path: PathBuf,
         ui: CardSink,
         analyzer: Arc<dyn Analyzer>,
+        checker: Arc<dyn Checker>,
         today: impl Fn() -> chrono::NaiveDate + Send + Sync + 'static,
     ) -> Self {
         let shared = Shared::new(
@@ -75,6 +94,7 @@ impl JapanesePlugin {
             content::pack(),
             Progress::load(&progress_path),
             analyzer,
+            checker,
             ui,
             today,
         );
@@ -97,6 +117,24 @@ impl Plugin for JapanesePlugin {
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![Arc::new(JapaneseTool(Arc::clone(&self.shared)))]
+    }
+
+    /// Attempts and drill commands while a drill runs.
+    fn claims(&self, turn: &TurnInput) -> bool {
+        self.shared.claims(turn)
+    }
+
+    /// Grade the attempt (off the async threads: the scorer may load) and say what is next.
+    fn answer(&self, turn: TurnInput) -> BoxFuture<'_, TurnReply> {
+        let shared = Arc::clone(&self.shared);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || shared.answer(&turn))
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "the Japanese drill failed");
+                    TurnReply::default()
+                })
+        })
     }
 
     /// English and Japanese, and a longer pause, while practice is on.
@@ -157,14 +195,15 @@ mod tests {
     }
 
     #[test]
-    fn practice_does_not_claim_turns_in_part_one() {
+    fn without_the_scoring_model_no_turn_is_claimed() {
         let dir = tempfile::tempdir().unwrap();
         let plugin = JapanesePlugin::new(context("", dir.path())).unwrap();
+        plugin.shared().start(session::Focus::Kana);
         let turn = emily_plugin::TurnInput {
-            text: "ありがとう".into(),
+            text: "あ".into(),
             language: Some("ja".into()),
             confidence: Some(0.9),
-            audio: Arc::from(Vec::new()),
+            audio: Arc::from(vec![0.0; 8_000]),
         };
         assert!(!plugin.claims(&turn));
     }

@@ -14,6 +14,33 @@ pub struct Config {
     pub new_per_day: u32,
     /// How long a pause ends the user's turn while practising, in milliseconds (500 to 4000).
     pub pause_ms: u32,
+    /// How sure the scorer must be before it corrects a sound.
+    pub strictness: Strictness,
+}
+
+/// How picky the pronunciation scoring is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Strictness {
+    /// Correct only clear mistakes.
+    Gentle,
+    /// The tuned default.
+    #[default]
+    Normal,
+    /// Correct smaller slips too (more false alarms).
+    Strict,
+}
+
+impl Strictness {
+    /// The log-likelihood margin a competing mistake must win by (tuned in Phase 0: 5 caught
+    /// 21 of 26 mistakes with 4 false alarms in 55 right takes).
+    pub fn margin(self) -> f64 {
+        match self {
+            Self::Gentle => 7.0,
+            Self::Normal => 5.0,
+            Self::Strict => 3.0,
+        }
+    }
 }
 
 impl Default for Config {
@@ -22,6 +49,7 @@ impl Default for Config {
             voice: "No.7/アナウンス".to_owned(),
             new_per_day: 5,
             pause_ms: 1200,
+            strictness: Strictness::Normal,
         }
     }
 }
@@ -68,6 +96,23 @@ mod tests {
         assert_eq!(config, Config::default());
         assert_eq!(config.voice, "No.7/アナウンス");
         assert_eq!((config.new_per_day, config.pause_ms), (5, 1200));
+        assert_eq!(config.strictness.margin(), 5.0);
+    }
+
+    #[test]
+    fn strictness_is_a_word() {
+        assert_eq!(
+            parse("strictness = \"gentle\"").unwrap().strictness,
+            Strictness::Gentle
+        );
+        assert_eq!(
+            parse("strictness = \"strict\"")
+                .unwrap()
+                .strictness
+                .margin(),
+            3.0
+        );
+        assert!(parse("strictness = \"very\"").is_err());
     }
 
     #[test]

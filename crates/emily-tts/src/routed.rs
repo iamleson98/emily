@@ -388,7 +388,7 @@ impl Backends {
             TtsBackend::Openai => self.openai(&target.voice)?.synthesize(text),
             TtsBackend::Voicevox => {
                 let engine = self.voicevox(&target.voice)?;
-                engine.synthesize(text, self.cfg.speed)
+                engine.synthesize(text, self.cfg.japanese_speed)
             }
         }
     }
