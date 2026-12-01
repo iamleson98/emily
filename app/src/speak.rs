@@ -951,7 +951,10 @@ mod tests {
 
     #[tokio::test]
     async fn sentences_are_spoken_in_order_and_first_audio_fires_once() {
-        let (out, gate, tts) = setup(None);
+        let (out, gate, _) = setup(None);
+        // 100 ms per character, so the queued audio is still playing when the test looks
+        // (with 1 sample per character it lasted under a millisecond and the check was flaky).
+        let tts = LenTts::scaled(100);
         let fired = Arc::new(AtomicUsize::new(0));
         let f = Arc::clone(&fired);
         let sink = SpeechSink::start(
@@ -973,7 +976,7 @@ mod tests {
                 failures: 0
             }
         );
-        assert_eq!(*lock(&out.queued), vec![3, 5, 5, 6]);
+        assert_eq!(*lock(&out.queued), vec![300, 500, 500, 600]);
         assert_eq!(fired.load(Ordering::SeqCst), 1);
         assert!(gate.lead() > Duration::ZERO);
     }
