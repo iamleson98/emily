@@ -307,6 +307,7 @@ mod tests {
             romaji: romaji.into(),
             meaning: None,
             hint: None,
+            fresh: false,
             tones: None,
         }
     }

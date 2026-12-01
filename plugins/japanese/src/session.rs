@@ -103,6 +103,7 @@ fn vocab_item(v: &Vocab) -> Item {
             romaji: v.romaji.clone(),
             meaning: Some(v.meaning.clone()),
             hint: None,
+            fresh: false,
             tones: None,
         },
     }
@@ -218,9 +219,11 @@ impl Shared {
                 Kind::Word
             };
             let mut drill_items: Vec<DrillItem> = items.iter().map(|i| i.drill.clone()).collect();
-            if kind == Kind::Word {
-                for item in &mut drill_items {
+            for item in &mut drill_items {
+                if kind == Kind::Word {
                     item.tones = word_tones(self.analyzer.as_ref(), &item.text, &item.kana);
+                } else {
+                    item.fresh = !state.progress.started(&item.key);
                 }
             }
             state.undo = None;
@@ -451,6 +454,7 @@ impl Shared {
                             romaji: k.romaji.clone(),
                             meaning: None,
                             hint: crate::hints::shape(&k.char),
+                            fresh: false,
                             tones: None,
                         },
                     })

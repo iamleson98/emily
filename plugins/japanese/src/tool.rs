@@ -602,10 +602,10 @@ mod tests {
         let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
         let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
         assert!(
-            out.contains("Reply with exactly this and nothing else: \"5 kana today. Repeat after me: 「あ」.\""),
+            out.contains("Reply with exactly this and nothing else: \"5 new kana today. New one: 「あ」. A cross"),
             "{out}"
         );
-        assert_eq!(rig.last_card().unwrap().title, "Repeat after me");
+        assert_eq!(rig.last_card().unwrap().title, "New kana");
         assert!(
             rig.plugin
                 .note()
@@ -617,7 +617,11 @@ mod tests {
         assert!(rig.plugin.claims(&turn("Ah.")));
         assert!(!rig.plugin.claims(&turn("Why does it look like that?")));
         let reply = rig.plugin.answer(turn("Ah.")).await;
-        assert!(reply.speech.ends_with("Next: 「い」."), "{}", reply.speech);
+        assert!(
+            reply.speech.contains("Next new one: 「い」."),
+            "{}",
+            reply.speech
+        );
         assert_eq!(reply.card.unwrap().rows[0][0].text, "い");
 
         // The recogniser wrote "E." but the audio sounded like え: corrected, then moved on.
@@ -629,11 +633,15 @@ mod tests {
         );
         assert!(rig.plugin.claims(&turn("Slower.")));
         let reply = rig.plugin.answer(turn("Skip.")).await;
-        assert!(reply.speech.ends_with("Next: 「う」."), "{}", reply.speech);
+        assert!(
+            reply.speech.contains("Next new one: 「う」."),
+            "{}",
+            reply.speech
+        );
         assert_eq!(
             rig.plugin.shared().entry("い"),
             None,
-            "the repeat pass records nothing"
+            "meeting a new kana records nothing"
         );
 
         rig.ok(json!({"action": "stop"})).await;
