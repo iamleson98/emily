@@ -10,8 +10,8 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod anthropic;
-pub mod error;
 mod dsml;
+pub mod error;
 mod http;
 pub mod openai;
 mod sse;

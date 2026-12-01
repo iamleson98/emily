@@ -35,6 +35,7 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
 use super::edit_text::{EditSpec, MAX_EDITS, apply_edits, describe_done};
+use super::file_write;
 use super::files::{MAX_READ_BYTES, MAX_WRITE_BYTES, write_atomic};
 #[cfg(target_os = "macos")]
 use super::mac::osa;
@@ -444,31 +445,27 @@ impl FileOps {
         } else {
             format!("Create {shown} ({} bytes)", content.len())
         };
-        let env = Arc::clone(&self.env);
-        let journal = Arc::clone(&self.journal);
+        let ops = self.clone();
         let workspace = ctx.workspace.clone();
         let len = content.len();
         let action = PendingAction::new("write_file", description, move |_| async move {
-            // Re-check the target under the same rules (a link may have appeared since).
-            let target = resolve_user_path(&full.to_string_lossy(), &workspace, &env, Mode::Write)?;
-            if target.full != full {
-                return Err(err("the file's location changed since I asked"));
-            }
-            let _guard = EDIT_LOCK.lock().await;
-            let target = full.clone();
-            let env2 = Arc::clone(&env);
-            let (journal, label) = (journal, shown.clone());
-            tokio::task::spawn_blocking(move || {
-                let prior = journal.save_before(UndoJournal::read_current(&target).as_deref());
-                change_file(&env2, &target, content.as_bytes())?;
-                journal.record_content(prior, &target, &label, "write", content.as_bytes());
-                Ok::<_, AgentError>(())
-            })
-            .await
-            .map_err(|e| err(format!("write failed: {e}")))??;
+            file_write::recheck_target(&ops, &workspace, &full)?;
+            let written = file_write::write_bytes(
+                Some(&ops),
+                &full,
+                content.into_bytes(),
+                &shown,
+                file_write::Replace::Allow,
+                false,
+            )
+            .await?;
             Ok(format!(
                 "{} {shown} ({len} bytes), keeping a backup of the original",
-                if existed { "overwrote" } else { "wrote" },
+                if written.existed {
+                    "overwrote"
+                } else {
+                    "wrote"
+                },
             ))
         });
         ctx.stage_or_run(action).await
@@ -683,6 +680,10 @@ impl Tool for EditFile {
     /// read. Any other path only stages a confirmation (harmless: the change is made after the
     /// user's own clear yes in the next turn, which a web page cannot give).
     fn sensitive_for(&self, input: &Value) -> bool {
+        self.stays_in_workspace(input)
+    }
+
+    fn stays_in_workspace(&self, input: &Value) -> bool {
         input
             .get("path")
             .and_then(Value::as_str)
@@ -734,7 +735,7 @@ impl Tool for EditFile {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Editing the file.".into())
     }
 
@@ -907,6 +908,10 @@ impl Tool for MakeFolder {
 
     /// Same as `edit_file`: only workspace-relative folders are made at once.
     fn sensitive_for(&self, input: &Value) -> bool {
+        self.stays_in_workspace(input)
+    }
+
+    fn stays_in_workspace(&self, input: &Value) -> bool {
         input
             .get("path")
             .and_then(Value::as_str)

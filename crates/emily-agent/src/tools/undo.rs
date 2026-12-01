@@ -496,7 +496,7 @@ impl Tool for UndoChange {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Undoing that.".into())
     }
 

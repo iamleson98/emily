@@ -134,7 +134,7 @@ State transitions (single task, `tokio::select!` over input channel, capture eve
 - **Idle tick**: `expire_if_idle` → background `consolidate` with extract profile (errors logged only).
 - **Shutdown**: cancel turn, stop player, end_session → consolidate with a 15 s timeout, then exit.
 
-Latency logging (info): per turn log `speech_ms`, `stt_ms`, `stt_confidence`, `language`, `first_token_ms`, `first_audio_ms` (from end of speech), `total_ms`, tool names. This is how we verify "fast".
+Latency logging (info): per turn log `speech_ms`, `stt_ms`, `stt_confidence`, `language`, `recording_ended_after_voice_ms`, `first_token_ms`, `first_audio_ms`, `total_ms` (the last three from when the voice really stopped), tool names. This is how we verify "fast".
 
 ## Tray (app/src/tray.rs)
 

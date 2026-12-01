@@ -24,6 +24,7 @@ mod player;
 mod probe;
 mod replay;
 mod resample;
+mod resume;
 mod source;
 mod vad;
 mod voice;
@@ -44,6 +45,7 @@ pub use hub::{CHUNK_SAMPLES as MIC_CHUNK_SAMPLES, MicChunk, MicFeeder, MicHub, M
 pub use player::Player;
 pub use replay::{EndpointReplay, ReplayOptions, StreamingEndpointer, replay_endpointing};
 pub use resample::{StreamResampler, resample_mono};
+pub use resume::{ResumeWatcher, SpeechStart};
 pub use vad::{EndpointConfig, EndpointEvent, Endpointer, trim_to_speech};
 pub use voice::{ACCEPT_AT, MIN_SCORED_MS, REJECT_BELOW, SpeakerScorer, Verdict, VoiceGate};
 pub use wav::{read_wav_16k_mono, write_wav};

@@ -35,6 +35,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::util::sleep_until_opt;
+
 /// Sentences waiting for synthesis; the model side blocks (cheaply) beyond this.
 const SENTENCE_QUEUE: usize = 4;
 /// The worker pauses synthesis while this much audio is already queued for playback.
@@ -687,6 +689,9 @@ struct Driver<'a> {
     running: usize,
     /// When to say [`WORKING_HINT`], if a tool is running in silence.
     quiet_deadline: Option<tokio::time::Instant>,
+    /// Tools announced as not to be filled with [`WORKING_HINT`] (they stop to ask the user
+    /// first); their start is judged by name, as the start event does not say.
+    ask_first: Vec<String>,
 }
 
 impl Driver<'_> {
@@ -694,8 +699,16 @@ impl Driver<'_> {
     async fn say_working(&mut self) {
         self.quiet_deadline = None;
         if !self.spoken_any {
-            let text = WORKING_HINT.to_owned();
-            self.hint(&text).await;
+            self.hint(WORKING_HINT).await;
+        }
+    }
+
+    /// Start the silence timer for a tool that may run quietly, unless something was said, the
+    /// tool is one that stops to ask the user first, or the timer is already running.
+    fn arm_working_timer(&mut self, may_be_quiet: bool) {
+        if may_be_quiet && !self.spoken_any && self.sink.is_some() && self.quiet_deadline.is_none()
+        {
+            self.quiet_deadline = Some(tokio::time::Instant::now() + self.working_after);
         }
     }
 
@@ -757,7 +770,9 @@ impl Driver<'_> {
                 self.confirmation = Some(question);
             }
             AgentEvent::ToolPreparing {
-                hint, may_be_quiet, ..
+                name,
+                hint,
+                may_be_quiet,
             } => {
                 // The model has named a tool but is still writing its arguments (seconds, for
                 // a long command): speak what is known now, and start the silence timer here.
@@ -771,16 +786,14 @@ impl Driver<'_> {
                 {
                     self.hint(&hint).await;
                 }
-                if may_be_quiet
-                    && !self.spoken_any
-                    && self.sink.is_some()
-                    && self.quiet_deadline.is_none()
-                {
-                    self.quiet_deadline = Some(tokio::time::Instant::now() + self.working_after);
+                if !may_be_quiet {
+                    self.ask_first.push(name);
                 }
+                self.arm_working_timer(may_be_quiet);
             }
             AgentEvent::ToolStarted { name, hint } => {
                 self.observer.tool_started(&name);
+                let may_be_quiet = !self.ask_first.contains(&name);
                 self.tools.push(name);
                 self.running += 1;
                 // Text before a tool call ("Let me check.") has no trailing whitespace yet, so
@@ -797,9 +810,7 @@ impl Driver<'_> {
                     self.hint(&hint).await;
                 }
                 // Nothing said and nothing to say: if the tool takes a while, say so.
-                if !self.spoken_any && self.sink.is_some() && self.quiet_deadline.is_none() {
-                    self.quiet_deadline = Some(tokio::time::Instant::now() + self.working_after);
-                }
+                self.arm_working_timer(may_be_quiet);
             }
             AgentEvent::ToolFinished { name, ok } => {
                 self.running = self.running.saturating_sub(1);
@@ -850,6 +861,7 @@ async fn drive_turn_with(
         working_after,
         running: 0,
         quiet_deadline: None,
+        ask_first: Vec::new(),
     };
 
     let run = agent.run_turn(turn, events_tx, cancel.clone());
@@ -859,12 +871,7 @@ async fn drive_turn_with(
         tokio::select! {
             Some(event) = events_rx.recv() => driver.on_event(event).await,
             result = &mut run => break result,
-            () = async {
-                match quiet {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => driver.say_working().await,
+            () = sleep_until_opt(quiet) => driver.say_working().await,
         }
     };
     while let Ok(event) = events_rx.try_recv() {
@@ -1263,7 +1270,7 @@ mod tests {
     #[tokio::test]
     async fn text_before_a_tool_call_is_spoken_before_the_next_round() {
         // "Let me check" has no trailing whitespace, so the chunker still holds it when the
-        // tool starts. It used to be glued to round two ("checkIt is sunny.") and spoken late.
+        // tool starts: it must be spoken then, not glued to the next round ("checkIt is sunny.").
         let (_out, gate, tts) = setup(None);
         let cancel = CancellationToken::new();
         let sink = SpeechSink::start(
@@ -1382,7 +1389,7 @@ mod tests {
         (tts, run)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_slow_tool_without_a_hint_gets_one_short_phrase() {
         let (tts, run) = quiet_tool_turn(Duration::from_millis(400), &[]).await;
         assert_eq!(*lock(&tts.calls), vec![WORKING_HINT, "It is sunny."]);
@@ -1415,6 +1422,7 @@ mod tests {
             working_after: after,
             running: 0,
             quiet_deadline: None,
+            ask_first: Vec::new(),
         };
         for e in events {
             driver.on_event(e).await;
@@ -1437,7 +1445,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_early_hint_is_spoken_once_and_not_repeated_at_start() {
         let (tts, driver) = drive_events(
             vec![
@@ -1452,7 +1460,7 @@ mod tests {
         assert!(driver.quiet_deadline.is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_silence_timer_starts_when_the_tool_is_named_and_survives_its_start() {
         let (tts, mut driver) =
             drive_events(vec![preparing(None, true)], Duration::from_millis(60)).await;
@@ -1468,24 +1476,35 @@ mod tests {
         assert_eq!(*lock(&tts.calls), vec![WORKING_HINT]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_tool_that_asks_first_gets_no_early_quiet_timer() {
-        let (_tts, driver) =
+        let (_tts, mut driver) =
             drive_events(vec![preparing(None, false)], Duration::from_millis(60)).await;
+        assert!(driver.quiet_deadline.is_none());
+        // Its start does not arm the timer either: the user is about to be asked something.
+        driver.on_event(started(None)).await;
         assert!(driver.quiet_deadline.is_none());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_tool_that_starts_without_being_named_first_gets_the_quiet_timer() {
+        let (_tts, driver) = drive_events(vec![started(None)], Duration::from_millis(60)).await;
+        assert!(driver.quiet_deadline.is_some());
+    }
+
+    /// Let the worker synthesise what was queued (the test clock is paused, so this is not a
+    /// real wait).
     async fn sleep_for_synthesis() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_fast_tool_without_a_hint_stays_silent_until_the_reply() {
         let (tts, _run) = quiet_tool_turn(Duration::ZERO, &[]).await;
         assert_eq!(*lock(&tts.calls), vec!["It is sunny."]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn no_phrase_when_something_was_already_said() {
         let (tts, _run) = quiet_tool_turn(Duration::from_millis(400), &["Let me check"]).await;
         assert_eq!(*lock(&tts.calls), vec!["Let me check", "It is sunny."]);
@@ -1653,7 +1672,7 @@ mod tests {
     #[tokio::test]
     async fn a_staged_command_is_spoken_and_shown_exactly_not_sanitised() {
         let nasty = "Run: ls <a; rm -rf ~/Projects; echo >/dev/null";
-        // The sanitiser would have made it "Run: ls /dev/null": the bug being avoided.
+        // The sanitiser would turn it into "Run: ls /dev/null", which must never be what is said.
         assert_ne!(sanitize_for_speech(nasty), nasty);
         assert!(!sanitize_for_speech(nasty).contains("rm -rf"));
 

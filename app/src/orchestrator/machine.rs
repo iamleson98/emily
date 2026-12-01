@@ -29,11 +29,11 @@ pub const MIN_CONFIDENCE: f32 = 0.25;
 pub const NO_SPEECH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Non-speech after speech that starts a speculative transcription while the microphone is
-/// still open (see `Orchestrator::on_pause`). The recorder counts it after its 150 ms hangover
-/// (in 16 ms frames), so the voice has really been quiet for about 190 ms when this fires. The
-/// recogniser needs about a second, so every millisecond here is a millisecond off the reply; a
-/// pause that turns out to be a breath costs only a discarded recognition, which stops at once
-/// (the recogniser's abort flag) and is replaced by the next pause's.
+/// still open (see `Orchestrator::on_pause`). The recorder counts the quiet after its own
+/// hangover, so the voice has really been quiet for longer when this fires (the pause reports
+/// how long). The recogniser needs about a second, so every millisecond here is a millisecond
+/// off the reply; a pause that turns out to be a breath costs only a discarded recognition,
+/// which stops at once (the recogniser's abort flag) and is replaced by the next pause's.
 pub const PAUSE_AFTER: Duration = Duration::from_millis(32);
 /// When the early transcript looks cut off, the pause may last this long in total before the
 /// recording ends (instead of `audio.end_silence_ms`).
@@ -1046,7 +1046,6 @@ impl Machine {
     pub fn fast_end_min_confidence(&self) -> Option<f32> {
         if self.policy.assistant == AssistantMode::Off
             || self.policy.setup_hint.is_some()
-            || self.barge_off
             || !matches!(self.phase, Phase::Listening { hold: false, .. })
         {
             return None;
@@ -4644,16 +4643,20 @@ mod tests {
     }
 
     #[test]
-    fn the_speculative_decode_starts_soon_after_the_voice_stops() {
-        // Hangover (150 ms, rounded up to 16 ms frames) plus the pause: about 190 ms.
-        let hangover = 160;
-        let at = hangover + PAUSE_AFTER.as_millis() as u64;
-        assert!((150..=230).contains(&at), "{at} ms");
-        // The fast end still waits for its minimum silence from the real end of the voice.
-        assert_eq!(
-            fast_end_decision("What time is it.", 0.9, 0.3, &EndPhrases::default(), ms(at)),
-            FastEnd::After(FAST_END_MIN_SILENCE - ms(at))
-        );
+    fn the_fast_end_counts_its_minimum_silence_from_the_real_end_of_the_voice() {
+        // A pause reports how long the voice has been quiet when it is raised.
+        for quiet in [150, 190, 230] {
+            assert_eq!(
+                fast_end_decision(
+                    "What time is it.",
+                    0.9,
+                    0.3,
+                    &EndPhrases::default(),
+                    ms(quiet)
+                ),
+                FastEnd::After(FAST_END_MIN_SILENCE - ms(quiet))
+            );
+        }
     }
 
     #[test]
@@ -4666,9 +4669,9 @@ mod tests {
         let mut s = Sim::new(HotkeyMode::Toggle);
         started(&mut s);
         assert_eq!(s.m.fast_end_min_confidence(), Some(MIN_CONFIDENCE));
+        // The take-back listens by itself, so it does not depend on barge-in.
         s.m.barge_off = true;
-        // Barge-in turned off (false triggers): the take-back cannot work, so no fast end.
-        assert_eq!(s.m.fast_end_min_confidence(), None);
+        assert_eq!(s.m.fast_end_min_confidence(), Some(MIN_CONFIDENCE));
     }
 
     /// A turn that began from a transcript, with nothing played yet.

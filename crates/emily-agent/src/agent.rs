@@ -15,9 +15,12 @@ use futures::future::join_all;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
+use crate::claim_guard;
 use crate::confirm::{ConfirmRegistry, PendingAction, Resolution};
 use crate::error::AgentError;
+use crate::jobs::JobRegistry;
 use crate::prompt;
+use crate::tools::trust::{Source, Taint};
 use crate::tools::{
     BLOCKED_BY_TAINT, Tool, ToolContext, ToolProgress, ToolRegistry, truncate_result,
     wrap_untrusted,
@@ -172,7 +175,7 @@ pub(crate) struct LoopConfig<'a> {
     /// ([`compact_tool_results`]). 0 = never.
     pub compact_chars: usize,
     /// Check that a reply claiming an action happened is backed by a tool result
-    /// ([`claims_unbacked_action`]). On for the conversation only.
+    /// ([`claim_guard`]). On for the conversation only.
     pub claim_guard: bool,
 }
 
@@ -397,8 +400,8 @@ async fn run_loop_counting(
         Vec::new()
     };
     let mut spoken: Vec<String> = Vec::new();
-    // Set once an untrusted tool has returned; blocks sensitive tools for the rest of the turn.
-    let mut tainted = false;
+    // Raised once an untrusted tool has returned; blocks sensitive tools for the rest of the turn.
+    let mut taint = Taint::Clean;
     let mut tools_ran = false;
     let mut nudges_used = 0u32;
     // Whether any tool call of this turn succeeded, and whether the claim guard already spoke.
@@ -494,14 +497,18 @@ async fn run_loop_counting(
             && !guard_used
             && !tool_ok
             && !specs.is_empty()
-            && claims_unbacked_action(&round.text)
-            && !cfg.registry.job_running()
+            && claim_guard::claims_unbacked_action(&round.text)
+            && !cfg
+                .registry
+                .jobs
+                .as_ref()
+                .is_some_and(JobRegistry::is_running)
         {
             guard_used = true;
             tracing::warn!("reply claims an action but no tool succeeded; asking again");
             cfg.round_done(round_no, usage, &[]);
             history.push(Message::assistant_text(round.text.clone()));
-            history.push(Message::user_text(UNBACKED_CLAIM_NOTE));
+            history.push(Message::user_text(claim_guard::UNBACKED_CLAIM_NOTE));
             continue;
         }
 
@@ -544,11 +551,11 @@ async fn run_loop_counting(
             ctx
         };
         tools_ran = true;
-        let tools_outcome = run_tools(&round.calls, cfg, tool_ctx, tainted).await;
+        let tools_outcome = run_tools(&round.calls, cfg, tool_ctx, taint).await;
         cfg.round_done(round_no, usage, &round.calls);
         match tools_outcome {
-            Some((results, used_untrusted)) => {
-                tainted |= used_untrusted;
+            Some((results, round_taint)) => {
+                taint = taint.max(round_taint);
                 tool_ok |= results.iter().any(|p| {
                     matches!(
                         p,
@@ -625,45 +632,6 @@ async fn run_loop_counting(
     }
     // The last round always returns above.
     Err(AgentError::tool("the model loop ended unexpectedly"))
-}
-
-/// The note given to the model when its reply claims an action that no tool result backs.
-const UNBACKED_CLAIM_NOTE: &str = "[System note: no tool succeeded this turn, but your reply \
-says an action happened. Either call the tool now, or tell the user honestly what did not \
-happen and what you will do next.]";
-
-/// Whether `text` says that something was started, done, saved or sent (plain English verbs).
-/// Questions and sentences with a negation or a failure word are not claims ("I couldn't save
-/// it", "nothing is running", "Should I start it?").
-pub(crate) fn claims_unbacked_action(text: &str) -> bool {
-    static CLAIM: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static NEGATED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    #[allow(clippy::expect_used)] // literal patterns, exercised by the tests
-    let (claim, negated) = (
-        CLAIM.get_or_init(|| {
-            regex::Regex::new(concat!(
-                r"(?i)\b(?:(?:i|we)(?:'ve| have)?\s+(?:just\s+|now\s+|already\s+)?",
-                r"(?:started|saved|created|written|wrote|updated|sent|added|deleted|removed|moved|",
-                r"renamed|opened|generated|scheduled|finished|completed|made|launched|kicked off|set up)",
-                r"|(?:has|have) been (?:started|saved|created|sent|updated|added|deleted|moved|generated|completed)",
-                r"|(?:is|it's|are|they're) (?:now |currently )?(?:running|in progress|done|ready|saved|finished|complete)",
-                r"|(?:started|kicked off) (?:the|your|on|working)",
-                r"|(?:all )?done)\b",
-                r"|^\W*(?:started|saved|sent)\W*$"
-            ))
-            .expect("static regex")
-        }),
-        NEGATED.get_or_init(|| {
-            regex::Regex::new(
-                r"(?i)\b(?:not|no|nothing|never|none|failed|fail|fails|error|cannot|unable|when|once|until|if|will|should|would|could|want)\b|n't|'ll",
-            )
-            .expect("static regex")
-        }),
-    );
-    text.split_inclusive(['.', '!', '?', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.ends_with('?'))
-        .any(|s| claim.is_match(s) && !negated.is_match(s))
 }
 
 fn interrupted_text(partial: &str) -> String {
@@ -812,14 +780,14 @@ fn stage_blocked_call(
 
 /// Run every call of a round concurrently. Returns `None` if the user cancelled.
 ///
-/// Sensitive tools are refused when `tainted`. The flag in the result says whether an untrusted
-/// tool ran (its output is wrapped in `<untrusted_content>`).
+/// Sensitive tools are refused once the turn is tainted ([`Taint`]); the result says how far
+/// this round raised it. The output of every untrusted tool is wrapped in `<untrusted_content>`.
 async fn run_tools(
     calls: &[PendingCall],
     cfg: &LoopConfig<'_>,
     ctx: &ToolContext,
-    tainted: bool,
-) -> Option<(Vec<ContentPart>, bool)> {
+    taint: Taint,
+) -> Option<(Vec<ContentPart>, Taint)> {
     let tools: Vec<Option<Arc<dyn Tool>>> =
         calls.iter().map(|c| cfg.registry.get(&c.name)).collect();
     let blocked: Vec<bool> = tools
@@ -828,9 +796,12 @@ async fn run_tools(
         .map(|(t, call)| {
             // A call with unparseable arguments never runs, so it is never "blocked" or staged:
             // the model must learn that its arguments were bad, not that security refused it.
-            tainted
+            taint > Taint::Clean
                 && call.input.get("__invalid_arguments").is_none()
-                && t.as_ref().is_some_and(|t| t.sensitive_for(&call.input))
+                && t.as_ref().is_some_and(|t| {
+                    t.sensitive_for(&call.input)
+                        && !(taint == Taint::UserFiles && t.stays_in_workspace(&call.input))
+                })
         })
         .collect();
     for ((call, tool), blocked) in calls.iter().zip(&tools).zip(&blocked) {
@@ -843,16 +814,19 @@ async fn run_tools(
             hint,
         });
     }
-    let untrusted: Vec<bool> = tools
+    let sources: Vec<Option<Source>> = tools
         .iter()
         .zip(calls)
-        .map(|(t, call)| t.as_ref().is_some_and(|t| t.untrusted_for(&call.input)))
+        .map(|(t, call)| {
+            t.as_ref()
+                .and_then(|t| ctx.taint_source_of(t.as_ref(), &call.input))
+        })
         .collect();
     // Record the sources before any call of this round runs: a call that looks at where the
     // turn's content came from (`ui_act`) must also see its siblings from the same round.
-    for (call, untrusted) in calls.iter().zip(&untrusted) {
-        if *untrusted {
-            ctx.note_taint(&call.name);
+    for (call, source) in calls.iter().zip(&sources) {
+        if let Some(source) = source {
+            ctx.note_taint_from(&call.name, *source);
         }
     }
     let staged_now = AtomicUsize::new(0);
@@ -902,24 +876,23 @@ async fn run_tools(
     if ctx.cancel.is_cancelled() {
         return None;
     }
-    // In trust mode the user's own files and command output do not taint the turn (as in
-    // `ToolContext::trust`); their results are still wrapped as data above.
-    let trust = ctx.config.agent.trust;
-    let used_untrusted = calls
+    let round_taint = sources
         .iter()
-        .zip(&untrusted)
-        .any(|(call, u)| *u && !(trust && crate::tools::trust::is_own_work(&call.name)));
+        .flatten()
+        .map(|s| s.taint())
+        .max()
+        .unwrap_or(Taint::Clean);
     let parts = calls
         .iter()
         .zip(results)
-        .zip(untrusted)
-        .map(|((call, result), untrusted)| {
+        .zip(sources)
+        .map(|((call, result), source)| {
             let (content, is_error) = match result {
                 Ok(text) => (text, false),
                 Err(e) => (e.to_string(), true),
             };
             let mut content = truncate_result(content);
-            if untrusted {
+            if source.is_some() {
                 content = wrap_untrusted(&call.name, &content);
             }
             ContentPart::ToolResult {
@@ -929,7 +902,7 @@ async fn run_tools(
             }
         })
         .collect();
-    Some((parts, used_untrusted))
+    Some((parts, round_taint))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -961,8 +934,9 @@ fn strip_thinking(messages: &mut [Message]) {
 /// Drop whole turns from the front until at most `max` messages remain (or only one turn is
 /// left). Cutting only at user-turn boundaries keeps every `tool_use`/`tool_result` pair together
 /// and the history starting with a user message.
-pub(crate) fn trim_history(history: &mut Vec<Message>, max: usize) {
+pub(crate) fn trim_history(history: &mut Vec<Message>, max: usize) -> usize {
     let max = max.max(2);
+    let before = history.len();
     while history.len() > max {
         match history
             .iter()
@@ -976,6 +950,7 @@ pub(crate) fn trim_history(history: &mut Vec<Message>, max: usize) {
             None => break,
         }
     }
+    before - history.len()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1010,6 +985,9 @@ pub struct Agent {
     /// The taint sources of the last [`TAINT_MEMORY_TURNS`] user turns that ran the model, oldest
     /// first. Turns answered by code (a confirmation) read nothing and do not age it.
     taint_ring: VecDeque<Vec<String>>,
+    /// Where the latest exchange starts in `history`: its length when that user turn began. `None`
+    /// once the exchange is gone (the turn failed and was rolled back, or trimming dropped it).
+    exchange_start: Option<usize>,
 }
 
 /// How many earlier user turns still count as tainted for the staging rules.
@@ -1052,6 +1030,7 @@ impl Agent {
             user_turns: 0,
             confirm: Arc::new(ConfirmRegistry::new()),
             taint_ring: VecDeque::new(),
+            exchange_start: None,
         }
     }
 
@@ -1134,29 +1113,40 @@ impl Agent {
         });
     }
 
-    /// Take back the latest exchange as if it never happened: the user's turn and a plain text
-    /// reply to it (an `[interrupted]` stub, or a reply nobody heard). The user went on talking
-    /// before anything was said or done, so their words are sent again, joined to the new ones.
+    /// Take back the latest exchange as if it never happened: everything since its user turn
+    /// began (the turn, any correction rounds, the reply). The user went on talking before
+    /// anything was said or done, so their words are sent again, joined to the new ones.
     ///
-    /// Does nothing (returns `false`) unless the history ends with exactly those two messages:
-    /// a turn that ran tools is never taken back.
+    /// Does nothing (returns `false`) when there is no such exchange (the last turn failed and
+    /// was already rolled back) or when it ran tools: that is never taken back.
     pub fn discard_last_exchange(&mut self) -> bool {
-        let n = self.history.len();
-        if n < 2 {
+        let Some(start) = self.exchange_start else {
+            return false;
+        };
+        let Some(exchange) = self.history.get(start..) else {
+            return false;
+        };
+        let ran_tools = exchange.iter().any(|m| {
+            m.content.iter().any(|p| {
+                matches!(
+                    p,
+                    ContentPart::ToolUse { .. } | ContentPart::ToolResult { .. }
+                )
+            })
+        });
+        if exchange.is_empty() || ran_tools {
             return false;
         }
-        let (user, reply) = (&self.history[n - 2], &self.history[n - 1]);
-        let plain_reply = reply.role == Role::Assistant
-            && reply
-                .content
-                .iter()
-                .all(|p| matches!(p, ContentPart::Text { .. } | ContentPart::Thinking { .. }));
-        if !is_turn_start(user) || !plain_reply {
-            return false;
-        }
-        self.history.truncate(n - 2);
+        self.history.truncate(start);
+        self.exchange_start = None;
         self.user_turns = self.user_turns.saturating_sub(1);
         true
+    }
+
+    /// Trim the history to its limit, keeping `exchange_start` pointing at the same message.
+    fn trim(&mut self) {
+        let dropped = trim_history(&mut self.history, self.cfg.agent.max_history_messages);
+        self.exchange_start = self.exchange_start.and_then(|s| s.checked_sub(dropped));
     }
 
     /// Reset and return the finished history for consolidation (`None` if no user turn happened).
@@ -1174,6 +1164,7 @@ impl Agent {
         self.last_activity = None;
         self.confirm.clear();
         self.taint_ring.clear();
+        self.exchange_start = None;
         self.tools.reset_session();
     }
 
@@ -1271,8 +1262,9 @@ impl Agent {
             wrapped = format!("{PENDING_CANCELLED_NOTE}\n{wrapped}");
         }
 
-        trim_history(&mut self.history, self.cfg.agent.max_history_messages);
+        self.trim();
         let turn_start = self.history.len();
+        self.exchange_start = Some(turn_start);
         self.history.push(Message::user_text(wrapped));
         self.last_activity = Some(Instant::now());
 
@@ -1321,8 +1313,7 @@ impl Agent {
         };
         let result = run_loop(&loop_cfg, &mut self.history, &ctx).await;
         self.last_activity = Some(Instant::now());
-        self.taint_ring
-            .push_back(ctx.taint.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        self.taint_ring.push_back(ctx.taint_names());
         while self.taint_ring.len() > TAINT_MEMORY_TURNS {
             self.taint_ring.pop_front();
         }
@@ -1363,20 +1354,22 @@ impl Agent {
                     // still dropped from history, so the next request starts clean.
                     tracing::warn!("model produced no text; dropping the turn from history");
                     self.history.truncate(turn_start);
+                    self.exchange_start = None;
                     let _ = events.send(AgentEvent::TextDelta(FALLBACK_EMPTY_EN.to_owned()));
                     text = FALLBACK_EMPTY_EN.to_owned();
                 } else {
                     self.log_turn(&turn.text, &text);
                 }
-                trim_history(&mut self.history, self.cfg.agent.max_history_messages);
+                self.trim();
                 Ok(TurnOutcome::Completed { text })
             }
             Ok(LoopEnd::Cancelled { partial_text }) => {
-                trim_history(&mut self.history, self.cfg.agent.max_history_messages);
+                self.trim();
                 Ok(TurnOutcome::Cancelled { partial_text })
             }
             Err(e) => {
                 self.history.truncate(turn_start);
+                self.exchange_start = None;
                 Err(e)
             }
         }
@@ -1391,7 +1384,8 @@ impl Agent {
         events: &UnboundedSender<AgentEvent>,
         question: bool,
     ) -> TurnOutcome {
-        trim_history(&mut self.history, self.cfg.agent.max_history_messages);
+        self.trim();
+        self.exchange_start = Some(self.history.len());
         let wrapped = prompt::wrap_user_turn(turn, "", self.cfg.stt.low_confidence);
         self.history.push(Message::user_text(wrapped));
         self.history.push(Message::assistant_text(text.clone()));
@@ -1405,7 +1399,7 @@ impl Agent {
             AgentEvent::TextDelta(text.clone())
         });
         self.log_turn(&turn.text, &text);
-        trim_history(&mut self.history, self.cfg.agent.max_history_messages);
+        self.trim();
         TurnOutcome::Completed { text }
     }
 
@@ -1469,7 +1463,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             }
         }
-        fn spoken_hint(&self, _: &Value) -> Option<String> {
+        fn fixed_hint(&self) -> Option<String> {
             Some("Echoing.".into())
         }
         async fn call(&self, input: Value, _: &ToolContext) -> Result<String, AgentError> {
@@ -2592,10 +2586,10 @@ mod tests {
         assert_valid(agent.history());
     }
 
-    /// A tool with a chosen name whose output is untrusted (a file outside the workspace, a page).
-    struct Source(&'static str);
+    /// A tool with a chosen name whose output is untrusted, from the given [`Source`].
+    struct Reads(&'static str, Source);
     #[async_trait]
-    impl Tool for Source {
+    impl Tool for Reads {
         fn spec(&self) -> ToolSpec {
             ToolSpec {
                 name: self.0.into(),
@@ -2606,28 +2600,58 @@ mod tests {
         fn untrusted(&self) -> bool {
             true
         }
+        fn source(&self) -> Source {
+            self.1
+        }
         async fn call(&self, _: Value, _: &ToolContext) -> Result<String, AgentError> {
             Ok("text".into())
         }
     }
 
-    /// Reads `source`, then asks for the sensitive `writer`; how many times `writer` ran.
-    async fn writer_after(source: &'static str, trust: bool) -> u32 {
+    /// Like `Writer`, but its effects stay inside the workspace (`write_file`, `deep_work`).
+    struct LocalWriter(Arc<std::sync::atomic::AtomicU32>);
+    #[async_trait]
+    impl Tool for LocalWriter {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "local_writer".into(),
+                description: "writer".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn sensitive(&self) -> bool {
+            true
+        }
+        fn stays_in_workspace(&self, _: &Value) -> bool {
+            true
+        }
+        async fn call(&self, _: Value, _: &ToolContext) -> Result<String, AgentError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("written".into())
+        }
+    }
+
+    /// Reads from `source`, then asks for the sensitive tool called `target` (`writer`, whose
+    /// effects reach outside the workspace, or `local_writer`); how many times it ran.
+    async fn sensitive_after(
+        name: &'static str,
+        source: Source,
+        trust: bool,
+        target: &'static str,
+    ) -> u32 {
         let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let provider = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![call("a", name, json!({})), done(StopReason::ToolUse)]),
             Reply::ok(vec![
-                call("a", source, json!({})),
-                done(StopReason::ToolUse),
-            ]),
-            Reply::ok(vec![
-                call("b", "writer", json!({})),
+                call("b", target, json!({})),
                 done(StopReason::ToolUse),
             ]),
             answer("ok"),
         ]);
         let tools = registry(vec![
-            Arc::new(Source(source)),
+            Arc::new(Reads(name, source)),
             Arc::new(Writer(runs.clone())),
+            Arc::new(LocalWriter(runs.clone())),
         ]);
         let mut cfg = Config::default();
         cfg.agent.trust = trust;
@@ -2638,18 +2662,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trust_mode_lets_own_work_sources_through_and_still_blocks_outside_content() {
-        // Trust on: the user's own files and command output do not block a sensitive tool.
-        for own in [
-            "read_file",
-            "read_pdf",
-            "list_files",
-            "search_files",
-            "run_command",
-        ] {
-            assert_eq!(writer_after(own, true).await, 1, "{own}");
+    async fn trust_mode_does_not_count_the_users_own_command_output_as_outside_content() {
+        assert_eq!(
+            sensitive_after("run_command", Source::UserCommands, true, "writer").await,
+            1
+        );
+        assert_eq!(
+            sensitive_after("run_command", Source::UserCommands, false, "writer").await,
+            0,
+            "trust off: exactly as before"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_from_outside_the_workspace_taints_but_workspace_actions_still_run_in_trust_mode()
+     {
+        for own in ["read_file", "read_pdf"] {
+            // Outside the workspace: actions that reach further still ask.
+            assert_eq!(
+                sensitive_after(own, Source::UserFiles, true, "writer").await,
+                0,
+                "{own}"
+            );
+            // Actions that stay in the workspace run.
+            assert_eq!(
+                sensitive_after(own, Source::UserFiles, true, "local_writer").await,
+                1,
+                "{own}"
+            );
+            // Trust off: any outside read blocks everything sensitive.
+            assert_eq!(
+                sensitive_after(own, Source::UserFiles, false, "local_writer").await,
+                0,
+                "{own}"
+            );
         }
-        // Trust on: outside content still blocks.
+    }
+
+    #[tokio::test]
+    async fn outside_content_blocks_every_sensitive_tool_even_in_trust_mode() {
         for outside in [
             "fetch_url",
             "web_search",
@@ -2657,11 +2708,13 @@ mod tests {
             "screen_read",
             "clipboard_read",
         ] {
-            assert_eq!(writer_after(outside, true).await, 0, "{outside}");
-        }
-        // Trust off: exactly as before, own files block too.
-        for own in ["read_file", "read_pdf", "run_command"] {
-            assert_eq!(writer_after(own, false).await, 0, "{own}");
+            for target in ["writer", "local_writer"] {
+                assert_eq!(
+                    sensitive_after(outside, Source::Outside, true, target).await,
+                    0,
+                    "{outside} / {target}"
+                );
+            }
         }
     }
 
@@ -2675,7 +2728,10 @@ mod tests {
             ]),
             answer("ok"),
         ]);
-        let tools = registry(vec![Arc::new(Source("read_pdf")), Arc::new(Writer(runs))]);
+        let tools = registry(vec![
+            Arc::new(Reads("read_pdf", Source::UserFiles)),
+            Arc::new(Writer(runs)),
+        ]);
         let mut cfg = Config::default();
         cfg.agent.trust = true;
         let mut agent = agent_with(cfg, provider.clone(), tools);
@@ -3569,35 +3625,6 @@ mod tests {
 
     // ---- claims of actions that no tool confirmed ---------------------------------------------
 
-    #[test]
-    fn claims_of_actions_are_found_and_honest_texts_are_not() {
-        for claim in [
-            "Started. The CV rewrite is running.",
-            "Yes, it's running now.",
-            "I've saved the file to your workspace.",
-            "I created the PDF next to the original.",
-            "Done!",
-            "All done, the email has been sent.",
-            "The report is ready.",
-            "Okay. I have updated your CV.",
-        ] {
-            assert!(claims_unbacked_action(claim), "{claim}");
-        }
-        for honest in [
-            "I couldn't start it: the call failed. I will try again.",
-            "Nothing is running right now.",
-            "I haven't started yet.",
-            "Should I start it now?",
-            "Tell me when it's done.",
-            "I'll save it once you confirm.",
-            "The weather in Hanoi is 25 degrees.",
-            "The tool failed, so I have not saved anything.",
-            "",
-        ] {
-            assert!(!claims_unbacked_action(honest), "{honest}");
-        }
-    }
-
     #[tokio::test]
     async fn a_claim_without_a_successful_tool_gets_one_more_round_with_a_note() {
         let provider = ScriptedProvider::sequence(vec![
@@ -3617,7 +3644,7 @@ mod tests {
         assert_valid(agent.history());
         // Only once per turn: a second claim is let through.
         let provider =
-            ScriptedProvider::sequence(vec![answer("Started."), answer("It is running now.")]);
+            ScriptedProvider::sequence(vec![answer("Started."), answer("I started it.")]);
         let mut agent = agent_with(Config::default(), provider.clone(), echo_registry());
         run(&mut agent, "go").await.0.unwrap();
         assert_eq!(provider.requests().len(), 2);
@@ -3655,7 +3682,7 @@ mod tests {
         let _handle = jobs.start("cv rewrite").unwrap();
         let mut tools = echo_registry();
         tools.jobs = Some(jobs.clone());
-        let provider = ScriptedProvider::sequence(vec![answer("Yes, it's running now.")]);
+        let provider = ScriptedProvider::sequence(vec![answer("Yes, I started it earlier.")]);
         let mut agent = agent_with(Config::default(), provider.clone(), tools);
         run(&mut agent, "is it running?").await.0.unwrap();
         let reqs = provider.requests();
@@ -3708,6 +3735,54 @@ mod tests {
         assert_eq!(agent.history().len(), before - 2);
         assert!(agent.history().last().unwrap().text().contains("One."));
         assert_valid(agent.history());
+    }
+
+    #[tokio::test]
+    async fn discard_last_exchange_after_a_model_error_keeps_the_earlier_exchange() {
+        let provider = ScriptedProvider::sequence(vec![
+            answer("One."),
+            Reply {
+                events: vec![Err(LlmError::Protocol("boom".into()))],
+                hang: false,
+            },
+        ]);
+        let mut agent = agent_with(Config::default(), provider, echo_registry());
+        run(&mut agent, "first").await.0.unwrap();
+        assert!(run(&mut agent, "second").await.0.is_err());
+        let before = agent.history().len();
+        assert!(!agent.discard_last_exchange(), "the failed turn is gone");
+        assert_eq!(agent.history().len(), before);
+    }
+
+    #[tokio::test]
+    async fn discard_last_exchange_takes_back_a_whole_claim_guard_turn() {
+        let provider = ScriptedProvider::sequence(vec![
+            answer("One."),
+            answer("I've saved it."),
+            answer("Sorry, nothing was saved."),
+        ]);
+        let mut agent = agent_with(Config::default(), provider, echo_registry());
+        run(&mut agent, "first").await.0.unwrap();
+        let before = agent.history().len();
+        run(&mut agent, "second").await.0.unwrap();
+        assert!(agent.history().len() > before + 2, "the note round is in");
+        assert!(agent.discard_last_exchange());
+        assert_eq!(agent.history().len(), before);
+        assert!(!agent.discard_last_exchange(), "only once");
+    }
+
+    #[tokio::test]
+    async fn discard_last_exchange_never_takes_back_a_turn_that_ran_tools() {
+        let provider = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![
+                call("a", "echo", json!({"msg": "x"})),
+                done(StopReason::ToolUse),
+            ]),
+            answer("Done."),
+        ]);
+        let mut agent = agent_with(Config::default(), provider, echo_registry());
+        run(&mut agent, "go").await.0.unwrap();
+        assert!(!agent.discard_last_exchange());
     }
 
     #[test]

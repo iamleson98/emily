@@ -1,0 +1,275 @@
+//! Fast end of turn: a hands-free recording ends as soon as its early transcript is in and
+//! looks finished, instead of waiting out `audio.end_silence_ms`. A wrong guess is recoverable:
+//! the user may carry on before Emily has said or done anything, and then the turn is taken back
+//! and the rest of the request is added to the first part.
+//!
+//! Nothing plays between the end of the recording and Emily's first word, so barge-in (which
+//! only listens while she speaks) cannot notice the user carrying on. A [`ResumeWatcher`] does,
+//! from the moment the recording is told to end until she speaks or does something.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use emily_audio::{AudioError, MicHub, ResumeWatcher, SpeechStart, VoiceGate};
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::machine::{
+    Event, FAST_END_RESUME_WINDOW, FastEnd, JobId, fast_end_decision, merges_after_fast_end,
+};
+use super::{CaptureSlot, Heard, Orchestrator, TaskMsg, merge_heard};
+use crate::util::drop_off_loop;
+
+/// What the user can still undo about a reply: set by the turn task as it goes (see
+/// [`merges_after_fast_end`]).
+#[derive(Default)]
+pub(super) struct TurnFlags {
+    /// Some of the reply has started playing.
+    pub(super) spoke: AtomicBool,
+    /// A tool has started (it may have had an effect).
+    pub(super) tool_started: AtomicBool,
+    /// The user carried on talking: when the turn ends cancelled, take its exchange back out of
+    /// the conversation.
+    pub(super) take_back: AtomicBool,
+}
+
+impl TurnFlags {
+    /// Nothing has been said or done yet.
+    fn untouched(&self) -> bool {
+        !self.spoke.load(Ordering::SeqCst) && !self.tool_started.load(Ordering::SeqCst)
+    }
+}
+
+/// The turn that followed a fast end of turn, kept for a short while in case the user carries on.
+pub(super) struct FastEndTurn {
+    pub(super) job: JobId,
+    /// What was understood (the first part of the request, if they do carry on).
+    pub(super) heard: Heard,
+    /// When the recording ended.
+    pub(super) ended_at: Instant,
+    pub(super) flags: Arc<TurnFlags>,
+}
+
+/// The ear that is open for the rest of the request, and the flags of the turn it belongs to
+/// (shared with the watcher, which stops when the turn is no longer untouched).
+struct Listening {
+    flags: Arc<TurnFlags>,
+    _watcher: ResumeWatcher,
+}
+
+/// Everything about ending recordings early, from the decision to the take-back.
+#[derive(Default)]
+pub(super) struct FastEndState {
+    /// When to look again at ending the recording early (the voice has not been quiet long
+    /// enough yet).
+    pub(super) deadline: Option<tokio::time::Instant>,
+    /// The capture (`Orchestrator::next_capture_generation`) and pause the recording was told
+    /// to end for.
+    ending: Option<(u64, u32)>,
+    /// Listening for the user to carry on; made when the recording is told to end.
+    listening: Option<Listening>,
+    /// The latest turn that began with a fast end of turn.
+    pub(super) turn: Option<FastEndTurn>,
+}
+
+impl FastEndState {
+    /// Has the recording been told to end for this pause of this capture?
+    fn is_ending_for(&self, serial: u64, pause_id: u32) -> bool {
+        self.ending == Some((serial, pause_id))
+    }
+
+    /// Open the ear: `on_speech` is called when the user starts talking, if Emily has not
+    /// said or done anything by then.
+    pub(super) fn listen(
+        &mut self,
+        hub: &MicHub,
+        voice: Option<VoiceGate>,
+        tx: UnboundedSender<TaskMsg>,
+    ) -> Result<(), AudioError> {
+        let flags = Arc::new(TurnFlags::default());
+        let watched = Arc::clone(&flags);
+        // The watcher is told the time by the audio it hears, so it may be a little late to
+        // see speech that began just inside the window; `Orchestrator::on_resume_speech`
+        // decides by when the speech began.
+        let watcher = ResumeWatcher::start(
+            hub,
+            voice,
+            Instant::now() + FAST_END_RESUME_WINDOW,
+            move || watched.untouched(),
+            move |found| {
+                let _ = tx.send(TaskMsg::ResumeSpeech(found));
+            },
+        )?;
+        self.stop_listening();
+        self.listening = Some(Listening {
+            flags,
+            _watcher: watcher,
+        });
+        Ok(())
+    }
+
+    fn stop_listening(&mut self) {
+        if let Some(listening) = self.listening.take() {
+            drop_off_loop(listening);
+        }
+    }
+
+    /// The recording of capture `serial` (whose audio is exactly the snapshot of pause
+    /// `pause_id`, if any) is over. Was it ended early?
+    pub(super) fn recording_finished(&mut self, serial: u64, pause_id: Option<u32>) -> bool {
+        self.deadline = None;
+        let ended_early = self
+            .ending
+            .take()
+            .is_some_and(|ending| pause_id.map(|p| (serial, p)) == Some(ending));
+        if !ended_early {
+            self.stop_listening();
+        }
+        ended_early
+    }
+
+    /// A turn starts for `job`. When its recording ended early, it is remembered a while (the
+    /// user may carry on). Returns the flags the turn reports to.
+    pub(super) fn begin_turn(
+        &mut self,
+        ended_early: bool,
+        job: JobId,
+        heard: &Heard,
+        ended_at: Instant,
+    ) -> Arc<TurnFlags> {
+        self.turn = None;
+        match &self.listening {
+            Some(listening) if ended_early => {
+                let flags = Arc::clone(&listening.flags);
+                self.turn = Some(FastEndTurn {
+                    job,
+                    heard: heard.clone(),
+                    ended_at,
+                    flags: Arc::clone(&flags),
+                });
+                flags
+            }
+            _ => {
+                self.stop_listening();
+                Arc::default()
+            }
+        }
+    }
+
+    /// The remembered turn, if it is the one of `job`.
+    pub(super) fn take_turn(&mut self, job: JobId) -> Option<FastEndTurn> {
+        self.turn.take_if(|t| t.job == job)
+    }
+}
+
+impl Orchestrator {
+    /// The early transcript of the current pause is in (or the voice has been quiet a bit
+    /// longer): if it is good and finished, end the recording now instead of waiting out
+    /// `audio.end_silence_ms`. Only for a hands-free recording, and only when someone listens
+    /// for the user carrying on, which is what makes a wrong guess recoverable.
+    pub(super) fn consider_fast_end(&mut self) {
+        self.fast_end.deadline = None;
+        if !self.rt.cfg.audio.use_fast_end() || self.rt.player.is_none() {
+            return;
+        }
+        let Some(min_confidence) = self.machine.fast_end_min_confidence() else {
+            return;
+        };
+        let Some(hub) = self.hub() else { return };
+        let CaptureSlot::Live(live) = &self.capture else {
+            return;
+        };
+        let serial = self.next_capture_generation;
+        let Some(early) = self.early.as_mut().filter(|e| {
+            e.serial == serial
+                && e.awaiting.is_none()
+                && !e.extended
+                && !self.fast_end.is_ending_for(serial, e.id)
+        }) else {
+            return;
+        };
+        let Some((Some(heard), _)) = &early.done else {
+            return;
+        };
+        // A "yes" to a waiting question runs its action as soon as the turn starts: not
+        // something to take back.
+        let confirming = self.rt.agent.as_ref().is_none_or(|a| match a.try_lock() {
+            Ok(agent) => agent.has_pending_confirmation(),
+            Err(_) => true,
+        });
+        if confirming {
+            return;
+        }
+        let silence = Instant::now().saturating_duration_since(early.voice_end);
+        match fast_end_decision(
+            &heard.text,
+            heard.confidence,
+            min_confidence,
+            &self.machine.policy.end_phrases,
+            silence,
+        ) {
+            FastEnd::No => {}
+            FastEnd::After(wait) => {
+                self.fast_end.deadline = Some(tokio::time::Instant::now() + wait);
+            }
+            FastEnd::Now => {
+                if let Err(e) = self
+                    .fast_end
+                    .listen(&hub, self.voice.clone(), self.msgs_tx.clone())
+                {
+                    // Without an ear for the rest of the request a wrong guess cannot be
+                    // taken back, so the recording ends the ordinary way.
+                    tracing::warn!(
+                        "no fast end of turn: cannot listen for the user carrying on: {e}"
+                    );
+                    return;
+                }
+                live.capture.end_now(early.id);
+                self.fast_end.ending = Some((serial, early.id));
+                tracing::info!(
+                    quiet_ms = silence.as_millis() as u64,
+                    stt_ms = heard.stt_ms,
+                    "fast end of turn: the transcript is in and looks finished"
+                );
+            }
+        }
+    }
+
+    /// The user started talking after a fast end of turn. If Emily has not said or done
+    /// anything yet and it is soon enough, it is the rest of the same request: the turn is taken
+    /// back and the recording starts where the first word was. Anything else is left to
+    /// barge-in.
+    pub(super) async fn on_resume_speech(&mut self, found: SpeechStart, now: Instant) {
+        let Some(turn) = self.fast_end.turn.take() else {
+            tracing::debug!("speech after a fast end, but there is no turn to take back");
+            return;
+        };
+        let spoke = turn.flags.spoke.load(Ordering::SeqCst);
+        let tool_started = turn.flags.tool_started.load(Ordering::SeqCst);
+        let resumed_after = found.at.saturating_duration_since(turn.ended_at);
+        if !self.machine.can_resume_after_fast_end(turn.job)
+            || !merges_after_fast_end(resumed_after, spoke, tool_started)
+        {
+            tracing::debug!(spoke, tool_started, "too late to take the turn back");
+            return;
+        }
+        turn.flags.take_back.store(true, Ordering::SeqCst);
+        let job = turn.job;
+        tracing::info!(
+            speech_ms = found.speech_ms,
+            resumed_after_ms = resumed_after.as_millis() as u64,
+            "speech right after a fast end: the same request goes on"
+        );
+        // Kept for `Action::RestoreFastEnd`, which the machine answers this event with.
+        self.fast_end.turn = Some(turn);
+        self.step(Event::ResumeAfterFastEnd { job, at: found.at }, now)
+            .await;
+    }
+
+    /// The turn of `job` was taken back: its first part waits to be joined with the rest.
+    pub(super) fn restore_fast_end(&mut self, job: JobId) {
+        if let Some(turn) = self.fast_end.take_turn(job) {
+            self.held = merge_heard(self.held.take(), Some(turn.heard));
+        }
+    }
+}

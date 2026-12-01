@@ -9,10 +9,61 @@
 //! - sending messages to other people and paying or buying still ask (those words are kept in
 //!   [`send_or_pay_word`]);
 //! - a turn that has read content from outside the user's control (a web page, mail, a message,
-//!   text on the screen, a file outside the workspace) still asks, because that content may have
-//!   steered the model. The question says why ([`Trust::Tainted`]).
+//!   text on the screen, the clipboard) still asks about everything sensitive. The question says
+//!   why ([`Trust::Tainted`]).
+//!
+//! Where a tool's content comes from is the tool's own statement ([`Tool::source`], see
+//! [`Source`]), and [`ToolContext::taint_source_of`] is the one place that turns it into a
+//! decision, for the tool loop and for [`ToolContext::trust`] alike:
+//!
+//! - a read inside the workspace is the user's own and never taints (the tool says so in
+//!   `untrusted_for`);
+//! - the output of the user's own commands does not taint in trust mode: building, then running
+//!   the tests, then fixing a file is one normal turn;
+//! - a read of the user's own files *outside* the workspace (a download may carry text that
+//!   addresses the model) does taint, but in trust mode the turn may still do what stays inside
+//!   the workspace: a call whose tool says [`Tool::stays_in_workspace`] (writing or editing a
+//!   workspace file, making a PDF or folder there, `deep_work`, whose sub-agent has no shell)
+//!   runs without asking. Commands, messages, screen actions and anything outside the workspace
+//!   ask.
+//!
+//! With trust off every untrusted result is [`Source::Outside`].
 
-use super::ToolContext;
+use super::{Tool, ToolContext};
+
+/// Whose content an untrusted tool result is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Source {
+    /// Someone else's: web pages, mail, messages, the screen, the clipboard, third-party servers.
+    #[default]
+    Outside,
+    /// The user's own files, read from outside the workspace.
+    UserFiles,
+    /// The output of a command the user asked for.
+    UserCommands,
+}
+
+/// How far a result taints the rest of the turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Taint {
+    /// Not at all.
+    Clean,
+    /// Sensitive tools are blocked, except calls that stay inside the workspace.
+    UserFiles,
+    /// Every sensitive tool is blocked.
+    Outside,
+}
+
+impl Source {
+    /// How much a result of this source taints the turn.
+    pub fn taint(self) -> Taint {
+        match self {
+            Source::Outside => Taint::Outside,
+            Source::UserFiles => Taint::UserFiles,
+            Source::UserCommands => Taint::Clean,
+        }
+    }
+}
 
 /// What trust mode means for the call that is being made right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,10 +78,27 @@ pub enum Trust {
 }
 
 impl ToolContext {
+    /// Whether trust mode is in effect: on in the config, and a user who can be asked.
+    pub(crate) fn trust_active(&self) -> bool {
+        self.config.agent.trust && self.confirm.is_some()
+    }
+
+    /// Whose content the result of this call is, when it is untrusted at all (`None`: it is the
+    /// user's own workspace, or the tool does not read anything). The only place that decides.
+    pub fn taint_source_of(&self, tool: &dyn Tool, input: &serde_json::Value) -> Option<Source> {
+        tool.untrusted_for(input).then(|| {
+            if self.trust_active() {
+                tool.source()
+            } else {
+                Source::Outside
+            }
+        })
+    }
+
     /// Trust mode for a call made now. Only the content read in *this* user turn counts: what
     /// came earlier is no longer steering the model once the user has spoken again.
     pub fn trust(&self) -> Trust {
-        if !self.config.agent.trust || self.confirm.is_none() {
+        if !self.trust_active() {
             return Trust::Off;
         }
         let sources: Vec<String> = self
@@ -38,8 +106,8 @@ impl ToolContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|s| !is_own_work(s))
-            .cloned()
+            .filter(|(_, source)| source.taint() > Taint::Clean)
+            .map(|(name, _)| name.clone())
             .collect();
         match sources.as_slice() {
             [] => Trust::On,
@@ -83,23 +151,6 @@ pub(crate) fn add_reason(text: &str, reason: &str) -> String {
 }
 
 /// A short, speakable reason for asking, from the tools whose output was read this turn.
-/// Tools whose output is the user's own work (their files and their commands' output). In trust
-/// mode they do not make Emily ask: building, then running the tests, then fixing a file is one
-/// normal turn. Content from outside (web pages, mail, messages, the screen, the clipboard) still
-/// does, because a stranger may have written it.
-pub(crate) fn is_own_work(tool: &str) -> bool {
-    matches!(
-        tool,
-        "run_command"
-            | "read_file"
-            | "read_pdf"
-            | "list_files"
-            | "search_files"
-            | "find_files"
-            | "coding_agent"
-    )
-}
-
 pub(crate) fn taint_reason(sources: &[String]) -> String {
     let first = sources.first().map_or("", String::as_str);
     let what = if first.contains("web") || first.contains("fetch") || first.contains("search") {
@@ -237,26 +288,117 @@ mod tests {
         );
     }
 
-    #[test]
-    fn own_work_does_not_count_as_outside_content() {
-        for t in [
-            "run_command",
-            "read_file",
-            "read_pdf",
-            "search_files",
-            "find_files",
-            "list_files",
-        ] {
-            assert!(is_own_work(t), "{t}");
+    /// A reader whose `untrusted_for` says whether `{"outside": true}`.
+    struct Reader(Source);
+    #[async_trait::async_trait]
+    impl Tool for Reader {
+        fn spec(&self) -> emily_llm::ToolSpec {
+            emily_llm::ToolSpec {
+                name: "reader".into(),
+                description: "reader".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }
         }
-        for t in [
-            "fetch_url",
-            "web_search",
-            "messages_read",
-            "screen_read",
-            "clipboard_read",
-        ] {
-            assert!(!is_own_work(t), "{t}");
+        fn untrusted_for(&self, input: &serde_json::Value) -> bool {
+            input["outside"].as_bool().unwrap_or(false)
+        }
+        fn source(&self) -> Source {
+            self.0
+        }
+        async fn call(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<String, crate::error::AgentError> {
+            Ok(String::new())
+        }
+    }
+
+    fn ctx(trust: bool, confirm: bool) -> ToolContext {
+        let mut ctx = crate::testutil::with_trust(
+            crate::testutil::test_ctx(std::path::Path::new(".")),
+            trust,
+        );
+        if !confirm {
+            ctx.confirm = None;
+        }
+        ctx
+    }
+
+    #[test]
+    fn only_a_read_that_leaves_the_workspace_taints_and_trust_decides_whose_it_is() {
+        use serde_json::json;
+        let files = Reader(Source::UserFiles);
+        let on = ctx(true, true);
+        // Inside the workspace: the user's own, never taints.
+        assert_eq!(on.taint_source_of(&files, &json!({"outside": false})), None);
+        // Outside it: taints, as the user's own file in trust mode, as outside content without.
+        let outside = json!({"outside": true});
+        assert_eq!(
+            on.taint_source_of(&files, &outside),
+            Some(Source::UserFiles)
+        );
+        assert_eq!(
+            ctx(false, true).taint_source_of(&files, &outside),
+            Some(Source::Outside)
+        );
+        // No user to ask (a sub-agent): trust is not in effect either.
+        assert_eq!(
+            ctx(true, false).taint_source_of(&files, &outside),
+            Some(Source::Outside)
+        );
+        assert_eq!(
+            on.taint_source_of(&Reader(Source::Outside), &outside),
+            Some(Source::Outside)
+        );
+    }
+
+    #[test]
+    fn trust_asks_after_an_outside_file_or_outside_content_but_not_after_the_users_commands() {
+        let c = ctx(true, true);
+        assert_eq!(c.trust(), Trust::On);
+        c.note_taint_from("run_command", Source::UserCommands);
+        assert_eq!(c.trust(), Trust::On);
+        c.note_taint_from("read_pdf", Source::UserFiles);
+        assert_eq!(
+            c.trust(),
+            Trust::Tainted("I just read a file from outside my workspace".into())
+        );
+        assert_eq!(ctx(false, true).trust(), Trust::Off);
+    }
+
+    #[test]
+    fn sources_rank_by_how_far_they_taint() {
+        assert_eq!(Source::UserCommands.taint(), Taint::Clean);
+        assert!(Source::UserFiles.taint() < Source::Outside.taint());
+        assert!(Taint::Clean < Taint::UserFiles);
+    }
+
+    #[test]
+    fn the_real_tools_declare_their_source_and_reach() {
+        use serde_json::json;
+        let inside = json!({"path": "notes.txt"});
+        let outside = json!({"path": "~/Downloads/x.txt"});
+        let tools = crate::tools::file_ops::conversation_tools_with(
+            crate::tools::file_ops::FileEnv::from_env(),
+            Default::default(),
+        );
+        assert!(!tools.is_empty(), "no home folder in this environment");
+        for tool in &tools {
+            let name = tool.spec().name;
+            match name.as_str() {
+                "read_file" | "list_files" | "read_pdf" | "search_files" | "find_files" => {
+                    assert_eq!(tool.source(), Source::UserFiles, "{name}")
+                }
+                "write_file" | "edit_file" | "make_folder" | "make_pdf" => {
+                    assert!(tool.stays_in_workspace(&inside), "{name}");
+                    assert!(!tool.stays_in_workspace(&outside), "{name}");
+                }
+                "delete_file" | "move_file" | "open_file" => {
+                    assert!(!tool.stays_in_workspace(&inside), "{name}")
+                }
+                _ => {}
+            }
         }
     }
 }

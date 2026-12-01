@@ -20,10 +20,11 @@ use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 
 use super::file_ops::{FileOps, Mode};
+use super::file_write;
 use super::platform_paths::{
     self, WINDOWS, canonicalize, check_user_path_text, is_workspace_relative, path_starts_with,
 };
-use super::undo::UndoJournal;
+use super::trust::Source;
 use super::{Tool, ToolContext, opt_str_field, str_field, summary_excerpt};
 use crate::error::AgentError;
 
@@ -204,6 +205,11 @@ impl Tool for ReadFile {
         self.0.is_some() && path_outside_workspace(input)
     }
 
+    /// The user's own files (read from outside the workspace).
+    fn source(&self) -> Source {
+        Source::UserFiles
+    }
+
     fn spec(&self) -> ToolSpec {
         let (description, path_help) = if self.0.is_some() {
             (
@@ -258,6 +264,22 @@ impl Tool for ReadFile {
     }
 }
 
+/// How [`line_window`] speaks about what it shows.
+pub(crate) struct LineView {
+    /// The tool to call again for the next part.
+    pub tool: &'static str,
+    /// What the text is, for the "past the end" note (`the file`).
+    pub what: &'static str,
+    /// Put line numbers (and a tab) before each line.
+    pub numbers: bool,
+}
+
+const FILE_VIEW: LineView = LineView {
+    tool: "read_file",
+    what: "file",
+    numbers: true,
+};
+
 /// `text` as numbered lines, like `cat -n`, from line `start` (1-based), at most `count` lines
 /// and about [`READ_WINDOW_CHARS`] characters. The last line says how many lines the file has and
 /// where to continue. CRLF endings are not shown (the footer says so).
@@ -265,6 +287,16 @@ pub(crate) fn numbered(text: &str, start: usize, count: Option<usize>) -> String
     if text.is_empty() {
         return "(empty file)".into();
     }
+    line_window(text, start, count, &FILE_VIEW)
+}
+
+/// A window of lines of `text` (see [`numbered`]); `view` says how to show and name them.
+pub(crate) fn line_window(
+    text: &str,
+    start: usize,
+    count: Option<usize>,
+    view: &LineView,
+) -> String {
     let crlf = text.contains("\r\n");
     let mut lines: Vec<&str> = text.split('\n').collect();
     if lines.last() == Some(&"") {
@@ -272,7 +304,10 @@ pub(crate) fn numbered(text: &str, start: usize, count: Option<usize>) -> String
     }
     let total = lines.len();
     if start > total {
-        return format!("(start_line {start} is past the end; the file has {total} lines)");
+        return format!(
+            "(start_line {start} is past the end; the {} has {total} lines)",
+            view.what
+        );
     }
     let width = total.to_string().len();
     let mut out = String::new();
@@ -291,7 +326,11 @@ pub(crate) fn numbered(text: &str, start: usize, count: Option<usize>) -> String
         } else {
             line.to_owned()
         };
-        let row = format!("{:>width$}\t{line}\n", i + 1);
+        let row = if view.numbers {
+            format!("{:>width$}\t{line}\n", i + 1)
+        } else {
+            format!("{line}\n")
+        };
         let row_chars = row.chars().count();
         if shown > 0 && chars + row_chars > READ_WINDOW_CHARS {
             break;
@@ -304,7 +343,8 @@ pub(crate) fn numbered(text: &str, start: usize, count: Option<usize>) -> String
     out.push_str(&format!("[lines {start}-{end} of {total}"));
     if end < total {
         out.push_str(&format!(
-            "; call read_file again with start_line={} for the next part",
+            "; call {} again with start_line={} for the next part",
+            view.tool,
             end + 1
         ));
     }
@@ -315,7 +355,9 @@ pub(crate) fn numbered(text: &str, start: usize, count: Option<usize>) -> String
     out
 }
 
-fn read_text(full: &Path) -> Result<String, AgentError> {
+/// The metadata of `full` when it is a regular file (not a folder, not a device); errors say
+/// which.
+pub(crate) fn regular_file_meta(full: &Path) -> Result<std::fs::Metadata, AgentError> {
     let meta = std::fs::metadata(full)?;
     if meta.is_dir() {
         return Err(path_error("that is a folder; use list_files"));
@@ -323,6 +365,11 @@ fn read_text(full: &Path) -> Result<String, AgentError> {
     if !meta.is_file() {
         return Err(path_error("that is not a regular file"));
     }
+    Ok(meta)
+}
+
+pub(crate) fn read_text(full: &Path) -> Result<String, AgentError> {
+    let meta = regular_file_meta(full)?;
     if meta.len() > MAX_READ_BYTES {
         return Err(AgentError::tool(format!(
             "file is too large to read ({} bytes, limit {MAX_READ_BYTES})",
@@ -355,7 +402,7 @@ pub(crate) fn window(text: &str, offset: usize) -> String {
 }
 
 /// "512 bytes", "2 KB" for a confirmation summary.
-fn size_text(bytes: usize) -> String {
+pub(crate) fn size_text(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} bytes")
     } else {
@@ -377,6 +424,10 @@ impl Tool for WriteFile {
     /// and must say yes), so only workspace-relative writes, which happen at once, are blocked
     /// after untrusted content was read.
     fn sensitive_for(&self, input: &Value) -> bool {
+        self.stays_in_workspace(input)
+    }
+
+    fn stays_in_workspace(&self, input: &Value) -> bool {
         self.0.is_none() || !path_outside_workspace(input)
     }
 
@@ -413,7 +464,7 @@ impl Tool for WriteFile {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Writing the file.".into())
     }
 
@@ -430,40 +481,32 @@ impl Tool for WriteFile {
                 content.len()
             )));
         }
-        let workspace = ctx.workspace.clone();
-        let target = match &self.0 {
-            None => resolve_for_write(&ctx.workspace, rel)?,
-            Some(ops) => {
-                let r = ops.resolve(ctx, rel, Mode::Write)?;
-                // Written at once only when the *input* is workspace-relative and lands in the
-                // workspace. A `~/…` or absolute path that happens to resolve inside it is
-                // exempt from nothing: it is staged (and counts as outside for taint).
-                if !r.in_workspace || !is_workspace_relative(rel) {
-                    return ops.write_outside(ctx, r.full, content).await;
-                }
-                r.full
-            }
-        };
-        let journal = self.0.as_ref().map(|ops| Arc::clone(ops.journal()));
-        tokio::task::spawn_blocking(move || {
-            let existed = target.exists();
-            let shown = display_rel(&workspace, &target);
-            // The earlier text is kept so `undo_change` can put it back.
-            let prior = journal
-                .as_ref()
-                .map(|j| j.save_before(UndoJournal::read_current(&target).as_deref()));
-            write_atomic(&target, content.as_bytes())?;
-            if let (Some(j), Some(prior)) = (&journal, prior) {
-                j.record_content(prior, &target, &shown, "write", content.as_bytes());
-            }
-            Ok::<_, AgentError>(format!(
-                "{} {shown} ({} bytes)",
-                if existed { "Overwrote" } else { "Wrote" },
-                content.len()
-            ))
-        })
-        .await
-        .map_err(|e| AgentError::tool(format!("write failed: {e}")))?
+        let ops = self.0.as_ref();
+        let target = file_write::write_target(ops, ctx, rel)?;
+        if !target.direct
+            && let Some(ops) = ops
+        {
+            return ops.write_outside(ctx, target.full, content).await;
+        }
+        let shown = display_rel(&ctx.workspace, &target.full);
+        let len = content.len();
+        let written = file_write::write_bytes(
+            ops,
+            &target.full,
+            content.into_bytes(),
+            &shown,
+            file_write::Replace::Allow,
+            true,
+        )
+        .await?;
+        Ok(format!(
+            "{} {shown} ({len} bytes)",
+            if written.existed {
+                "Overwrote"
+            } else {
+                "Wrote"
+            },
+        ))
     }
 }
 
@@ -477,6 +520,10 @@ pub struct AppendFile;
 #[async_trait]
 impl Tool for AppendFile {
     fn sensitive(&self) -> bool {
+        true
+    }
+
+    fn stays_in_workspace(&self, _input: &Value) -> bool {
         true
     }
 
@@ -593,6 +640,11 @@ impl Tool for ListFiles {
     /// File names from outside the workspace are data too (see `read_file`).
     fn untrusted_for(&self, input: &Value) -> bool {
         self.0.is_some() && path_outside_workspace(input)
+    }
+
+    /// The user's own files (read from outside the workspace).
+    fn source(&self) -> Source {
+        Source::UserFiles
     }
 
     fn spec(&self) -> ToolSpec {

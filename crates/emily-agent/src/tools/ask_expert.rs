@@ -150,7 +150,7 @@ impl Tool for AskExpert {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Let me think about that properly. It may take a minute.".into())
     }
 

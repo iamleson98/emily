@@ -25,6 +25,7 @@ pub mod edit_text;
 pub mod exchange_rate;
 pub mod fetch_url;
 pub mod file_ops;
+pub(crate) mod file_write;
 pub mod files;
 pub mod get_time;
 /// AppleScript-based tools: macOS only. Windows does not offer them (yet).
@@ -58,6 +59,11 @@ pub mod weather;
 pub mod web_search;
 #[cfg(windows)]
 pub mod win;
+
+/// Process creation flag that keeps a console window from flashing up when a Windows child
+/// process starts.
+#[cfg(windows)]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Maximum characters of a tool result handed back to the model.
 pub const MAX_TOOL_RESULT_CHARS: usize = 8000;
@@ -97,9 +103,10 @@ pub struct ToolContext {
     /// Where tools that need the user's yes stage their action ([`ToolContext::stage`]); `None`
     /// for sub-agents (`deep_work` can never ask the user anything) and some tests.
     pub confirm: Option<Arc<ConfirmRegistry>>,
-    /// Which tools returned content from outside the user's control this turn (see
-    /// [`ToolContext::taint_sources`]). Shared by every clone of the context of one turn.
-    pub taint: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Which tools returned content from outside the user's control this turn, and whose content
+    /// it was (see [`ToolContext::taint_sources`]). Shared by every clone of the context of one
+    /// turn.
+    pub taint: Arc<std::sync::Mutex<Vec<(String, trust::Source)>>>,
     /// The taint sources of the previous two user turns. Text a tool returned earlier stays in
     /// the history and keeps steering the model ("ok, go on"), so the staging rules that read
     /// [`ToolContext::taint_sources`] look back this far. [`BLOCKED_BY_TAINT`] (refusing
@@ -127,24 +134,35 @@ impl ToolContext {
         ))
     }
 
-    /// Record that `tool` returned untrusted content this turn.
+    /// Record that `tool` returned content from outside the user's control this turn.
     pub fn note_taint(&self, tool: &str) {
+        self.note_taint_from(tool, trust::Source::Outside);
+    }
+
+    /// Record that `tool` returned untrusted content of the given [`trust::Source`].
+    pub fn note_taint_from(&self, tool: &str, source: trust::Source) {
         let mut sources = self.taint.lock().unwrap_or_else(|e| e.into_inner());
-        if !sources.iter().any(|s| s == tool) {
-            sources.push(tool.to_owned());
+        if !sources.iter().any(|(name, _)| name == tool) {
+            sources.push((tool.to_owned(), source));
         }
     }
 
     /// Names of the tools that returned untrusted content so far this turn (including calls of
     /// the round now running) and in the previous two user turns.
     pub fn taint_sources(&self) -> Vec<String> {
-        let mut sources = self.taint.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut sources = self.taint_names();
         for s in self.prior_taint.iter() {
             if !sources.contains(s) {
                 sources.push(s.clone());
             }
         }
         sources
+    }
+
+    /// Names of the tools that returned untrusted content in this turn only.
+    pub(crate) fn taint_names(&self) -> Vec<String> {
+        let sources = self.taint.lock().unwrap_or_else(|e| e.into_inner());
+        sources.iter().map(|(name, _)| name.clone()).collect()
     }
 
     /// Was this turn typed, or heard with at least the configured low-confidence threshold? A
@@ -181,18 +199,46 @@ pub trait Tool: Send + Sync {
     /// Name, description and JSON schema offered to the model.
     fn spec(&self) -> ToolSpec;
 
-    /// Short phrase spoken while the tool runs if nothing has been said yet this turn,
-    /// e.g. "Checking the weather." `None` = silent.
-    fn spoken_hint(&self, _input: &serde_json::Value) -> Option<String> {
+    /// The phrase of a tool that says the same for every call ("Checking the weather."). A
+    /// tool with such a phrase implements only this: it is also the hint for the call
+    /// ([`Tool::spoken_hint`]), the one spoken as soon as the model names the tool
+    /// ([`Tool::early_hint`], before its arguments exist) and the one the app synthesizes up
+    /// front ([`Tool::cached_hints`]). A tool whose phrase depends on the arguments leaves this
+    /// as `None` and implements `spoken_hint` (and `cached_hints`) instead.
+    fn fixed_hint(&self) -> Option<String> {
         None
     }
 
-    /// The hint to speak as soon as the model names this tool, before its arguments are known.
-    /// Only for tools whose hint does not depend on the arguments; the default asks
-    /// [`Tool::spoken_hint`] with no arguments, so a tool whose hint changes with them (or that
-    /// only speaks for some calls) overrides this with `None`.
+    /// Short phrase spoken while the tool runs if nothing has been said yet this turn,
+    /// e.g. "Opening Safari." `None` = silent.
+    fn spoken_hint(&self, _input: &serde_json::Value) -> Option<String> {
+        self.fixed_hint()
+    }
+
+    /// The phrase to speak as soon as the model names this tool, before its arguments are
+    /// known. Only a tool with a [`fixed_hint`](Tool::fixed_hint) has one: anything else could
+    /// say the wrong thing.
     fn early_hint(&self) -> Option<String> {
-        self.spoken_hint(&serde_json::json!({}))
+        self.fixed_hint()
+    }
+
+    /// Every phrase this tool may speak, so the app can synthesize them once at start-up.
+    fn cached_hints(&self) -> Vec<String> {
+        self.fixed_hint().into_iter().collect()
+    }
+
+    /// Whose content this tool's untrusted result is (see [`trust::Source`]). Anything that
+    /// reads the outside world keeps the default; only the user's own files and commands say
+    /// otherwise, and only trust mode looks at it.
+    fn source(&self) -> trust::Source {
+        trust::Source::Outside
+    }
+
+    /// Whether every effect of this exact call stays inside the workspace folder (a file written
+    /// there, a sub-agent confined to it). Trust mode lets such a call run without asking even
+    /// when the turn read the user's own files from outside the workspace; see [`trust`].
+    fn stays_in_workspace(&self, _input: &serde_json::Value) -> bool {
+        false
     }
 
     /// Upper bound on one call; the agent aborts the call when it elapses.
@@ -299,13 +345,6 @@ impl ToolRegistry {
     /// [`JobRegistry::turn_note`]); `None` without `deep_work` or when there is nothing to say.
     pub fn job_note(&self) -> Option<String> {
         self.jobs.as_ref().and_then(JobRegistry::turn_note)
-    }
-
-    /// Whether a background job is running right now.
-    pub fn job_running(&self) -> bool {
-        self.jobs
-            .as_ref()
-            .is_some_and(|j| matches!(j.status(), crate::jobs::JobStatus::Running(_)))
     }
 
     /// An empty registry.
@@ -458,14 +497,7 @@ impl ToolRegistry {
             }
             if let Some(profile) = deep {
                 let mut profile = profile.clone();
-                // Medium unless configured: `high` once thought for 10 minutes on a CV before
-                // writing a word. A job can still ask for more (`effort`).
-                profile.reasoning_effort = Some(
-                    cfg.tools
-                        .deep_work_effort
-                        .clone()
-                        .unwrap_or_else(|| deep_work::DEFAULT_EFFORT.into()),
-                );
+                profile.reasoning_effort = cfg.deep_work_effort();
                 reg.register(Arc::new(deep_work::DeepWork::new(
                     smart,
                     &profile,
@@ -955,5 +987,60 @@ mod tests {
             );
             assert_eq!(spec.input_schema["type"], "object", "{}", spec.name);
         }
+    }
+
+    // ---- spoken hints ------------------------------------------------------------------------
+
+    struct Fixed;
+    #[async_trait]
+    impl Tool for Fixed {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "fixed".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }
+        }
+        fn fixed_hint(&self) -> Option<String> {
+            Some("Checking.".into())
+        }
+        async fn call(&self, _: serde_json::Value, _: &ToolContext) -> Result<String, AgentError> {
+            Ok(String::new())
+        }
+    }
+
+    struct PerCall;
+    #[async_trait]
+    impl Tool for PerCall {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "per_call".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }
+        }
+        fn spoken_hint(&self, input: &serde_json::Value) -> Option<String> {
+            input["a"].as_str().map(|a| format!("Doing {a}."))
+        }
+        fn cached_hints(&self) -> Vec<String> {
+            vec!["Doing a.".into(), "Doing b.".into()]
+        }
+        async fn call(&self, _: serde_json::Value, _: &ToolContext) -> Result<String, AgentError> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn only_a_tool_with_a_fixed_phrase_has_an_early_hint() {
+        let json = serde_json::json!({"a": "b"});
+        // The same phrase everywhere.
+        assert_eq!(Fixed.early_hint().as_deref(), Some("Checking."));
+        assert_eq!(Fixed.spoken_hint(&json).as_deref(), Some("Checking."));
+        assert_eq!(Fixed.cached_hints(), ["Checking."]);
+        // A phrase that depends on the call is never guessed before the arguments exist, yet the
+        // cache still gets what it may say.
+        assert_eq!(PerCall.early_hint(), None);
+        assert_eq!(PerCall.spoken_hint(&json).as_deref(), Some("Doing b."));
+        assert_eq!(PerCall.cached_hints().len(), 2);
     }
 }

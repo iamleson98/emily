@@ -230,7 +230,7 @@ impl Tool for CalendarEvents {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Checking your calendar.".into())
     }
 
@@ -341,7 +341,7 @@ impl Tool for CalendarAdd {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Adding it to your calendar.".into())
     }
 

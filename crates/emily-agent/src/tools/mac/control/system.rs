@@ -108,6 +108,10 @@ impl Tool for OpenUrl {
         })
     }
 
+    fn cached_hints(&self) -> Vec<String> {
+        vec!["Opening directions.".into(), "Opening that.".into()]
+    }
+
     fn sensitive(&self) -> bool {
         true
     }
@@ -193,6 +197,13 @@ impl Tool for ScreenPower {
             }
             .into(),
         )
+    }
+
+    fn cached_hints(&self) -> Vec<String> {
+        vec![
+            "Locking the screen.".into(),
+            "Turning the display off.".into(),
+        ]
     }
 
     fn sensitive(&self) -> bool {

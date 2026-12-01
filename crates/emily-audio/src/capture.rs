@@ -93,6 +93,9 @@ pub enum CaptureEvent {
         id: u32,
         /// The snapshot.
         audio: Vec<f32>,
+        /// How long the voice has been quiet (see [`Utterance::trailing_silence_ms`]): subtract
+        /// it from "now" to get when the speaker really stopped.
+        quiet_ms: u32,
     },
     /// Speech started again after a [`CaptureEvent::Paused`]: that snapshot is out of date and
     /// any extension of the end silence is over.
@@ -639,6 +642,7 @@ impl<C: SpeechClassifier> Pipeline<C> {
             emit(CaptureEvent::Paused {
                 id: self.pauses,
                 audio,
+                quiet_ms: self.trailing_silence_ms(),
             });
         }
     }
@@ -1032,7 +1036,11 @@ mod tests {
         assert!(!events.contains(&CaptureEvent::SpeechEnded));
         feed(&mut p, &silence(1000), &mut events);
         assert!(events.contains(&CaptureEvent::SpeechEnded));
-        let CaptureEvent::Paused { id, audio } = events
+        let CaptureEvent::Paused {
+            id,
+            audio,
+            quiet_ms,
+        } = events
             .iter()
             .find(|e| matches!(e, CaptureEvent::Paused { .. }))
             .unwrap()
@@ -1040,6 +1048,11 @@ mod tests {
         else {
             unreachable!()
         };
+        let expected = 300 + p.cfg.hangover_ms;
+        assert!(
+            (expected - FRAME_MS..=expected + FRAME_MS).contains(&quiet_ms),
+            "the quiet time is the pause plus the hangover: {quiet_ms} vs {expected}"
+        );
         let u = p.finish(&mut |_| {});
         assert_eq!(u.pause_id, Some(id));
         assert_eq!(u.samples, audio, "same audio the transcriber would get");
@@ -1638,7 +1651,7 @@ mod tests {
         let pauses: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                CaptureEvent::Paused { id, audio } => Some((*id, audio.clone())),
+                CaptureEvent::Paused { id, audio, .. } => Some((*id, audio.clone())),
                 _ => None,
             })
             .collect();

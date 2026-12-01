@@ -176,7 +176,7 @@ impl Tool for ContactsFind {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Looking that up in your contacts.".into())
     }
 

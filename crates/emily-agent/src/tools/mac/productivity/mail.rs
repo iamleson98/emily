@@ -87,7 +87,7 @@ impl Tool for MailDraft {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Drafting the email.".into())
     }
 

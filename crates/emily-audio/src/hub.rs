@@ -1180,7 +1180,7 @@ mod tests {
     fn stopping_the_stream_does_not_wait_for_the_pump_to_time_out() {
         // Stopping a stream drops its callbacks, which disconnects the pump's channel while
         // the stopper holds the lifecycle lock and waits for the pump: the pump must just
-        // leave (it used to wait for the lock and be detached after the join timeout).
+        // leave at once, not wait for the lock until the join times out and it is detached.
         let (hub, feeder) = hub();
         let _sub = hub.subscribe().unwrap();
         assert!(feeder.is_open());

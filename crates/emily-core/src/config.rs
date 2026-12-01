@@ -151,6 +151,27 @@ impl Config {
         })
     }
 
+    /// The reasoning effort `deep_work` runs with (a job may still ask for another one):
+    ///
+    /// 1. `tools.deep_work_effort`, when set;
+    /// 2. else the smart profile's own `reasoning_effort`, when the user changed it from the
+    ///    built-in one (also "no effort", the provider default);
+    /// 3. else [`DEEP_WORK_DEFAULT_EFFORT`]: the built-in smart profile thinks at `high`, which
+    ///    is too slow for a background job.
+    pub fn deep_work_effort(&self) -> Option<String> {
+        if let Some(effort) = &self.tools.deep_work_effort {
+            return Some(effort.clone());
+        }
+        let builtin = LlmConfig::default()
+            .profiles
+            .remove("smart")
+            .and_then(|p| p.reasoning_effort);
+        match self.llm.profiles.get(&self.llm.smart_profile) {
+            Some(smart) if smart.reasoning_effort != builtin => smart.reasoning_effort.clone(),
+            _ => Some(DEEP_WORK_DEFAULT_EFFORT.into()),
+        }
+    }
+
     /// Check cross-field invariants.
     pub fn validate(&self) -> Result<(), CoreError> {
         for name in [
@@ -370,8 +391,7 @@ pub struct AudioConfig {
     /// Hands-free listening: answer as soon as the words are recognised and you have been quiet
     /// for about half a second, instead of waiting for `end_silence_ms`. If you start talking
     /// again a moment later (a pause to think), what you said is joined to the new words and
-    /// Emily answers once. Needs `barge_in` (that is what hears you carry on); `false` always
-    /// waits for the full `end_silence_ms`.
+    /// Emily answers once. `false` always waits for the full `end_silence_ms`.
     pub fast_end: bool,
     /// Once your voice is learned (`emily voice enroll`), ignore other voices (videos, the TV,
     /// other people): they no longer interrupt Emily or end up in what she hears. Without a
@@ -393,10 +413,9 @@ impl AudioConfig {
         self.barge_in && self.use_echo_cancel()
     }
 
-    /// Should a hands-free recording end as soon as the transcript is ready? Needs barge-in:
-    /// it is what notices that the user carried on after all.
+    /// Should a hands-free recording end as soon as the transcript is ready?
     pub fn use_fast_end(&self) -> bool {
-        self.fast_end && self.use_barge_in()
+        self.fast_end
     }
 }
 
@@ -562,7 +581,7 @@ pub struct ProfileConfig {
     /// Sampling temperature; `None` = provider default.
     #[serde(default)]
     pub temperature: Option<f32>,
-    /// Reasoning effort: `none` (thinking off), `low`, `high` or `max`. `None` = provider
+    /// Reasoning effort: `none` (thinking off), `low`, `medium`, `high` or `max`. `None` = provider
     /// default. Sent to OpenAI-compatible servers only (DeepSeek: reasoning tokens count toward
     /// `max_tokens`, `none` disables thinking); the Anthropic client ignores it.
     #[serde(default)]
@@ -574,7 +593,11 @@ pub struct ProfileConfig {
 }
 
 /// Accepted values of `reasoning_effort`.
-pub const REASONING_EFFORTS: [&str; 4] = ["none", "low", "high", "max"];
+pub const REASONING_EFFORTS: [&str; 5] = ["none", "low", "medium", "high", "max"];
+
+/// The reasoning effort of a `deep_work` job when neither the config nor the smart profile says
+/// otherwise: `high` spends minutes planning before the first file is written.
+pub const DEEP_WORK_DEFAULT_EFFORT: &str = "medium";
 
 fn default_max_tokens() -> u32 {
     4096
@@ -863,8 +886,8 @@ pub struct ToolsConfig {
     pub calculator: bool,
     /// Currency exchange rates (open.er-api.com, free, no key).
     pub exchange_rates: bool,
-    /// Reasoning effort for the `deep_work` sub-agent (`none`, `low`, `high` or `max`). Unset
-    /// (the default) means `medium` for `deep_work` (a job may ask for `low` or `high` itself). Note that DeepSeek maps
+    /// Reasoning effort for the `deep_work` sub-agent (`none`, `low`, `medium`, `high` or
+    /// `max`); see [`Config::deep_work_effort`] for what applies when it is unset. DeepSeek maps
     /// `low` to `high`; only `none` (thinking off) really saves tokens there, at the price of
     /// weaker planning on hard tasks. `ask_expert` always uses the smart profile's effort.
     pub deep_work_effort: Option<String>,
@@ -1231,13 +1254,13 @@ mod tests {
     }
 
     #[test]
-    fn fast_end_is_on_by_default_and_needs_barge_in() {
+    fn fast_end_is_on_by_default_and_independent_of_barge_in() {
         let mut a = AudioConfig::default();
         assert!(a.fast_end && a.use_fast_end());
         let cfg: Config = toml::from_str("[audio]\nfast_end = false\n").unwrap();
         assert!(!cfg.audio.fast_end && !cfg.audio.use_fast_end());
         a.barge_in = false;
-        assert!(!a.use_fast_end());
+        assert!(a.use_fast_end());
     }
 
     #[test]
@@ -1318,7 +1341,7 @@ mod tests {
         let old =
             Config::from_toml("[llm.profiles.fast]\nprovider = \"groq\"\nmodel = \"m\"").unwrap();
         assert_eq!(old.llm.profiles["fast"].reasoning_effort, None);
-        for ok in ["none", "low", "high", "max"] {
+        for ok in ["none", "low", "medium", "high", "max"] {
             let t = format!(
                 "[llm.profiles.smart]\nprovider = \"deepseek\"\nmodel = \"m\"\nreasoning_effort = \"{ok}\""
             );
@@ -1327,6 +1350,41 @@ mod tests {
         let bad = "[llm.profiles.smart]\nprovider = \"deepseek\"\nmodel = \"m\"\nreasoning_effort = \"turbo\"";
         let err = Config::from_toml(bad).unwrap_err();
         assert!(err.to_string().contains("reasoning_effort"));
+    }
+
+    #[test]
+    fn deep_work_effort_respects_what_the_user_set() {
+        // Nothing set: the built-in smart profile is too slow for a background job.
+        assert_eq!(
+            Config::default().deep_work_effort().as_deref(),
+            Some("medium")
+        );
+        // The deep_work setting wins over everything.
+        let both = Config::from_toml(
+            "[tools]\ndeep_work_effort = \"low\"\n\
+             [llm.profiles.smart]\nprovider = \"deepseek\"\nmodel = \"m\"\nreasoning_effort = \"max\"",
+        )
+        .unwrap();
+        assert_eq!(both.deep_work_effort().as_deref(), Some("low"));
+        // A smart profile the user changed keeps its effort, including "none" and "unset".
+        for (line, want) in [
+            ("reasoning_effort = \"max\"", Some("max")),
+            ("reasoning_effort = \"none\"", Some("none")),
+            ("", None),
+        ] {
+            let cfg = Config::from_toml(&format!(
+                "[llm.profiles.smart]\nprovider = \"deepseek\"\nmodel = \"m\"\n{line}"
+            ))
+            .unwrap();
+            assert_eq!(cfg.deep_work_effort().as_deref(), want, "{line}");
+        }
+        // Only the limits changed: the effort is still the built-in one.
+        let tokens = Config::from_toml(
+            "[llm.profiles.smart]\nprovider = \"deepseek\"\nmodel = \"m\"\nmax_tokens = 1000\n\
+             reasoning_effort = \"high\"",
+        )
+        .unwrap();
+        assert_eq!(tokens.deep_work_effort().as_deref(), Some("medium"));
     }
 
     #[test]

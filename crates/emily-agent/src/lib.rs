@@ -7,6 +7,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod agent;
+mod claim_guard;
 pub mod confirm;
 pub mod error;
 pub mod jobs;

@@ -50,12 +50,7 @@ fn list_files(files: &[String]) -> String {
 }
 
 fn describe_running(job: &RunningJob) -> String {
-    let mut text = format!(
-        "Working on \"{}\" for {} (model round {}).",
-        job.title,
-        describe_duration(job.elapsed),
-        job.rounds
-    );
+    let mut text = format!("{}.", job.headline());
     if job.files.is_empty() {
         text.push_str(" No files written yet.");
     } else {
@@ -74,17 +69,9 @@ fn describe_running(job: &RunningJob) -> String {
 }
 
 fn describe_finished(job: &FinishedJob) -> String {
-    let how = match job.outcome {
-        JobOutcome::Done => "finished",
-        JobOutcome::Unfinished => "stopped before it was finished",
-        JobOutcome::Failed => "failed",
-        JobOutcome::Cancelled => "was cancelled",
-    };
     let mut text = format!(
-        "No background task is running. The last one, \"{}\", {how} {} ago after {} and {} \
-         model rounds.",
-        job.title,
-        describe_duration(job.finished_at.elapsed()),
+        "{} after {} and {} model rounds.",
+        job.headline(),
         describe_duration(job.elapsed),
         job.rounds
     );
@@ -212,7 +199,9 @@ mod tests {
         }
         let running = status.call(json!({}), &ctx).await.unwrap();
         assert!(
-            running.contains("Working on \"chess program\" for less than a minute"),
+            running.contains(
+                "A background task IS running: \"chess program\", less than a minute so far"
+            ),
             "{running}"
         );
         assert!(

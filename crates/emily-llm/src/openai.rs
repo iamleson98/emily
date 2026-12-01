@@ -239,8 +239,8 @@ pub(crate) struct OpenAiStreamState {
     seen: BTreeSet<usize>,
     last_index: usize,
     emitted_calls: bool,
-    /// Catches DeepSeek's tool-call markup written as plain text.
-    dsml: DsmlFilter,
+    /// Catches DeepSeek's tool-call markup written as plain text; only for DeepSeek.
+    dsml: Option<DsmlFilter>,
     stop: Option<StopReason>,
     usage: Usage,
     finished: bool,
@@ -270,7 +270,7 @@ impl OpenAiStreamState {
             seen: BTreeSet::new(),
             last_index: 0,
             emitted_calls: false,
-            dsml: DsmlFilter::default(),
+            dsml: (provider == "deepseek").then(DsmlFilter::default),
             stop: None,
             usage: Usage::default(),
             finished: false,
@@ -295,7 +295,11 @@ impl OpenAiStreamState {
 
     /// Emit the accumulated reasoning and tool calls (idempotent).
     fn flush(&mut self, out: &mut Vec<StreamEvent>) {
-        let (held, dsml_calls) = self.dsml.finish();
+        let (held, dsml_calls) = self
+            .dsml
+            .as_mut()
+            .map(DsmlFilter::finish)
+            .unwrap_or_default();
         if !held.is_empty() {
             out.push(StreamEvent::TextDelta(held));
         }
@@ -418,7 +422,13 @@ impl OpenAiStreamState {
         };
         let delta = &choice["delta"];
         if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
-            let pushed = self.dsml.push(t);
+            let pushed = match &mut self.dsml {
+                Some(filter) => filter.push(t),
+                None => crate::dsml::Pushed {
+                    text: t.to_owned(),
+                    started: Vec::new(),
+                },
+            };
             if !pushed.text.is_empty() {
                 out.push(StreamEvent::TextDelta(pushed.text));
             }
@@ -578,6 +588,21 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn dsml_markup_is_only_hunted_for_deepseek() {
+        let lines = [
+            content_chunk(DSML),
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#.into(),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let evs = run_all("groq", &refs).unwrap();
+        assert_eq!(text_of(&evs), DSML);
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, StreamEvent::ToolCall { .. }))
+        );
     }
 
     #[test]

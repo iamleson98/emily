@@ -20,7 +20,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use super::command_policy::Verdict;
-use super::trust::Trust;
+use super::trust::{Source, Trust};
 use super::{Tool, ToolContext, opt_str_field, str_field};
 use super::{command_policy, command_policy_ps};
 use crate::confirm::PendingAction;
@@ -50,10 +50,6 @@ const DRAIN_GRACE: Duration = Duration::from_millis(500);
 const PATH_PREFIX: &str = "/opt/homebrew/bin:/usr/local/bin";
 #[cfg(not(windows))]
 const DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
-
-/// Do not flash a console window when a Windows child process starts.
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Run before every Windows command: UTF-8 output without a byte-order mark (so the output
 /// decodes the same way as on the Mac), and no progress bars (they come out as XML noise when
@@ -404,7 +400,7 @@ async fn execute(
     cmd.process_group(0);
     // Windows: no console window; the tree is stopped with `taskkill /T` (see `kill_group`).
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(super::CREATE_NO_WINDOW);
     let mut child = cmd
         .spawn()
         .map_err(|e| AgentError::tool(format!("could not start the shell: {e}")))?;
@@ -562,6 +558,11 @@ fn resolve_cwd(workspace: &Path, requested: Option<&str>) -> Result<PathBuf, Age
     }
 }
 
+/// The phrase spoken before a read-only command runs.
+fn hint() -> String {
+    format!("Checking that on your {}.", computer())
+}
+
 /// What the user calls their computer.
 fn computer() -> &'static str {
     if cfg!(windows) { "PC" } else { "Mac" }
@@ -619,6 +620,12 @@ impl Tool for RunCommand {
         true
     }
 
+    /// The output of a command the user asked for: trust mode does not treat it as outside
+    /// content.
+    fn source(&self) -> Source {
+        Source::UserCommands
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: NAME.into(),
@@ -637,19 +644,13 @@ impl Tool for RunCommand {
     }
 
     fn spoken_hint(&self, input: &Value) -> Option<String> {
-        // Only read-only commands run right away; otherwise the user is about to be asked. With
-        // no command at all (listing the hints for the phrase cache) the phrase is returned, so
-        // it is synthesised at start-up like the others.
-        let hint = || format!("Checking that on your {}.", computer());
-        match input.get("command").and_then(Value::as_str) {
-            Some(command) => (classify(command) == Verdict::ReadOnly).then(hint),
-            None => Some(hint()),
-        }
+        // Only read-only commands run right away; otherwise the user is about to be asked.
+        let command = input.get("command").and_then(Value::as_str)?;
+        (classify(command) == Verdict::ReadOnly).then(hint)
     }
 
-    fn early_hint(&self) -> Option<String> {
-        // Only read-only commands get the hint, and that depends on the command.
-        None
+    fn cached_hints(&self) -> Vec<String> {
+        vec![hint()]
     }
 
     fn timeout(&self) -> Duration {
@@ -1103,8 +1104,9 @@ mod tests {
             })
         );
         assert_eq!(tool.spoken_hint(&call_input("touch x")), None);
-        // Listed for the phrase cache without a command: the phrase exists.
-        assert!(tool.spoken_hint(&json!({})).is_some());
+        // No early hint (it depends on the command), but the phrase is cached.
+        assert_eq!(tool.early_hint(), None);
+        assert_eq!(tool.cached_hints().len(), 1);
     }
 
     #[cfg(unix)]

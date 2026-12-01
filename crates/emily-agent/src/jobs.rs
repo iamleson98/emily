@@ -34,6 +34,19 @@ pub enum JobOutcome {
     Cancelled,
 }
 
+impl JobOutcome {
+    /// How the end reads after "the last one, ...": the one wording for the model's turn note and
+    /// for `task_status`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            JobOutcome::Done => "finished",
+            JobOutcome::Unfinished => "stopped before it was finished",
+            JobOutcome::Failed => "failed",
+            JobOutcome::Cancelled => "was cancelled",
+        }
+    }
+}
+
 /// A job that has ended.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FinishedJob {
@@ -57,6 +70,18 @@ pub struct FinishedJob {
     pub finished_at: Instant,
 }
 
+impl FinishedJob {
+    /// "No background task is running. The last one, "T", finished 3 minutes ago" (no full stop).
+    pub fn headline(&self) -> String {
+        format!(
+            "No background task is running. The last one, \"{}\", {} {} ago",
+            self.title,
+            self.outcome.describe(),
+            describe_duration(self.finished_at.elapsed())
+        )
+    }
+}
+
 /// A snapshot of the running job.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunningJob {
@@ -72,6 +97,18 @@ pub struct RunningJob {
     pub last_progress: Option<String>,
     /// Model rounds finished so far.
     pub rounds: u32,
+}
+
+impl RunningJob {
+    /// "A background task IS running: "T", 3 minutes so far, round 2" (no full stop).
+    pub fn headline(&self) -> String {
+        format!(
+            "A background task IS running: \"{}\", {} so far, round {}",
+            self.title,
+            describe_duration(self.elapsed),
+            self.rounds
+        )
+    }
 }
 
 /// What the registry holds right now.
@@ -172,6 +209,11 @@ impl JobRegistry {
         })
     }
 
+    /// Whether a job is running right now.
+    pub fn is_running(&self) -> bool {
+        self.0.state().running.is_some()
+    }
+
     /// What is running, or the last result.
     pub fn status(&self) -> JobStatus {
         let state = self.0.state();
@@ -233,29 +275,17 @@ impl JobRegistry {
     /// what ended in the last [`RECENT_END`]. `None` when there is nothing worth saying. It is
     /// the model's source of truth about jobs, so it never has to guess from memory.
     pub fn turn_note(&self) -> Option<String> {
-        Some(match self.status() {
-            JobStatus::Running(job) => format!(
-                "A background task IS running: \"{}\", {} so far, round {}, {} file(s) written.",
-                job.title,
-                describe_duration(job.elapsed),
-                job.rounds,
+        match self.status() {
+            JobStatus::Running(job) => Some(format!(
+                "{}, {} file(s) written.",
+                job.headline(),
                 job.files.len()
-            ),
+            )),
             JobStatus::Idle { last: Some(job) } if job.finished_at.elapsed() < RECENT_END => {
-                let how = match job.outcome {
-                    JobOutcome::Done => "finished",
-                    JobOutcome::Unfinished => "stopped unfinished",
-                    JobOutcome::Failed => "FAILED",
-                    JobOutcome::Cancelled => "was cancelled",
-                };
-                format!(
-                    "No background task is running. The last one, \"{}\", {how} {} ago.",
-                    job.title,
-                    describe_duration(job.finished_at.elapsed())
-                )
+                Some(format!("{}.", job.headline()))
             }
-            JobStatus::Idle { .. } => return None,
-        })
+            JobStatus::Idle { .. } => None,
+        }
     }
 
     fn report(&self, id: u64, files: Option<Vec<String>>, message: Option<String>) {
@@ -516,5 +546,27 @@ mod tests {
             describe_duration(Duration::from_secs(7 * 60 + 5)),
             "7 minutes"
         );
+    }
+
+    #[test]
+    fn the_turn_note_and_the_status_share_their_wording() {
+        let jobs = JobRegistry::new();
+        assert!(!jobs.is_running());
+        assert_eq!(jobs.turn_note(), None);
+        let handle = jobs.start("cv rewrite").unwrap();
+        assert!(jobs.is_running());
+        let JobStatus::Running(running) = jobs.status() else {
+            panic!("running");
+        };
+        let note = jobs.turn_note().unwrap();
+        assert!(note.starts_with(&running.headline()), "{note}");
+        handle.finish(JobOutcome::Failed, "boom".into());
+        assert!(!jobs.is_running());
+        let JobStatus::Idle { last: Some(last) } = jobs.status() else {
+            panic!("finished");
+        };
+        let note = jobs.turn_note().unwrap();
+        assert_eq!(note, format!("{}.", last.headline()));
+        assert!(note.contains("failed"), "{note}");
     }
 }

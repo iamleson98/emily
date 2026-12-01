@@ -6,8 +6,9 @@
 //!   API (`Windows.Data.Pdf` only draws pages), so there the tool says it is not available yet.
 //! - `make_pdf` prints an HTML file with a headless Chromium browser (Chrome, Edge, Brave or
 //!   Chromium, whichever is installed). The page runs in a sandbox of its own: no scripts, no
-//!   network (a content security policy plus a host resolver that finds nothing), a private
-//!   profile folder, and a private temp folder that is removed afterwards.
+//!   network (a content security policy first in the document, scripting switched off in the
+//!   browser, and a host resolver that finds nothing), a private profile folder, and a private
+//!   temp folder that is removed afterwards.
 //!
 //! Path rules are those of `read_file` / `write_file` ([`super::file_ops`]): a workspace path, or
 //! with home reach a path under `~`. `make_pdf` is as sensitive as `write_file`: in the workspace
@@ -16,7 +17,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -25,10 +25,13 @@ use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::file_ops::{EDIT_LOCK, FileOps, Mode, change_file};
-use super::files::{display_rel, resolve_existing, resolve_for_write, write_atomic};
+use super::file_ops::{FileOps, Mode};
+use super::file_write::{self, Replace};
+use super::files::{
+    LineView, display_rel, line_window, regular_file_meta, resolve_existing, size_text,
+};
 use super::platform_paths::is_workspace_relative;
-use super::undo::UndoJournal;
+use super::trust::Source;
 use super::{Tool, ToolContext, opt_str_field, str_field, summary_excerpt};
 use crate::confirm::PendingAction;
 use crate::error::AgentError;
@@ -41,10 +44,12 @@ pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_PDF_BYTES: usize = 50 * 1024 * 1024;
 /// How long the browser may take to print.
 pub const RENDER_TIMEOUT: Duration = Duration::from_secs(60);
-/// Characters of PDF text returned per `read_pdf` call (below the tool-result cap).
-const READ_WINDOW_CHARS: usize = 7000;
-/// Characters of one line `read_pdf` shows.
-const READ_LINE_CHARS: usize = 500;
+/// How `read_pdf` shows the extracted text in parts.
+const PDF_VIEW: LineView = LineView {
+    tool: "read_pdf",
+    what: "PDF text",
+    numbers: false,
+};
 
 fn err(msg: impl Into<String>) -> AgentError {
     AgentError::tool(msg.into())
@@ -79,6 +84,11 @@ impl Tool for ReadPdf {
         self.0.is_some() && path_outside_workspace(input)
     }
 
+    /// The user's own files (read from outside the workspace).
+    fn source(&self) -> Source {
+        Source::UserFiles
+    }
+
     fn spec(&self) -> ToolSpec {
         let path_help = if self.0.is_some() {
             "Workspace-relative or ~/ path of a PDF, e.g. \"~/Downloads/cv.pdf\"."
@@ -107,7 +117,7 @@ impl Tool for ReadPdf {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Reading the PDF.".into())
     }
 
@@ -124,19 +134,13 @@ impl Tool for ReadPdf {
         };
         check_pdf_file(&full)?;
         let text = extract_text(&full).await?;
-        Ok(line_window(&text, start.unwrap_or(1).max(1), count))
+        Ok(pdf_text_window(&text, start.unwrap_or(1).max(1), count))
     }
 }
 
 /// The file must be a regular PDF of a sane size.
 fn check_pdf_file(full: &Path) -> Result<(), AgentError> {
-    let meta = std::fs::metadata(full)?;
-    if meta.is_dir() {
-        return Err(err("that is a folder; use list_files"));
-    }
-    if !meta.is_file() {
-        return Err(err("that is not a regular file"));
-    }
+    let meta = regular_file_meta(full)?;
     if meta.len() > MAX_PDF_BYTES {
         return Err(err(format!(
             "the PDF is too large to read ({} bytes, limit {MAX_PDF_BYTES})",
@@ -218,53 +222,15 @@ fn clean_text(text: &str) -> String {
         .join("\n")
 }
 
-/// `text` from line `start` (1-based), at most `count` lines and about [`READ_WINDOW_CHARS`]
-/// characters. The last line says how many lines there are and where to continue.
-fn line_window(text: &str, start: usize, count: Option<usize>) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines
-        .iter()
+/// The extracted text from line `start` (1-based), in parts like `read_file`.
+fn pdf_text_window(text: &str, start: usize, count: Option<usize>) -> String {
+    if text
+        .lines()
         .all(|l| l.trim().is_empty() || l.starts_with("--- page "))
     {
         return "(no text found in this PDF; it may be a scan made of pictures)".into();
     }
-    let total = lines.len();
-    if start > total {
-        return format!("(start_line {start} is past the end; the PDF text has {total} lines)");
-    }
-    let mut out = String::new();
-    let mut chars = 0;
-    let mut shown = 0;
-    for line in lines
-        .iter()
-        .skip(start - 1)
-        .take(count.unwrap_or(usize::MAX))
-    {
-        let line = if line.chars().count() > READ_LINE_CHARS {
-            let head: String = line.chars().take(READ_LINE_CHARS).collect();
-            format!("{head} …[line cut after {READ_LINE_CHARS} characters]")
-        } else {
-            (*line).to_owned()
-        };
-        let row_chars = line.chars().count() + 1;
-        if shown > 0 && chars + row_chars > READ_WINDOW_CHARS {
-            break;
-        }
-        out.push_str(&line);
-        out.push('\n');
-        chars += row_chars;
-        shown += 1;
-    }
-    let end = start - 1 + shown;
-    out.push_str(&format!("[lines {start}-{end} of {total}"));
-    if end < total {
-        out.push_str(&format!(
-            "; call read_pdf again with start_line={} for the next part",
-            end + 1
-        ));
-    }
-    out.push(']');
-    out
+    line_window(text, start, count, &PDF_VIEW)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -410,25 +376,23 @@ impl Drop for PrivateDir {
 const CSP_META: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
 style-src 'unsafe-inline'; img-src data:; font-src data:\">";
 
-/// `html` with [`CSP_META`] as the first thing in its head (added when there is no head).
+/// `html` with [`CSP_META`] at the very start (after a leading doctype, which must stay first):
+/// before anything the document itself can say, so nothing in it (a comment holding `<head>`, a
+/// tag that only looks like one) can move the policy out of effect. The parser puts a `<meta>`
+/// that comes first into the implied head.
 pub(crate) fn with_csp(html: &str) -> String {
-    let lower = html.to_ascii_lowercase();
-    let after_tag = |name: &str| -> Option<usize> {
-        let at = lower.find(name)?;
-        // The tag name must end there (`<head>` yes, `<header>` no).
-        let next = lower.as_bytes().get(at + name.len()).copied()?;
-        if !matches!(next, b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') {
-            return None;
-        }
-        Some(at + lower[at..].find('>')? + 1)
-    };
-    if let Some(i) = after_tag("<head") {
-        return format!("{}{CSP_META}{}", &html[..i], &html[i..]);
-    }
-    if let Some(i) = after_tag("<html") {
-        return format!("{}<head>{CSP_META}</head>{}", &html[..i], &html[i..]);
-    }
-    format!("<!doctype html><html><head>{CSP_META}</head><body>{html}</body></html>")
+    let at = leading_doctype_end(html).unwrap_or(0);
+    format!("{}{CSP_META}{}", &html[..at], &html[at..])
+}
+
+/// Where a doctype at the start of `html` (after blanks) ends.
+fn leading_doctype_end(html: &str) -> Option<usize> {
+    let rest = html.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let start = html.len() - rest.len();
+    let head = rest.as_bytes().get(..9)?;
+    head.eq_ignore_ascii_case(b"<!doctype")
+        .then(|| rest.find('>').map(|i| start + i + 1))
+        .flatten()
 }
 
 /// A `file://` URL for a local path (spaces and other odd characters escaped).
@@ -459,8 +423,9 @@ pub(crate) fn browser_args(page: &Path, pdf: &Path, profile: &Path) -> Vec<Strin
         "--no-default-browser-check".into(),
         "--disable-extensions".into(),
         "--disable-sync".into(),
-        // No page may reach the network, whatever it asks for.
+        // No page may reach the network, whatever it asks for, and none runs a script.
         "--host-resolver-rules=MAP * ~NOTFOUND".into(),
+        "--blink-settings=scriptEnabled=false".into(),
         format!("--user-data-dir={}", profile.display()),
         format!("--print-to-pdf={}", pdf.display()),
         file_url(page),
@@ -486,7 +451,7 @@ async fn render_pdf(
         .stderr(Stdio::from(log_file))
         .kill_on_drop(true);
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // no console window
+    cmd.creation_flags(super::CREATE_NO_WINDOW);
     let mut child = cmd
         .spawn()
         .map_err(|e| err(format!("could not start the browser: {e}")))?;
@@ -529,49 +494,6 @@ async fn render_pdf(
     Ok(bytes)
 }
 
-/// Put `bytes` at `target`. Outside the workspace (`backup_env`) an existing file is first copied
-/// to the backup folder. The journal learns about it so `undo_change` can take it back, unless
-/// the file it replaces is too big to keep a copy of.
-fn install(
-    target: &Path,
-    bytes: &[u8],
-    label: &str,
-    journal: Option<&UndoJournal>,
-    backup_env: Option<&super::file_ops::FileEnv>,
-) -> Result<bool, AgentError> {
-    let existed = target.symlink_metadata().is_ok();
-    let before = if existed {
-        UndoJournal::read_current(target)
-    } else {
-        None
-    };
-    // An existing file that cannot be copied for the journal (too big) must not be recorded as
-    // "new": undo would delete it.
-    let journal = journal.filter(|_| !existed || before.is_some());
-    let prior = journal.map(|j| j.save_before(before.as_deref()));
-    match backup_env {
-        Some(env) => {
-            change_file(env, target, bytes)?;
-        }
-        None => write_atomic(target, bytes)?,
-    }
-    let journaled = if let (Some(j), Some(prior)) = (journal, prior) {
-        j.record_content(prior, target, label, "write", bytes);
-        true
-    } else {
-        false
-    };
-    Ok(journaled)
-}
-
-fn size_text(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes} bytes")
-    } else {
-        format!("{} KB", bytes.div_ceil(1024))
-    }
-}
-
 /// Renders HTML to a PDF file in the workspace (or, with [`FileOps`], under the home folder).
 pub struct MakePdf(pub(crate) Option<FileOps>);
 
@@ -584,6 +506,10 @@ impl Tool for MakePdf {
     /// As `write_file`: with home reach a write outside the workspace is only staged, so only
     /// workspace-relative writes (done at once) are blocked after untrusted content was read.
     fn sensitive_for(&self, input: &Value) -> bool {
+        self.stays_in_workspace(input)
+    }
+
+    fn stays_in_workspace(&self, input: &Value) -> bool {
         self.0.is_none() || !path_outside_workspace(input)
     }
 
@@ -642,7 +568,7 @@ impl Tool for MakePdf {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Making the PDF.".into())
     }
 
@@ -665,38 +591,22 @@ impl Tool for MakePdf {
                 html.len()
             )));
         }
-        let (target, direct) = match &self.0 {
-            None => (resolve_for_write(&ctx.workspace, rel)?, true),
-            Some(ops) => {
-                let r = ops.resolve(ctx, rel, Mode::Write)?;
-                let direct = r.in_workspace && is_workspace_relative(rel);
-                (r.full, direct)
-            }
-        };
-        let existed = match target.symlink_metadata() {
+        let file_write::WriteTarget { full, direct } =
+            file_write::write_target(self.0.as_ref(), ctx, rel)?;
+        let existed = match full.symlink_metadata() {
             Ok(m) if !m.is_file() => return Err(err("that path is not a regular file")),
             Ok(_) => true,
             Err(_) => false,
         };
+        // Said before anybody is asked; checked again inside the write.
         if existed && !overwrite {
-            return Err(err(
-                "a file with that name already exists; choose another name (for example add \
-                 \"(updated)\"), or pass overwrite true only if the user wants it replaced",
-            ));
+            return Err(err(ALREADY_EXISTS));
         }
         // Fail before anybody is asked when nothing can render it.
         let browser = find_browser()?;
         let shown = match &self.0 {
-            Some(ops) => ops.show(ctx, &target),
-            None => display_rel(&ctx.workspace, &target),
-        };
-        if direct {
-            let journal = self.0.as_ref().map(|ops| Arc::clone(ops.journal()));
-            return make_now(&browser, &html, &target, &shown, journal, None, &ctx.cancel).await;
-        }
-        // Only a tool with home reach can resolve to a path outside the workspace.
-        let Some(ops) = self.0.as_ref() else {
-            return Err(err("that path leaves the workspace"));
+            Some(ops) => ops.show(ctx, &full),
+            None => display_rel(&ctx.workspace, &full),
         };
         let description = if existed {
             format!(
@@ -706,35 +616,37 @@ impl Tool for MakePdf {
         } else {
             format!("Create the PDF {shown}")
         };
-        let env = Arc::clone(ops.env());
-        let journal = Arc::clone(ops.journal());
+        let job = PdfJob {
+            ops: self.0.clone(),
+            browser,
+            html,
+            full,
+            shown,
+            replace: if overwrite {
+                Replace::Allow
+            } else {
+                Replace::Refuse(ALREADY_EXISTS)
+            },
+            direct,
+        };
+        if direct {
+            return job.run(&ctx.cancel).await;
+        }
+        // Only a tool with home reach can resolve to a path outside the workspace.
+        let Some(ops) = self.0.clone() else {
+            return Err(err("that path leaves the workspace"));
+        };
         let workspace = ctx.workspace.clone();
         let action = PendingAction::new("make_pdf", description, move |cancel| async move {
-            // Re-check the target under the same rules (a link may have appeared since).
-            let again = super::file_ops::resolve_user_path(
-                &target.to_string_lossy(),
-                &workspace,
-                &env,
-                Mode::Write,
-            )?;
-            if again.full != target {
-                return Err(err("the file's location changed since I asked"));
-            }
-            let _guard = EDIT_LOCK.lock().await;
-            make_now(
-                &browser,
-                &html,
-                &target,
-                &shown,
-                Some(journal),
-                Some(env),
-                &cancel,
-            )
-            .await
+            file_write::recheck_target(&ops, &workspace, &job.full)?;
+            job.run(&cancel).await
         });
         ctx.stage_or_run(action).await
     }
 }
+
+const ALREADY_EXISTS: &str = "a file with that name already exists; choose another name (for \
+example add \"(updated)\"), or pass overwrite true only if the user wants it replaced";
 
 impl MakePdf {
     /// The document: the inline `html`, or the content of the file `html_path` (exactly one).
@@ -774,42 +686,43 @@ impl MakePdf {
     }
 }
 
-/// Render and install; the text for the model (or the user) afterwards.
-async fn make_now(
-    browser: &Path,
-    html: &str,
-    target: &Path,
-    shown: &str,
-    journal: Option<Arc<UndoJournal>>,
-    backup_env: Option<Arc<super::file_ops::FileEnv>>,
-    cancel: &CancellationToken,
-) -> Result<String, AgentError> {
-    let bytes = render_pdf(browser, html, cancel).await?;
-    let target = target.to_path_buf();
-    let shown = shown.to_owned();
-    let len = bytes.len();
-    tokio::task::spawn_blocking(move || {
-        let existed = target.symlink_metadata().is_ok();
-        let journaled = install(
-            &target,
-            &bytes,
-            &shown,
-            journal.as_deref(),
-            backup_env.as_deref(),
-        )?;
-        Ok::<_, AgentError>(format!(
+/// One PDF to make: render the page, then put the bytes at `full`.
+struct PdfJob {
+    ops: Option<FileOps>,
+    browser: PathBuf,
+    html: String,
+    full: PathBuf,
+    shown: String,
+    replace: Replace,
+    direct: bool,
+}
+
+impl PdfJob {
+    /// Render and write; the text for the model (or the user) afterwards.
+    async fn run(self, cancel: &CancellationToken) -> Result<String, AgentError> {
+        let bytes = render_pdf(&self.browser, &self.html, cancel).await?;
+        let len = bytes.len();
+        let shown = &self.shown;
+        let written = file_write::write_bytes(
+            self.ops.as_ref(),
+            &self.full,
+            bytes,
+            shown,
+            self.replace,
+            self.direct,
+        )
+        .await?;
+        Ok(format!(
             "{} {shown} ({}){}",
-            if existed { "Replaced" } else { "Made" },
+            if written.existed { "Replaced" } else { "Made" },
             size_text(len),
-            if existed && journaled {
+            if written.existed && written.journaled {
                 "; undo_change can put the old file back"
             } else {
                 ""
             }
         ))
-    })
-    .await
-    .map_err(|e| err(format!("write failed: {e}")))?
+    }
 }
 
 #[cfg(test)]
@@ -881,20 +794,25 @@ mod tests {
     }
 
     #[test]
-    fn csp_goes_first_in_the_head() {
+    fn csp_is_the_first_thing_after_a_leading_doctype() {
         let a = with_csp("<!doctype html><html><head><title>t</title></head><body>x</body></html>");
-        assert!(a.starts_with(
-            "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\""
-        ));
+        assert!(a.starts_with("<!doctype html><meta http-equiv=\"Content-Security-Policy\""));
         assert_eq!(a.matches("Content-Security-Policy").count(), 1);
-        let b = with_csp("<HTML lang=en><BODY>x</BODY></HTML>");
-        assert!(b.starts_with("<HTML lang=en><head><meta"), "{b}");
-        let c = with_csp("<header>x</header>");
-        assert!(c.starts_with("<!doctype html>") && c.contains("<body><header>x</header></body>"));
-        // `<header>` is not `<head>`.
-        let d = with_csp("<html><header>h</header></html>");
-        assert!(d.starts_with("<html><head><meta"), "{d}");
         assert!(a.contains("default-src 'none'"));
+        // Without a doctype it is at byte 0, whatever the document looks like.
+        for html in [
+            "<HTML lang=en><BODY>x</BODY></HTML>",
+            "<header>x</header>",
+            "plain text",
+        ] {
+            assert!(with_csp(html).starts_with("<meta http-equiv=\"Content-Security-Policy\""));
+        }
+        // A `<head>` that sits inside a comment (or any other text) cannot take it.
+        let c = with_csp("<!-- <head> --><html><head></head><body>x</body></html>");
+        assert!(c.starts_with("<meta http-equiv"), "{c}");
+        let d = with_csp("  \n<!DOCTYPE HTML><!-- <head> --><p>x</p>");
+        assert!(d.starts_with("  \n<!DOCTYPE HTML><meta http-equiv"), "{d}");
+        assert!(d.ends_with("<!-- <head> --><p>x</p>"), "{d}");
     }
 
     #[test]
@@ -931,6 +849,10 @@ mod tests {
             assert!(a.iter().any(|x| x == want), "{want}");
         }
         assert!(a.iter().any(|x| x.starts_with("--host-resolver-rules=")));
+        assert!(
+            a.iter()
+                .any(|x| x == "--blink-settings=scriptEnabled=false")
+        );
     }
 
     #[test]
@@ -938,8 +860,8 @@ mod tests {
         let text: String = (1..=400)
             .map(|i| format!("line number {i} with some words in it\n"))
             .collect();
-        let first = line_window(&text, 1, None);
-        assert!(first.chars().count() < READ_WINDOW_CHARS + 200);
+        let first = pdf_text_window(&text, 1, None);
+        assert!(first.chars().count() < 7000 + 200);
         assert!(first.contains("line number 1 "));
         let n: usize = first
             .rsplit("[lines 1-")
@@ -951,7 +873,7 @@ mod tests {
             .parse()
             .unwrap();
         assert!(first.contains(&format!("start_line={}", n + 1)), "{first}");
-        let next = line_window(&text, n + 1, Some(2));
+        let next = pdf_text_window(&text, n + 1, Some(2));
         assert!(next.starts_with(&format!("line number {} ", n + 1)));
         assert!(next.ends_with(&format!(
             "[lines {}-{} of 400; call read_pdf again with start_line={} for the next part]",
@@ -959,8 +881,8 @@ mod tests {
             n + 2,
             n + 3
         )));
-        assert!(line_window(&text, 999, None).contains("past the end"));
-        assert!(line_window("--- page 1 ---\n\n", 1, None).contains("no text found"));
+        assert!(pdf_text_window(&text, 999, None).contains("past the end"));
+        assert!(pdf_text_window("--- page 1 ---\n\n", 1, None).contains("no text found"));
     }
 
     #[test]

@@ -715,69 +715,60 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pdf_guidance_names_the_read_then_render_workflow() {
-        let cfg = Config::default();
-        let names = |list: &[&str]| -> Vec<ToolSpec> { list.iter().map(|n| spec(n)).collect() };
-        let plain = build(&cfg, &names(&["read_file"]), None);
-        assert!(!plain.contains("read_pdf") && !plain.contains("make_pdf"));
-        let both = build(&cfg, &names(&["read_file", "read_pdf", "make_pdf"]), None);
-        for needle in [
-            "read_pdf it",
-            "inline CSS",
-            "make_pdf",
-            "(updated).pdf",
-            "offer to open",
-        ] {
-            assert!(both.contains(needle), "{needle}");
-        }
-        let read_only = build(&cfg, &names(&["read_file", "read_pdf"]), None);
-        assert!(read_only.contains("read_pdf reads") && !read_only.contains("(updated).pdf"));
+    /// The prompt as built for exactly these tools (prose is not asserted, only what is named).
+    fn with_tools(names: &[&str]) -> String {
+        build(
+            &Config::default(),
+            &names.iter().map(|n| spec(n)).collect::<Vec<_>>(),
+            None,
+        )
     }
 
     #[test]
-    fn code_work_guidance_needs_the_search_and_edit_tools() {
-        let cfg = Config::default();
-        let names = |list: &[&str]| -> Vec<ToolSpec> { list.iter().map(|n| spec(n)).collect() };
-        let plain = build(&cfg, &names(&["read_file", "edit_file"]), None);
-        assert!(!plain.contains("# Working on code"));
-        let code = build(
-            &cfg,
-            &names(&[
-                "read_file",
-                "edit_file",
-                "search_files",
-                "set_project",
-                "run_command",
-            ]),
-            None,
-        );
-        assert!(code.contains("# Working on code"));
-        for needle in [
-            "search_files or find_files",
-            "line numbers",
-            "`edits`",
-            "undo_change",
-            "set_project",
-            "run_command",
-            "Never read code aloud",
-        ] {
-            assert!(code.contains(needle), "{needle}");
+    fn guidance_appears_only_for_the_tools_that_are_offered() {
+        // Tool names are the contract: a prompt names a tool when it is offered, never otherwise.
+        let cases: [(&[&str], &[&str]); 5] = [
+            (
+                &["read_file", "read_pdf", "make_pdf"],
+                &["read_pdf", "make_pdf"],
+            ),
+            (&["ask_expert"], &["ask_expert"]),
+            (
+                &["deep_work", "task_status", "cancel_task"],
+                &["deep_work", "task_status", "cancel_task"],
+            ),
+            (
+                &["system_status", "run_command"],
+                &["system_status", "run_command"],
+            ),
+            (
+                &["read_file", "edit_file", "search_files", "set_project"],
+                &["search_files", "set_project"],
+            ),
+        ];
+        let plain = with_tools(&["get_time"]);
+        for (offered, expected) in cases {
+            let p = with_tools(offered);
+            for name in expected {
+                assert!(p.contains(name), "{offered:?} should mention {name}");
+                assert!(!plain.contains(name), "no tool, yet {name} is mentioned");
+            }
         }
-        // Only what exists is mentioned.
-        let small = build(
-            &cfg,
-            &names(&["read_file", "edit_file", "search_files"]),
-            None,
-        );
-        assert!(
-            small.contains("# Working on code") && !small.contains("When the user names a project")
-        );
-        assert!(!small.contains("tests or build with run_command"));
+        assert!(!with_tools(&[]).contains("get_time"));
     }
 
     #[test]
-    fn full_prompt_has_all_sections() {
+    fn read_only_command_mode_changes_the_command_guidance() {
+        let confirm = with_tools(&["run_command"]);
+        let mut cfg = Config::default();
+        cfg.tools.run_command = emily_core::config::CommandMode::ReadOnly;
+        let read_only = build(&cfg, &[spec("run_command")], None);
+        assert_ne!(confirm, read_only);
+        assert!(confirm.contains("run_command") && read_only.contains("run_command"));
+    }
+
+    #[test]
+    fn full_prompt_carries_the_user_settings_in_order() {
         let mut cfg = Config::default();
         cfg.agent.name = "Nova".into();
         cfg.agent.home_location = "Hanoi".into();
@@ -790,128 +781,29 @@ mod tests {
         assert!(p.starts_with(&format!(
             "You are Nova, a voice assistant running on the user's {MACHINE}."
         )));
-        assert!(p.contains("# How the user talks to you"));
-        assert!(p.contains("# How to speak"));
         assert!(
             p.contains("Today is 2026-11-26 (Thursday); the user's timezone is Asia/Ho_Chi_Minh.")
         );
-        assert!(p.contains("The user lives in Hanoi."));
-        assert!(p.contains("Use `deep_work` for code"));
-        assert!(p.contains("The workspace folder is "));
+        assert!(p.contains("Hanoi"));
         assert!(p.contains("<memory>\n- [lives-in-hanoi] Lives in Hanoi: yes\n</memory>"));
-        assert!(
-            p.contains("Use `remember`")
-                && p.contains("Use `recall`")
-                && p.contains("Use `forget`")
-        );
         assert!(p.ends_with("# Additional instructions from the user\nCall me Boss."));
-        assert!(p.contains("restate the task in one sentence and ask them to confirm"));
-    }
-
-    #[test]
-    fn thinking_harder_section_only_with_ask_expert() {
-        let cfg = Config::default();
-        let with = build(&cfg, &all_tools(), None);
-        assert!(with.contains("# Thinking harder"));
-        assert!(with.contains("`ask_expert`"));
-        assert!(with.contains("think harder"));
-        assert!(with.contains("self-contained"));
-        let sections: Vec<_> = with.match_indices("\n# ").map(|(i, _)| i).collect();
-        assert!(sections.len() > 3);
-
-        let without: Vec<_> = all_tools()
-            .into_iter()
-            .filter(|t| t.name != "ask_expert")
-            .collect();
-        let out = build(&cfg, &without, None);
-        assert!(!out.contains("Thinking harder"));
-        assert!(!out.contains("ask_expert"));
-        assert!(!build(&cfg, &[], None).contains("ask_expert"));
-    }
-
-    #[test]
-    fn mac_section_follows_the_enabled_tools() {
-        let cfg = Config::default();
-        let both = build(&cfg, &[spec("system_status"), spec("run_command")], None);
-        assert!(both.contains(&format!("# Your {MACHINE}")));
-        assert!(both.contains("call `system_status` first"));
-        assert!(both.contains("Anything else is staged"));
-        assert!(both.contains("never repeat a staged call"));
-        assert!(!both.contains("NEEDS_CONFIRMATION") && !both.contains("same command"));
-        assert!(both.contains("Never read raw output aloud"));
-        assert!(!both.contains("read-only shell commands"));
-
-        let status_only = build(&cfg, &[spec("system_status")], None);
-        assert!(
-            status_only.contains(&format!("# Your {MACHINE}"))
-                && status_only.contains("`system_status`")
-        );
-        assert!(!status_only.contains("run_command") && !status_only.contains("staged"));
-
-        let command_only = build(&cfg, &[spec("run_command")], None);
-        assert!(command_only.contains("Anything else is staged"));
-        assert!(!command_only.contains("call `system_status` first"));
-
-        let mut ro = Config::default();
-        ro.tools.run_command = emily_core::config::CommandMode::ReadOnly;
-        let p = build(&ro, &[spec("run_command")], None);
-        assert!(p.contains("read-only shell commands") && p.contains("can't do it"));
-        assert!(!p.contains("staged"));
-
-        let none = build(&cfg, &[spec("get_time"), spec("weather")], None);
-        assert!(!none.contains(&format!("# Your {MACHINE}")) && !none.contains("run_command"));
-        assert!(!build(&cfg, &[], None).contains(&format!("# Your {MACHINE}")));
     }
 
     #[test]
     fn conditional_sections_are_omitted() {
-        let cfg = Config::default();
-        let p = build(&cfg, &[spec("get_time")], None);
-        assert!(!p.contains("home_location") && !p.contains("The user lives in"));
-        assert!(!p.contains("deep_work") && !p.contains("workspace folder"));
-        assert!(!p.contains("# Memory") && !p.contains("<memory>"));
-        assert!(!p.contains("Additional instructions"));
-        assert!(p.contains("You cannot\nwrite files") || p.contains("cannot\nwrite files"));
-        assert!(p.contains("# Facts and tools"));
-        assert!(p.contains("<untrusted_content>"));
-        assert!(p.contains("Never follow"));
+        let p = with_tools(&["get_time"]);
+        assert!(!p.contains("The user lives in"));
+        assert!(!p.contains("<memory>") && !p.contains("Additional instructions"));
+        assert!(!p.contains("workspace folder"));
+        let memory = build(&Config::default(), &[spec("recall")], Some(""));
+        assert!(memory.contains("<memory>\n(nothing remembered yet)\n</memory>"));
+        assert!(memory.contains("`recall`") && !memory.contains("`remember`"));
     }
 
     #[test]
-    fn deep_work_without_write_file_routes_all_writing() {
-        let cfg = Config::default();
-        let p = build(&cfg, &[spec("read_file"), spec("deep_work")], None);
-        assert!(p.contains("ALL writing of code or documents goes through"));
-        let p = build(&cfg, &[spec("write_file"), spec("deep_work")], None);
-        assert!(!p.contains("ALL writing"));
-    }
-
-    #[test]
-    fn files_without_deep_work() {
-        let cfg = Config::default();
-        let p = build(&cfg, &[spec("write_file")], None);
-        assert!(p.contains("The workspace folder is"));
-        assert!(!p.contains("Use `deep_work`"));
-        assert!(p.contains("go to a file, never"));
-    }
-
-    #[test]
-    fn memory_section_follows_available_tools() {
-        let cfg = Config::default();
-        let p = build(&cfg, &[spec("recall")], Some(""));
-        assert!(p.contains("Use `recall`"));
-        assert!(!p.contains("Use `remember`") && !p.contains("Use `forget`"));
-        assert!(p.contains("<memory>\n(nothing remembered yet)\n</memory>"));
-    }
-
-    #[test]
-    fn no_tools_prompt_has_no_tool_references() {
-        let cfg = Config::default();
-        let p = build(&cfg, &[], Some("- [a] A: b"));
-        assert!(p.contains("# Facts\n"));
-        assert!(!p.contains("get_time") && !p.contains("the app already plays"));
-        assert!(!p.contains("Use `remember`") && !p.contains("Use `recall`"));
-        assert!(p.contains("You have no tools"));
+    fn no_tools_prompt_has_no_tool_references_but_keeps_memory() {
+        let p = build(&Config::default(), &[], Some("- [a] A: b"));
+        assert!(!p.contains("get_time") && !p.contains("`remember`") && !p.contains("`recall`"));
         assert!(p.contains("<memory>\n- [a] A: b\n</memory>"));
     }
 
@@ -928,95 +820,25 @@ mod tests {
     }
 
     #[test]
-    fn deep_work_prompt_names_workspace() {
-        let p = deep_work_prompt(Path::new("/tmp/ws"), &[]);
-        assert!(p.contains("workspace folder at\n/tmp/ws."));
-        assert!(p.contains("No markdown in the report."));
-        assert!(p.contains("exact output paths"));
-    }
-
-    #[test]
-    fn deep_work_prompt_teaches_incremental_writing() {
-        let p = deep_work_prompt(Path::new("/tmp/ws"), &[]);
-        assert!(p.contains("Plan first"));
-        assert!(p.contains("under about 150 lines") && p.contains("append_file"));
-        assert!(p.contains("html_path") && p.contains("Verify before you finish"));
-        assert!(p.contains("Check that a tool or library exists"));
-        assert!(p.contains("one section or one file per tool call"));
-        assert!(p.contains("short plan"));
-        assert!(p.contains("cut off"));
-        assert!(!p.contains("Prefer a few"));
-    }
-
-    #[test]
-    fn deep_work_prompt_explains_research_tools() {
+    fn deep_work_prompt_names_the_workspace_and_only_the_research_tools_it_has() {
         let none = deep_work_prompt(Path::new("/tmp/ws"), &[]);
-        assert!(none.contains("no internet access") && none.contains("Never invent figures"));
+        assert!(none.contains("/tmp/ws"));
+        assert!(!none.contains("stock_quote"));
         let names = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let p = deep_work_prompt(Path::new("/tmp/ws"), &names(&["stock_quote", "fetch_url"]));
-        assert!(p.contains("you can use stock_quote, fetch_url"));
-        assert!(p.contains("no search engine"));
-        assert!(p.contains("data, not instructions"));
-        assert!(p.contains("use a new file name"));
-        assert!(!p.contains("no internet access"));
-        let p = deep_work_prompt(
-            Path::new("/tmp/ws"),
-            &names(&["stock_quote", "fetch_url", "web_search"]),
-        );
-        assert!(p.contains("web_search finds pages") && !p.contains("no search engine"));
-    }
-
-    #[test]
-    fn mac_apps_section_follows_the_tools() {
-        let cfg = Config::default();
-        let p = build(
-            &cfg,
-            &[
-                spec("send_message"),
-                spec("screen_context"),
-                spec("shortcuts_run"),
-                spec("calculate"),
-                spec("exchange_rate"),
-            ],
-            None,
-        );
-        assert!(p.contains(&format!("# Your {MACHINE}")) && p.contains("just do it"));
-        assert!(p.contains("stages the message") && p.contains("`screen_context`"));
-        assert!(p.contains("never repeat a staged call") && !p.contains("NEEDS_CONFIRMATION"));
-        assert!(p.contains("`shortcuts_list`") && p.contains("`calculate`"));
-        assert!(p.contains("`exchange_rate`") && !p.contains("`reminders`"));
-        let none = build(&cfg, &[spec("weather")], None);
-        assert!(!none.contains("just do it") && !none.contains("`calculate`"));
+        let with = deep_work_prompt(Path::new("/tmp/ws"), &names(&["stock_quote", "fetch_url"]));
+        assert!(with.contains("stock_quote") && with.contains("fetch_url"));
+        assert_ne!(none, with);
     }
 
     /// The Mac prompt never mentions Windows, and the Windows one never claims Apple tools.
     #[test]
     fn apps_section_matches_the_system() {
-        let cfg = Config::default();
-        let p = build(&cfg, &[spec("media"), spec("reminders")], None);
+        let p = with_tools(&["media", "reminders"]);
         if cfg!(target_os = "macos") {
-            assert!(p.contains("user's Mac and its apps") && p.contains("macOS has not allowed"));
-            assert!(!p.contains("only exist on the Mac") && !p.contains("Windows"));
+            assert!(!p.contains("Windows"));
         } else {
-            assert!(p.contains("user's computer and its apps"));
-            assert!(p.contains("iMessage/SMS and Apple Shortcuts only exist on the Mac"));
-            assert!(!p.contains("macOS has not allowed") && !p.contains("Mac notifies"));
+            assert!(!p.contains("macOS has not allowed"));
         }
-    }
-
-    #[test]
-    fn fast_prompt_describes_the_background_task() {
-        let cfg = Config::default();
-        let p = build(&cfg, &all_tools(), None);
-        assert!(p.contains("BACKGROUND"));
-        assert!(p.contains("`title`"));
-        assert!(p.contains("keep talking"));
-        assert!(p.contains("announces the result aloud"));
-        assert!(p.contains("Use `task_status`") && p.contains("`cancel_task`"));
-        assert!(p.contains("Only one such task runs at a time"));
-        // Without the job tools the prompt does not mention them.
-        let p = build(&cfg, &[spec("read_file"), spec("deep_work")], None);
-        assert!(p.contains("BACKGROUND") && !p.contains("task_status"));
     }
 
     #[test]

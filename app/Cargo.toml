@@ -59,6 +59,8 @@ embeddings = ["emily-memory/embeddings"]
 workspace = true
 
 [dev-dependencies]
+# Tests of timers run on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 async-trait.workspace = true
 reqwest.workspace = true

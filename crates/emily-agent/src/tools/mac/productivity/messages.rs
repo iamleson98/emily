@@ -311,7 +311,7 @@ impl Tool for SendMessage {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         // The call only prepares the question; speaking here would talk over it.
         None
     }

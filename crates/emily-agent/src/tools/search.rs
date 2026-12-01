@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::file_ops::{FileEnv, FileOps, Mode};
+use super::trust::Source;
 use super::{Tool, ToolContext, opt_str_field, str_field};
 use crate::error::AgentError;
 
@@ -246,6 +247,11 @@ impl Tool for SearchFiles {
         outside_workspace(input)
     }
 
+    /// The user's own files (read from outside the workspace).
+    fn source(&self) -> Source {
+        Source::UserFiles
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "search_files".into(),
@@ -270,7 +276,7 @@ impl Tool for SearchFiles {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Searching the files.".into())
     }
 
@@ -369,6 +375,11 @@ impl Tool for FindFiles {
         outside_workspace(input)
     }
 
+    /// The user's own files (read from outside the workspace).
+    fn source(&self) -> Source {
+        Source::UserFiles
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "find_files".into(),
@@ -388,7 +399,7 @@ impl Tool for FindFiles {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Looking for the files.".into())
     }
 

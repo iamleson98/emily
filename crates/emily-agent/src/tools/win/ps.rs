@@ -28,9 +28,6 @@ const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 /// Characters of an error shown to the model.
 const MAX_ERROR_CHARS: usize = 600;
 
-/// Do not flash a console window.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 /// Put before every script: UTF-8 output without a byte-order mark, no progress bars, stop at
 /// the first error.
 const PREAMBLE: &str = "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); \
@@ -75,7 +72,7 @@ pub async fn run(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true)
-    .creation_flags(CREATE_NO_WINDOW);
+    .creation_flags(crate::tools::CREATE_NO_WINDOW);
     for (name, value) in env {
         debug_assert!(name.starts_with("EMILY_"), "script variables are EMILY_*");
         cmd.env(name, value);

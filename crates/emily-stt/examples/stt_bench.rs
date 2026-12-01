@@ -1,7 +1,12 @@
-//! Compare old (no flash attention) and new (default) decoding on WAV files, using
-//! the real `WhisperStt::transcribe` path.
-//! Usage: stt_bench <model.bin> <wav>...   (env: GPU=0 for CPU, BEAM=5, LANGS=en,ja,
-//! NEW_MODEL=<other.bin> to compare two model files instead)
+//! Compare two model files on WAV files (16 kHz mono), through the real `WhisperStt::transcribe`
+//! path: speed per clip length, and whether the text differs.
+//!
+//! Usage: `stt_bench <MODEL.bin> <wav>...`
+//!
+//! Environment:
+//! - `NEW_MODEL=<other.bin>`: the model compared against MODEL (the "new" column). Unset, MODEL
+//!   is compared with itself, which shows the run-to-run noise to read the real comparison against.
+//! - `GPU=0` for the CPU (default: the GPU), `BEAM=5` beam size, `LANGS=en,ja` languages.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use emily_stt::{SpeechToText, TranscribeOptions, WhisperStt};
@@ -44,20 +49,9 @@ fn main() {
         .map(str::to_owned)
         .collect();
     let model = Path::new(&args[1]);
-    // Old: no flash attention. New: what `WhisperStt::load` does (flash attention with the GPU).
-    // NEW_MODEL=<path>: compare two model files, both as production loads them.
-    let flash = std::env::var("FLASH").map_or(gpu, |v| v != "0");
-    let (old, new) = if let Ok(other) = std::env::var("NEW_MODEL") {
-        (
-            WhisperStt::load(model, 0, gpu).unwrap(),
-            WhisperStt::load(Path::new(&other), 0, gpu).unwrap(),
-        )
-    } else {
-        (
-            WhisperStt::load_tuned(model, 0, gpu, false).unwrap(),
-            WhisperStt::load_tuned(model, 0, gpu, flash).unwrap(),
-        )
-    };
+    let new_model = std::env::var("NEW_MODEL").map_or_else(|_| model.to_path_buf(), Into::into);
+    let old = WhisperStt::load(model, 0, gpu).unwrap();
+    let new = WhisperStt::load(&new_model, 0, gpu).unwrap();
     let opts = TranscribeOptions {
         languages: langs,
         vocabulary: vec!["Emily".into(), "Rust".into()],

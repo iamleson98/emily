@@ -17,10 +17,9 @@ const FORCE_CLAUSE_MIN_CHARS: usize = 100;
 /// Text with no whitespace at all (e.g. unpunctuated CJK) is hard-split beyond this length.
 const HARD_SPLIT_CHARS: usize = 400;
 /// The first chunk may end at a clause break (`, ; :` or a dash, followed by a space) once it has
-/// this many characters. Measured: Kokoro synthesis costs about 12 ms per character (plus a
-/// ~0.15 s base), so 32 instead of 50 saves ~0.2 s of synthesis and a few tokens of waiting;
-/// the next chunk is synthesised while this one plays. Earlier breaks ("Well, ...") sound like
-/// a sentence end.
+/// this many characters: the sooner speech starts the better (synthesis costs about 12 ms per
+/// character), and the next chunk is synthesised while this one plays. Earlier breaks
+/// ("Well, ...") sound like a sentence end.
 const FIRST_CLAUSE_MIN_CHARS: usize = 32;
 /// Where the soft cut may fall at the earliest (it has no punctuation to lean on).
 const FIRST_SOFT_CUT_MIN_CHARS: usize = 80;

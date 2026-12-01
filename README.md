@@ -234,8 +234,14 @@ smart_profile = "smart"        # deepseek-v4-pro: ask_expert / deep_work
 
 # Built-in profiles: fast = deepseek-flash, max_tokens 4096, reasoning_effort "none" (no thinking
 # phase, so the first word arrives quickly); smart = deepseek-v4-pro, max_tokens 64000,
-# reasoning_effort "high". reasoning_effort is none | low | high | max, sent to OpenAI-compatible
-# servers only (thinking tokens count toward max_tokens); leave it out for the provider default.
+# reasoning_effort "high". reasoning_effort is none | low | medium | high | max, sent to
+# OpenAI-compatible servers only (thinking tokens count toward max_tokens); leave it out for the
+# provider default.
+#
+# deep_work (background jobs on the smart profile) thinks at "medium" by default, because "high"
+# spends minutes planning before the first file. To change it: set tools.deep_work_effort, or give
+# the smart profile a reasoning_effort other than the built-in "high" (deep_work then follows it).
+# A job may still ask for low | medium | high itself.
 [llm.profiles.smart]
 provider = "deepseek"
 model = "deepseek-v4-pro"
@@ -270,7 +276,7 @@ idle_unload_secs = 300         # unload the speech models after this long withou
 # interruptions until the next conversation (the log says so).
 echo_cancel = true             # false = plain microphone and speakers; only "stop"/"Hey Emily" interrupt
 barge_in = true                # talk over Emily to interrupt her (needs echo_cancel)
-fast_end = true                # answer once you have been quiet ~0.5 s and she has understood (needs barge_in)
+fast_end = true                # answer once you have been quiet ~0.5 s and she has understood (if you carry on, she takes it back)
 only_my_voice = true           # after `emily voice enroll`, ignore other voices (videos, TV, people)
 
 [agent]

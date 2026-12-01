@@ -291,10 +291,6 @@ impl Tool for Reminders {
         }
     }
 
-    fn early_hint(&self) -> Option<String> {
-        None // the phrase depends on the action
-    }
-
     fn spoken_hint(&self, input: &Value) -> Option<String> {
         Some(
             match input.get("action").and_then(Value::as_str) {
@@ -303,6 +299,10 @@ impl Tool for Reminders {
             }
             .into(),
         )
+    }
+
+    fn cached_hints(&self) -> Vec<String> {
+        vec!["Ticking that off.".into(), "Adding the reminder.".into()]
     }
 
     fn timeout(&self) -> Duration {
@@ -415,7 +415,7 @@ impl Tool for RemindersList {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Checking your reminders.".into())
     }
 

@@ -1031,14 +1031,14 @@ pub async fn open_player(cfg: &Config) -> Result<Player> {
         .context("could not open the audio output")
 }
 
-/// The spoken hint of every registered tool, in registration order. Hints do not depend on the
-/// arguments of the call in any tool that has one, so an empty object enumerates them.
+/// Every phrase a registered tool may speak while it runs, in registration order, for the
+/// phrase cache.
 fn tool_hints(tools: &ToolRegistry) -> Vec<String> {
-    let empty = serde_json::json!({});
     tools
         .specs()
         .iter()
-        .filter_map(|spec| tools.get(&spec.name)?.spoken_hint(&empty))
+        .filter_map(|spec| tools.get(&spec.name))
+        .flat_map(|tool| tool.cached_hints())
         .collect()
 }
 
@@ -1595,7 +1595,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             }
         }
-        fn spoken_hint(&self, _input: &Value) -> Option<String> {
+        fn fixed_hint(&self) -> Option<String> {
             self.1.map(str::to_owned)
         }
         async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {

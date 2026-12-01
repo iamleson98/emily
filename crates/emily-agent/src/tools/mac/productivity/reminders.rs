@@ -197,6 +197,10 @@ impl Tool for Reminders {
         )
     }
 
+    fn cached_hints(&self) -> Vec<String> {
+        vec!["Ticking that off.".into(), "Adding the reminder.".into()]
+    }
+
     fn timeout(&self) -> Duration {
         SCRIPT_TIMEOUT + Duration::from_secs(5)
     }
@@ -279,7 +283,7 @@ impl Tool for RemindersList {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Checking your reminders.".into())
     }
 

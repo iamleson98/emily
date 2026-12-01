@@ -44,11 +44,19 @@ pub(crate) struct DsmlFilter {
     block: Option<String>,
     /// Invokes of the current block already reported through `started`.
     announced: usize,
+    /// Where the block is searched next (see [`SCAN_OVERLAP`]): everything before it was
+    /// already looked at, so a long block is scanned once, not once per delta.
+    scan_from: usize,
     /// Completed calls not yet taken by `finish`.
     calls: Vec<DsmlCall>,
     /// Calls taken so far plus pending (for ids).
     total: usize,
 }
+
+/// Bytes before the end of the block that are searched again with the next delta, so a tag split
+/// between two deltas is still found. A tag longer than this is only found when the block ends
+/// (the call is parsed from the whole block then, so nothing is lost but an early announcement).
+const SCAN_OVERLAP: usize = 512;
 
 #[allow(clippy::expect_used)] // patterns are literals checked by the tests
 fn re(p: &str) -> Regex {
@@ -79,6 +87,14 @@ enum Marker {
     No,
 }
 
+/// The largest char boundary of `s` that is at most `at`.
+fn floor_boundary(s: &str, mut at: usize) -> usize {
+    while !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
 fn is_bar(c: char) -> bool {
     c == '｜' || c == '|'
 }
@@ -107,25 +123,42 @@ fn classify(s: &str) -> Marker {
 impl DsmlFilter {
     /// Feed one content delta.
     pub(crate) fn push(&mut self, delta: &str) -> Pushed {
+        // Nothing held and no tag in sight: the common case costs nothing.
+        if self.block.is_none() && self.held.is_empty() && !delta.contains('<') {
+            return Pushed {
+                text: delta.to_owned(),
+                started: Vec::new(),
+            };
+        }
         let mut out = Pushed::default();
         let mut input = delta.to_string();
         while !input.is_empty() {
             if let Some(block) = &mut self.block {
                 block.push_str(&input);
                 input.clear();
-                let names: Vec<String> = OPEN_INVOKE
-                    .captures_iter(block)
-                    .map(|c| c[1].to_string())
-                    .collect();
-                for (i, name) in names.into_iter().enumerate().skip(self.announced) {
-                    out.started.push((format!("dsml_{}", self.total + i), name));
-                    self.announced = i + 1;
+                let from = self.scan_from.min(block.len());
+                let mut seen_to = from;
+                for c in OPEN_INVOKE.captures_iter(&block[from..]) {
+                    if let (Some(whole), Some(name)) = (c.get(0), c.get(1)) {
+                        out.started.push((
+                            format!("dsml_{}", self.total + self.announced),
+                            name.as_str().to_string(),
+                        ));
+                        self.announced += 1;
+                        seen_to = from + whole.end();
+                    }
                 }
-                if let Some(end) = CALLS_CLOSE.find(block).map(|m| m.end()) {
+                if let Some(end) = CALLS_CLOSE.find(&block[from..]).map(|m| from + m.end()) {
                     input = block.split_off(end);
                     let done = self.block.take().unwrap_or_default();
                     self.announced = 0;
+                    self.scan_from = 0;
                     self.take_block(&done, true);
+                } else {
+                    self.scan_from = seen_to.max(floor_boundary(
+                        block,
+                        block.len().saturating_sub(SCAN_OVERLAP),
+                    ));
                 }
                 continue;
             }
@@ -143,6 +176,7 @@ impl DsmlFilter {
                     Marker::Full => {
                         out.text.push_str(&held[..i]);
                         self.block = Some(String::new());
+                        self.scan_from = 0;
                         input = held[i..].to_string();
                         keep_from = usize::MAX;
                         break;
@@ -164,6 +198,7 @@ impl DsmlFilter {
         let text = std::mem::take(&mut self.held);
         if let Some(block) = self.block.take() {
             self.announced = 0;
+            self.scan_from = 0;
             self.take_block(&block, false);
         }
         (text, std::mem::take(&mut self.calls))
@@ -334,5 +369,35 @@ mod tests {
         let (text, _, calls) = run(&[BLOCK, " Done."]);
         assert_eq!(text, " Done.");
         assert_eq!(calls.len(), 1);
+    }
+
+    #[test]
+    fn a_long_block_is_found_whole_however_it_is_cut() {
+        // A big parameter between two invokes: the announcements and the parsed calls are the
+        // same for any delta size, though only the tail of the block is searched each time.
+        let body = "x".repeat(5_000);
+        let s = format!(
+            "<｜DSML｜function_calls><｜DSML｜invoke name=\"a\"><｜DSML｜parameter name=\"p\" string=\"true\">{body}</｜DSML｜parameter></｜DSML｜invoke><｜DSML｜invoke name=\"b\"></｜DSML｜invoke></｜DSML｜function_calls>tail"
+        );
+        for size in [1, 7, 100, 4_096, s.chars().count()] {
+            let chars: Vec<char> = s.chars().collect();
+            let chunks: Vec<String> = chars.chunks(size).map(|c| c.iter().collect()).collect();
+            let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+            let (text, started, calls) = run(&refs);
+            assert!(text == "tail", "size {size}: {} chars of text", text.len());
+            assert_eq!(started, ["a", "b"], "size {size}");
+            assert_eq!(calls.len(), 2, "size {size}");
+            assert_eq!(calls[0].input["p"].as_str().map(str::len), Some(5_000));
+        }
+    }
+
+    #[test]
+    fn plain_text_without_a_bracket_is_passed_on_untouched() {
+        let mut f = DsmlFilter::default();
+        assert_eq!(f.push("no markup here").text, "no markup here");
+        // Held text (a possible marker start) takes the slow path until it is settled.
+        assert_eq!(f.push("x <").text, "x ");
+        assert_eq!(f.push("b").text, "<b");
+        assert_eq!(f.push("plain again").text, "plain again");
     }
 }

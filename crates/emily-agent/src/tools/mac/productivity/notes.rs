@@ -215,7 +215,7 @@ impl Tool for NotesSearch {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Searching your notes.".into())
     }
 
@@ -258,7 +258,7 @@ impl Tool for NotesRead {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Opening that note.".into())
     }
 
@@ -298,7 +298,7 @@ impl Tool for NotesCreate {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Creating the note.".into())
     }
 

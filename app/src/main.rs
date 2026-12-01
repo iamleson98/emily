@@ -27,6 +27,7 @@ mod testkit;
 mod text_mode;
 mod tray;
 mod ui;
+mod util;
 
 use std::process::ExitCode;
 use std::time::Duration;

@@ -33,11 +33,10 @@ pub const DEFAULT_BUDGET_SECS: u64 = 600;
 pub const MAX_BUDGET_SECS: u64 = 900;
 /// Smallest budget honored, in seconds.
 const MIN_BUDGET_SECS: u64 = 5;
-/// Output limit of one sub-agent round (thinking included). The smart profile allows 64000, which
-/// is many minutes of one round: a whole document written in one answer, cut off at the end and
-/// lost. The sub-agent writes in pieces (one section or file per call, about 150 lines), so a
-/// round needs thinking plus one piece; 24000 covers that and stops one round after roughly
-/// 8 minutes at the worst, while 16000 once let `high` effort spend everything on planning.
+/// Output limit of one sub-agent round (thinking included). Well below the smart profile's own
+/// limit, so a round that runs away stops after minutes, not tens of minutes. The sub-agent
+/// writes in pieces (one section or file per call, about 150 lines), so a round needs thinking
+/// plus one piece.
 pub const MAX_ROUND_TOKENS: u32 = 24_000;
 /// Rounds that may end at the output limit with nothing usable before the job fails.
 const MAX_LENGTH_NUDGES: u32 = 2;
@@ -134,11 +133,11 @@ impl Tool for Recording {
     fn spec(&self) -> ToolSpec {
         self.inner.spec()
     }
+    fn fixed_hint(&self) -> Option<String> {
+        self.inner.fixed_hint()
+    }
     fn spoken_hint(&self, input: &Value) -> Option<String> {
         self.inner.spoken_hint(input)
-    }
-    fn early_hint(&self) -> Option<String> {
-        self.inner.early_hint()
     }
     fn timeout(&self) -> Duration {
         self.inner.timeout()
@@ -239,9 +238,6 @@ fn effort_from(input: &Value) -> Result<Option<String>, AgentError> {
         ))),
     }
 }
-
-/// Reasoning effort of a job that does not ask for one (unless `tools.deep_work_effort` is set).
-pub const DEFAULT_EFFORT: &str = "medium";
 
 /// A round longer than this is logged as a warning, with its reasoning tokens.
 const SLOW_ROUND_SECS: u64 = 120;
@@ -464,6 +460,11 @@ async fn run_job(
 #[async_trait]
 impl Tool for DeepWork {
     fn sensitive(&self) -> bool {
+        true
+    }
+
+    /// The sub-agent has the workspace file tools and read-only lookups, and no shell.
+    fn stays_in_workspace(&self, _input: &Value) -> bool {
         true
     }
 

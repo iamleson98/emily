@@ -32,9 +32,9 @@ const HANGOVER_MS: u32 = 100;
 /// the smoothing needs a moment to confirm) is in it.
 const LEAD: Duration = Duration::from_millis(200);
 /// How often the watcher thread checks for a stop request while no audio arrives.
-const POLL: Duration = Duration::from_millis(100);
+pub(crate) const POLL: Duration = Duration::from_millis(100);
 /// Timeout for joining the watcher thread.
-const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How far back the playback level looks (acoustic delay, the room's tail, the canceller's
 /// lag): the loudest the speakers were over this long is what an echo can still be made of.
@@ -97,6 +97,8 @@ pub(crate) struct BargeInDetector<C: SpeechClassifier> {
     speaking_since: Option<Instant>,
     /// When playback was last seen going on.
     last_speaking: Option<Instant>,
+    /// How long into a stretch of playback nothing counts yet.
+    warmup: Duration,
     /// Already fired for this stretch of playback.
     fired: bool,
     /// Tells the user's voice from other voices; `None` fires on any speech.
@@ -148,6 +150,7 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
             pending: Vec::with_capacity(FRAME_SAMPLES + CHUNK_SAMPLES),
             speaking_since: None,
             last_speaking: None,
+            warmup: BARGE_IN_WARMUP,
             fired: false,
             voice,
             hist: Vec::new(),
@@ -168,6 +171,13 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
             user_frames: 0,
             last_playback: 0.0,
         }
+    }
+
+    /// For listening while nothing plays (see [`crate::resume`]): there is no echo to adapt to,
+    /// so speech counts from the first chunk.
+    pub(crate) fn without_warmup(mut self) -> Self {
+        self.warmup = Duration::ZERO;
+        self
     }
 
     fn endpointer() -> Endpointer {
@@ -290,7 +300,7 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
         if self.fired {
             return None;
         }
-        if end.saturating_duration_since(since) < BARGE_IN_WARMUP {
+        if end.saturating_duration_since(since) < self.warmup {
             // Nothing counts yet, but the echo is already there to be measured: whatever the
             // microphone hears now is (nearly always) Emily.
             self.learn(rms(samples), playback_rms);
@@ -442,11 +452,46 @@ fn r4(x: f32) -> f32 {
     (x * 10_000.0).round() / 10_000.0
 }
 
+/// A named background thread that is asked to stop (and joined) when dropped. The body polls
+/// the flag it is given.
+pub(crate) struct WatcherThread {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    name: &'static str,
+}
+
+impl WatcherThread {
+    pub(crate) fn spawn(
+        name: &'static str,
+        body: impl FnOnce(Arc<AtomicBool>) + Send + 'static,
+    ) -> Result<Self, AudioError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || body(thread_stop))
+            .map_err(|e| AudioError::Thread(e.to_string()))?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+            name,
+        })
+    }
+}
+
+impl Drop for WatcherThread {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.thread.take() {
+            join_timeout(h, JOIN_TIMEOUT, self.name);
+        }
+    }
+}
+
 /// A background thread that watches the microphone for the user talking over Emily and calls
 /// `on_barge_in` when they do. Stops when dropped.
 pub struct BargeInWatcher {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    _thread: WatcherThread,
 }
 
 impl BargeInWatcher {
@@ -471,16 +516,10 @@ impl BargeInWatcher {
         voice: Option<VoiceGate>,
         on_barge_in: impl Fn(BargeIn) + Send + 'static,
     ) -> Result<BargeInWatcher, AudioError> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let thread = thread::Builder::new()
-            .name("emily-barge-in".into())
-            .spawn(move || watch(sub, link, classifier, voice, thread_stop, on_barge_in))
-            .map_err(|e| AudioError::Thread(e.to_string()))?;
-        Ok(BargeInWatcher {
-            stop,
-            thread: Some(thread),
-        })
+        let thread = WatcherThread::spawn("emily-barge-in", move |stop| {
+            watch(sub, link, classifier, voice, stop, on_barge_in);
+        })?;
+        Ok(BargeInWatcher { _thread: thread })
     }
 }
 
@@ -508,15 +547,6 @@ fn watch<C: SpeechClassifier>(
         };
         if let Some(found) = detector.feed(&samples, end, speaking, playback) {
             on_barge_in(found);
-        }
-    }
-}
-
-impl Drop for BargeInWatcher {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.thread.take() {
-            join_timeout(h, JOIN_TIMEOUT, "barge-in watcher");
         }
     }
 }

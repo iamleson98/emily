@@ -109,16 +109,16 @@ impl Tool for OpenUrl {
         }
     }
 
-    fn early_hint(&self) -> Option<String> {
-        None // the phrase depends on the action
-    }
-
     fn spoken_hint(&self, input: &Value) -> Option<String> {
         Some(if input.get("directions_to").is_some() {
             "Opening directions.".into()
         } else {
             "Opening that.".into()
         })
+    }
+
+    fn cached_hints(&self) -> Vec<String> {
+        vec!["Opening directions.".into(), "Opening that.".into()]
     }
 
     fn sensitive(&self) -> bool {
@@ -217,10 +217,6 @@ impl Tool for ScreenPower {
         }
     }
 
-    fn early_hint(&self) -> Option<String> {
-        None // the phrase depends on the action
-    }
-
     fn spoken_hint(&self, input: &Value) -> Option<String> {
         Some(
             if input.get("action").and_then(Value::as_str) == Some("lock") {
@@ -230,6 +226,13 @@ impl Tool for ScreenPower {
             }
             .into(),
         )
+    }
+
+    fn cached_hints(&self) -> Vec<String> {
+        vec![
+            "Locking the screen.".into(),
+            "Turning the display off.".into(),
+        ]
     }
 
     fn sensitive(&self) -> bool {

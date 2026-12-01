@@ -86,9 +86,8 @@ pub(crate) fn terminate_group(pid: Option<u32>) {
 /// parent is killed on its own.
 #[cfg(windows)]
 pub(crate) fn kill_process_tree(pid: Option<u32>) {
+    use super::CREATE_NO_WINDOW;
     use std::os::windows::process::CommandExt;
-    /// Do not flash a console window.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let Some(pid) = pid else { return };
     let root = std::env::var_os("SystemRoot")
         .filter(|r| !r.is_empty())
@@ -134,7 +133,7 @@ impl Tool for CodingAgent {
         }
     }
 
-    fn spoken_hint(&self, _input: &Value) -> Option<String> {
+    fn fixed_hint(&self) -> Option<String> {
         Some("Handing that to the coding agent. This may take a while.".into())
     }
 
@@ -164,7 +163,7 @@ impl Tool for CodingAgent {
         cmd.process_group(0);
         // No console window; the tree is stopped with `taskkill /T`.
         #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
+        cmd.creation_flags(super::CREATE_NO_WINDOW);
         let child = cmd
             .spawn()
             .map_err(|e| AgentError::tool(format!("could not start `{program}`: {e}")))?;
