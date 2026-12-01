@@ -940,14 +940,10 @@ impl Tool for ConvertUnits {
         ToolSpec {
             name: "convert_units".into(),
             description: "Convert a value between units instead of converting in your head. \
-                          Kinds: length (mm cm m km in ft yd mi nmi), mass (mg g kg t oz lb st), \
-                          volume (ml l cup tbsp tsp floz gal pt qt m3; US measures), temperature \
-                          (C F K), speed (m/s km/h mph knots), area (m2 km2 ft2 acre hectare), \
-                          data (B KB MB GB TB, KiB MiB GiB TiB), time (s min h day week year), \
-                          energy (J kJ cal kcal Wh kWh; food calories are kcal), pressure (Pa \
-                          kPa bar psi atm). Names and plurals work (\"kilometers\", \"Celsius\", \
-                          \"pounds\"). Both units must be the same kind. For money use \
-                          exchange_rate."
+                          Kinds: length, mass, volume (US measures), temperature, speed, area, \
+                          data, time, energy (food calories are kcal), pressure. Symbols, names \
+                          and plurals work (\"km\", \"Celsius\", \"pounds\"); both units must be \
+                          the same kind. For money use exchange_rate."
                 .into(),
             input_schema: json!({
                 "type": "object",

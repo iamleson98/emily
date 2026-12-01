@@ -45,10 +45,10 @@ impl Tool for Remember {
         ToolSpec {
             name: "remember".into(),
             description: "Save a lasting fact or preference about the user, their work or people \
-                          in their life, or something they explicitly ask you to remember. Not \
-                          for one-off questions, things you can look up, or secrets (passwords, \
-                          keys, card numbers). Saving a memory with an existing title updates it. \
-                          Afterwards confirm in a few words."
+                          in their life, or something they ask you to remember. Not for \
+                          one-off questions, things you can look up, or secrets (passwords, \
+                          keys, card numbers). An existing title is updated. Then confirm in a \
+                          few words."
                 .into(),
             input_schema: json!({
                 "type": "object",

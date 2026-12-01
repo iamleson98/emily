@@ -255,12 +255,12 @@ impl Tool for SearchFiles {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "search_files".into(),
-            description: "Search for text inside the files of a folder (the workspace by \
-                          default, or a ~/ folder). Plain text unless regex=true. Returns \
-                          `path:line: text` rows, at most 100, with a count of the rest. Skips \
-                          .gitignore'd, hidden and binary files. Use it before guessing where \
-                          something is, then read_file the place."
-                .into(),
+            description: "Search text inside the files of a folder (the workspace by default, or \
+                          a ~/ folder); plain text unless regex=true. Returns up to 100 \
+                          `path:line: text` rows plus a count of the rest. Skips .gitignore'd, \
+                          hidden and binary files. Use it instead of guessing where something \
+                          is."
+            .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

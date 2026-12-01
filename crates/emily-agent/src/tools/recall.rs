@@ -81,11 +81,12 @@ impl Tool for Recall {
         ToolSpec {
             name: "recall".into(),
             description: "Search your long-term memory on purpose: facts about the user and \
-                          short summaries of earlier conversations, with dates. Use it when the \
-                          user refers to something that is not in the memory shown above, asks \
-                          \"what did I tell you about…\" or \"what did we talk about…\", or you \
-                          need a detail you may have saved. Set about_past for questions about \
-                          earlier conversations (\"last week\", \"yesterday\", \"last time\")."
+                          short summaries of earlier conversations, with dates. Only essential \
+                          memories are listed in <memory>; use this when the user refers to \
+                          something not there, asks \"what did I tell you about…\" or \"what did \
+                          we talk about…\", or you need a detail you may have saved. Set \
+                          about_past for questions about earlier conversations (\"last week\", \
+                          \"last time\")."
                 .into(),
             input_schema: json!({
                 "type": "object",

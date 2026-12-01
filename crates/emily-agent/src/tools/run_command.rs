@@ -573,21 +573,18 @@ fn description() -> String {
     if cfg!(windows) {
         "Run a PowerShell command on the user's Windows PC (Windows PowerShell) and get its \
          output. Read-only commands (listing, reading, searching, git status and the like) run \
-         immediately. Any other command is staged: Emily asks the user herself and runs it \
-         after their yes, so do not ask and do not repeat the call. Dangerous commands (disk \
-         formatting, power control, switching Defender or the firewall off, deleting system or \
-         profile folders, running downloaded scripts, encoded commands) are always refused. For \
-         CPU, memory, disk or battery questions use system_status instead. Commands stop after \
-         60 seconds."
+         at once; any other is staged (Emily asks the user herself, so do not ask or repeat \
+         the call). Dangerous commands (disk formatting, power control, switching Defender or \
+         the firewall off, deleting system or profile folders, running downloaded scripts, \
+         encoded commands) are always refused. For CPU, memory, disk or battery use \
+         system_status. Commands stop after 60 seconds."
             .into()
     } else {
-        "Run a shell command on the user's Mac (zsh) and get its output. \
-         Read-only commands (listing, reading, searching, system information, \
-         git status and the like) run immediately. Any other command is staged: \
-         Emily asks the user herself and runs it after their yes, so do not ask \
-         and do not repeat the call. Dangerous commands (sudo, disk erasure, \
-         power control, deleting system or home folders) are always refused. For \
-         CPU, memory, disk or battery questions use system_status instead. \
+        "Run a shell command on the user's Mac (zsh) and get its output. Read-only commands \
+         (listing, reading, searching, system information, git status and the like) run at \
+         once; any other is staged (Emily asks the user herself, so do not ask or repeat the \
+         call). Dangerous commands (sudo, disk erasure, power control, deleting system or home \
+         folders) are always refused. For CPU, memory, disk or battery use system_status. \
          Commands stop after 60 seconds."
             .into()
     }

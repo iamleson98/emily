@@ -698,14 +698,12 @@ impl Tool for EditFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit_file".into(),
-            description: "Change a file (workspace path or ~/ path) by replacing exact text. Use \
-                          `find`/`replace` for one change, or `edits` for several changes in \
-                          one call: they are applied in order and either all work or nothing is \
-                          written. `find` must match exactly once unless `all` is true; copy it \
-                          from read_file without the line numbers, with enough surrounding lines \
-                          to be unique. Line endings (CRLF or LF) are handled for you. The \
-                          result names the lines that changed. Outside the workspace it asks the \
-                          user first."
+            description: "Change a file (workspace or ~/ path) by replacing exact text: \
+                          `find`/`replace` for one change, `edits` for several (applied in \
+                          order, all or nothing). `find` must match exactly once unless `all` is \
+                          true: copy it from read_file without the line numbers, with enough \
+                          surrounding lines to be unique. CRLF and LF are handled. The result \
+                          names the changed lines. Outside the workspace it asks the user first."
                 .into(),
             input_schema: json!({
                 "type": "object",

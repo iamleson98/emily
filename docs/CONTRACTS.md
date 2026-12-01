@@ -438,5 +438,5 @@ pub mod mcp {
     pub struct McpHandles; // keeps client connections alive; shuts children down on drop
 }
 
-pub mod prompt { pub fn system_prompt(cfg: &Config, tools: &[ToolSpec], now: chrono::DateTime<chrono::Local>) -> String; }
+pub mod prompt { pub fn system_prompt(cfg: &Config, tools: &[ToolSpec]) -> String; pub fn session_context(now: chrono::DateTime<chrono::Local>, memory_block: Option<&str>) -> String; }
 ```

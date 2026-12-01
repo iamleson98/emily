@@ -97,13 +97,12 @@ impl Tool for ReadPdf {
         };
         ToolSpec {
             name: "read_pdf".into(),
-            description: "Read the text of a PDF file (max 20 MB): pages in order, each starting \
-                          with a \"--- page N ---\" line. Only text is read, not pictures or the \
-                          layout; a scanned PDF has no text. Long PDFs come in parts: the end \
-                          of the answer says which `start_line` to use for the next part. You \
-                          cannot edit a PDF: read it, then write the new version as HTML and \
-                          render it with make_pdf."
-                .into(),
+            description:
+                "Read the text of a PDF (max 20 MB): pages in order, each starting with a \
+                          \"--- page N ---\" line. Text only: no pictures or layout, and a \
+                          scanned PDF has none. Long PDFs come in parts: the end of the answer \
+                          names the next `start_line`. A PDF cannot be edited: see make_pdf."
+                    .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -543,24 +542,24 @@ impl Tool for MakePdf {
         ToolSpec {
             name: "make_pdf".into(),
             description: format!(
-                "Make a PDF file from HTML. Write the complete document yourself: one HTML page \
-                 with all CSS inline in a <style> tag (no scripts, no web fonts, no images from \
-                 the internet: the page is printed offline; pictures only as data: URLs). Put \
-                 `@page {{ size: A4; margin: 14mm }}` in the CSS for the paper size and margins. \
-                 Short document: pass it inline as `html`. Long document: a long call is cut \
-                 off, so write the HTML to a file first in pieces (write_file, then \
-                 append_file) and pass its path as `html_path` instead (exactly one of the \
-                 two). It never replaces an existing file unless `overwrite` is true; to \
-                 \"edit\" a PDF, read it with read_pdf and save the new version under a new \
-                 name.{where_}"
+                "Make a PDF from HTML you write in full: one page with all CSS inline in a <style> \
+                 tag, no scripts, web fonts or internet images (it is printed offline; pictures \
+                 only as data: URLs), with `@page {{ size: A4; margin: 14mm }}`. Short \
+                 document: pass it as `html`. Long document: a long call is cut off, so write \
+                 the HTML to a file in pieces (write_file, then append_file) and pass its path \
+                 as `html_path` (exactly one of the two). It never replaces an existing file \
+                 unless `overwrite` is true. To change a PDF: read_pdf it, rewrite the whole \
+                 document keeping unchanged text word for word, and save it under a new name \
+                 next to the original (\"<name> (updated).pdf\"); then say where it is and \
+                 offer to open it (open_file).{where_}"
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": path_help},
-                    "html": {"type": "string", "description": "The complete HTML document with inline CSS (short documents). Not together with html_path."},
-                    "html_path": {"type": "string", "description": "Path of an .html file (workspace-relative or under ~) holding the complete document, for long documents. Not together with html."},
-                    "overwrite": {"type": "boolean", "description": "Replace the file if it exists (default false). The old file is kept so undo_change can bring it back."}
+                    "html": {"type": "string", "description": "The complete HTML document (short documents). Not with html_path."},
+                    "html_path": {"type": "string", "description": "Path of an .html file holding the complete document (long documents). Not with html."},
+                    "overwrite": {"type": "boolean", "description": "Replace an existing file (default false); undo_change can restore it."}
                 },
                 "required": ["path"],
                 "additionalProperties": false

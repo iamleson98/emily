@@ -155,6 +155,9 @@ pub(crate) struct LoopConfig<'a> {
     pub provider: &'a dyn LlmProvider,
     pub model: &'a str,
     pub system: &'a str,
+    /// Per-session facts sent as the first message, ahead of the history ([`with_context`]).
+    /// Empty = none.
+    pub context: &'a str,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
     pub reasoning_effort: Option<String>,
@@ -275,6 +278,42 @@ pub(crate) fn compact_tool_results(history: &mut [Message], trigger: usize) -> b
     true
 }
 
+/// Tools whose call arguments carry the text of a file being written.
+const WRITE_TOOLS: &[&str] = &["write_file", "append_file", "edit_file", "make_pdf"];
+
+/// Argument strings of a write call above this many characters are kept out of the history.
+const WRITTEN_STUB_MIN_CHARS: usize = 400;
+
+/// Replace the file text in the arguments of write calls with a short stub, before the message is
+/// stored. The model has just produced that text and the tool gets its own copy of the call; the
+/// file holds it, and re-sending it with every later round is what makes long writing jobs cost
+/// quadratically. This message has not been sent as input yet, so no cached prefix changes, and
+/// the call keeps its id, name and argument names, so it still pairs with its result.
+pub(crate) fn stub_written_content(parts: &mut [ContentPart]) {
+    fn stub(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                let chars = text.chars().count();
+                if chars > WRITTEN_STUB_MIN_CHARS {
+                    *value = serde_json::Value::String(format!(
+                        "[{chars} chars written; read the file to see them]"
+                    ));
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(stub),
+            serde_json::Value::Object(map) => map.values_mut().for_each(stub),
+            _ => {}
+        }
+    }
+    for part in parts {
+        if let ContentPart::ToolUse { name, input, .. } = part
+            && WRITE_TOOLS.contains(&name.as_str())
+        {
+            stub(input);
+        }
+    }
+}
+
 /// What one model round did, for [`LoopConfig::on_round`].
 #[derive(Debug, Clone)]
 pub(crate) struct RoundReport {
@@ -377,6 +416,26 @@ pub(crate) async fn run_loop(
     result
 }
 
+/// What the model says to the session context, so the roles keep alternating.
+const CONTEXT_ACK: &str = "Understood.";
+
+/// Messages [`with_context`] puts before the history.
+#[cfg(test)]
+const CONTEXT_MESSAGES: usize = 2;
+
+/// The messages of a request: the session `context` (when not empty) as a first exchange, then
+/// the history. The context lives outside the stored history, so trimming never drops it and the
+/// cached prefix (system, tools, context) stays the same for the whole session.
+fn with_context(context: &str, history: &[Message]) -> Vec<Message> {
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    if !context.is_empty() {
+        messages.push(Message::user_text(context));
+        messages.push(Message::assistant_text(CONTEXT_ACK));
+    }
+    messages.extend_from_slice(history);
+    messages
+}
+
 /// Tokens the provider reported over one run of the loop.
 #[derive(Default)]
 struct TokenTotals {
@@ -421,7 +480,7 @@ async fn run_loop_counting(
             },
             model: cfg.model.to_owned(),
             system: cfg.system.to_owned(),
-            messages: history.clone(),
+            messages: with_context(cfg.context, history),
             tools: specs.clone(),
             max_tokens: cfg.max_tokens,
             temperature: cfg.temperature,
@@ -535,9 +594,11 @@ async fn run_loop_counting(
             });
         }
 
+        let mut parts = round.parts;
+        stub_written_content(&mut parts);
         history.push(Message {
             role: Role::Assistant,
-            content: round.parts,
+            content: parts,
         });
         // Tools that want the conversation (`ask_expert`) get a fresh snapshot each round.
         let snapshot_ctx;
@@ -931,26 +992,37 @@ fn strip_thinking(messages: &mut [Message]) {
     }
 }
 
-/// Drop whole turns from the front until at most `max` messages remain (or only one turn is
-/// left). Cutting only at user-turn boundaries keeps every `tool_use`/`tool_result` pair together
-/// and the history starting with a user message.
+/// Where [`trim_history`] cuts down to once the history is over its limit, in percent of the
+/// limit. Dropping one turn at a time would shift the whole history on every turn at the cap and
+/// miss the provider's prompt cache each time; cutting to a low-water mark keeps the prefix
+/// byte-identical for the turns that follow.
+const TRIM_LOW_WATER_PERCENT: usize = 70;
+
+/// When more than `max` messages are kept, drop whole turns from the front down to
+/// [`TRIM_LOW_WATER_PERCENT`] of `max` (never below the newest turn). Cutting only at user-turn
+/// boundaries keeps every `tool_use`/`tool_result` pair together and the history starting with a
+/// user message. Returns how many messages were dropped.
 pub(crate) fn trim_history(history: &mut Vec<Message>, max: usize) -> usize {
     let max = max.max(2);
-    let before = history.len();
-    while history.len() > max {
-        match history
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, m)| is_turn_start(m))
-        {
-            Some((idx, _)) => {
-                history.drain(..idx);
-            }
-            None => break,
-        }
+    if history.len() <= max {
+        return 0;
     }
-    before - history.len()
+    let low = (max * TRIM_LOW_WATER_PERCENT / 100).max(2);
+    let len = history.len();
+    let boundaries: Vec<usize> = (1..len).filter(|&i| is_turn_start(&history[i])).collect();
+    // The earliest cut that reaches the low-water mark, else one that at least fits the limit,
+    // else keep only the newest turn (one indivisible turn may exceed both).
+    let cut = [low, max]
+        .into_iter()
+        .find_map(|limit| boundaries.iter().copied().find(|&i| len - i <= limit))
+        .or_else(|| boundaries.last().copied());
+    match cut {
+        Some(idx) => {
+            history.drain(..idx);
+            idx
+        }
+        None => 0,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -960,6 +1032,9 @@ pub(crate) fn trim_history(history: &mut Vec<Message>, max: usize) -> usize {
 /// Per-session prompt state, built once so provider-side prompt caching works.
 struct SessionPrompt {
     system: String,
+    /// The date and remembered facts ([`prompt::session_context`]), the first message of every
+    /// request; kept out of `system` so that and the tools stay identical across sessions.
+    context: String,
     /// Ids of the memories already shown in the system prompt.
     block_ids: HashSet<String>,
     offers_tools: bool,
@@ -1191,15 +1266,10 @@ impl Agent {
             .as_ref()
             .map(|m| m.prompt_block(self.cfg.memory.prompt_budget_chars));
         let now = chrono::Local::now();
-        let system = prompt::build_system_prompt(
-            &self.cfg,
-            &specs,
-            now,
-            &crate::tools::get_time::timezone_label(&now),
-            block.as_deref(),
-        );
+        let system = prompt::build_system_prompt(&self.cfg, &specs, block.is_some());
         let session = Arc::new(SessionPrompt {
             system,
+            context: prompt::session_context(now, block.as_deref()),
             block_ids: block.as_deref().map(prompt::block_ids).unwrap_or_default(),
             offers_tools,
         });
@@ -1298,6 +1368,7 @@ impl Agent {
             provider: self.fast.as_ref(),
             model: &profile.model,
             system: &session.system,
+            context: &session.context,
             max_tokens: profile.max_tokens,
             temperature: profile.temperature,
             reasoning_effort: profile.reasoning_effort.clone(),
@@ -1632,7 +1703,7 @@ mod tests {
         assert_valid(agent.history());
         let req = &provider.requests()[0];
         assert_eq!(req.model, Config::default().llm.profiles["fast"].model);
-        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages.len(), 1 + CONTEXT_MESSAGES);
         assert_eq!(req.tools.len(), 1);
     }
 
@@ -1749,7 +1820,7 @@ mod tests {
         // The second request carries the whole exchange.
         let reqs = provider.requests();
         assert_eq!(reqs.len(), 2);
-        assert_eq!(reqs[1].messages.len(), 3);
+        assert_eq!(reqs[1].messages.len(), 3 + CONTEXT_MESSAGES);
     }
 
     #[tokio::test]
@@ -2070,7 +2141,7 @@ mod tests {
         let (res, _) = run(&mut agent, "second").await;
         assert!(res.is_ok());
         assert_valid(agent.history());
-        assert_eq!(provider.requests()[1].messages.len(), 1);
+        assert_eq!(provider.requests()[1].messages.len(), 1 + CONTEXT_MESSAGES);
     }
 
     #[tokio::test]
@@ -2089,7 +2160,7 @@ mod tests {
         let (res, _) = run(&mut agent, "two").await;
         assert!(res.is_ok());
         assert_valid(agent.history());
-        assert_eq!(provider.requests()[1].messages.len(), 1);
+        assert_eq!(provider.requests()[1].messages.len(), 1 + CONTEXT_MESSAGES);
     }
 
     #[tokio::test]
@@ -2141,7 +2212,7 @@ mod tests {
         let (res, _) = run(&mut agent, "again").await;
         assert!(res.is_ok());
         assert_valid(agent.history());
-        assert_eq!(provider.requests()[1].messages.len(), 3);
+        assert_eq!(provider.requests()[1].messages.len(), 3 + CONTEXT_MESSAGES);
     }
 
     #[tokio::test]
@@ -2316,6 +2387,44 @@ mod tests {
         assert!(empty.is_empty());
     }
 
+    #[test]
+    fn trimming_drops_to_the_low_water_mark_so_the_prefix_stays_stable() {
+        let max = 20;
+        let mut h: Vec<Message> = Vec::new();
+        let mut first_text = String::new();
+        let mut cuts = 0;
+        let mut stable_run = 0;
+        let mut longest_run = 0;
+        for n in 0..60 {
+            let dropped = trim_history(&mut h, max);
+            if dropped > 0 {
+                cuts += 1;
+                stable_run = 0;
+                // Cut down to the low-water mark, not just under the limit.
+                assert!(
+                    h.len() <= max * TRIM_LOW_WATER_PERCENT / 100,
+                    "len {}",
+                    h.len()
+                );
+            } else {
+                stable_run += 1;
+                longest_run = longest_run.max(stable_run);
+            }
+            // Between cuts the oldest message does not move: the prefix is byte-identical.
+            if dropped == 0 && !h.is_empty() {
+                assert_eq!(h[0].text(), first_text, "turn {n}");
+            }
+            h.extend(tool_turn(n));
+            first_text = h[0].text();
+            assert_valid(&h);
+            // The newest turn is never dropped.
+            assert_eq!(h.last().unwrap().text(), format!("answer {n}"));
+        }
+        // 4-message turns, 20 -> 14: a cut about every 3 turns, not every turn.
+        assert!(cuts <= 60 / 2, "{cuts} cuts");
+        assert!(longest_run >= 2, "prefix never stable for 2 turns");
+    }
+
     #[tokio::test]
     async fn agent_history_stays_bounded_and_valid_across_many_turns() {
         let provider = ScriptedProvider::new(|n, req| {
@@ -2421,7 +2530,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            provider.requests()[0].messages[0].text(),
+            provider.requests()[0].messages[CONTEXT_MESSAGES].text(),
             "<transcript confidence=\"low\">whether in hanoi</transcript>"
         );
         let recent = log.recent(5).unwrap();
@@ -2430,7 +2539,10 @@ mod tests {
         assert_eq!(recent[0].assistant, "Sunny.");
 
         run(&mut agent, "typed one").await.0.unwrap();
-        assert_eq!(provider.requests()[1].messages[2].text(), "typed one");
+        assert_eq!(
+            provider.requests()[1].messages[2 + CONTEXT_MESSAGES].text(),
+            "typed one"
+        );
         assert_eq!(log.recent(5).unwrap().len(), 2);
     }
 
@@ -2451,7 +2563,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_is_in_the_system_prompt_and_relevant_memories_in_the_turn() {
+    async fn memory_is_in_the_session_context_and_relevant_memories_in_the_turn() {
         use emily_memory::{MemoryDraft, MemoryKind};
         let tmp = TempDir::new("agentmem");
         let store = Arc::new(MemoryStore::open(&tmp.path().join("memory")).unwrap());
@@ -2488,14 +2600,166 @@ mod tests {
             .0
             .unwrap();
         let req = &provider.requests()[0];
-        assert!(req.system.contains("<memory>"));
-        assert!(req.system.contains("Name is Minh"));
-        let first = req.messages[0].text();
+        // The remembered facts are the first message, not part of the cached system prompt.
+        assert!(!req.system.contains("Name is Minh"));
+        let context = req.messages[0].text();
+        assert!(context.contains("<memory>") && context.contains("Name is Minh"));
+        let first = req.messages[CONTEXT_MESSAGES].text();
         assert!(first.starts_with("<relevant_memories>"), "{first}");
         assert!(
             first.contains("Kayak trip")
                 && first.ends_with("tell me about the kayak trip to Halong")
         );
+    }
+
+    /// Two sessions with different memories (and a different day) send the same system prompt
+    /// and tools, so the provider's cached prefix survives a consolidation; only the context
+    /// message, which the history trim never touches, differs.
+    #[tokio::test]
+    async fn sessions_with_different_memories_share_system_and_tools() {
+        use emily_memory::{MemoryDraft, MemoryKind};
+        let mut requests = Vec::new();
+        for fact in ["The user is called Minh.", "The user keeps bees in Hue."] {
+            let tmp = TempDir::new("agentmem2");
+            let store = Arc::new(MemoryStore::open(&tmp.path().join("memory")).unwrap());
+            store
+                .upsert(MemoryDraft {
+                    id: None,
+                    title: "About".into(),
+                    kind: MemoryKind::Profile,
+                    content: fact.into(),
+                    pinned: false,
+                })
+                .unwrap();
+            let provider = ScriptedProvider::new(|_, _| answer("ok"));
+            let mut agent = Agent::new(
+                Arc::new(Config::default()),
+                provider.clone(),
+                echo_registry(),
+                Some(store),
+                None,
+            );
+            run(&mut agent, "hi").await.0.unwrap();
+            requests.push((fact, provider.requests()[0].clone()));
+        }
+        let [(fact_a, a), (fact_b, b)] = &requests[..] else {
+            unreachable!()
+        };
+        assert_eq!(a.system, b.system);
+        assert_eq!(a.tools, b.tools);
+        assert_ne!(a.messages[0].text(), b.messages[0].text());
+        assert!(a.messages[0].text().contains(fact_a));
+        assert!(b.messages[0].text().contains(fact_b));
+        // The context stays first while the history is trimmed.
+        assert_eq!(a.messages[1].role, Role::Assistant);
+    }
+
+    #[tokio::test]
+    async fn the_session_context_stays_first_when_the_history_is_trimmed() {
+        let provider = ScriptedProvider::new(|_, _| answer("ok"));
+        let mut cfg = Config::default();
+        cfg.agent.max_history_messages = 6;
+        let mut agent = agent_with(cfg, provider.clone(), echo_registry());
+        for i in 0..12 {
+            run(&mut agent, &format!("turn {i}")).await.0.unwrap();
+        }
+        let reqs = provider.requests();
+        let context = reqs[0].messages[0].text();
+        for req in &reqs {
+            assert_eq!(req.messages[0].text(), context);
+            assert_valid(&req.messages);
+        }
+        assert!(reqs.last().unwrap().messages.len() <= 6 + CONTEXT_MESSAGES + 1);
+    }
+
+    #[test]
+    fn written_text_is_stubbed_in_write_calls_only() {
+        let call = |name: &str, input: Value| ContentPart::ToolUse {
+            id: "c".into(),
+            name: name.into(),
+            input,
+        };
+        let big = "x".repeat(1234);
+        let mut parts = vec![
+            ContentPart::Text { text: "writing".into() },
+            call("write_file", json!({"path": "a.md", "content": big})),
+            call(
+                "make_pdf",
+                json!({"path": "a.pdf", "html": big, "overwrite": true}),
+            ),
+            call(
+                "edit_file",
+                json!({"path": "a.md", "edits": [{"find": "a", "replace": big}]}),
+            ),
+            call("write_file", json!({"path": "b.md", "content": "short"})),
+            call("web_search", json!({"query": big})),
+        ];
+        stub_written_content(&mut parts);
+        let input = |i: usize| match &parts[i] {
+            ContentPart::ToolUse { input, .. } => input.clone(),
+            _ => unreachable!(),
+        };
+        let stub = "[1234 chars written; read the file to see them]";
+        assert_eq!(input(1), json!({"path": "a.md", "content": stub}));
+        assert_eq!(
+            input(2),
+            json!({"path": "a.pdf", "html": stub, "overwrite": true})
+        );
+        assert_eq!(
+            input(3),
+            json!({"path": "a.md", "edits": [{"find": "a", "replace": stub}]})
+        );
+        assert_eq!(input(4), json!({"path": "b.md", "content": "short"}));
+        assert_eq!(input(5), json!({"query": big}));
+    }
+
+    /// Records what a `write_file` call really got.
+    struct WriteProbe(Arc<std::sync::Mutex<Vec<usize>>>);
+
+    #[async_trait]
+    impl Tool for WriteProbe {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "write_file".into(),
+                description: "w".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        async fn call(&self, input: Value, _: &ToolContext) -> Result<String, AgentError> {
+            let n = input["content"].as_str().map_or(0, |c| c.chars().count());
+            self.0.lock().unwrap().push(n);
+            Ok("written".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tool_gets_the_full_text_but_later_requests_carry_only_the_stub() {
+        let big = "y".repeat(5000);
+        let provider = ScriptedProvider::new(move |n, _| {
+            if n == 0 {
+                Reply::ok(vec![
+                    call("w1", "write_file", json!({"path": "a.md", "content": big})),
+                    done(StopReason::ToolUse),
+                ])
+            } else {
+                answer("done")
+            }
+        });
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut agent = agent_with(
+            Config::default(),
+            provider.clone(),
+            registry(vec![Arc::new(WriteProbe(seen.clone()))]),
+        );
+        run(&mut agent, "write it").await.0.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![5000]);
+        let second = &provider.requests()[1];
+        let sent = serde_json::to_string(&second.messages).unwrap();
+        assert!(
+            !sent.contains("yyyy") && sent.contains("5000 chars written"),
+            "{sent}"
+        );
+        assert_valid(agent.history());
     }
 
     // ---- security: untrusted content and taint ----------------------------------------------
@@ -3687,7 +3951,7 @@ mod tests {
         run(&mut agent, "is it running?").await.0.unwrap();
         let reqs = provider.requests();
         assert_eq!(reqs.len(), 1);
-        let first = reqs[0].messages[0].text();
+        let first = reqs[0].messages[CONTEXT_MESSAGES].text();
         assert!(
             first.contains("<background_task>A background task IS running: \"cv rewrite\""),
             "{first}"
@@ -3702,7 +3966,7 @@ mod tests {
         let mut agent = agent_with(Config::default(), provider.clone(), echo_registry());
         run(&mut agent, "hi").await.0.unwrap();
         assert!(
-            !provider.requests()[0].messages[0]
+            !provider.requests()[0].messages[CONTEXT_MESSAGES]
                 .text()
                 .contains("background_task")
         );
@@ -3961,7 +4225,7 @@ mod tests {
         // The kept turn is part of the next request.
         let (res, _) = run(&mut agent, "and now?").await;
         assert!(res.is_ok());
-        assert_eq!(provider.requests()[2].messages.len(), 5);
+        assert_eq!(provider.requests()[2].messages.len(), 5 + CONTEXT_MESSAGES);
     }
 
     #[tokio::test]
@@ -4054,7 +4318,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            provider.requests()[0].messages[0]
+            provider.requests()[0].messages[CONTEXT_MESSAGES]
                 .text()
                 .contains("<transcript")
         );
@@ -4115,6 +4379,7 @@ mod tests {
             provider: provider.as_ref(),
             model: "m",
             system: "s",
+            context: "",
             max_tokens: 100,
             temperature: None,
             reasoning_effort: None,

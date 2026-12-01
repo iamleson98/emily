@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use emily_core::config::ProfileConfig;
-use emily_llm::{LlmProvider, Message, ToolSpec};
+use emily_llm::{ContentPart, LlmProvider, Message, ToolSpec};
 use serde_json::{Value, json};
 
 use super::files::{file_tools, resolve_existing};
@@ -282,6 +282,35 @@ fn synthesize_summary(files: &[String], suffix: &str) -> String {
     )
 }
 
+/// Whether the last write of the run was followed by a successful read of a file or PDF, so the
+/// output was checked after it last changed.
+fn output_verified(history: &[Message]) -> bool {
+    let failed: HashSet<&str> = history
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|p| match p {
+            ContentPart::ToolResult {
+                tool_use_id,
+                is_error: true,
+                ..
+            } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut verified = false;
+    for part in history.iter().flat_map(|m| &m.content) {
+        let ContentPart::ToolUse { id, name, .. } = part else {
+            continue;
+        };
+        match name.as_str() {
+            "write_file" | "append_file" | "edit_file" | "make_pdf" => verified = false,
+            "read_file" | "read_pdf" if !failed.contains(id.as_str()) => verified = true,
+            _ => {}
+        }
+    }
+    verified
+}
+
 impl Worker {
     /// Run the sub-agent to its end and say how it went.
     async fn run(
@@ -332,6 +361,7 @@ impl Worker {
             provider: self.provider.as_ref(),
             model: &self.model,
             system: &system,
+            context: "",
             max_tokens: self.max_tokens,
             temperature: self.temperature,
             reasoning_effort: effort.or_else(|| self.reasoning_effort.clone()),
@@ -361,6 +391,18 @@ impl Worker {
                 tracing::info!(files = files.len(), "deep_work reached its time budget");
                 let minutes = budget.as_secs().div_ceil(60);
                 let unit = if minutes == 1 { "minute" } else { "minutes" };
+                if !files.is_empty() && output_verified(&history) {
+                    return (
+                        JobOutcome::Done,
+                        synthesize_summary(
+                            &files,
+                            &format!(
+                                " and checked it. I reached the {minutes} {unit} time limit \
+                                 afterwards, but the files are ready."
+                            ),
+                        ),
+                    );
+                }
                 (
                     JobOutcome::Unfinished,
                     if files.is_empty() {
@@ -480,31 +522,28 @@ impl Tool for DeepWork {
             name: "deep_work".into(),
             description: format!(
                 "Hand a substantial task to a stronger model that works in the user's \
-                          workspace folder and writes files: code, scripts, documents, reports, \
-                          plans, research write-ups, multi-step analysis. It runs in the \
-                          BACKGROUND: this call returns at once, the user can keep talking, and \
-                          Emily announces the result when it is done (minutes later). Only one \
-                          such task runs at a time. It cannot hear the conversation, so the task \
-                          must be complete and explicit: goal, requirements, language, file \
-                          names, and any facts it needs. It stops at a time budget (10 minutes \
-                          by default). Keep the task brief short: goal, facts, exact input \
-                          paths and the output file name. {web}"
+                 workspace folder and writes files: code, scripts, documents, reports, plans, \
+                 research write-ups, multi-step analysis. It runs in the BACKGROUND: this call \
+                 returns at once and Emily announces the result minutes later; only one such \
+                 task runs at a time (10 minutes by default). It cannot hear the \
+                 conversation, so the task text must be self-contained yet compact: goal, \
+                 requirements, language, facts, exact input paths and the output file name. {web}"
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "task": {"type": "string", "description": "Complete, self-contained task description."},
-                    "title": {"type": "string", "description": "Short name of the task, 2 to 5 words, in the user's language, e.g. \"chess program\". Spoken in the announcement (\"Your chess program is ready\")."},
+                    "title": {"type": "string", "description": "2 to 5 words in the user's language, e.g. \"chess program\"; spoken in the announcement."},
                     "effort": {
                         "type": "string",
                         "enum": ["low", "medium", "high"],
-                        "description": "Reasoning effort (default medium, fine for documents such as a CV, reports, scripts). Use high only for genuinely hard reasoning or difficult coding: it can think for many minutes before writing anything."
+                        "description": "Default medium (fine for documents and scripts). High only for genuinely hard reasoning or code: it can think for minutes before writing."
                     },
                     "budget_secs": {
                         "type": "integer",
                         "minimum": MIN_BUDGET_SECS,
                         "maximum": MAX_BUDGET_SECS,
-                        "description": "Optional time budget in seconds (default 600, max 900). Raise it only for clearly large tasks."
+                        "description": "Seconds (default 600, max 900); raise only for clearly large tasks."
                     }
                 },
                 "required": ["task", "title"],
@@ -1044,6 +1083,87 @@ mod tests {
         assert!(job.summary.contains("10 minutes"), "{}", job.summary);
         assert!(job.summary.contains("unfinished"), "{}", job.summary);
         assert_eq!(provider.requests().len(), 2);
+    }
+
+    fn read_call(id: &str, path: &str) -> Reply {
+        Reply::ok(vec![
+            StreamEvent::ToolCall {
+                id: id.into(),
+                name: "read_file".into(),
+                input: json!({"path": path}),
+            },
+            done(StopReason::ToolUse),
+        ])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checked_output_at_the_budget_is_ready_not_unfinished() {
+        let tmp = TempDir::new("deepwork6");
+        let ws = tmp.path().join("ws");
+        let provider = ScriptedProvider::sequence(vec![
+            write_call("w1", "cv.md"),
+            read_call("r1", "cv.md"),
+            Reply::hanging(vec![StreamEvent::TextDelta("polishing".into())]),
+        ]);
+        let (tool, jobs) = tool(provider);
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "write a cv", "title": "cv"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Done);
+        assert!(
+            job.summary.contains("the files are ready"),
+            "{}",
+            job.summary
+        );
+    }
+
+    #[test]
+    fn output_counts_as_checked_only_when_read_after_the_last_write() {
+        let use_ = |id: &str, name: &str| ContentPart::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input: json!({}),
+        };
+        let result = |id: &str, is_error: bool| ContentPart::ToolResult {
+            tool_use_id: id.into(),
+            content: "r".into(),
+            is_error,
+        };
+        let msg = |role, content| Message { role, content };
+        use emily_llm::Role;
+        let chat = |parts: Vec<(&str, &str, bool)>| {
+            let mut h = vec![Message::user_text("task")];
+            for (id, name, err) in parts {
+                h.push(msg(Role::Assistant, vec![use_(id, name)]));
+                h.push(msg(Role::User, vec![result(id, err)]));
+            }
+            h
+        };
+        assert!(!output_verified(&chat(vec![("a", "write_file", false)])));
+        assert!(output_verified(&chat(vec![
+            ("a", "write_file", false),
+            ("b", "read_pdf", false)
+        ])));
+        // A read that failed, or one before the last write, checks nothing.
+        assert!(!output_verified(&chat(vec![
+            ("a", "write_file", false),
+            ("b", "read_file", true)
+        ])));
+        assert!(!output_verified(&chat(vec![
+            ("a", "write_file", false),
+            ("b", "read_file", false),
+            ("c", "make_pdf", false)
+        ])));
+    }
+
+    #[test]
+    fn the_sub_agent_is_told_to_stop_when_done() {
+        let p = prompt::deep_work_prompt(Path::new("/tmp/ws"), &[]);
+        assert!(p.contains("at most ONE fix-up pass") && p.contains("Stop when done"));
     }
 
     #[test]

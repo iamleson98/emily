@@ -167,10 +167,10 @@ impl Tool for Reminders {
         ToolSpec {
             name: "reminders".into(),
             description: "Change the user's Reminders app. action=add creates a reminder; with a \
-                          due date and time the Mac notifies the user itself, so use it for \
-                          \"remind me tomorrow at 9\". action=complete marks the reminder whose \
-                          title best matches as done; if several match, you get the list: ask \
-                          the user which. To read the open reminders use `reminders_list`."
+                          due date and time the Mac notifies the user itself (\"remind me \
+                          tomorrow at 9\"). action=complete marks the reminder whose title best \
+                          matches as done; if several match you get the list: ask the user \
+                          which. To read the open reminders use `reminders_list`."
                 .into(),
             input_schema: json!({
                 "type": "object",
