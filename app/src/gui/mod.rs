@@ -12,6 +12,8 @@
 // Nothing calls the backend until the gpui windows are back (they are its only users), so for
 // now most of it is unused. The marks come off with the windows.
 #[allow(dead_code)]
+pub mod events;
+#[allow(dead_code)]
 pub mod protocol;
 #[allow(dead_code)]
 pub mod settings;
@@ -22,19 +24,17 @@ pub mod tasks;
 
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
-use serde_json::Value;
-
-use self::protocol::event_script;
+pub use self::events::GuiEvent;
 pub use self::protocol::{GuiKind, level_of};
 use self::tasks::Backend;
+use anyhow::{Result, bail};
 
 /// What the windows (and their background work) ask the shell to do.
 #[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GuiMsg {
-    /// Run this script in the window of this kind.
-    Script(GuiKind, String),
+    /// Tell the window of this kind about something.
+    Event(GuiKind, GuiEvent),
     /// Close the window of this kind.
     Close(GuiKind),
     /// The config file or a key changed: reload Emily's settings.
@@ -62,9 +62,9 @@ impl Emitter {
         self.kind
     }
 
-    /// Tell the window about something: `window.emily.on(name, payload)`.
-    pub fn event(&self, name: &str, payload: Value) {
-        (self.send)(GuiMsg::Script(self.kind, event_script(name, &payload)));
+    /// Tell the window about something.
+    pub fn send(&self, event: GuiEvent) {
+        (self.send)(GuiMsg::Event(self.kind, event));
     }
 
     /// Ask the shell to reload the settings.
@@ -106,18 +106,18 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn an_emitter_sends_scripts_for_its_window() {
+    fn an_emitter_sends_events_for_its_window() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         let emit = Emitter::new(
             GuiKind::Setup,
             Arc::new(move |m| sink.lock().expect("lock").push(m)),
         );
-        emit.event("level", serde_json::json!({"level": 0.5}));
+        emit.send(GuiEvent::Level(0.5));
         emit.config_changed();
         let got = seen.lock().expect("lock").clone();
         assert_eq!(got.len(), 2);
-        assert!(matches!(&got[0], GuiMsg::Script(GuiKind::Setup, s) if s.contains("\"level\"")));
+        assert_eq!(got[0], GuiMsg::Event(GuiKind::Setup, GuiEvent::Level(0.5)));
         assert_eq!(got[1], GuiMsg::ConfigSaved);
     }
 }

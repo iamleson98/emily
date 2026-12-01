@@ -287,8 +287,8 @@ impl Shell {
 
     fn on_gui(&mut self, msg: GuiMsg) {
         match msg {
-            // The page-script bridge goes away with the web views.
-            GuiMsg::Script(..) => {}
+            // No window shows events yet.
+            GuiMsg::Event(..) => {}
             GuiMsg::Close(kind) => self.gui.close(kind),
             GuiMsg::OpenSetup(step) => {
                 self.gui.backend().set_start_at(step);

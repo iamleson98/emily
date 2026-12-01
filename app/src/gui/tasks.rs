@@ -18,9 +18,12 @@ use emily_core::Config;
 use emily_core::config::{TtsBackend, builtin_provider};
 use emily_core::secrets;
 use emily_llm::{ChatRequest, LlmError, LlmProvider, Message};
-use serde_json::{Value, json};
 
-use super::protocol::{GuiKind, Link, Request, Secret, level_of, provider_key_page};
+use super::events::{
+    DeviceCode, EnrollEnd, GuiEvent, ModelState, Outcome, ProviderInfo, SearchKey, SettingsInit,
+    SetupInit, VoiceInfo, WakeResult,
+};
+use super::protocol::{GuiKind, Link, Request, Secret, level_of, plausible_key, provider_key_page};
 use super::settings::{self, SettingsForm};
 use super::status::{self, Facts, Progress, RealProbe, StepId};
 use super::{Emitter, GuiMsg};
@@ -382,9 +385,18 @@ impl Backend {
             Request::OpenLink { link } => self.open_link(link),
             Request::OpenProviderPage { provider } => match provider_key_page(&provider) {
                 Some(url) => platform::open_detached(Path::new(url), false),
-                None => emit.event("notice", json!({"text": "This service has no key page."})),
+                None => emit.send(GuiEvent::Notice("This service has no key page.".into())),
             },
-            Request::SaveKey { provider, key } => self.save_key(emit, provider, key),
+            Request::SaveKey { provider, key } => {
+                if plausible_key(key.expose()) {
+                    self.save_key(emit, provider, key);
+                } else {
+                    emit.send(key_failed(
+                        &provider,
+                        "That does not look like a key. Paste all of it, with no spaces.",
+                    ));
+                }
+            }
             Request::DownloadModels => self.download_models(emit),
             Request::Started => self.update_progress(|p| p.started = true),
             Request::StepDone { step } => {
@@ -415,7 +427,7 @@ impl Backend {
                 let path = self.config_path.clone();
                 self.rt.spawn_blocking(move || {
                     if let Err(e) = settings::save_input_device(&path, &device) {
-                        emit.event("notice", json!({"text": format!("{e:#}")}));
+                        emit.send(GuiEvent::Notice(format!("{e:#}")));
                     } else {
                         emit.config_changed();
                     }
@@ -447,16 +459,16 @@ impl Backend {
             }
             Request::OpenWorkspace => match self.load_config() {
                 Ok(cfg) => open_folder(&emit, &cfg.workspace_dir()),
-                Err(e) => emit.event("notice", json!({"text": format!("{e:#}")})),
+                Err(e) => emit.send(GuiEvent::Notice(format!("{e:#}"))),
             },
             Request::OpenMemory => match crate::runtime::memory_dir() {
                 Ok(dir) => open_folder(&emit, &dir),
-                Err(e) => emit.event("notice", json!({"text": format!("{e:#}")})),
+                Err(e) => emit.send(GuiEvent::Notice(format!("{e:#}"))),
             },
             Request::ReloadConfig => {
                 // The tray reads the file again and applies it, like after a save.
                 (self.send)(GuiMsg::ConfigSaved);
-                emit.event("notice", json!({"text": "Config file read again."}));
+                emit.send(GuiEvent::Notice("Config file read again.".into()));
             }
             Request::OpenSetup { step } => (self.send)(GuiMsg::OpenSetup(step)),
         }
@@ -483,8 +495,8 @@ impl Backend {
             GuiKind::Settings => self.settings_init(),
         };
         match payload {
-            Ok(payload) => emit.event("init", payload),
-            Err(e) => emit.event("fatal", json!({"text": format!("{e:#}")})),
+            Ok(event) => emit.send(event),
+            Err(e) => emit.send(GuiEvent::Fatal(format!("{e:#}"))),
         }
     }
 
@@ -492,7 +504,7 @@ impl Backend {
         emily_voiceid::profile_path().is_ok_and(|p| p.exists())
     }
 
-    fn setup_init(&self) -> Result<Value> {
+    fn setup_init(&self) -> Result<GuiEvent> {
         let cfg = self.load_config()?;
         let probe = RealProbe::new()?;
         let status = status::detect(&cfg, &probe);
@@ -513,43 +525,44 @@ impl Backend {
         {
             start = i;
         }
-        Ok(json!({
-            "name": cfg.agent.display_name(),
-            "wake_phrase": crate::tray::title_case(&cfg.assistant.wake_phrase),
-            "windows": cfg!(windows),
-            "provider": status.provider,
-            "provider_name": provider_name(&status.provider),
-            "has_key_page": provider_key_page(&status.provider).is_some(),
-            "needs_key": status.needs_key,
-            "models": status.models,
-            "missing_bytes": models::human_size(status.missing_bytes()),
-            "steps": steps,
-            "start": start,
-            "has_voice": facts.has_voice,
-            "login_on": facts.login_on,
-            "signed_in": facts.signed_in,
-            "client_id": cfg.microsoft.client_id,
-            "input_device": cfg.audio.input_device,
-            "sentences": SENTENCES.len(),
-            "keystore": keystore_name(),
-            "hotkey": crate::tray::pretty_hotkey(&cfg.hotkey.key),
-        }))
+        Ok(GuiEvent::SetupInit(Box::new(SetupInit {
+            name: cfg.agent.display_name().to_owned(),
+            wake_phrase: crate::tray::title_case(&cfg.assistant.wake_phrase),
+            windows: cfg!(windows),
+            provider_name: provider_name(&status.provider),
+            has_key_page: provider_key_page(&status.provider).is_some(),
+            missing_size: models::human_size(status.missing_bytes()),
+            status,
+            steps,
+            start,
+            has_voice: facts.has_voice,
+            login_on: facts.login_on,
+            signed_in: facts.signed_in,
+            client_id: cfg.microsoft.client_id,
+            input_device: cfg.audio.input_device,
+            sentences: SENTENCES.len(),
+            keystore: keystore_name().to_owned(),
+            hotkey: crate::tray::pretty_hotkey(&cfg.hotkey.key),
+        })))
     }
 
-    fn settings_init(&self) -> Result<Value> {
+    fn settings_init(&self) -> Result<GuiEvent> {
         let cfg = self.load_config()?;
         let form = settings::read(&cfg);
-        let voices: Vec<Value> = if cfg.tts.backend == TtsBackend::Kokoro {
+        let voices: Vec<VoiceInfo> = if cfg.tts.backend == TtsBackend::Kokoro {
             emily_tts::models::find(&cfg.tts.kokoro_model)
                 .map(|info| info.voices)
                 .unwrap_or_default()
                 .iter()
-                .map(|v| json!({"id": v, "label": voice_label(v)}))
+                .map(|v| VoiceInfo {
+                    id: v.to_string(),
+                    label: voice_label(v),
+                })
                 .collect()
         } else {
             Vec::new()
         };
-        let providers: Vec<Value> = PROVIDERS
+        let providers: Vec<ProviderInfo> = PROVIDERS
             .iter()
             .map(|(id, _, _)| {
                 let needs_key = builtin_provider(id).and_then(|p| p.key_id).is_some();
@@ -557,35 +570,36 @@ impl Backend {
                     || secrets::source(id, builtin_provider(id).and_then(|p| p.key_env).as_deref())
                         != secrets::SecretSource::Missing;
                 let (fast, smart) = suggested_models(id);
-                json!({
-                    "id": id,
-                    "label": provider_name(id),
-                    "needs_key": needs_key,
-                    "key_ready": key_ready,
-                    "fast": fast,
-                    "smart": smart,
-                    "has_page": provider_key_page(id).is_some(),
-                })
+                ProviderInfo {
+                    id: (*id).to_owned(),
+                    label: provider_name(id),
+                    needs_key,
+                    key_ready,
+                    fast: fast.map(str::to_owned),
+                    smart: smart.map(str::to_owned),
+                    has_page: provider_key_page(id).is_some(),
+                }
             })
             .collect();
-        let search_keys: Vec<Value> = ["tavily", "brave"]
+        let search_keys: Vec<SearchKey> = ["tavily", "brave"]
             .iter()
-            .map(|id| {
-                json!({"id": id, "ready": secrets::source(id, None) != secrets::SecretSource::Missing})
+            .map(|id| SearchKey {
+                id: (*id).to_owned(),
+                ready: secrets::source(id, None) != secrets::SecretSource::Missing,
             })
             .collect();
-        Ok(json!({
-            "settings": form,
-            "voices": voices,
-            "providers": providers,
-            "search_keys": search_keys,
-            "wake_phrase": crate::tray::title_case(&cfg.assistant.wake_phrase),
-            "login_on": login_item::is_enabled(),
-            "has_voice": Self::voice_saved(),
-            "config_path": self.config_path.display().to_string(),
-            "windows": cfg!(windows),
-            "keystore": keystore_name(),
-        }))
+        Ok(GuiEvent::SettingsInit(Box::new(SettingsInit {
+            settings: form,
+            voices,
+            providers,
+            search_keys,
+            wake_phrase: crate::tray::title_case(&cfg.assistant.wake_phrase),
+            login_on: login_item::is_enabled(),
+            has_voice: Self::voice_saved(),
+            config_path: self.config_path.display().to_string(),
+            windows: cfg!(windows),
+            keystore: keystore_name().to_owned(),
+        })))
     }
 
     // ----- keys -----
@@ -593,7 +607,7 @@ impl Backend {
     fn save_key(&self, emit: Emitter, provider: String, key: Secret) {
         let cfg = match self.load_config() {
             Ok(c) => c,
-            Err(e) => return emit.event("key_result", fail(&format!("{e:#}"))),
+            Err(e) => return emit.send(key_failed(&provider, format!("{e:#}"))),
         };
         // Search services (Tavily, Brave) are keys without a provider.
         let key_id = match cfg.llm.resolve_provider(&provider) {
@@ -601,10 +615,10 @@ impl Backend {
             Err(_) if secrets::EXTRA_SECRET_IDS.contains(&provider.as_str()) => {
                 Some(provider.clone())
             }
-            Err(_) => return emit.event("key_result", fail("I do not know that service.")),
+            Err(_) => return emit.send(key_failed(&provider, "I do not know that service.")),
         };
         let Some(key_id) = key_id else {
-            return emit.event("key_result", fail("That service does not need a key."));
+            return emit.send(key_failed(&provider, "That service does not need a key."));
         };
         let is_search = secrets::EXTRA_SECRET_IDS.contains(&provider.as_str())
             && cfg.llm.resolve_provider(&provider).is_err();
@@ -616,11 +630,10 @@ impl Backend {
                 check_key(&cfg, &provider, &typed).await
             };
             if verdict == Verdict::Invalid {
-                return emit.event(
-                    "key_result",
-                    json!({"ok": false, "provider": provider, "message":
-                    "The service did not accept this key. Check that you copied all of it, with nothing before or after."}),
-                );
+                return emit.send(key_failed(
+                    &provider,
+                    "The service did not accept this key. Check that you copied all of it, with nothing before or after.",
+                ));
             }
             let id = key_id.clone();
             let secret = typed.clone();
@@ -639,21 +652,20 @@ impl Backend {
                         }
                         _ => "Saved. I could not check it right now (are you online?).".to_owned(),
                     };
-                    emit.event(
-                        "key_result",
-                        json!({"ok": true, "provider": provider,
-                               "message": without_secret(&message, &typed)}),
-                    );
+                    emit.send(GuiEvent::KeyResult {
+                        provider,
+                        outcome: Outcome::success(without_secret(&message, &typed)),
+                    });
                     emit.config_changed();
                 }
-                Err(e) => emit.event(
-                    "key_result",
-                    fail(&format!(
+                Err(e) => emit.send(key_failed(
+                    &provider,
+                    format!(
                         "I could not save the key in {}: {}",
                         keystore_name(),
                         without_secret(&e, &typed)
-                    )),
-                ),
+                    ),
+                )),
             }
         });
     }
@@ -671,13 +683,10 @@ impl Backend {
             flag.store(false, Ordering::SeqCst);
             match result {
                 Ok(()) => {
-                    emit.event("models_done", json!({"ok": true}));
+                    emit.send(GuiEvent::ModelsDone(Outcome::done()));
                     emit.config_changed();
                 }
-                Err(e) => emit.event(
-                    "models_done",
-                    json!({"ok": false, "message": format!("{e:#}")}),
-                ),
+                Err(e) => emit.send(GuiEvent::ModelsDone(Outcome::failure(format!("{e:#}")))),
             }
         });
     }
@@ -687,7 +696,7 @@ impl Backend {
     fn list_mics(&self, emit: Emitter) {
         self.rt.spawn_blocking(move || {
             let devices = emily_audio::list_input_devices().unwrap_or_default();
-            emit.event("mics", json!({"devices": devices}));
+            emit.send(GuiEvent::Mics(devices));
         });
     }
 
@@ -729,10 +738,7 @@ impl Backend {
         let cfg = match self.load_config() {
             Ok(c) => c,
             Err(e) => {
-                return emit.event(
-                    "wake_result",
-                    json!({"state": "error", "message": format!("{e:#}")}),
-                );
+                return emit.send(GuiEvent::WakeResult(WakeResult::Error(format!("{e:#}"))));
             }
         };
         let hub = self.hub_for(Some(cfg.audio.input_device.clone()));
@@ -744,7 +750,7 @@ impl Backend {
         let stop = self.begin_job(None);
         let cfg = match self.load_config() {
             Ok(c) => c,
-            Err(e) => return emit.event("train_done", fail(&format!("{e:#}"))),
+            Err(e) => return emit.send(GuiEvent::TrainDone(Outcome::failure(format!("{e:#}")))),
         };
         let hub = self.hub_for(Some(cfg.audio.input_device.clone()));
         let config_path = self.config_path.clone();
@@ -759,7 +765,7 @@ impl Backend {
         let stop = self.begin_job(Some(go_tx));
         let cfg = match self.load_config() {
             Ok(c) => c,
-            Err(e) => return emit.event("enroll_done", fail(&format!("{e:#}"))),
+            Err(e) => return emit.send(GuiEvent::EnrollDone(EnrollEnd::Failed(format!("{e:#}")))),
         };
         let config_path = self.config_path.clone();
         let handle = self.rt.spawn(async move {
@@ -788,10 +794,10 @@ impl Backend {
             })();
             match result {
                 Ok(()) => {
-                    emit.event("voice_forgotten", json!({"ok": true}));
+                    emit.send(GuiEvent::VoiceForgotten(Outcome::done()));
                     emit.config_changed();
                 }
-                Err(e) => emit.event("voice_forgotten", fail(&format!("{e:#}"))),
+                Err(e) => emit.send(GuiEvent::VoiceForgotten(Outcome::failure(format!("{e:#}")))),
             }
         });
     }
@@ -804,10 +810,12 @@ impl Backend {
         self.rt.spawn(async move {
             match sign_in(&emit, &config_path, &client_id, &url_slot).await {
                 Ok(who) => {
-                    emit.event("ms_result", json!({"ok": true, "who": who}));
+                    emit.send(GuiEvent::MicrosoftResult(Outcome::success(who)));
                     emit.config_changed();
                 }
-                Err(e) => emit.event("ms_result", fail(&format!("{e:#}"))),
+                Err(e) => emit.send(GuiEvent::MicrosoftResult(Outcome::failure(format!(
+                    "{e:#}"
+                )))),
             }
         });
     }
@@ -816,13 +824,14 @@ impl Backend {
 
     fn set_login(&self, emit: Emitter, on: bool) {
         self.rt.spawn_blocking(move || {
-            match login_item::set_enabled(on) {
-                Ok(()) => emit.event("login_result", json!({"ok": true, "on": login_item::is_enabled()})),
-                Err(e) => emit.event(
-                    "login_result",
-                    json!({"ok": false, "on": login_item::is_enabled(), "message": format!("{e:#}")}),
-                ),
-            }
+            let outcome = match login_item::set_enabled(on) {
+                Ok(()) => Outcome::done(),
+                Err(e) => Outcome::failure(format!("{e:#}")),
+            };
+            emit.send(GuiEvent::LoginResult {
+                outcome,
+                on: login_item::is_enabled(),
+            });
             emit.config_changed();
         });
     }
@@ -832,20 +841,26 @@ impl Backend {
         self.rt
             .spawn_blocking(move || match settings::save(&path, &form) {
                 Ok(changed) => {
-                    emit.event("saved", json!({"ok": true, "changed": changed}));
+                    emit.send(GuiEvent::Saved {
+                        outcome: Outcome::done(),
+                        changed,
+                    });
                     if changed {
                         emit.config_changed();
                     }
                 }
-                Err(e) => emit.event("saved", fail(&format!("{e:#}"))),
+                Err(e) => emit.send(GuiEvent::Saved {
+                    outcome: Outcome::failure(format!("{e:#}")),
+                    changed: false,
+                }),
             });
     }
 
     fn pick_folder(&self, emit: Emitter) {
         self.rt.spawn_blocking(move || match choose_folder() {
-            Ok(Some(path)) => emit.event("folder", json!({"path": path})),
+            Ok(Some(path)) => emit.send(GuiEvent::Folder(path)),
             Ok(None) => {}
-            Err(e) => emit.event("notice", json!({"text": format!("{e:#}")})),
+            Err(e) => emit.send(GuiEvent::Notice(format!("{e:#}"))),
         });
     }
 }
@@ -858,8 +873,23 @@ fn keystore_name() -> &'static str {
     }
 }
 
-fn fail(message: &str) -> Value {
-    json!({"ok": false, "message": message})
+/// A key that could not be saved.
+fn key_failed(provider: &str, message: impl Into<String>) -> GuiEvent {
+    GuiEvent::KeyResult {
+        provider: provider.to_owned(),
+        outcome: Outcome::failure(message),
+    }
+}
+
+/// `done` of `total` as a percentage, 0 to 100 (0 while the total is unknown).
+fn percent(done: u64, total: u64) -> u8 {
+    u8::try_from(
+        done.saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0)
+            .min(100),
+    )
+    .unwrap_or(100)
 }
 
 fn step_by_name(name: &str) -> Option<StepId> {
@@ -877,10 +907,10 @@ fn step_by_name(name: &str) -> Option<StepId> {
 fn open_folder(emit: &Emitter, dir: &Path) {
     match std::fs::create_dir_all(dir) {
         Ok(()) => platform::open_detached(dir, false),
-        Err(e) => emit.event(
-            "notice",
-            json!({"text": format!("Could not open {}: {e}", dir.display())}),
-        ),
+        Err(e) => emit.send(GuiEvent::Notice(format!(
+            "Could not open {}: {e}",
+            dir.display()
+        ))),
     }
 }
 
@@ -893,35 +923,41 @@ async fn run_downloads(emit: &Emitter, config_path: &Path) -> Result<()> {
             continue;
         };
         if models::is_installed(entry, &dir) {
-            emit.event("model", json!({"id": id, "state": "done", "pct": 100}));
+            emit.send(GuiEvent::Model {
+                id,
+                state: ModelState::Done,
+            });
             continue;
         }
-        emit.event("model", json!({"id": id, "state": "downloading", "pct": 0}));
+        emit.send(GuiEvent::Model {
+            id: id.clone(),
+            state: ModelState::Downloading(0),
+        });
         let mut last = Instant::now();
         let mut last_pct = 0;
         let result = models::download_with(&id, &dir, |done, total| {
-            let pct = (done.saturating_mul(100))
-                .checked_div(total)
-                .unwrap_or(0)
-                .min(100);
+            let pct = percent(done, total);
             if pct != last_pct && last.elapsed() >= PROGRESS_EVERY {
                 last = Instant::now();
                 last_pct = pct;
-                emit.event(
-                    "model",
-                    json!({"id": id, "state": "downloading", "pct": pct}),
-                );
+                emit.send(GuiEvent::Model {
+                    id: id.clone(),
+                    state: ModelState::Downloading(pct),
+                });
             }
         })
         .await;
         match result {
-            Ok(_) => emit.event("model", json!({"id": id, "state": "done", "pct": 100})),
+            Ok(_) => emit.send(GuiEvent::Model {
+                id,
+                state: ModelState::Done,
+            }),
             Err(e) => {
                 let message = format!("{e:#}");
-                emit.event(
-                    "model",
-                    json!({"id": id, "state": "error", "message": message}),
-                );
+                emit.send(GuiEvent::Model {
+                    id,
+                    state: ModelState::Failed(message),
+                });
                 return Err(anyhow!(
                     "{} did not download. Check your internet connection and try again.",
                     entry.id
@@ -938,10 +974,10 @@ fn meter_job(emit: &Emitter, hub: &MicHub, stop: &AtomicBool) {
     let sub = match hub.subscribe() {
         Ok(sub) => sub,
         Err(e) => {
-            return emit.event(
-                "mic_result",
-                json!({"ok": false, "message": mic_message(&e)}),
-            );
+            return emit.send(GuiEvent::MicResult {
+                outcome: Outcome::failure(mic_message(&e)),
+                peak: 0.0,
+            });
         }
     };
     let (started, mut last, mut peak) = (Instant::now(), Instant::now(), 0.0f32);
@@ -951,7 +987,7 @@ fn meter_job(emit: &Emitter, hub: &MicHub, stop: &AtomicBool) {
             peak = peak.max(level);
             if last.elapsed() >= LEVEL_EVERY {
                 last = Instant::now();
-                emit.event("level", json!({"level": level}));
+                emit.send(GuiEvent::Level(level));
             }
         }
     }
@@ -959,26 +995,29 @@ fn meter_job(emit: &Emitter, hub: &MicHub, stop: &AtomicBool) {
         return;
     }
     let silent = hub.silent_input() || peak <= 0.0;
-    emit.event(
-        "mic_result",
-        json!({"ok": !silent, "peak": peak, "message": if silent {
-            format!("Emily hears nothing from the microphone. Allow it in {MIC_SETTINGS}, or choose another microphone.")
-        } else if peak < 0.05 {
-            "Emily hears the microphone, but it is very quiet. Speak up or move closer.".to_owned()
-        } else {
-            "Emily can hear you.".to_owned()
-        }}),
-    );
+    let message = if silent {
+        format!(
+            "Emily hears nothing from the microphone. Allow it in {MIC_SETTINGS}, or choose another microphone."
+        )
+    } else if peak < 0.05 {
+        "Emily hears the microphone, but it is very quiet. Speak up or move closer.".to_owned()
+    } else {
+        "Emily can hear you.".to_owned()
+    };
+    emit.send(GuiEvent::MicResult {
+        outcome: Outcome {
+            ok: !silent,
+            message,
+        },
+        peak,
+    });
 }
 
 fn wake_test_job(emit: &Emitter, cfg: &Config, hub: &MicHub, stop: &AtomicBool) {
     let dir = match emily_core::paths::models_dir() {
         Ok(models) => emily_wake::models::resolve_dir(emily_wake::models::KWS_EN, &models),
         Err(e) => {
-            return emit.event(
-                "wake_result",
-                json!({"state": "error", "message": e.to_string()}),
-            );
+            return emit.send(GuiEvent::WakeResult(WakeResult::Error(e.to_string())));
         }
     };
     let detector = emily_wake::Detector::with_extra(
@@ -989,15 +1028,12 @@ fn wake_test_job(emit: &Emitter, cfg: &Config, hub: &MicHub, stop: &AtomicBool) 
     );
     let mut detector = match detector {
         Ok(d) => d,
-        Err(_) => return emit.event("wake_result", json!({"state": "no_model"})),
+        Err(_) => return emit.send(GuiEvent::WakeResult(WakeResult::NoModel)),
     };
     let sub = match hub.subscribe() {
         Ok(sub) => sub,
         Err(e) => {
-            return emit.event(
-                "wake_result",
-                json!({"state": "error", "message": mic_message(&e)}),
-            );
+            return emit.send(GuiEvent::WakeResult(WakeResult::Error(mic_message(&e))));
         }
     };
     let (started, mut last) = (Instant::now(), Instant::now());
@@ -1007,23 +1043,23 @@ fn wake_test_job(emit: &Emitter, cfg: &Config, hub: &MicHub, stop: &AtomicBool) 
         };
         if last.elapsed() >= LEVEL_EVERY {
             last = Instant::now();
-            emit.event("level", json!({"level": level_of(&chunk.samples)}));
+            emit.send(GuiEvent::Level(level_of(&chunk.samples)));
         }
         if let Some(hit) = detector.accept(&chunk.samples)
             && hit.label == emily_wake::WakeLabel::Wake
         {
-            return emit.event("wake_result", json!({"state": "heard"}));
+            return emit.send(GuiEvent::WakeResult(WakeResult::Heard));
         }
     }
     if !stop.load(Ordering::SeqCst) {
-        emit.event("wake_result", json!({"state": "timeout"}));
+        emit.send(GuiEvent::WakeResult(WakeResult::Timeout));
     }
 }
 
 async fn wake_training(emit: &Emitter, cfg: &Config, hub: MicHub, config_path: &Path) {
     let models = match emily_core::paths::models_dir() {
         Ok(m) => m,
-        Err(e) => return emit.event("train_done", fail(&e.to_string())),
+        Err(e) => return emit.send(GuiEvent::TrainDone(Outcome::failure(e.to_string()))),
     };
     let dir = emily_wake::models::resolve_dir(emily_wake::models::KWS_EN, &models);
     let recorder = calibrate::Recorder {
@@ -1036,16 +1072,16 @@ async fn wake_training(emit: &Emitter, cfg: &Config, hub: MicHub, config_path: &
         config_path,
         |step| match step {
             calibrate::Step::Say(text) | calibrate::Step::SayAgain(text) => {
-                emit.event("train_say", json!({"text": text}));
+                emit.send(GuiEvent::TrainSay(text));
             }
-            calibrate::Step::Learning => emit.event("train_learning", json!({})),
+            calibrate::Step::Learning => emit.send(GuiEvent::TrainLearning),
         },
         || {
             let recorder = recorder.clone();
             async move {
                 // A moment to read the prompt before the recording starts.
                 tokio::time::sleep(Duration::from_millis(900)).await;
-                emit.event("train_recording", json!({}));
+                emit.send(GuiEvent::TrainRecording);
                 recorder.clip().await
             }
         },
@@ -1053,13 +1089,12 @@ async fn wake_training(emit: &Emitter, cfg: &Config, hub: MicHub, config_path: &
     .await;
     match outcome {
         Ok(_) => {
-            emit.event(
-                "train_done",
-                json!({"ok": true, "message": "Done. Emily now knows how you say it."}),
-            );
+            emit.send(GuiEvent::TrainDone(Outcome::success(
+                "Done. Emily now knows how you say it.",
+            )));
             emit.config_changed();
         }
-        Err(e) => emit.event("train_done", fail(&e.to_string())),
+        Err(e) => emit.send(GuiEvent::TrainDone(Outcome::failure(e.to_string()))),
     }
 }
 
@@ -1076,11 +1111,11 @@ struct WebStudio {
 impl Studio for WebStudio {
     fn show(&mut self, message: &str) {
         self.emit
-            .event("enroll_say", json!({"text": message.trim()}));
+            .send(GuiEvent::EnrollSay(message.trim().to_owned()));
     }
 
     fn ask(&mut self, _prompt: &str) -> Result<Option<String>> {
-        self.emit.event("enroll_ready", json!({}));
+        self.emit.send(GuiEvent::EnrollReady);
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 return Ok(None);
@@ -1094,7 +1129,7 @@ impl Studio for WebStudio {
     }
 
     fn capture(&mut self) -> Result<Take> {
-        self.emit.event("enroll_recording", json!({}));
+        self.emit.send(GuiEvent::EnrollRecording);
         let mut last = Instant::now();
         let emit = self.emit.clone();
         let stop = Arc::clone(&self.stop);
@@ -1103,12 +1138,12 @@ impl Studio for WebStudio {
             &mut |level| {
                 if last.elapsed() >= LEVEL_EVERY {
                     last = Instant::now();
-                    emit.event("level", json!({"level": level}));
+                    emit.send(GuiEvent::Level(level));
                 }
             },
             &move || stop.load(Ordering::SeqCst),
         )?;
-        self.emit.event("enroll_captured", json!({}));
+        self.emit.send(GuiEvent::EnrollCaptured);
         Ok(take)
     }
 }
@@ -1123,11 +1158,11 @@ async fn enrollment(
     let result = enroll_inner(emit, &cfg, config_path, go, stop).await;
     match result {
         Ok(Some(message)) => {
-            emit.event("enroll_done", json!({"ok": true, "message": message}));
+            emit.send(GuiEvent::EnrollDone(EnrollEnd::Done(message)));
             emit.config_changed();
         }
-        Ok(None) => emit.event("enroll_done", json!({"ok": false, "cancelled": true})),
-        Err(e) => emit.event("enroll_done", fail(&format!("{e:#}"))),
+        Ok(None) => emit.send(GuiEvent::EnrollDone(EnrollEnd::Cancelled)),
+        Err(e) => emit.send(GuiEvent::EnrollDone(EnrollEnd::Failed(format!("{e:#}")))),
     }
 }
 
@@ -1139,18 +1174,17 @@ async fn enroll_inner(
     stop: Arc<AtomicBool>,
 ) -> Result<Option<String>> {
     let models_dir = emily_core::paths::models_dir()?;
-    emit.event("enroll_model", json!({"pct": 0}));
+    emit.send(GuiEvent::EnrollModel(0));
     let mut last = Instant::now();
     let model_path = emily_voiceid::models::ensure_model(&models_dir, |done, total| {
         if last.elapsed() >= PROGRESS_EVERY {
             last = Instant::now();
-            let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
-            emit.event("enroll_model", json!({"pct": pct}));
+            emit.send(GuiEvent::EnrollModel(percent(done, total)));
         }
     })
     .await
     .context("could not download the voice model")?;
-    emit.event("enroll_model", json!({"pct": 100}));
+    emit.send(GuiEvent::EnrollModel(100));
     let hub = {
         let device = Some(cfg.audio.input_device.clone()).filter(|d| !d.trim().is_empty());
         let hub = MicHub::new(device);
@@ -1215,11 +1249,11 @@ async fn sign_in(
         ));
     }
     *locked(url_slot) = Some(code.verification_uri.clone());
-    emit.event(
-        "ms_code",
-        json!({"url": code.verification_uri, "code": code.user_code,
-               "minutes": (code.expires_in / 60).max(1)}),
-    );
+    emit.send(GuiEvent::MicrosoftCode(DeviceCode {
+        url: code.verification_uri.clone(),
+        code: code.user_code.clone(),
+        minutes: (code.expires_in / 60).max(1),
+    }));
     let tokens = auth::wait_for_login(&http, &settings, &code)
         .await
         .map_err(|e| anyhow!("{e}"))?;
@@ -1235,6 +1269,27 @@ async fn sign_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percent_is_clamped_and_safe_without_a_total() {
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(5, 0), 0);
+        assert_eq!(percent(50, 200), 25);
+        assert_eq!(percent(200, 200), 100);
+        assert_eq!(percent(900, 200), 100);
+        assert_eq!(percent(u64::MAX, 1), 100);
+    }
+
+    #[test]
+    fn a_failed_key_carries_its_service_and_reason() {
+        assert_eq!(
+            key_failed("groq", "nope"),
+            GuiEvent::KeyResult {
+                provider: "groq".into(),
+                outcome: Outcome::failure("nope"),
+            }
+        );
+    }
 
     fn api(status: u16, message: &str) -> LlmError {
         LlmError::Api {
