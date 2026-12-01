@@ -1,73 +1,27 @@
-//! The menu-bar shell: tao event loop, tray icon, menu, global hotkey and the overlay.
-//!
-//! macOS requires all of this on the main thread, so the event loop lives here and the
-//! orchestrator runs on the tokio runtime. They talk through an [`InputSender`] (shell to
-//! orchestrator) and an `EventLoopProxy` (orchestrator to shell). Hotkey events go straight from
-//! the hotkey callback to the orchestrator, stamped with the time of the key event.
+//! The menu-bar icon and its menu.
 //!
 //! What the menu shows is decided by [`TrayModel`], a plain struct fed with [`UiEvent`]s, so the
-//! status line, the icon and the checkmarks are unit-tested without a menu bar.
+//! status line, the icon and the checkmarks are unit-tested without a menu bar. [`TrayView`]
+//! draws it. The event loop that feeds both lives in [`crate::shell`].
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use emily_core::config::AssistantMode;
 use emily_core::{AssistantState, Config};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use tao::event::{Event, StartCause, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-#[cfg(target_os = "macos")]
-use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
-use tray_icon::menu::{
-    CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
-};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::cli::{Ctx, RunArgs, config_cmd, login_item};
-use crate::gui::tasks::Backend;
-use crate::gui::{Gui, GuiKind, GuiMsg};
+use crate::cli::{config_cmd, login_item};
 use crate::icon::{Frame, ICON_SIZE, IconKind, LevelFollower, kind_for, render_frame};
-use crate::orchestrator::{Input, InputSender, Orchestrator, input_channel, spawn_signal_handler};
-use crate::overlay::Overlay;
 use crate::platform;
-use crate::runtime::{Needs, Runtime, memory_dir};
-use crate::ui::{UiEvent, UiSink, WakeStatus, truncate_chars};
+use crate::runtime::memory_dir;
+use crate::ui::{UiEvent, WakeStatus, truncate_chars};
 
 /// Longest "Last: ..." line shown in the menu.
 const LAST_LINE_CHARS: usize = 60;
-
-/// Everything the main-thread event loop can be woken with.
-#[derive(Debug)]
-enum TrayEvent {
-    Ui(UiEvent),
-    Menu(MenuEvent),
-    /// The menu-bar icon itself was clicked.
-    Icon(TrayIconEvent),
-    /// Something (the overlay page) wants the loop to run once.
-    Wake,
-    /// The Setup or Settings window (or its background work) wants something done.
-    Gui(GuiMsg),
-    /// Read the config file again and apply it (after the Settings window saved).
-    ReloadConfig,
-}
-
-/// Forwards orchestrator events to the main thread.
-struct ProxyUi(Mutex<EventLoopProxy<TrayEvent>>);
-
-impl UiSink for ProxyUi {
-    fn emit(&self, event: UiEvent) {
-        // Streamed reply text is only for the terminal; the tray never shows it.
-        if matches!(event, UiEvent::AssistantDelta(_)) {
-            return;
-        }
-        let proxy = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = proxy.send_event(TrayEvent::Ui(event));
-    }
-}
 
 /// The default hotkey, Option+Space.
 fn default_hotkey() -> HotKey {
@@ -375,7 +329,7 @@ fn mode_label(mode: AssistantMode, wake_phrase: &str) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MenuAction {
+pub(crate) enum MenuAction {
     Talk,
     SetMode(AssistantMode),
     TrainWake,
@@ -390,7 +344,7 @@ enum MenuAction {
     Quit,
 }
 
-struct MenuIds {
+pub(crate) struct MenuIds {
     talk: MenuId,
     modes: [MenuId; 3],
     train: MenuId,
@@ -406,7 +360,7 @@ struct MenuIds {
 }
 
 impl MenuIds {
-    fn action(&self, id: &MenuId) -> Option<MenuAction> {
+    pub(crate) fn action(&self, id: &MenuId) -> Option<MenuAction> {
         let fixed = [
             (&self.talk, MenuAction::Talk),
             (&self.train, MenuAction::TrainWake),
@@ -443,16 +397,16 @@ fn frame_interval(fps: u32) -> std::time::Duration {
 }
 
 /// The menu-bar item and its menu. Main thread only.
-struct TrayView {
+pub(crate) struct TrayView {
     tray: TrayIcon,
     status: MenuItem,
     last: MenuItem,
     talk: MenuItem,
     mode_items: [CheckMenuItem; 3],
-    trust: CheckMenuItem,
+    pub(crate) trust: CheckMenuItem,
     login: CheckMenuItem,
-    ids: MenuIds,
-    model: TrayModel,
+    pub(crate) ids: MenuIds,
+    pub(crate) model: TrayModel,
     /// What the widgets show now, so a refresh only touches what changed.
     drawn: Option<Rendered>,
     kind: IconKind,
@@ -462,11 +416,11 @@ struct TrayView {
     level: LevelFollower,
     shown_level: f32,
     /// When the next animation frame is due; `None` for still icons.
-    next_frame: Option<Instant>,
+    pub(crate) next_frame: Option<Instant>,
 }
 
 impl TrayView {
-    fn new(model: TrayModel) -> Result<Self> {
+    pub(crate) fn new(model: TrayModel) -> Result<Self> {
         let status = MenuItem::new("Starting\u{2026}", false, None);
         let talk = MenuItem::new("Talk now", true, None);
         let mode_items = MODES.map(|m| {
@@ -621,14 +575,14 @@ impl TrayView {
     }
 
     /// A new microphone level (about 15 a second); drawn by the next listening frame.
-    fn on_level(&mut self, level: f32) {
+    pub(crate) fn on_level(&mut self, level: f32) {
         if self.kind == IconKind::Listening {
             self.shown_level = self.level.push(level);
         }
     }
 
     /// Draw the next animation frame if one is due.
-    fn tick(&mut self, now: Instant) {
+    pub(crate) fn tick(&mut self, now: Instant) {
         let (Some(due), Some(fps)) = (self.next_frame, self.kind.fps()) else {
             return;
         };
@@ -652,7 +606,7 @@ impl TrayView {
         self.next_frame = Some(next);
     }
 
-    fn apply(&mut self, event: &UiEvent) {
+    pub(crate) fn apply(&mut self, event: &UiEvent) {
         if !affects_tray(event) {
             return;
         }
@@ -660,12 +614,12 @@ impl TrayView {
         self.refresh();
     }
 
-    fn set_notice(&mut self, notice: Option<String>) {
+    pub(crate) fn set_notice(&mut self, notice: Option<String>) {
         self.model.notice = notice;
         self.refresh();
     }
 
-    fn set_config(&mut self, cfg: &Config) {
+    pub(crate) fn set_config(&mut self, cfg: &Config) {
         self.trust.set_checked(cfg.agent.trust);
         self.model.trust = cfg.agent.trust;
         self.model.hotkey_label = pretty_hotkey(&cfg.hotkey.key);
@@ -674,7 +628,7 @@ impl TrayView {
         self.refresh();
     }
 
-    fn sync_login_item(&self) {
+    pub(crate) fn sync_login_item(&self) {
         self.login.set_checked(login_item::is_enabled());
     }
 }
@@ -684,13 +638,13 @@ const TRUST_LABEL: &str = "Do What I Say Without Asking";
 
 /// Flip trust mode in the config file at `path` (`current` is what it says now) and return the
 /// new value. Only `agent.trust` is written; the user's comments and the rest stay.
-fn toggled_trust(path: &std::path::Path, current: bool) -> Result<bool> {
+pub(crate) fn toggled_trust(path: &std::path::Path, current: bool) -> Result<bool> {
     let wanted = !current;
     crate::gui::settings::save_trust(path, wanted)?;
     Ok(wanted)
 }
 
-fn open_workspace(cfg: &Config) {
+pub(crate) fn open_workspace(cfg: &Config) {
     let dir = cfg.workspace_dir();
     match std::fs::create_dir_all(&dir) {
         Ok(()) => platform::open_detached(&dir, false),
@@ -698,7 +652,7 @@ fn open_workspace(cfg: &Config) {
     }
 }
 
-fn open_memory_folder() {
+pub(crate) fn open_memory_folder() {
     match memory_dir() {
         Ok(dir) => match std::fs::create_dir_all(&dir) {
             Ok(()) => platform::open_detached(&dir, false),
@@ -708,418 +662,10 @@ fn open_memory_folder() {
     }
 }
 
-fn edit_config(path: &std::path::Path) {
+pub(crate) fn edit_config(path: &std::path::Path) {
     match config_cmd::ensure_exists(path) {
         Ok(()) => platform::open_detached(path, true),
         Err(e) => tracing::warn!("{e:#}"),
-    }
-}
-
-/// Run the menu-bar app. Does not return until Emily quits.
-///
-/// `rt` is kept alive for the life of the process (the event loop never returns).
-pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
-    let cfg = ctx.load_config()?;
-    let (hotkey, hotkey_warning) = parse_hotkey(&cfg.hotkey.key);
-    if let Some(w) = &hotkey_warning {
-        tracing::warn!("{w}");
-    }
-
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut event_loop = EventLoopBuilder::<TrayEvent>::with_user_event().build();
-    // A menu-bar app: no Dock icon (macOS only; Windows has just the tray icon).
-    #[cfg(target_os = "macos")]
-    event_loop.set_activation_policy(ActivationPolicy::Accessory);
-    let proxy = event_loop.create_proxy();
-
-    let (inputs, receiver) = input_channel();
-    let ui: Arc<dyn UiSink> = Arc::new(ProxyUi(Mutex::new(proxy.clone())));
-
-    {
-        let proxy = Mutex::new(proxy.clone());
-        MenuEvent::set_event_handler(Some(Arc::new(move |event| {
-            let proxy = proxy.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = proxy.send_event(TrayEvent::Menu(event));
-        })));
-    }
-    {
-        let proxy = Mutex::new(proxy.clone());
-        TrayIconEvent::set_event_handler(Some(move |event| {
-            let proxy = proxy.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = proxy.send_event(TrayEvent::Icon(event));
-        }));
-    }
-
-    // The hotkey: registered on the main thread; callbacks go straight to the orchestrator.
-    let hotkey_id = Arc::new(AtomicU32::new(hotkey.id()));
-    {
-        let inputs = inputs.clone();
-        let hotkey_id = Arc::clone(&hotkey_id);
-        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-            if event.id() != hotkey_id.load(Ordering::Relaxed) {
-                return;
-            }
-            inputs.send(match event.state() {
-                HotKeyState::Pressed => Input::HotkeyDown,
-                HotKeyState::Released => Input::HotkeyUp,
-            });
-        }));
-    }
-    let manager = match GlobalHotKeyManager::new() {
-        Ok(m) => Some(m),
-        Err(e) => {
-            tracing::error!("global hotkeys are unavailable: {e}");
-            None
-        }
-    };
-    let mut hotkey_notice = hotkey_warning;
-    let mut current_hotkey = hotkey;
-    if let Some(m) = &manager
-        && let Err(e) = m.register(hotkey)
-    {
-        tracing::error!("could not register the hotkey: {e}");
-        hotkey_notice = Some(format!(
-            "Could not register the hotkey ({e}); use the Talk menu item."
-        ));
-    }
-
-    // The orchestrator, on the tokio runtime. Components load in the background while the
-    // menu-bar icon is already visible.
-    let config_path = ctx.config_path.clone();
-    let startup_cfg = Arc::new(cfg.clone());
-    let finished = Arc::new(Finished::default());
-    let orchestrator = {
-        let ui = Arc::clone(&ui);
-        let inputs_for_signals = inputs.clone();
-        rt.spawn(async move {
-            spawn_signal_handler(inputs_for_signals);
-            match Runtime::build(startup_cfg, Needs::VOICE).await {
-                Ok(runtime) => {
-                    Orchestrator::new(
-                        runtime,
-                        Arc::clone(&ui),
-                        receiver,
-                        config_path,
-                        Needs::VOICE,
-                    )
-                    .run()
-                    .await;
-                }
-                Err(e) => {
-                    tracing::error!("start-up failed: {e:#}");
-                    ui.emit(UiEvent::Notice(format!("Startup failed: {e:#}")));
-                }
-            }
-        })
-    };
-    {
-        // However the orchestrator ends, the menu-bar app must not linger.
-        let ui = Arc::clone(&ui);
-        let finished = Arc::clone(&finished);
-        rt.spawn(async move {
-            let _ = orchestrator.await;
-            finished.set();
-            ui.emit(UiEvent::Quit);
-        });
-    }
-
-    let with_tray = !args.no_tray;
-    let config_path = ctx.config_path.clone();
-    let mut view: Option<TrayView> = None;
-    let mut ready = false;
-    let mut cfg = cfg;
-    let mut overlay = {
-        let wake_proxy = Mutex::new(proxy.clone());
-        Overlay::new(
-            cfg.assistant.overlay,
-            inputs.clone(),
-            Arc::new(move || {
-                let proxy = wake_proxy.lock().unwrap_or_else(PoisonError::into_inner);
-                let _ = proxy.send_event(TrayEvent::Wake);
-            }),
-        )
-    };
-
-    let mut gui = {
-        let gui_proxy = Mutex::new(proxy.clone());
-        let send: Arc<dyn Fn(GuiMsg) + Send + Sync> = Arc::new(move |msg| {
-            let proxy = gui_proxy.lock().unwrap_or_else(PoisonError::into_inner);
-            // A saved setting is a reload of the config, like the menu's "Reload Config".
-            let _ = proxy.send_event(match msg {
-                GuiMsg::ConfigSaved => TrayEvent::ReloadConfig,
-                other => TrayEvent::Gui(other),
-            });
-        });
-        let state_dir = emily_core::paths::data_dir().unwrap_or_default();
-        Gui::new(Arc::new(Backend::new(
-            rt.handle().clone(),
-            config_path.clone(),
-            state_dir,
-            send,
-        )))
-    };
-
-    event_loop.run(move |event, target, control_flow| {
-        *control_flow = ControlFlow::Wait;
-        let _keep_alive = &rt;
-        let now = Instant::now();
-        match event {
-            Event::LoopDestroyed => {
-                // macOS is quitting the app (System Settings' "Quit & Reopen" after a privacy
-                // switch, log out, `quit app`): AppKit calls `exit` right after this returns.
-                // Shut down properly first, or the speech model's GPU library aborts in `exit`.
-                if !finished.is_set() {
-                    tracing::info!("macOS asked Emily to quit; shutting down first");
-                    let asked = inputs.send(Input::Shutdown);
-                    if !(asked && finished.wait(QUIT_BUDGET)) {
-                        tracing::warn!("shutdown did not finish in time; leaving at once");
-                        leave_now();
-                    }
-                }
-                return;
-            }
-            Event::NewEvents(StartCause::Init) if with_tray => {
-                let model = TrayModel::new(&cfg, hotkey_notice.take());
-                match TrayView::new(model) {
-                    Ok(v) => view = Some(v),
-                    Err(e) => tracing::error!("{e:#}"),
-                }
-                // First run (no key, or models missing): the Setup window opens by itself.
-                gui.backend().check_first_run();
-            }
-            Event::WindowEvent {
-                window_id,
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
-                gui.window_closed(window_id);
-            }
-            Event::UserEvent(TrayEvent::Gui(msg)) => match msg {
-                GuiMsg::Script(kind, script) => gui.eval(kind, &script),
-                GuiMsg::Close(kind) => gui.close(kind),
-                GuiMsg::OpenSetup(step) => {
-                    let backend = Arc::clone(gui.backend());
-                    if let Some(step) = &step {
-                        gui.eval(
-                            GuiKind::Setup,
-                            &crate::gui::protocol::event_script(
-                                "goto",
-                                &serde_json::json!({ "step": step }),
-                            ),
-                        );
-                    }
-                    backend.set_start_at(step);
-                    if let Err(e) = gui.open(target, GuiKind::Setup) {
-                        tracing::error!("{e:#}");
-                    }
-                }
-                // Turned into `TrayEvent::ReloadConfig` before it gets here.
-                GuiMsg::ConfigSaved => {}
-            },
-            Event::UserEvent(TrayEvent::Ui(event)) => {
-                match &event {
-                    UiEvent::Quit => {
-                        *control_flow = ControlFlow::Exit;
-                        return;
-                    }
-                    UiEvent::Ready => ready = true,
-                    _ => {}
-                }
-                overlay.handle(target, &event, now);
-                if let Some(v) = view.as_mut() {
-                    if let UiEvent::Level(level) = event {
-                        v.on_level(level);
-                    }
-                    v.apply(&event);
-                }
-            }
-            Event::UserEvent(TrayEvent::Icon(TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            })) => {
-                // Like clicking Siri: starts a conversation, or ends the one in progress.
-                if let Some(v) = view.as_ref() {
-                    inputs.send(if v.model.is_active() {
-                        Input::Cancel
-                    } else {
-                        Input::Toggle
-                    });
-                }
-            }
-            Event::UserEvent(event @ (TrayEvent::Menu(_) | TrayEvent::ReloadConfig)) => {
-                let Some(v) = view.as_mut() else { return };
-                let mut action = match &event {
-                    TrayEvent::Menu(menu) => v.ids.action(&menu.id),
-                    _ => Some(MenuAction::ReloadConfig),
-                };
-                // Trust mode: write the new value into the config file (comments stay), then
-                // reload it like "Reload Config" does.
-                if action == Some(MenuAction::ToggleTrust) {
-                    action = match toggled_trust(&config_path, cfg.agent.trust) {
-                        Ok(_) => Some(MenuAction::ReloadConfig),
-                        Err(e) => {
-                            v.set_notice(Some(format!("Could not change trust mode: {e:#}")));
-                            // The menu flipped the tick by itself: put it back.
-                            v.trust.set_checked(cfg.agent.trust);
-                            None
-                        }
-                    };
-                }
-                match action {
-                    Some(MenuAction::Talk) => {
-                        inputs.send(if v.model.is_active() {
-                            Input::Cancel
-                        } else {
-                            Input::Toggle
-                        });
-                    }
-                    Some(MenuAction::SetMode(mode)) => {
-                        if ready {
-                            inputs.send(Input::SetMode(mode));
-                            // Show the choice at once; the orchestrator confirms it.
-                            v.apply(&UiEvent::Mode(mode));
-                        } else {
-                            v.set_notice(Some(format!(
-                                "{} is still starting; try again in a moment.",
-                                v.model.name
-                            )));
-                        }
-                    }
-                    Some(MenuAction::TrainWake) => {
-                        if ready {
-                            inputs.send(Input::TrainWake);
-                        } else {
-                            v.set_notice(Some(format!(
-                                "{} is still starting; try again in a moment.",
-                                v.model.name
-                            )));
-                        }
-                    }
-                    Some(MenuAction::OpenSetup) => {
-                        gui.backend().set_start_at(None);
-                        if let Err(e) = gui.open(target, GuiKind::Setup) {
-                            v.set_notice(Some(format!("Could not open Setup: {e:#}")));
-                        }
-                    }
-                    Some(MenuAction::OpenSettings) => {
-                        if let Err(e) = gui.open(target, GuiKind::Settings) {
-                            v.set_notice(Some(format!("Could not open Settings: {e:#}")));
-                        }
-                    }
-                    Some(MenuAction::OpenWorkspace) => open_workspace(&cfg),
-                    Some(MenuAction::OpenMemory) => open_memory_folder(),
-                    Some(MenuAction::EditConfig) => edit_config(&config_path),
-                    Some(MenuAction::ToggleLogin) => {
-                        let enable = !login_item::is_enabled();
-                        match login_item::set_enabled(enable) {
-                            Ok(()) => {}
-                            Err(e) => v.set_notice(Some(format!("Start at Login failed: {e:#}"))),
-                        }
-                        v.sync_login_item();
-                    }
-                    Some(MenuAction::ReloadConfig) => match Config::load_from(&config_path) {
-                        Ok(new_cfg) => {
-                            if new_cfg.hotkey.key != cfg.hotkey.key
-                                && let Some(m) = &manager
-                            {
-                                let (new_key, warning) = parse_hotkey(&new_cfg.hotkey.key);
-                                let _ = m.unregister(current_hotkey);
-                                match m.register(new_key) {
-                                    Ok(()) => {
-                                        current_hotkey = new_key;
-                                        hotkey_id.store(new_key.id(), Ordering::Relaxed);
-                                    }
-                                    Err(e) => {
-                                        tracing::error!("could not register the new hotkey: {e}");
-                                        let _ = m.register(current_hotkey);
-                                    }
-                                }
-                                if let Some(w) = warning {
-                                    v.set_notice(Some(w));
-                                }
-                            }
-                            overlay.set_enabled(new_cfg.assistant.overlay);
-                            v.set_config(&new_cfg);
-                            v.sync_login_item();
-                            cfg = new_cfg;
-                            inputs.send(Input::ReloadConfig);
-                        }
-                        Err(e) => v.set_notice(Some(format!("Config error: {e}"))),
-                    },
-                    // Turned into a reload above.
-                    Some(MenuAction::ToggleTrust) => {}
-                    Some(MenuAction::Quit) => quit(&inputs, ready, v, control_flow),
-                    None => {}
-                }
-            }
-            _ => {}
-        }
-        overlay.poll(target, now);
-        if let Some(v) = view.as_mut() {
-            v.tick(now);
-        }
-        if *control_flow != ControlFlow::Exit {
-            let icon_wake = view.as_ref().and_then(|v| v.next_frame);
-            let wake = match (overlay.next_wake(now), icon_wake) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            *control_flow = wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
-        }
-    })
-}
-
-/// How long a quit from macOS waits for the orchestrator's shutdown (it saves memories and
-/// unloads the models) before the process leaves anyway.
-const QUIT_BUDGET: Duration = Duration::from_secs(8);
-
-/// Set once the orchestrator has ended; the main thread can wait for it.
-#[derive(Default)]
-struct Finished {
-    done: Mutex<bool>,
-    changed: std::sync::Condvar,
-}
-
-impl Finished {
-    fn set(&self) {
-        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.changed.notify_all();
-    }
-
-    fn is_set(&self) -> bool {
-        *self.done.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Wait up to `budget` for [`Finished::set`]; true when it was set.
-    fn wait(&self, budget: Duration) -> bool {
-        let guard = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        let (guard, _) = self
-            .changed
-            .wait_timeout_while(guard, budget, |done| !*done)
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard
-    }
-}
-
-/// End the process without running C++ static destructors (`exit` would, and the speech
-/// model's GPU library aborts in one while a model is still loaded).
-#[allow(unsafe_code)] // One libc call; the only unsafe in this crate.
-fn leave_now() -> ! {
-    unsafe extern "C" {
-        fn _exit(code: i32) -> !;
-    }
-    // SAFETY: `_exit` takes no pointers and never returns.
-    unsafe { _exit(0) }
-}
-
-/// Ask the orchestrator to shut down (it saves memories first and then reports `Quit`), or
-/// exit at once if it never started.
-fn quit(inputs: &InputSender, ready: bool, view: &mut TrayView, control_flow: &mut ControlFlow) {
-    if ready && inputs.send(Input::Shutdown) {
-        view.set_notice(Some("Quitting\u{2026}".into()));
-    } else {
-        *control_flow = ControlFlow::Exit;
     }
 }
 
@@ -1164,25 +710,6 @@ mod trust_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_quit_from_macos_waits_for_the_shutdown_and_no_longer() {
-        let f = Arc::new(Finished::default());
-        assert!(!f.is_set());
-        let t0 = Instant::now();
-        assert!(!f.wait(Duration::from_millis(50)), "nothing set it");
-        assert!(t0.elapsed() >= Duration::from_millis(50));
-        let setter = Arc::clone(&f);
-        let h = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            setter.set();
-        });
-        assert!(f.wait(Duration::from_secs(5)));
-        assert!(f.is_set());
-        h.join().expect("join");
-        // Already set: no wait at all.
-        assert!(f.wait(Duration::ZERO));
-    }
 
     fn model(mode: AssistantMode) -> TrayModel {
         let mut cfg = Config::default();

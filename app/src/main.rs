@@ -22,6 +22,7 @@ mod phrases;
 mod platform;
 mod plugins;
 mod runtime;
+mod shell;
 mod speak;
 #[cfg(test)]
 mod testkit;
@@ -127,8 +128,8 @@ fn execute(command: Command, ctx: Ctx) -> Result<ExitCode> {
                 #[cfg(windows)]
                 platform::hide_own_console();
             }
-            // The tao event loop must own the main thread; it exits the process itself.
-            tray::run(build_runtime()?, ctx, args)?;
+            // The shell's event loop must own the main thread; it exits the process itself.
+            shell::run(build_runtime()?, ctx, args)?;
         }
         Command::Keys { cmd } => cli::keys::run(cmd, &ctx)?,
         Command::Config { cmd } => cli::config_cmd::run(cmd, &ctx)?,
