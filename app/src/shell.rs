@@ -28,16 +28,13 @@ use gpui_kit::{ActivationPolicy, App, AsyncApp, QuitMode};
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
-use crate::cli::{Ctx, RunArgs, login_item};
+use crate::cli::{Ctx, RunArgs};
 use crate::gui::tasks::Backend;
 use crate::gui::{Gui, GuiKind, GuiMsg};
 use crate::orchestrator::{Input, InputSender, Orchestrator, input_channel, spawn_signal_handler};
 use crate::overlay::Overlay;
 use crate::runtime::{Needs, Runtime};
-use crate::tray::{
-    MenuAction, TrayModel, TrayView, edit_config, open_memory_folder, open_workspace, parse_hotkey,
-    toggled_trust,
-};
+use crate::tray::{MenuAction, TrayModel, TrayView, parse_hotkey};
 use crate::ui::{UiEvent, UiSink};
 
 /// Everything the shell's task can be woken with.
@@ -269,7 +266,7 @@ impl Shell {
                 let action = self.view.as_ref().and_then(|v| v.ids.action(&event.id));
                 return self.on_action(action, cx);
             }
-            ShellMsg::ReloadConfig => return self.on_action(Some(MenuAction::ReloadConfig), cx),
+            ShellMsg::ReloadConfig => self.reload_config(cx),
         }
         Flow::Continue
     }
@@ -293,6 +290,7 @@ impl Shell {
                 self.gui.backend().set_start_at(step);
                 self.open_window(GuiKind::Setup, cx);
             }
+            GuiMsg::TrainWake => self.train_wake(),
             // Turned into `ShellMsg::ReloadConfig` before it gets here.
             GuiMsg::ConfigSaved => {}
         }
@@ -313,47 +311,24 @@ impl Shell {
         self.notice(format!("{name} is still starting; try again in a moment."));
     }
 
-    fn on_action(&mut self, mut action: Option<MenuAction>, cx: &mut App) -> Flow {
-        // Trust mode: write the new value into the config file (comments stay), then reload it
-        // like "Reload Config" does.
-        if action == Some(MenuAction::ToggleTrust) {
-            action = match toggled_trust(&self.config_path, self.cfg.agent.trust) {
-                Ok(_) => Some(MenuAction::ReloadConfig),
-                Err(e) => {
-                    self.notice(format!("Could not change trust mode: {e:#}"));
-                    // The menu flipped the tick by itself: put it back.
-                    if let Some(v) = self.view.as_ref() {
-                        v.trust.set_checked(self.cfg.agent.trust);
-                    }
-                    None
-                }
-            };
-        }
+    fn on_action(&mut self, action: Option<MenuAction>, cx: &mut App) -> Flow {
         match action {
             Some(MenuAction::Talk) => self.talk(),
             Some(MenuAction::SetMode(mode)) => self.set_mode(mode),
-            Some(MenuAction::TrainWake) => {
-                if self.ready {
-                    self.inputs.send(Input::TrainWake);
-                } else {
-                    self.starting_notice();
-                }
-            }
-            Some(MenuAction::OpenSetup) => {
-                self.gui.backend().set_start_at(None);
-                self.open_window(GuiKind::Setup, cx);
-            }
             Some(MenuAction::OpenSettings) => self.open_window(GuiKind::Settings, cx),
-            Some(MenuAction::OpenWorkspace) => open_workspace(&self.cfg),
-            Some(MenuAction::OpenMemory) => open_memory_folder(),
-            Some(MenuAction::EditConfig) => edit_config(&self.config_path),
-            Some(MenuAction::ToggleLogin) => self.toggle_login(),
-            Some(MenuAction::ReloadConfig) => self.reload_config(cx),
-            // Turned into a reload above.
-            Some(MenuAction::ToggleTrust) | None => {}
             Some(MenuAction::Quit) => return self.quit(),
+            None => {}
         }
         Flow::Continue
+    }
+
+    /// Start spoken wake-word training (from the Settings window).
+    fn train_wake(&mut self) {
+        if self.ready {
+            self.inputs.send(Input::TrainWake);
+        } else {
+            self.starting_notice();
+        }
     }
 
     fn set_mode(&mut self, mode: AssistantMode) {
@@ -365,16 +340,6 @@ impl Shell {
         // Show the choice at once; the orchestrator confirms it.
         if let Some(v) = self.view.as_mut() {
             v.apply(&UiEvent::Mode(mode));
-        }
-    }
-
-    fn toggle_login(&mut self) {
-        let enable = !login_item::is_enabled();
-        if let Err(e) = login_item::set_enabled(enable) {
-            self.notice(format!("Start at Login failed: {e:#}"));
-        }
-        if let Some(v) = self.view.as_ref() {
-            v.sync_login_item();
         }
     }
 
@@ -391,7 +356,6 @@ impl Shell {
         self.overlay.set_enabled(new_cfg.assistant.overlay, cx);
         if let Some(v) = self.view.as_mut() {
             v.set_config(&new_cfg);
-            v.sync_login_item();
         }
         self.cfg = new_cfg;
         self.inputs.send(Input::ReloadConfig);

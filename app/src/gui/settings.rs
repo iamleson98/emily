@@ -434,21 +434,6 @@ pub fn save(path: &Path, form: &SettingsForm) -> Result<bool> {
     edit_config(path, |doc| apply(doc, form))
 }
 
-/// Turn trust mode (`agent.trust`) on or off: the tray menu's "Do What I Say Without Asking".
-/// Only that one value is written; comments and everything else in the file stay as they were.
-/// Returns whether the file changed.
-pub fn save_trust(path: &Path, on: bool) -> Result<bool> {
-    edit_config(path, |doc| {
-        let old = doc
-            .get("agent")
-            .and_then(Item::as_table_like)
-            .and_then(|t| t.get("trust"))
-            .and_then(Item::as_bool)
-            .unwrap_or(false);
-        put_flag(doc, &["agent", "trust"], old, on)
-    })
-}
-
 /// Set `microsoft.client_id` (the Setup window's Microsoft step).
 pub fn save_microsoft_client_id(path: &Path, client_id: &str) -> Result<bool> {
     let id = client_id.trim().to_owned();
@@ -670,31 +655,6 @@ max_tokens = 4000
         assert!(text.contains("# what she is called"), "{text}");
         let (_, back) = saved(&text, |f| f.trust = false);
         assert!(!back.agent.trust);
-    }
-
-    #[test]
-    fn the_tray_toggle_writes_only_the_trust_value() {
-        let tmp = dir();
-        let path = tmp.path().join("config.toml");
-        std::fs::write(&path, ORIGINAL).expect("write");
-        assert!(save_trust(&path, true).expect("on"));
-        let text = std::fs::read_to_string(&path).expect("read");
-        assert!(Config::from_toml(&text).expect("config").agent.trust);
-        assert!(text.contains("# what she is called"), "{text}");
-        assert!(text.contains("# my servers"), "{text}");
-        // Nothing to do the second time.
-        assert!(!save_trust(&path, true).expect("again"));
-        assert!(save_trust(&path, false).expect("off"));
-        let off = std::fs::read_to_string(&path).expect("read");
-        assert!(!Config::from_toml(&off).expect("config").agent.trust);
-        assert!(off.contains("# what she is called"), "{off}");
-        // A file without an [agent] table gets one.
-        let bare = tmp.path().join("bare.toml");
-        std::fs::write(&bare, "# mine\n[tts]\nvoice = \"af_heart\"\n").expect("write");
-        assert!(save_trust(&bare, true).expect("bare"));
-        let text = std::fs::read_to_string(&bare).expect("read");
-        assert!(Config::from_toml(&text).expect("config").agent.trust);
-        assert!(text.starts_with("# mine"), "{text}");
     }
 
     #[test]

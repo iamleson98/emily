@@ -48,6 +48,8 @@ pub enum GuiMsg {
     ConfigSaved,
     /// Open Setup (at a step, or where it left off).
     OpenSetup(Option<String>),
+    /// Start spoken wake-word training.
+    TrainWake,
 }
 
 /// How the work behind a window talks back to it.

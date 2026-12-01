@@ -14,10 +14,7 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::cli::{config_cmd, login_item};
 use crate::icon::{Frame, ICON_SIZE, IconKind, LevelFollower, kind_for, render_frame};
-use crate::platform;
-use crate::runtime::memory_dir;
 use crate::ui::{UiEvent, WakeStatus, truncate_chars};
 
 /// Longest "Last: ..." line shown in the menu.
@@ -125,8 +122,6 @@ pub struct TrayModel {
     pub prompt: Option<String>,
     /// The background task's status line ("Working on: chess program, 2 min").
     pub task: Option<String>,
-    /// Trust mode (`agent.trust`) is on: the menu's switch is ticked.
-    pub trust: bool,
 }
 
 /// Everything the menu shows, computed from the model. [`TrayView::refresh`] compares it with
@@ -163,7 +158,6 @@ impl TrayModel {
             name: cfg.agent.display_name().to_owned(),
             prompt: None,
             task: None,
-            trust: cfg.agent.trust,
         }
     }
 
@@ -332,30 +326,14 @@ fn mode_label(mode: AssistantMode, wake_phrase: &str) -> String {
 pub(crate) enum MenuAction {
     Talk,
     SetMode(AssistantMode),
-    TrainWake,
-    OpenSetup,
     OpenSettings,
-    OpenWorkspace,
-    OpenMemory,
-    EditConfig,
-    ReloadConfig,
-    ToggleTrust,
-    ToggleLogin,
     Quit,
 }
 
 pub(crate) struct MenuIds {
     talk: MenuId,
     modes: [MenuId; 3],
-    train: MenuId,
-    setup: MenuId,
     settings: MenuId,
-    workspace: MenuId,
-    memory: MenuId,
-    edit: MenuId,
-    reload: MenuId,
-    trust: MenuId,
-    login: MenuId,
     quit: MenuId,
 }
 
@@ -363,15 +341,7 @@ impl MenuIds {
     pub(crate) fn action(&self, id: &MenuId) -> Option<MenuAction> {
         let fixed = [
             (&self.talk, MenuAction::Talk),
-            (&self.train, MenuAction::TrainWake),
-            (&self.setup, MenuAction::OpenSetup),
             (&self.settings, MenuAction::OpenSettings),
-            (&self.workspace, MenuAction::OpenWorkspace),
-            (&self.memory, MenuAction::OpenMemory),
-            (&self.edit, MenuAction::EditConfig),
-            (&self.reload, MenuAction::ReloadConfig),
-            (&self.trust, MenuAction::ToggleTrust),
-            (&self.login, MenuAction::ToggleLogin),
             (&self.quit, MenuAction::Quit),
         ];
         fixed
@@ -403,8 +373,6 @@ pub(crate) struct TrayView {
     last: MenuItem,
     talk: MenuItem,
     mode_items: [CheckMenuItem; 3],
-    pub(crate) trust: CheckMenuItem,
-    login: CheckMenuItem,
     pub(crate) ids: MenuIds,
     pub(crate) model: TrayModel,
     /// What the widgets show now, so a refresh only touches what changed.
@@ -438,25 +406,15 @@ impl TrayView {
         )
         .context("could not build the Mode menu")?;
         let last = MenuItem::new("No conversation yet", false, None);
-        let train = MenuItem::new("Train Wake Word for My Voice\u{2026}", true, None);
         let settings = MenuItem::new("Settings\u{2026}", true, None);
-        let setup = MenuItem::new("Setup\u{2026}", true, None);
-        let workspace = MenuItem::new("Open Workspace", true, None);
-        let memory = MenuItem::new("Open Memory", true, None);
-        let edit = MenuItem::new("Edit Config", true, None);
-        let reload = MenuItem::new("Reload Config", true, None);
-        let trust = CheckMenuItem::new(TRUST_LABEL, true, model.trust, None);
-        let login = CheckMenuItem::new("Start at Login", true, login_item::is_enabled(), None);
         let quit = MenuItem::new(format!("Quit {}", model.name), true, None);
         let menu = Menu::new();
-        let (sep1, sep2, sep3) = (
-            PredefinedMenuItem::separator(),
+        let (sep1, sep2) = (
             PredefinedMenuItem::separator(),
             PredefinedMenuItem::separator(),
         );
         menu.append_items(&[
-            &status, &talk, &mode_menu, &train, &sep1, &last, &sep2, &settings, &setup, &workspace,
-            &memory, &edit, &reload, &trust, &login, &sep3, &quit,
+            &status, &talk, &mode_menu, &sep1, &last, &sep2, &settings, &quit,
         ])
         .context("could not build the tray menu")?;
         let ids = MenuIds {
@@ -466,15 +424,7 @@ impl TrayView {
                 mode_items[1].id().clone(),
                 mode_items[2].id().clone(),
             ],
-            train: train.id().clone(),
-            setup: setup.id().clone(),
             settings: settings.id().clone(),
-            workspace: workspace.id().clone(),
-            memory: memory.id().clone(),
-            edit: edit.id().clone(),
-            reload: reload.id().clone(),
-            trust: trust.id().clone(),
-            login: login.id().clone(),
             quit: quit.id().clone(),
         };
         let kind = IconKind::Idle;
@@ -503,8 +453,6 @@ impl TrayView {
             last,
             talk,
             mode_items,
-            trust,
-            login,
             ids,
             model,
             drawn: None,
@@ -620,90 +568,10 @@ impl TrayView {
     }
 
     pub(crate) fn set_config(&mut self, cfg: &Config) {
-        self.trust.set_checked(cfg.agent.trust);
-        self.model.trust = cfg.agent.trust;
         self.model.hotkey_label = pretty_hotkey(&cfg.hotkey.key);
         self.model.wake_phrase = title_case(&cfg.assistant.wake_phrase);
         self.mode_items[0].set_text(mode_label(AssistantMode::Wake, &self.model.wake_phrase));
         self.refresh();
-    }
-
-    pub(crate) fn sync_login_item(&self) {
-        self.login.set_checked(login_item::is_enabled());
-    }
-}
-
-/// The tray's trust switch, in plain words.
-const TRUST_LABEL: &str = "Do What I Say Without Asking";
-
-/// Flip trust mode in the config file at `path` (`current` is what it says now) and return the
-/// new value. Only `agent.trust` is written; the user's comments and the rest stay.
-pub(crate) fn toggled_trust(path: &std::path::Path, current: bool) -> Result<bool> {
-    let wanted = !current;
-    crate::gui::settings::save_trust(path, wanted)?;
-    Ok(wanted)
-}
-
-pub(crate) fn open_workspace(cfg: &Config) {
-    let dir = cfg.workspace_dir();
-    match std::fs::create_dir_all(&dir) {
-        Ok(()) => platform::open_detached(&dir, false),
-        Err(e) => tracing::warn!("could not create {}: {e}", dir.display()),
-    }
-}
-
-pub(crate) fn open_memory_folder() {
-    match memory_dir() {
-        Ok(dir) => match std::fs::create_dir_all(&dir) {
-            Ok(()) => platform::open_detached(&dir, false),
-            Err(e) => tracing::warn!("could not create {}: {e}", dir.display()),
-        },
-        Err(e) => tracing::warn!("{e:#}"),
-    }
-}
-
-pub(crate) fn edit_config(path: &std::path::Path) {
-    match config_cmd::ensure_exists(path) {
-        Ok(()) => platform::open_detached(path, true),
-        Err(e) => tracing::warn!("{e:#}"),
-    }
-}
-
-#[cfg(test)]
-mod trust_tests {
-    use super::*;
-
-    #[test]
-    fn the_menu_switch_follows_the_config_and_writes_it_back() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let path = tmp.path().join("config.toml");
-        std::fs::write(&path, "# mine\n[agent]\nname = \"Emily\"  # her name\n").expect("write");
-        assert!(!TrayModel::new(&Config::load_from(&path).expect("config"), None).trust);
-        // Switch on: the new value comes back and the file says so; the comments stay.
-        assert!(toggled_trust(&path, false).expect("on"));
-        let text = std::fs::read_to_string(&path).expect("read");
-        assert!(
-            text.contains("# mine") && text.contains("# her name"),
-            "{text}"
-        );
-        let cfg = Config::load_from(&path).expect("config");
-        assert!(cfg.agent.trust);
-        assert!(TrayModel::new(&cfg, None).trust);
-        // And off again.
-        assert!(!toggled_trust(&path, true).expect("off"));
-        assert!(!Config::load_from(&path).expect("config").agent.trust);
-    }
-
-    #[test]
-    fn a_broken_config_is_reported_not_overwritten() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let path = tmp.path().join("config.toml");
-        std::fs::write(&path, "[agent\nname = ").expect("write");
-        assert!(toggled_trust(&path, false).is_err());
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            "[agent\nname = "
-        );
     }
 }
 

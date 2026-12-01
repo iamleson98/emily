@@ -470,6 +470,7 @@ impl Backend {
                 (self.send)(GuiMsg::ConfigSaved);
                 emit.send(GuiEvent::Notice("Config file read again.".into()));
             }
+            Request::TrainWake => (self.send)(GuiMsg::TrainWake),
             Request::OpenSetup { step } => (self.send)(GuiMsg::OpenSetup(step)),
         }
     }

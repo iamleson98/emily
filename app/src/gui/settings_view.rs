@@ -657,13 +657,13 @@ fn listening_page(
                 "Show the floating orb while I talk",
                 switch(model, |f| f.overlay, |f, v| f.overlay = v),
             ))
-            .item(setup_row(
+            .item(request_row(
                 backend,
                 "Train the wake word",
                 format!("Teach me how you say \u{201C}{wake_phrase}\u{201D}."),
                 "train-wake",
                 "Train\u{2026}",
-                "wake",
+                || Request::TrainWake,
             )),
     )
 }
