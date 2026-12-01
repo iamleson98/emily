@@ -314,6 +314,7 @@ mod tests {
             settings: super::super::settings::read(&emily_core::Config::default()),
             voices: Vec::new(),
             voicevox: None,
+            scorer: false,
             plugins: Vec::new(),
             providers: vec![provider("deepseek", true), provider("groq", false)],
             search_keys: vec![SearchKey {

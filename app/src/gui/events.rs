@@ -153,6 +153,8 @@ pub struct SettingsInit {
     pub voicevox: Option<VoicevoxInfo>,
     /// The plugins this build has.
     pub plugins: Vec<PluginInfo>,
+    /// The pronunciation scorer's model files are installed.
+    pub scorer: bool,
     /// The AI services.
     pub providers: Vec<ProviderInfo>,
     /// The web-search keys.

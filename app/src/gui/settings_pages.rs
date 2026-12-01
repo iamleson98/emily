@@ -294,6 +294,17 @@ fn voice(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -
             ),
         )
         .description("Used for Japanese sentences."),
+        Row::new(
+            "Japanese speed",
+            slider(
+                model,
+                (0.5, 1.5, 0.05),
+                |f| f.japanese_speed,
+                |f, v| f.japanese_speed = v,
+                |v| format!("{v:.2}\u{d7}"),
+            ),
+        )
+        .description("How fast I read Japanese. Slower is easier to follow."),
     ];
     if let Some(installed) = state.voicevox_installed() {
         let size = state
@@ -612,6 +623,7 @@ fn brain_section(
 fn plugins(model: &Entity<SettingsModel>, _backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
     let state = model.read(cx);
     let plugins = state.init().map(|i| i.plugins.clone()).unwrap_or_default();
+    let scorer = state.init().is_some_and(|i| i.scorer);
     if plugins.is_empty() {
         return vec![Section {
             title: None,
@@ -656,7 +668,7 @@ fn plugins(model: &Entity<SettingsModel>, _backend: &Rc<dyn Requester>, cx: &App
                     .description(plugin.blurb.clone()),
             ];
             if id == "japanese" {
-                items.extend(japanese_tutor_rows(model, enabled));
+                items.extend(japanese_tutor_rows(model, enabled, scorer));
             }
             Section::new(&plugin.title, items)
         })
@@ -664,7 +676,7 @@ fn plugins(model: &Entity<SettingsModel>, _backend: &Rc<dyn Requester>, cx: &App
 }
 
 /// The Japanese tutor's own settings, dimmed while it is switched off.
-fn japanese_tutor_rows(model: &Entity<SettingsModel>, enabled: bool) -> [Row; 2] {
+fn japanese_tutor_rows(model: &Entity<SettingsModel>, enabled: bool, scorer: bool) -> [Row; 4] {
     [
         Row::new(
             "New words per day",
@@ -690,7 +702,43 @@ fn japanese_tutor_rows(model: &Entity<SettingsModel>, enabled: bool) -> [Row; 2]
         )
         .description("How long you may be quiet while practising before I answer.")
         .disabled(!enabled),
+        Row::new(
+            "Pronunciation strictness",
+            enum_dropdown(
+                model,
+                &[
+                    ("gentle", "Gentle"),
+                    ("normal", "Normal"),
+                    ("strict", "Strict"),
+                ],
+                |f| f.plugins.japanese.strictness,
+                |f, v| f.plugins.japanese.strictness = v,
+            ),
+        )
+        .description("How sure I must be before I correct a sound.")
+        .disabled(!enabled),
+        scorer_row(scorer).disabled(!enabled),
     ]
+}
+
+/// Whether the pronunciation scorer's model is installed: a fact, not a setting.
+fn scorer_row(installed: bool) -> Row {
+    let row = Row::new(
+        "Pronunciation scoring",
+        custom(move |_, _, cx| {
+            let (text, color) = if installed {
+                ("On", cx.theme().success)
+            } else {
+                ("Off", cx.theme().muted_foreground)
+            };
+            div().text_sm().text_color(color).child(text)
+        }),
+    );
+    if installed {
+        row.description("I listen to how you say each sound, not only to the words.")
+    } else {
+        row.description("Not installed \u{2014} I\u{2019}ll grade from the transcript only.")
+    }
 }
 
 fn computer(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {

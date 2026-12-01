@@ -87,6 +87,7 @@ fn made_up_facts() -> SettingsInit {
             title: "Japanese tutor".into(),
             blurb: "Practise Japanese words with their reading and pitch accent.".into(),
         }],
+        scorer: false,
         providers: vec![
             provider("deepseek", "DeepSeek", true),
             provider("anthropic", "Anthropic", false),

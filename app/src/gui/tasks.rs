@@ -602,6 +602,7 @@ impl Backend {
             voices,
             voicevox: voicevox_info(),
             plugins: plugin_infos(&cfg),
+            scorer: scorer_installed(),
             providers,
             search_keys,
             wake_phrase: crate::tray::title_case(&cfg.assistant.wake_phrase),
@@ -886,6 +887,22 @@ fn voicevox_info() -> Option<VoicevoxInfo> {
         installed,
         size: models::human_size(install::total_size()),
     })
+}
+
+/// The Japanese pronunciation scorer's model files are in the models folder.
+fn scorer_installed() -> bool {
+    #[cfg(feature = "plugin-japanese")]
+    {
+        use emily_japanese::score::{DIR, MODEL_FILE, VOCAB_FILE};
+        !cfg!(windows)
+            && emily_core::paths::models_dir().is_ok_and(|dir| {
+                dir.join(DIR).join(MODEL_FILE).is_file() && dir.join(DIR).join(VOCAB_FILE).is_file()
+            })
+    }
+    #[cfg(not(feature = "plugin-japanese"))]
+    {
+        false
+    }
 }
 
 /// The plugins this build has, named for people.

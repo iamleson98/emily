@@ -50,6 +50,20 @@ pub struct ToolSwitches {
     pub exchange_rates: bool,
 }
 
+/// How sure the pronunciation scorer must be before it corrects a sound
+/// (`[plugins.japanese] strictness`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Strictness {
+    /// Correct only clear mistakes.
+    Gentle,
+    /// The tuned default.
+    #[default]
+    Normal,
+    /// Correct smaller slips too.
+    Strict,
+}
+
 /// The Japanese tutor's own settings (`[plugins.japanese]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +72,8 @@ pub struct JapaneseSettings {
     pub new_per_day: u32,
     /// How long a pause ends the person's turn while practising, in milliseconds (500 to 4000).
     pub pause_ms: u32,
+    /// How sure I must be before I correct a sound.
+    pub strictness: Strictness,
 }
 
 /// What the Japanese tutor uses when the config says nothing. These must match
@@ -67,6 +83,7 @@ impl Default for JapaneseSettings {
         Self {
             new_per_day: 5,
             pause_ms: 1200,
+            strictness: Strictness::Normal,
         }
     }
 }
@@ -119,6 +136,8 @@ pub struct SettingsForm {
     pub kanji_language: String,
     /// Speaking speed, 0.5 to 2.
     pub speed: f32,
+    /// Speed of the Japanese voice, 0.5 to 1.5 (`tts.japanese_speed`).
+    pub japanese_speed: f32,
     /// Microphone name; empty is the system default.
     pub input_device: String,
     /// Ignore voices that are not yours.
@@ -166,6 +185,7 @@ pub fn read(cfg: &Config) -> SettingsForm {
         ja_voice: cfg.tts.voices.get("ja").cloned().unwrap_or_default(),
         kanji_language: cfg.tts.kanji_language.clone(),
         speed: cfg.tts.speed,
+        japanese_speed: cfg.tts.japanese_speed,
         input_device: cfg.audio.input_device.clone(),
         only_my_voice: cfg.audio.only_my_voice,
         tools: ToolSwitches {
@@ -208,6 +228,11 @@ fn japanese_settings(cfg: &Config) -> JapaneseSettings {
     JapaneseSettings {
         new_per_day: number("new_per_day", default.new_per_day),
         pause_ms: number("pause_ms", default.pause_ms),
+        strictness: table
+            .and_then(|t| t.get("strictness"))
+            .and_then(toml::Value::as_str)
+            .and_then(|word| serde_json::from_value(serde_json::Value::from(word)).ok())
+            .unwrap_or(default.strictness),
     }
 }
 
@@ -240,6 +265,9 @@ pub fn check(form: &SettingsForm) -> Result<()> {
     }
     if !(500..=4000).contains(&form.plugins.japanese.pause_ms) {
         bail!("The pause must be between 500 and 4000 milliseconds.");
+    }
+    if !(0.5..=1.5).contains(&form.japanese_speed) {
+        bail!("The Japanese speed must be between 0.5 and 1.5.");
     }
     plain_text("The microphone", &form.input_device, MAX_TEXT, false)?;
     for (what, choice) in [("fast", &form.fast), ("heavy-work", &form.smart)] {
@@ -455,6 +483,10 @@ pub fn apply(doc: &mut DocumentMut, form: &SettingsForm) -> Result<bool> {
         put(doc, &["tts", "speed"], number(form.speed))?;
         changed = true;
     }
+    if !close(before.japanese_speed, form.japanese_speed) {
+        put(doc, &["tts", "japanese_speed"], number(form.japanese_speed))?;
+        changed = true;
+    }
     changed |= put_text(
         doc,
         &["audio", "input_device"],
@@ -566,6 +598,14 @@ fn apply_plugins(doc: &mut DocumentMut, was: &PluginsForm, now: &PluginsForm) ->
                 )?;
                 changed = true;
             }
+        }
+        if was.japanese.strictness != now.japanese.strictness {
+            put(
+                doc,
+                &["plugins", "japanese", "strictness"],
+                Value::from(name_of(&now.japanese.strictness)?),
+            )?;
+            changed = true;
         }
     }
     Ok(changed)
@@ -710,12 +750,14 @@ max_tokens = 4000
             f.plugins.enabled.insert("japanese".into(), false);
             f.plugins.japanese.new_per_day = 9;
             f.plugins.japanese.pause_ms = 2000;
+            f.plugins.japanese.strictness = Strictness::Strict;
         });
         if compiled {
             let table = &cfg.plugins["japanese"];
             assert_eq!(table["enabled"].as_bool(), Some(false));
             assert_eq!(table["new_per_day"].as_integer(), Some(9));
             assert_eq!(table["pause_ms"].as_integer(), Some(2000));
+            assert_eq!(table["strictness"].as_str(), Some("strict"));
             assert!(text.contains("# my servers"), "{text}");
         } else {
             // This build has no plugins: nothing in `[plugins]` is touched.
@@ -731,6 +773,8 @@ max_tokens = 4000
             |f| f.plugins.japanese.new_per_day = 21,
             |f| f.plugins.japanese.pause_ms = 499,
             |f| f.plugins.japanese.pause_ms = 4001,
+            |f| f.japanese_speed = 0.4,
+            |f| f.japanese_speed = 1.6,
             |f| f.kanji_language = "fr".into(),
             |f| f.ja_voice = "  ".into(),
         ] {
@@ -750,6 +794,33 @@ max_tokens = 4000
             (ours.new_per_day, ours.pause_ms),
             (theirs.new_per_day, theirs.pause_ms)
         );
+        // The words of the strictness drop-down are the ones the plugin reads.
+        for (ours, word) in [
+            (Strictness::Gentle, "gentle"),
+            (Strictness::Normal, "normal"),
+            (Strictness::Strict, "strict"),
+        ] {
+            assert_eq!(name_of(&ours).unwrap(), word);
+            let text = format!("strictness = \"{word}\"");
+            let theirs = emily_japanese::Config::from_value(toml::from_str(&text).unwrap());
+            assert!(theirs.is_ok(), "{word}");
+        }
+        assert_eq!(
+            emily_japanese::Strictness::default().margin(),
+            emily_japanese::Config::default().strictness.margin()
+        );
+        assert_eq!(JapaneseSettings::default().strictness, Strictness::Normal);
+    }
+
+    #[test]
+    fn the_japanese_speed_is_written_only_when_changed() {
+        let form = form_of(ORIGINAL);
+        assert!(close(form.japanese_speed, 1.0));
+        let (text, cfg) = saved(ORIGINAL, |f| f.japanese_speed = 0.8);
+        assert!(text.contains("japanese_speed = 0.8\n"), "{text}");
+        assert!(close(cfg.tts.japanese_speed, 0.8));
+        let (same, _) = saved(ORIGINAL, |_| {});
+        assert!(!same.contains("japanese_speed"), "{same}");
     }
 
     #[test]
