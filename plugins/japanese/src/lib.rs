@@ -213,6 +213,11 @@ impl Plugin for JapanesePlugin {
         })
     }
 
+    /// The user carried on before the reply was heard: undo the last answered turn.
+    fn turn_taken_back(&self) {
+        self.shared.take_back_turn();
+    }
+
     /// English and Japanese, and a longer pause, while practice is on.
     fn listen_policy(&self) -> Option<ListenPolicy> {
         self.shared.listen_policy()

@@ -673,6 +673,33 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_turn_taken_back_leaves_no_trace_but_a_heard_one_stays() {
+        let config = Config {
+            new_per_day: 1,
+            ..Config::default()
+        };
+        let rig = rig_scoring(config, crate::score::fake::Fake::saying("こんにちわ"));
+        rig.ok(json!({"action": "start"})).await;
+        // Repeat pass, then the recall attempt that is recorded.
+        rig.plugin.answer(turn("Konnichiwa.")).await;
+        let before = rig.plugin.note();
+        let reply = rig.plugin.answer(turn("Konnichiwa.")).await;
+        assert!(reply.speech.contains("1 of 1 right"));
+        assert!(rig.plugin.shared().entry("こんにちは").is_some());
+        // The user carried on: the step is undone, in memory and on disk.
+        rig.plugin.turn_taken_back();
+        assert!(rig.plugin.shared().entry("こんにちは").is_none());
+        assert_eq!(rig.plugin.note(), before);
+        assert!(rig.plugin.claims(&turn("Konnichiwa.")), "the drill is back");
+        // Asked twice, it does nothing more.
+        rig.plugin.turn_taken_back();
+        // Answered again (joined with the rest), and this time heard: it stands.
+        let reply = rig.plugin.answer(turn("Konnichiwa.")).await;
+        assert!(reply.speech.contains("1 of 1 right"));
+        assert_eq!(rig.plugin.shared().entry("こんにちは").unwrap().correct, 1);
+    }
+
     /// Reads every text as one flat five-mora phrase (こんにちは).
     struct OnePhrase;
 

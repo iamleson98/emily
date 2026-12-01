@@ -108,6 +108,17 @@ fn vocab_item(v: &Vocab) -> Item {
     }
 }
 
+/// What a claimed turn changed, kept so the turn can be taken back (the user carried on
+/// talking before the reply was heard).
+struct Undo {
+    progress: Progress,
+    done: u32,
+    correct: u32,
+    weak: Vec<String>,
+    drill: Option<Drill>,
+    pitch_weak: Vec<String>,
+}
+
 /// The practice session so far.
 struct State {
     /// `None` = practice is off.
@@ -121,6 +132,8 @@ struct State {
     drill: Option<Drill>,
     /// Words said right with the wrong pitch, newest last.
     pitch_weak: Vec<String>,
+    /// How things were before the last claimed turn was answered.
+    undo: Option<Undo>,
 }
 
 /// Everything the tool and the plugin share.
@@ -160,6 +173,7 @@ impl Shared {
                 weak: Vec::new(),
                 drill: None,
                 pitch_weak: Vec::new(),
+                undo: None,
             }),
         }
     }
@@ -209,6 +223,7 @@ impl Shared {
                     item.tones = word_tones(self.analyzer.as_ref(), &item.text, &item.kana);
                 }
             }
+            state.undo = None;
             state.drill = Drill::new(kind, drill_items, self.credit());
             self.checker.prewarm();
         }
@@ -244,7 +259,8 @@ impl Shared {
     /// command, save the result, and say what comes next.
     pub fn answer(&self, turn: &TurnInput) -> TurnReply {
         let (heard, item) = {
-            let state = self.lock();
+            let mut state = self.lock();
+            state.undo = None;
             let Some(drill) = &state.drill else {
                 return TurnReply::default();
             };
@@ -268,6 +284,17 @@ impl Shared {
         if drill.current().key != item.key {
             return TurnReply::default();
         }
+        state.undo = Some(Undo {
+            progress: state.progress.clone(),
+            done: state.done,
+            correct: state.correct,
+            weak: state.weak.clone(),
+            drill: state.drill.clone(),
+            pitch_weak: state.pitch_weak.clone(),
+        });
+        let Some(drill) = state.drill.as_mut() else {
+            return TurnReply::default();
+        };
         let step: Step = match heard {
             Heard::Command(command) => drill.command(command),
             _ => drill.attempt(check.as_ref(), &self.config.strictness.limits()),
@@ -288,9 +315,29 @@ impl Shared {
         }
     }
 
+    /// The last claimed turn was taken back before its reply was heard: put the drill, the
+    /// session counts and the saved progress back as they were before it. Does nothing if
+    /// something else has changed the practice since (a tool call, or practice stopped).
+    pub fn take_back_turn(&self) {
+        let mut state = self.lock();
+        let Some(undo) = state.undo.take() else {
+            return;
+        };
+        state.progress = undo.progress;
+        state.done = undo.done;
+        state.correct = undo.correct;
+        state.weak = undo.weak;
+        state.drill = undo.drill;
+        state.pitch_weak = undo.pitch_weak;
+        if let Err(error) = state.progress.save() {
+            tracing::warn!(%error, "could not save the Japanese progress");
+        }
+    }
+
     /// Switch practice off; returns the one-line summary.
     pub fn stop(&self) -> String {
         let mut state = self.lock();
+        state.undo = None;
         state.drill = None;
         let was_on = state.focus.take().is_some();
         let summary = match (was_on, state.done) {
@@ -327,6 +374,7 @@ impl Shared {
                 .map_or_else(|| text.to_owned(), |v| v.word.clone())
         };
         let mut state = self.lock();
+        state.undo = None;
         self.note_result(&mut state, &key, correct);
         let focus = state.focus.unwrap_or(Focus::Words);
         self.items(&state, focus).into_iter().next()

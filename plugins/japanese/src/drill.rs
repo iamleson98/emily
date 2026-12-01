@@ -149,12 +149,19 @@ impl Drill {
             Stage::Repeat => "repeat after me",
             Stage::Recall => "recall",
         };
+        let item = self.current();
+        let shape = item.hint.as_ref().map_or(String::new(), |hint| {
+            format!(
+                " Shape hint for 「{}」: \"{hint}\". If asked about its shape, use this hint, don't invent one.",
+                item.text
+            )
+        });
         format!(
             "A drill runs by itself and grades attempts by listening: item {} of {} ({}), {stage} pass. \
-             You only get turns that are not attempts. Answer briefly, then end with: {}",
+             You only get turns that are not attempts.{shape} Answer briefly, then end with: {}",
             self.pos + 1,
             self.items.len(),
-            self.current().text,
+            item.text,
             self.prompt()
         )
     }
@@ -657,6 +664,31 @@ mod tests {
             "{note}"
         );
         assert!(note.ends_with("end with: Say 「あ」."), "{note}");
+        let hint = crate::hints::shape("あ").unwrap();
+        assert!(
+            note.contains(&format!("Shape hint for 「あ」: \"{hint}\"")),
+            "{note}"
+        );
+        // No hint (a word): no clause.
+        let words = Drill::new(Kind::Word, hashi(), None).unwrap();
+        assert!(!words.note().contains("Shape hint"));
+    }
+
+    #[test]
+    fn dont_know_in_recall_shows_romaji_and_the_shape_hint() {
+        let mut drill = Drill::new(Kind::Kana, kana_items(), None).unwrap();
+        drill.stage = Stage::Recall;
+        let step = drill.command(Command::DontKnow);
+        let texts: Vec<&str> = step
+            .card
+            .rows
+            .iter()
+            .flatten()
+            .map(|s| s.text.as_str())
+            .collect();
+        let hint = crate::hints::shape("あ").unwrap();
+        assert!(texts.contains(&"a"), "{texts:?}");
+        assert!(texts.contains(&hint.as_str()), "{texts:?}");
     }
 
     fn hashi() -> Vec<DrillItem> {

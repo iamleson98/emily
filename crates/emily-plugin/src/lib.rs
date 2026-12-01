@@ -6,6 +6,7 @@
 //!
 //! - [`Plugin::tools`]: tools the model may call;
 //! - [`Plugin::claims`] / [`Plugin::answer`]: answer an understood user turn without the model;
+//! - [`Plugin::turn_taken_back`]: undo a claimed turn the user carried on after;
 //! - [`Plugin::note`]: a short note in the model's next user message;
 //! - [`Plugin::listen_policy`]: how Emily listens while the plugin is active;
 //! - [`CardSink`] (in [`PluginContext`]): a card shown in the overlay.
@@ -53,6 +54,12 @@ pub trait Plugin: Send + Sync {
     fn answer(&self, _turn: TurnInput) -> BoxFuture<'_, TurnReply> {
         Box::pin(async { TurnReply::default() })
     }
+
+    /// A claimed turn was taken back after [`Plugin::answer`] had run, before its reply was
+    /// heard (the user carried on talking after a fast end of turn). Undo what `answer` changed:
+    /// the same words come back joined with the rest, as a new turn. Called at most once per
+    /// answered turn, after `answer` has finished.
+    fn turn_taken_back(&self) {}
 
     /// A short text for the model's next user message, for example what happened in claimed
     /// turns. `None` = nothing to say.

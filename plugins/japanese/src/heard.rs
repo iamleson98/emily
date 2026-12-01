@@ -42,18 +42,56 @@ const SLOWER: [&str; 6] = [
     "say it slower",
 ];
 const SKIP: [&str; 6] = ["skip", "skip it", "next", "next one", "move on", "pass"];
-const DONT_KNOW: [&str; 10] = [
+const DONT_KNOW: [&str; 33] = [
     "i don't know",
     "i dont know",
+    "i do not know",
     "don't know",
     "dont know",
     "no idea",
+    "no clue",
+    "not sure",
+    "i'm not sure",
+    "im not sure",
+    "i don't remember",
+    "i dont remember",
+    "i do not remember",
+    "don't remember",
+    "dont remember",
+    "i can't remember",
+    "i cant remember",
+    "i cannot remember",
+    "can't remember",
+    "cant remember",
+    "i don't recognize",
+    "i don't recognise",
+    "i dont recognize",
+    "i dont recognise",
+    "don't recognize",
+    "don't recognise",
     "i forgot",
     "forgot",
     "tell me",
     "i give up",
     "give up",
+    "i have no idea",
+    "i've no idea",
 ];
+
+/// Phrases that may start a longer sentence ("I give up. Sorry because I don't know the
+/// shape."). Not "i forgot", "forgot" or "tell me": those start many real questions.
+const DONT_KNOW_OPENERS: [&str; 6] = [
+    "i don't know",
+    "i don't remember",
+    "i can't remember",
+    "i give up",
+    "i don't recognize",
+    "no idea",
+];
+
+/// Words that open a question. After a don't-know phrase they hand the sentence to the model
+/// ("I don't know why it is different"), except "how to" ("I don't know how to read it").
+const QUESTION_WORDS: [&str; 7] = ["why", "how", "what", "where", "which", "when", "who"];
 
 /// Words that mark a sentence for the model rather than an attempt. Words that are also kana
 /// readings (no, me, hi, you, i, e, o, see, more...) are not here. A word with an apostrophe
@@ -149,6 +187,51 @@ fn has_japanese(text: &str) -> bool {
         .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{4E00}'..='\u{9FFF}').contains(&c))
 }
 
+/// Spelling variants of the openers: "dont", "recognise", "cant".
+fn normal_word(w: &str) -> &str {
+    match w {
+        "dont" => "don't",
+        "cant" => "can't",
+        "recognise" => "recognize",
+        other => other,
+    }
+}
+
+/// Does the sentence start with a don't-know phrase and say nothing for the model? Leading
+/// "sorry"/"well"/"hmm" are skipped. A '?' anywhere, or a question word straight after the
+/// phrase ("I don't know why it's different"), leaves it for the model. "How to" is fine:
+/// "I don't know how to recognize the character" is still "I don't know".
+fn starts_with_dont_know(core: &[&str], text: &str) -> bool {
+    if text.contains('?') {
+        return false;
+    }
+    let skip = core
+        .iter()
+        .take_while(|w| ["sorry", "well", "hmm", "oh"].contains(*w))
+        .count();
+    let rest: Vec<&str> = core[skip..].iter().map(|w| normal_word(w)).collect();
+    // "I do not know" / "I do not remember" are "don't" written out.
+    let rest: Vec<&str> = match rest.as_slice() {
+        ["i", "do", "not", tail @ ..] => ["i", "don't"]
+            .into_iter()
+            .chain(tail.iter().copied())
+            .collect(),
+        _ => rest,
+    };
+    for opener in DONT_KNOW_OPENERS {
+        let n = opener.split(' ').count();
+        if rest.len() >= n && rest[..n].iter().copied().eq(opener.split(' ')) {
+            return match rest.get(n) {
+                Some(w) if QUESTION_WORDS.contains(w) => {
+                    *w == "how" && rest.get(n + 1) == Some(&"to")
+                }
+                _ => true,
+            };
+        }
+    }
+    false
+}
+
 /// The longest an attempt at `item` lasts, in seconds (generous: learners are slow, and may
 /// say it twice).
 fn max_seconds(item: &DrillItem) -> f32 {
@@ -182,6 +265,9 @@ pub fn classify(text: &str, confidence: Option<f32>, seconds: f32, item: &DrillI
         if list.contains(&phrase.as_str()) {
             return Heard::Command(command);
         }
+    }
+    if starts_with_dont_know(&core, text) {
+        return Heard::Command(Command::DontKnow);
     }
     if seconds > max_seconds(item) {
         return Heard::Other;
@@ -258,8 +344,6 @@ mod tests {
             "Okay.",
             "What does it mean?",
             "Huh, why is it different from English and the other letters I know",
-            // From a real session: the start of a sentence, cut off by a pause.
-            "Hey, I don't remember.",
             "I forgot the shape.",
             "It's hard.",
             "Sorry, again?",
@@ -304,6 +388,42 @@ mod tests {
             classify("Um, I don’t know", Some(0.9), 0.8, &target),
             Heard::Command(Command::DontKnow)
         );
+    }
+
+    #[test]
+    fn a_sentence_that_starts_with_dont_know_reveals() {
+        let target = item("た", "ta");
+        for text in [
+            // From real sessions.
+            "Hey, I don't remember.",
+            "I give up. Sorry because I don't know how to recognize the character.",
+            "I give up. Sorry, I don't know the shape.",
+            "I don't know the face of the character.",
+            "Sorry, I can't remember",
+            "I do not know",
+            "I don't recognise this one",
+            "No clue.",
+            "Not sure.",
+            "I dont remember",
+        ] {
+            assert_eq!(
+                classify(text, Some(0.9), 4.0, &target),
+                Heard::Command(Command::DontKnow),
+                "{text}"
+            );
+        }
+        for text in [
+            "I don't know why it's different?",
+            "I don't know why it's different",
+            "I don't know, what is this sound",
+            "I forgot the shape.",
+        ] {
+            assert_eq!(
+                classify(text, Some(0.9), 3.0, &target),
+                Heard::Other,
+                "{text}"
+            );
+        }
     }
 
     #[test]

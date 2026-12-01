@@ -2937,6 +2937,20 @@ struct PluginTurnCtx {
     flags: Arc<TurnFlags>,
 }
 
+/// How long a cancelled claimed turn waits for `answer` to finish before it gives up on
+/// undoing it.
+const PLUGIN_ANSWER_GRACE: Duration = Duration::from_secs(2);
+
+/// The user carried on after a fast end of turn and this claimed turn was cancelled before any
+/// of its reply played: its first part will come back joined with the rest, so the plugin
+/// undoes what answering it changed. (Once the reply has been heard the step stands.)
+fn take_back_if_asked(plugin: &dyn Plugin, flags: &TurnFlags) {
+    if flags.take_back.load(Ordering::SeqCst) && !flags.spoke.load(Ordering::SeqCst) {
+        tracing::info!(plugin = plugin.id(), "claimed turn taken back");
+        plugin.turn_taken_back();
+    }
+}
+
 /// The task of a turn a plugin claimed. It looks like any assistant turn to the rest of the app
 /// (same speech queue, display, barge-in, cancel and follow-up) but never reaches the agent, so
 /// the exchange is not in its history: the plugin's note tells the model about it later.
@@ -2959,13 +2973,24 @@ async fn run_plugin_turn(ctx: PluginTurnCtx) {
         tx: tx.clone(),
     };
     let user_text = input.text.clone();
+    let answering = plugin.answer(input);
+    tokio::pin!(answering);
     let reply = tokio::select! {
         biased;
         () = cancel.cancelled() => None,
-        reply = plugin.answer(input) => Some(reply),
+        reply = &mut answering => Some(reply),
     };
     let Some(reply) = reply else {
         tracing::info!(plugin = plugin.id(), "claimed turn cancelled");
+        // `answer` may be part-way through changing the plugin's state (its work runs on a
+        // blocking thread and cannot be stopped): let it finish so that taking the turn back
+        // undoes all of it (but not for ever: a hung plugin must not hold the turn).
+        if tokio::time::timeout(PLUGIN_ANSWER_GRACE, answering)
+            .await
+            .is_ok()
+        {
+            take_back_if_asked(plugin.as_ref(), &flags);
+        }
         return;
     };
 
@@ -2994,6 +3019,9 @@ async fn run_plugin_turn(ctx: PluginTurnCtx) {
         sink.say(speech.clone()).await;
     }
     sink.finish().await;
+    if cancel.is_cancelled() {
+        take_back_if_asked(plugin.as_ref(), &flags);
+    }
     // Nothing was said (no speech, or the voice failed): the card is still worth showing.
     if !cancel.is_cancelled()
         && let Some(card) = lock(&card).take()
@@ -5379,6 +5407,8 @@ mod tests {
     struct Practice {
         policy: Option<ListenPolicy>,
         hang: bool,
+        /// How many times the turn was taken back.
+        taken_back: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Practice {
@@ -5386,6 +5416,7 @@ mod tests {
             Arc::new(PluginSet::new(vec![Arc::new(Self {
                 policy,
                 hang: false,
+                taken_back: Arc::default(),
             })]))
         }
     }
@@ -5410,6 +5441,9 @@ mod tests {
                     }),
                 }
             })
+        }
+        fn turn_taken_back(&self) {
+            self.taken_back.fetch_add(1, Ordering::SeqCst);
         }
         fn listen_policy(&self) -> Option<ListenPolicy> {
             self.policy.clone()
@@ -5521,6 +5555,7 @@ mod tests {
             Practice {
                 policy: None,
                 hang: false,
+                taken_back: Arc::default(),
             },
             Arc::clone(&tts),
             Arc::clone(&out),
@@ -5552,6 +5587,7 @@ mod tests {
             Practice {
                 policy: None,
                 hang: true,
+                taken_back: Arc::default(),
             },
             Arc::clone(&tts),
             out,
@@ -5566,6 +5602,36 @@ mod tests {
         assert!(lock(&tts.calls).is_empty(), "nothing is said");
         assert!(matches!(t.rx.try_recv(), Ok(TaskMsg::Finished { job: 1 })));
         assert!(t.ui.events().is_empty());
+    }
+
+    /// A claimed turn that is cancelled (the user carried on) after `answer` ran: was it
+    /// taken back?
+    async fn taken_back_count(take_back: bool, spoke: bool) -> usize {
+        let (out, tts) = (FakeOut::new(), LenTts::new(None));
+        let taken_back = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t = plugin_turn(
+            Practice {
+                policy: None,
+                hang: false,
+                taken_back: Arc::clone(&taken_back),
+            },
+            tts,
+            out,
+        );
+        t.ctx.flags.take_back.store(take_back, Ordering::SeqCst);
+        t.ctx.flags.spoke.store(spoke, Ordering::SeqCst);
+        // Cancelled before the answer is even polled: it still runs to the end, then is undone.
+        t.cancel.cancel();
+        run_plugin_turn(t.ctx).await;
+        taken_back.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_claimed_turn_the_user_carried_on_after_is_taken_back_before_it_is_heard() {
+        assert_eq!(taken_back_count(true, false).await, 1);
+        // Heard already, or cancelled for another reason: the step stands.
+        assert_eq!(taken_back_count(true, true).await, 0);
+        assert_eq!(taken_back_count(false, false).await, 0);
     }
 
     #[tokio::test]

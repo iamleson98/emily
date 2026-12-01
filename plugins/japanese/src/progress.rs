@@ -35,7 +35,7 @@ pub struct Entry {
 }
 
 /// All entries, keyed by the word as written.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Progress {
     items: BTreeMap<String, Entry>,
     #[serde(skip)]
