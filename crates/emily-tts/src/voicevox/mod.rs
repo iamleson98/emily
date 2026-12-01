@@ -344,7 +344,9 @@ impl VoicevoxEngine {
     /// Speak `text` at `speed` (1.0 = normal; VOICEVOX's `speedScale`). Empty text gives empty
     /// samples.
     pub fn synthesize(&self, text: &str, speed: f32) -> Result<Speech, TtsError> {
-        if text.trim().is_empty() {
+        // VOICEVOX fails on text with nothing to say, such as the 」 left over when a sentence
+        // is split at the 。 inside 「おはようございます。」.
+        if !has_speakable(text) {
             return Ok(empty());
         }
         let _busy = self.lock();
@@ -461,6 +463,12 @@ fn decode_wav(wav: &[u8]) -> Result<Speech, TtsError> {
     })
 }
 
+/// Whether `text` has anything to pronounce (a letter, a digit, kana or kanji), not just
+/// spaces, brackets and punctuation.
+fn has_speakable(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
 /// A lazily loaded, idle-unloaded VOICEVOX engine shared by everything in the process.
 pub type SharedEngine = LazyModel<VoicevoxEngine, TtsError>;
 
@@ -485,6 +493,16 @@ pub fn shared(models_dir: &Path, style: &VoiceStyle) -> Arc<SharedEngine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brackets_and_punctuation_alone_are_not_speakable() {
+        for text in ["", "  ", "」", "。」", "『』", "……", "— !"] {
+            assert!(!has_speakable(text), "{text:?}");
+        }
+        for text in ["あ", "「おはよう」", "元気", "3時"] {
+            assert!(has_speakable(text), "{text:?}");
+        }
+    }
 
     const METAS: &str = r#"[
       {"name":"四国めたん","speaker_uuid":"a","version":"0.17.1","styles":[
@@ -713,6 +731,25 @@ mod tests {
             engine
                 .synthesize("  ", 1.0)
                 .expect("empty")
+                .samples
+                .is_empty()
+        );
+        // Pieces the sentence splitter makes of 「おはようございます。」 — your turn.
+        for piece in ["「おはようございます。", "」", "「あ」", "『さ』。"] {
+            let result = engine.synthesize(piece, 1.0);
+            println!(
+                "{piece:?}: {:?}",
+                result
+                    .as_ref()
+                    .map(|s| s.samples.len())
+                    .map_err(|e| e.to_string())
+            );
+            assert!(result.is_ok(), "{piece}");
+        }
+        assert!(
+            engine
+                .synthesize("」", 1.0)
+                .expect("bracket")
                 .samples
                 .is_empty()
         );
