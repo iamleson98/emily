@@ -864,7 +864,7 @@ pub struct ToolsConfig {
     /// Currency exchange rates (open.er-api.com, free, no key).
     pub exchange_rates: bool,
     /// Reasoning effort for the `deep_work` sub-agent (`none`, `low`, `high` or `max`). Unset
-    /// (the default) uses the smart profile's own `reasoning_effort`. Note that DeepSeek maps
+    /// (the default) means `medium` for `deep_work` (a job may ask for `low` or `high` itself). Note that DeepSeek maps
     /// `low` to `high`; only `none` (thinking off) really saves tokens there, at the price of
     /// weaker planning on hard tasks. `ask_expert` always uses the smart profile's effort.
     pub deep_work_effort: Option<String>,

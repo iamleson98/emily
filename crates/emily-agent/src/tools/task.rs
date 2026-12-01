@@ -51,9 +51,10 @@ fn list_files(files: &[String]) -> String {
 
 fn describe_running(job: &RunningJob) -> String {
     let mut text = format!(
-        "Working on \"{}\" for {}.",
+        "Working on \"{}\" for {} (model round {}).",
         job.title,
-        describe_duration(job.elapsed)
+        describe_duration(job.elapsed),
+        job.rounds
     );
     if job.files.is_empty() {
         text.push_str(" No files written yet.");
@@ -80,16 +81,23 @@ fn describe_finished(job: &FinishedJob) -> String {
         JobOutcome::Cancelled => "was cancelled",
     };
     let mut text = format!(
-        "No background task is running. The last one, \"{}\", {how} {} ago after {}.",
+        "No background task is running. The last one, \"{}\", {how} {} ago after {} and {} \
+         model rounds.",
         job.title,
         describe_duration(job.finished_at.elapsed()),
-        describe_duration(job.elapsed)
+        describe_duration(job.elapsed),
+        job.rounds
     );
     if !job.files.is_empty() {
         text.push_str(&format!(" Files: {}.", list_files(&job.files)));
     }
     if !job.summary.trim().is_empty() {
-        text.push_str(&format!(" Result: {}", job.summary.trim()));
+        let label = if job.outcome == JobOutcome::Failed {
+            "Error"
+        } else {
+            "Result"
+        };
+        text.push_str(&format!(" {label}: {}", job.summary.trim()));
     }
     text
 }

@@ -33,6 +33,12 @@ pub const DEFAULT_BUDGET_SECS: u64 = 600;
 pub const MAX_BUDGET_SECS: u64 = 900;
 /// Smallest budget honored, in seconds.
 const MIN_BUDGET_SECS: u64 = 5;
+/// Output limit of one sub-agent round (thinking included). The smart profile allows 64000, which
+/// is many minutes of one round: a whole document written in one answer, cut off at the end and
+/// lost. The sub-agent writes in pieces (one section or file per call, about 150 lines), so a
+/// round needs thinking plus one piece; 24000 covers that and stops one round after roughly
+/// 8 minutes at the worst, while 16000 once let `high` effort spend everything on planning.
+pub const MAX_ROUND_TOKENS: u32 = 24_000;
 /// Rounds that may end at the output limit with nothing usable before the job fails.
 const MAX_LENGTH_NUDGES: u32 = 2;
 /// File names listed individually in a synthesized summary.
@@ -202,7 +208,7 @@ impl DeepWork {
             worker: Arc::new(Worker {
                 provider,
                 model: profile.model.clone(),
-                max_tokens: profile.max_tokens,
+                max_tokens: profile.max_tokens.min(MAX_ROUND_TOKENS),
                 temperature: profile.temperature,
                 reasoning_effort: profile.reasoning_effort.clone(),
                 research,
@@ -222,6 +228,23 @@ fn budget_from(input: &Value) -> Duration {
         .clamp(MIN_BUDGET_SECS, MAX_BUDGET_SECS);
     Duration::from_secs(secs)
 }
+
+/// The per-job reasoning effort: `effort` if given and valid, else `None` (the default applies).
+fn effort_from(input: &Value) -> Result<Option<String>, AgentError> {
+    match input.get("effort").and_then(Value::as_str) {
+        None => Ok(None),
+        Some(e @ ("low" | "medium" | "high")) => Ok(Some(e.to_owned())),
+        Some(other) => Err(AgentError::tool(format!(
+            "`effort` must be \"low\", \"medium\" or \"high\", not \"{other}\""
+        ))),
+    }
+}
+
+/// Reasoning effort of a job that does not ask for one (unless `tools.deep_work_effort` is set).
+pub const DEFAULT_EFFORT: &str = "medium";
+
+/// A round longer than this is logged as a warning, with its reasoning tokens.
+const SLOW_ROUND_SECS: u64 = 120;
 
 /// The job title: whitespace collapsed, quotes stripped, at most [`MAX_TITLE_CHARS`] long.
 fn clean_title(raw: &str) -> String {
@@ -272,12 +295,29 @@ impl Worker {
         ctx: &ToolContext,
         written: &WrittenFiles,
         reporter: &JobReporter,
+        effort: Option<String>,
     ) -> (JobOutcome, String) {
         let research: Vec<String> = self.research.iter().map(|t| t.spec().name).collect();
         let system = prompt::deep_work_prompt(&ctx.workspace, &research);
         let registry = sub_agent_registry(written, &ctx.workspace, &self.research);
         let started = std::time::Instant::now();
+        let last_round_at = Mutex::new(started);
         let log_round = |r: &RoundReport| {
+            let took = {
+                let mut at = last_round_at.lock().unwrap_or_else(|e| e.into_inner());
+                let took = at.elapsed();
+                *at = std::time::Instant::now();
+                took
+            };
+            if took.as_secs() > SLOW_ROUND_SECS {
+                tracing::warn!(
+                    round = r.round,
+                    round_secs = took.as_secs(),
+                    output_tokens = r.output_tokens,
+                    reasoning_tokens = r.reasoning_tokens,
+                    "deep_work round was slow"
+                );
+            }
             tracing::info!(
                 round = r.round,
                 elapsed_secs = started.elapsed().as_secs(),
@@ -289,6 +329,7 @@ impl Worker {
                 cached_tokens = r.cached_tokens,
                 "deep_work round finished"
             );
+            reporter.rounds(r.round);
             reporter.progress(Some(written.list()), None);
         };
         let cfg = LoopConfig {
@@ -297,7 +338,7 @@ impl Worker {
             system: &system,
             max_tokens: self.max_tokens,
             temperature: self.temperature,
-            reasoning_effort: self.reasoning_effort.clone(),
+            reasoning_effort: effort.or_else(|| self.reasoning_effort.clone()),
             length_nudges: MAX_LENGTH_NUDGES,
             registry: &registry,
             offer_tools: true,
@@ -306,6 +347,7 @@ impl Worker {
             on_round: Some(&log_round),
             usage_source: "deep_work",
             compact_chars: DEEP_WORK_COMPACT_CHARS,
+            claim_guard: false,
         };
         // The sub-agent works on its own history and does not see the conversation.
         let mut history = vec![Message::user_text(task)];
@@ -379,6 +421,7 @@ async fn run_job(
     task: String,
     budget: Duration,
     ctx: ToolContext,
+    effort: Option<String>,
 ) {
     let written = WrittenFiles::default();
     let reporter = handle.reporter();
@@ -405,7 +448,7 @@ async fn run_job(
         ..ctx
     };
     let (outcome, summary) = worker
-        .run(&task, budget, &sub_ctx, &written, &reporter)
+        .run(&task, budget, &sub_ctx, &written, &reporter, effort)
         .await;
     drop(sub_ctx);
     forward.abort();
@@ -443,13 +486,19 @@ impl Tool for DeepWork {
                           such task runs at a time. It cannot hear the conversation, so the task \
                           must be complete and explicit: goal, requirements, language, file \
                           names, and any facts it needs. It stops at a time budget (10 minutes \
-                          by default). Confirm the task with the user first. {web}"
+                          by default). Keep the task brief short: goal, facts, exact input \
+                          paths and the output file name. {web}"
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "task": {"type": "string", "description": "Complete, self-contained task description."},
                     "title": {"type": "string", "description": "Short name of the task, 2 to 5 words, in the user's language, e.g. \"chess program\". Spoken in the announcement (\"Your chess program is ready\")."},
+                    "effort": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "description": "Reasoning effort (default medium, fine for documents such as a CV, reports, scripts). Use high only for genuinely hard reasoning or difficult coding: it can think for many minutes before writing anything."
+                    },
                     "budget_secs": {
                         "type": "integer",
                         "minimum": MIN_BUDGET_SECS,
@@ -467,6 +516,7 @@ impl Tool for DeepWork {
         let task = str_field(&input, "task")?.to_owned();
         let title = clean_title(str_field(&input, "title")?);
         let budget = budget_from(&input);
+        let effort = effort_from(&input)?;
         std::fs::create_dir_all(&ctx.workspace)?;
         // Its file tools reach the whole workspace: never start in the home folder itself or a
         // protected place.
@@ -479,7 +529,7 @@ impl Tool for DeepWork {
         let handle = self.jobs.start(&title).map_err(AgentError::tool)?;
         tracing::info!(%title, budget_secs = budget.as_secs(), "deep_work started in the background");
         let worker = Arc::clone(&self.worker);
-        tokio::spawn(run_job(worker, handle, task, budget, ctx.clone()));
+        tokio::spawn(run_job(worker, handle, task, budget, ctx.clone(), effort));
         Ok(format!(
             "Started working on \"{title}\" in the background. Nothing is ready yet: the result \
              will be announced when it is done (it can take several minutes). Tell the user in \
@@ -878,6 +928,52 @@ mod tests {
             .await;
             assert_eq!(provider.requests()[0].reasoning_effort.as_deref(), expect);
         }
+    }
+
+    #[tokio::test]
+    async fn a_job_can_pick_its_effort_and_bad_values_are_refused() {
+        let tmp = TempDir::new("deepwork9");
+        let ws = tmp.path().join("ws");
+        let provider = ScriptedProvider::sequence(vec![text_reply("ok")]);
+        let mut p = profile();
+        p.reasoning_effort = Some("medium".into());
+        let jobs = JobRegistry::new();
+        let tool = DeepWork::new(provider.clone(), &p, jobs.clone(), Vec::new());
+        run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "t", "title": "t", "effort": "high"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(
+            provider.requests()[0].reasoning_effort.as_deref(),
+            Some("high")
+        );
+        let e = tool
+            .call(
+                json!({"task": "t", "title": "t", "effort": "turbo"}),
+                &test_ctx(&ws),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("effort"), "{e}");
+        let desc = tool.spec().input_schema.to_string();
+        assert!(desc.contains("medium") && desc.contains("genuinely hard"));
+    }
+
+    #[test]
+    fn deep_work_rounds_are_capped_below_the_profile_limit() {
+        let p = profile();
+        assert!(p.max_tokens > MAX_ROUND_TOKENS);
+        let tool = DeepWork::new(
+            ScriptedProvider::sequence(vec![]),
+            &p,
+            JobRegistry::new(),
+            Vec::new(),
+        );
+        assert_eq!(tool.worker.max_tokens, MAX_ROUND_TOKENS);
     }
 
     #[tokio::test]

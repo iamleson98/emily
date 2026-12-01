@@ -5326,6 +5326,7 @@ mod tests {
                 elapsed: Duration::from_secs(secs),
                 files: (0..files).map(|i| format!("f{i}.py")).collect(),
                 last_progress: None,
+                rounds: 0,
             })
         };
         assert_eq!(

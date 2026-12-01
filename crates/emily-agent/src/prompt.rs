@@ -105,7 +105,12 @@ request, answer your best interpretation and say it in a few words (\"For NVIDIA
 If you truly cannot tell what they want, ask one short question (\"Did you mean the weather\n  \
 in Hanoi or in Hue?\").\n",
     );
-    if have_tools {
+    if have_tools && agent.trust {
+        p.push_str(
+            "- Do not ask permission for what the user asked for. Ask one short question only when a real\n  \
+fact is missing or the request is truly ambiguous.\n",
+        );
+    } else if have_tools {
         p.push_str(
             "- Before anything costly or hard to undo (writing or overwriting files, long research,\n  \
 running the coding agent, forgetting a memory), and whenever the request is ambiguous,\n  \
@@ -213,7 +218,8 @@ starting another.\n",
             p.push_str(
                 "- Use `task_status` when the user asks how the background task is going, what\n  \
 it made, or says \"it\" about a task you announced as finished (it holds the result and the file\n  \
-names). Use `cancel_task` when they want it stopped. Answer in a sentence or two.\n",
+names); never answer from memory. Use `cancel_task` when they want it stopped. Answer in a\n  \
+sentence or two.\n",
             );
         }
         if !has(tools, "write_file") {
@@ -222,6 +228,21 @@ names). Use `cancel_task` when they want it stopped. Answer in a sentence or two
 `deep_work`, however short. Never put file contents in a tool call of your own.\n",
             );
         }
+    }
+    if deep_work || files {
+        let pdf = if has(tools, "read_pdf") {
+            ", read_pdf a new PDF"
+        } else {
+            ""
+        };
+        p.push_str(&format!(
+            "- How to work: understand the goal and limits first. For several steps or a big\n  \
+document, give `deep_work` a short brief: the task, the facts, exact input paths and the output\n  \
+file name. Do small jobs yourself. Never say something was started, done, saved or sent unless a\n  \
+tool result in this turn confirmed it; if a tool failed, say what failed and what you do next, then\n  \
+retry if it makes sense. Check the result before you report (read the file back{pdf}), then\n  \
+name the exact files.\n"
+        ));
     }
     if files {
         let scope = if has(tools, "edit_file") {
@@ -381,23 +402,29 @@ pub fn deep_work_prompt(workspace: &Path, research_tools: &[String]) -> String {
 {}. Complete the task fully and to a high standard using the file tools: write\n\
 complete, working, well-structured files (no placeholders or TODOs).\n\n\
 How to work:\n\
-1. Plan first. Call list_files once to see what exists, then decide the file layout before\n\
-writing anything. A short plan is enough; do not deliberate at length.\n\
-2. Build in pieces. Your output per turn is limited, and a tool call that gets cut off is lost\n\
-entirely, so never write a whole program in one call. Split programs into modules (for example\n\
-board, pieces, rules, interface, main), keep each file under about 250 lines, and write one file\n\
-per write_file call.\n\
-3. If a single file really must be longer, write its first part with write_file and continue with\n\
-append_file, again in pieces under about 250 lines, in order, one call at a time.\n\
-4. Write the modules that others depend on first and the entry point and README last; keep\n\
-imports and names consistent across files.\n\
+1. Plan first. Call list_files once to see what exists, then write a short plan in plain text\n\
+(at most eight lines: the files, the steps, the exact output names) and start. Do not deliberate\n\
+at length.\n\
+2. Work in small steps, one section or one file per tool call. Your output per turn is limited,\n\
+and a tool call that gets cut off is lost entirely, so never write a whole program or document\n\
+in one call. Keep each piece under about 150 lines. Start a long file with write_file and\n\
+continue it with append_file, in order, one call at a time.\n\
+3. Write what others depend on first; the entry point and README last. Keep names consistent.\n\
+4. Long PDF (a CV, a report): write the HTML in pieces (write_file, then append_file) and render\n\
+it with make_pdf using html_path, never with a huge inline html argument.\n\
 5. If a call comes back cut off or failed, write a smaller piece. Never repeat the same large call.\n\
 6. Older tool results (page contents, search output) get shortened to save tokens as the work\n\
-grows, so write key facts with their sources into your notes or output file as you go.\n\n\
+grows, so write key facts with their sources into your output files as you go.\n\
+7. Check that a tool or library exists before relying on it (list_files, or a quick test), and\n\
+prefer the tools you have (read_pdf, make_pdf, write_file) over installing packages or writing\n\
+scripts that need them.\n\
+8. Verify before you finish: read the files back (read_file); for a PDF, read_pdf the output and\n\
+check that the content is complete and the page count (the \"--- page N ---\" lines) is sensible.\n\
+Fix what is wrong. Never claim a file exists that you did not see written or read back.\n\n\
 {research}\
-When finished, reply with a two to four sentence plain-text summary for a voice assistant to\n\
-read aloud: what you created, the file names, and anything the user must do next.\n\
-No markdown in the summary.",
+When finished, reply with a concise plain-text report for a voice assistant to read aloud (two\n\
+to four sentences): what you created, the exact output paths, what you checked, and anything the\n\
+user must do next or that did not work. No markdown in the report.",
         workspace.display()
     )
 }
@@ -904,17 +931,19 @@ mod tests {
     fn deep_work_prompt_names_workspace() {
         let p = deep_work_prompt(Path::new("/tmp/ws"), &[]);
         assert!(p.contains("workspace folder at\n/tmp/ws."));
-        assert!(p.contains("No markdown in the summary."));
-        assert!(p.contains("two to four sentence plain-text summary"));
+        assert!(p.contains("No markdown in the report."));
+        assert!(p.contains("exact output paths"));
     }
 
     #[test]
     fn deep_work_prompt_teaches_incremental_writing() {
         let p = deep_work_prompt(Path::new("/tmp/ws"), &[]);
         assert!(p.contains("Plan first"));
-        assert!(p.contains("under about 250 lines"));
-        assert!(p.contains("one file\nper write_file call"));
-        assert!(p.contains("append_file"));
+        assert!(p.contains("under about 150 lines") && p.contains("append_file"));
+        assert!(p.contains("html_path") && p.contains("Verify before you finish"));
+        assert!(p.contains("Check that a tool or library exists"));
+        assert!(p.contains("one section or one file per tool call"));
+        assert!(p.contains("short plan"));
         assert!(p.contains("cut off"));
         assert!(!p.contains("Prefer a few"));
     }
@@ -1045,6 +1074,34 @@ mod tests {
             p.contains("Never claim to be made by any other company")
                 || p.contains("Never \nclaim")
         );
+    }
+
+    #[test]
+    fn how_to_work_is_short_and_trust_mode_does_not_ask_permission() {
+        let mut t = all_tools();
+        for n in [
+            "edit_file",
+            "search_files",
+            "run_command",
+            "read_pdf",
+            "make_pdf",
+            "set_project",
+        ] {
+            t.push(spec(n));
+        }
+        let off = build(&Config::default(), &t, None);
+        assert!(off.contains("How to work"));
+        assert!(off.contains("Never say something was started, done, saved or sent unless a"));
+        assert!(off.contains("ask them to confirm"));
+        let mut cfg = Config::default();
+        cfg.agent.trust = true;
+        let on = build(&cfg, &t, None);
+        assert!(on.contains("Do not ask permission for what the user asked for"));
+        assert!(!on.contains("ask them to confirm"));
+        // Size guard: the prompt is paid for on every turn (measured before the change: 8063
+        // characters, 8312 in trust mode).
+        assert!(off.len() < 8063 + 1500, "{}", off.len());
+        assert!(on.len() < 8312 + 1500, "{}", on.len());
     }
 
     #[test]

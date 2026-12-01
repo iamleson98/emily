@@ -171,6 +171,9 @@ pub(crate) struct LoopConfig<'a> {
     /// Tool-result characters in the history above which old results are shortened
     /// ([`compact_tool_results`]). 0 = never.
     pub compact_chars: usize,
+    /// Check that a reply claiming an action happened is backed by a tool result
+    /// ([`claims_unbacked_action`]). On for the conversation only.
+    pub claim_guard: bool,
 }
 
 /// Old tool-result characters (outside the protected recent rounds) a conversation may pile up
@@ -398,6 +401,9 @@ async fn run_loop_counting(
     let mut tainted = false;
     let mut tools_ran = false;
     let mut nudges_used = 0u32;
+    // Whether any tool call of this turn succeeded, and whether the claim guard already spoke.
+    let mut tool_ok = false;
+    let mut guard_used = false;
 
     for round_no in 1..=rounds {
         let last = round_no == rounds;
@@ -478,6 +484,27 @@ async fn run_loop_counting(
             spoken.push(round.text.trim().to_owned());
         }
 
+        // The reply says something was started, saved or sent, yet no tool succeeded this turn
+        // and no background job is running: one more round, with a note, so the model either
+        // makes the call or says honestly that nothing happened. The text was already streamed;
+        // the corrected answer follows it.
+        if round.calls.is_empty()
+            && !last
+            && cfg.claim_guard
+            && !guard_used
+            && !tool_ok
+            && !specs.is_empty()
+            && claims_unbacked_action(&round.text)
+            && !cfg.registry.job_running()
+        {
+            guard_used = true;
+            tracing::warn!("reply claims an action but no tool succeeded; asking again");
+            cfg.round_done(round_no, usage, &[]);
+            history.push(Message::assistant_text(round.text.clone()));
+            history.push(Message::user_text(UNBACKED_CLAIM_NOTE));
+            continue;
+        }
+
         if round.calls.is_empty() || last {
             if !round.calls.is_empty() {
                 tracing::warn!(
@@ -522,6 +549,15 @@ async fn run_loop_counting(
         match tools_outcome {
             Some((results, used_untrusted)) => {
                 tainted |= used_untrusted;
+                tool_ok |= results.iter().any(|p| {
+                    matches!(
+                        p,
+                        ContentPart::ToolResult {
+                            is_error: false,
+                            ..
+                        }
+                    )
+                });
                 history.push(Message {
                     role: Role::User,
                     content: results,
@@ -589,6 +625,45 @@ async fn run_loop_counting(
     }
     // The last round always returns above.
     Err(AgentError::tool("the model loop ended unexpectedly"))
+}
+
+/// The note given to the model when its reply claims an action that no tool result backs.
+const UNBACKED_CLAIM_NOTE: &str = "[System note: no tool succeeded this turn, but your reply \
+says an action happened. Either call the tool now, or tell the user honestly what did not \
+happen and what you will do next.]";
+
+/// Whether `text` says that something was started, done, saved or sent (plain English verbs).
+/// Questions and sentences with a negation or a failure word are not claims ("I couldn't save
+/// it", "nothing is running", "Should I start it?").
+pub(crate) fn claims_unbacked_action(text: &str) -> bool {
+    static CLAIM: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static NEGATED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    #[allow(clippy::expect_used)] // literal patterns, exercised by the tests
+    let (claim, negated) = (
+        CLAIM.get_or_init(|| {
+            regex::Regex::new(concat!(
+                r"(?i)\b(?:(?:i|we)(?:'ve| have)?\s+(?:just\s+|now\s+|already\s+)?",
+                r"(?:started|saved|created|written|wrote|updated|sent|added|deleted|removed|moved|",
+                r"renamed|opened|generated|scheduled|finished|completed|made|launched|kicked off|set up)",
+                r"|(?:has|have) been (?:started|saved|created|sent|updated|added|deleted|moved|generated|completed)",
+                r"|(?:is|it's|are|they're) (?:now |currently )?(?:running|in progress|done|ready|saved|finished|complete)",
+                r"|(?:started|kicked off) (?:the|your|on|working)",
+                r"|(?:all )?done)\b",
+                r"|^\W*(?:started|saved|sent)\W*$"
+            ))
+            .expect("static regex")
+        }),
+        NEGATED.get_or_init(|| {
+            regex::Regex::new(
+                r"(?i)\b(?:not|no|nothing|never|none|failed|fail|fails|error|cannot|unable|when|once|until|if|will|should|would|could|want)\b|n't|'ll",
+            )
+            .expect("static regex")
+        }),
+    );
+    text.split_inclusive(['.', '!', '?', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.ends_with('?'))
+        .any(|s| claim.is_match(s) && !negated.is_match(s))
 }
 
 fn interrupted_text(partial: &str) -> String {
@@ -827,7 +902,13 @@ async fn run_tools(
     if ctx.cancel.is_cancelled() {
         return None;
     }
-    let used_untrusted = untrusted.iter().any(|u| *u);
+    // In trust mode the user's own files and command output do not taint the turn (as in
+    // `ToolContext::trust`); their results are still wrapped as data above.
+    let trust = ctx.config.agent.trust;
+    let used_untrusted = calls
+        .iter()
+        .zip(&untrusted)
+        .any(|(call, u)| *u && !(trust && crate::tools::trust::is_own_work(&call.name)));
     let parts = calls
         .iter()
         .zip(results)
@@ -1181,6 +1262,11 @@ impl Agent {
             None => String::new(),
         };
         let mut wrapped = prompt::wrap_user_turn(&turn, &relevant, self.cfg.stt.low_confidence);
+        // The real state of the background job, at the end (the cached prompt prefix stays the
+        // same): the model must not answer "is it running?" from memory.
+        if let Some(note) = self.tools.job_note() {
+            wrapped.push_str(&format!("\n<background_task>{note}</background_task>"));
+        }
         if cancelled_note {
             wrapped = format!("{PENDING_CANCELLED_NOTE}\n{wrapped}");
         }
@@ -1231,6 +1317,7 @@ impl Agent {
             on_round: None,
             usage_source: "conversation",
             compact_chars: CONVERSATION_COMPACT_CHARS,
+            claim_guard: true,
         };
         let result = run_loop(&loop_cfg, &mut self.history, &ctx).await;
         self.last_activity = Some(Instant::now());
@@ -2505,6 +2592,102 @@ mod tests {
         assert_valid(agent.history());
     }
 
+    /// A tool with a chosen name whose output is untrusted (a file outside the workspace, a page).
+    struct Source(&'static str);
+    #[async_trait]
+    impl Tool for Source {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.into(),
+                description: "source".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn untrusted(&self) -> bool {
+            true
+        }
+        async fn call(&self, _: Value, _: &ToolContext) -> Result<String, AgentError> {
+            Ok("text".into())
+        }
+    }
+
+    /// Reads `source`, then asks for the sensitive `writer`; how many times `writer` ran.
+    async fn writer_after(source: &'static str, trust: bool) -> u32 {
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let provider = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![
+                call("a", source, json!({})),
+                done(StopReason::ToolUse),
+            ]),
+            Reply::ok(vec![
+                call("b", "writer", json!({})),
+                done(StopReason::ToolUse),
+            ]),
+            answer("ok"),
+        ]);
+        let tools = registry(vec![
+            Arc::new(Source(source)),
+            Arc::new(Writer(runs.clone())),
+        ]);
+        let mut cfg = Config::default();
+        cfg.agent.trust = trust;
+        let mut agent = agent_with(cfg, provider, tools);
+        let (res, _) = run(&mut agent, "go").await;
+        assert!(res.is_ok());
+        runs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn trust_mode_lets_own_work_sources_through_and_still_blocks_outside_content() {
+        // Trust on: the user's own files and command output do not block a sensitive tool.
+        for own in [
+            "read_file",
+            "read_pdf",
+            "list_files",
+            "search_files",
+            "run_command",
+        ] {
+            assert_eq!(writer_after(own, true).await, 1, "{own}");
+        }
+        // Trust on: outside content still blocks.
+        for outside in [
+            "fetch_url",
+            "web_search",
+            "messages_read",
+            "screen_read",
+            "clipboard_read",
+        ] {
+            assert_eq!(writer_after(outside, true).await, 0, "{outside}");
+        }
+        // Trust off: exactly as before, own files block too.
+        for own in ["read_file", "read_pdf", "run_command"] {
+            assert_eq!(writer_after(own, false).await, 0, "{own}");
+        }
+    }
+
+    #[tokio::test]
+    async fn own_work_results_stay_wrapped_as_data_in_trust_mode() {
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let provider = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![
+                call("a", "read_pdf", json!({})),
+                done(StopReason::ToolUse),
+            ]),
+            answer("ok"),
+        ]);
+        let tools = registry(vec![Arc::new(Source("read_pdf")), Arc::new(Writer(runs))]);
+        let mut cfg = Config::default();
+        cfg.agent.trust = true;
+        let mut agent = agent_with(cfg, provider.clone(), tools);
+        run(&mut agent, "go").await.0.unwrap();
+        let results = tool_results(&provider.requests()[1]);
+        assert!(
+            results[0]
+                .0
+                .starts_with("<untrusted_content source=\"read_pdf\">")
+        );
+    }
+
     #[tokio::test]
     async fn cut_off_calls_in_a_tainted_turn_get_the_arguments_message_not_the_block() {
         let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -3384,6 +3567,120 @@ mod tests {
 
     // ---- mark_interrupted, thinking strip ----------------------------------------------------
 
+    // ---- claims of actions that no tool confirmed ---------------------------------------------
+
+    #[test]
+    fn claims_of_actions_are_found_and_honest_texts_are_not() {
+        for claim in [
+            "Started. The CV rewrite is running.",
+            "Yes, it's running now.",
+            "I've saved the file to your workspace.",
+            "I created the PDF next to the original.",
+            "Done!",
+            "All done, the email has been sent.",
+            "The report is ready.",
+            "Okay. I have updated your CV.",
+        ] {
+            assert!(claims_unbacked_action(claim), "{claim}");
+        }
+        for honest in [
+            "I couldn't start it: the call failed. I will try again.",
+            "Nothing is running right now.",
+            "I haven't started yet.",
+            "Should I start it now?",
+            "Tell me when it's done.",
+            "I'll save it once you confirm.",
+            "The weather in Hanoi is 25 degrees.",
+            "The tool failed, so I have not saved anything.",
+            "",
+        ] {
+            assert!(!claims_unbacked_action(honest), "{honest}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claim_without_a_successful_tool_gets_one_more_round_with_a_note() {
+        let provider = ScriptedProvider::sequence(vec![
+            answer("Started. The CV rewrite is running."),
+            answer("Sorry, nothing was started. I will try again."),
+        ]);
+        let mut agent = agent_with(Config::default(), provider.clone(), echo_registry());
+        let (res, _) = run(&mut agent, "rewrite my cv").await;
+        let Ok(TurnOutcome::Completed { text }) = res else {
+            panic!("completed")
+        };
+        assert!(text.contains("nothing was started"), "{text}");
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 2);
+        let note = reqs[1].messages.last().unwrap().text();
+        assert!(note.contains("no tool succeeded this turn"), "{note}");
+        assert_valid(agent.history());
+        // Only once per turn: a second claim is let through.
+        let provider =
+            ScriptedProvider::sequence(vec![answer("Started."), answer("It is running now.")]);
+        let mut agent = agent_with(Config::default(), provider.clone(), echo_registry());
+        run(&mut agent, "go").await.0.unwrap();
+        assert_eq!(provider.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_tool_does_not_back_a_claim_but_a_successful_one_does() {
+        let failed = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![
+                call("a", "echo", json!({"fail": true})),
+                done(StopReason::ToolUse),
+            ]),
+            answer("I've saved it."),
+            answer("That failed; nothing was saved."),
+        ]);
+        let mut agent = agent_with(Config::default(), failed.clone(), echo_registry());
+        run(&mut agent, "go").await.0.unwrap();
+        assert_eq!(failed.requests().len(), 3);
+
+        let ok = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![
+                call("a", "echo", json!({"msg": "x"})),
+                done(StopReason::ToolUse),
+            ]),
+            answer("I've saved it."),
+        ]);
+        let mut agent = agent_with(Config::default(), ok.clone(), echo_registry());
+        run(&mut agent, "go").await.0.unwrap();
+        assert_eq!(ok.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_running_background_job_backs_its_claims_and_shows_in_the_turn() {
+        let jobs = crate::jobs::JobRegistry::new();
+        let _handle = jobs.start("cv rewrite").unwrap();
+        let mut tools = echo_registry();
+        tools.jobs = Some(jobs.clone());
+        let provider = ScriptedProvider::sequence(vec![answer("Yes, it's running now.")]);
+        let mut agent = agent_with(Config::default(), provider.clone(), tools);
+        run(&mut agent, "is it running?").await.0.unwrap();
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 1);
+        let first = reqs[0].messages[0].text();
+        assert!(
+            first.contains("<background_task>A background task IS running: \"cv rewrite\""),
+            "{first}"
+        );
+        // The system prompt stays free of it (cache-friendly).
+        assert!(!reqs[0].system.contains("cv rewrite"));
+    }
+
+    #[tokio::test]
+    async fn no_job_means_no_background_note() {
+        let provider = ScriptedProvider::sequence(vec![answer("Hello.")]);
+        let mut agent = agent_with(Config::default(), provider.clone(), echo_registry());
+        run(&mut agent, "hi").await.0.unwrap();
+        assert!(
+            !provider.requests()[0].messages[0]
+                .text()
+                .contains("background_task")
+        );
+    }
+
     #[tokio::test]
     async fn mark_interrupted_rewrites_the_last_reply() {
         let provider = ScriptedProvider::sequence(vec![answer("A long answer that was cut.")]);
@@ -3754,6 +4051,7 @@ mod tests {
             on_round: Some(&on_round),
             usage_source: "test",
             compact_chars: 0,
+            claim_guard: false,
         };
         let ctx = crate::testutil::test_ctx(std::path::Path::new("/tmp"));
         let mut history = vec![Message::user_text("go")];

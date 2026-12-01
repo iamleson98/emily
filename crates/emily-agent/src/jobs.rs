@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Finished jobs kept for delivery while nobody listens.
 const MAX_BACKLOG: usize = 8;
+/// How long after its end a job is still mentioned in [`JobRegistry::turn_note`].
+const RECENT_END: Duration = Duration::from_secs(30 * 60);
 /// Files remembered per job (the list is for status messages, not an inventory).
 const MAX_FILES: usize = 200;
 
@@ -47,6 +49,8 @@ pub struct FinishedJob {
     pub summary: String,
     /// Files written, in first-write order.
     pub files: Vec<String>,
+    /// Model rounds the sub-agent used.
+    pub rounds: u32,
     /// How long it ran.
     pub elapsed: Duration,
     /// How long ago it ended is `finished_at.elapsed()`.
@@ -66,6 +70,8 @@ pub struct RunningJob {
     pub files: Vec<String>,
     /// The latest progress message ("Wrote board.py").
     pub last_progress: Option<String>,
+    /// Model rounds finished so far.
+    pub rounds: u32,
 }
 
 /// What the registry holds right now.
@@ -95,6 +101,7 @@ struct Running {
     started: Instant,
     files: Vec<String>,
     last_progress: Option<String>,
+    rounds: u32,
     cancel: CancellationToken,
 }
 
@@ -150,6 +157,7 @@ impl JobRegistry {
             started: Instant::now(),
             files: Vec::new(),
             last_progress: None,
+            rounds: 0,
             cancel: cancel.clone(),
         });
         notify(&state, JobEvent::Changed);
@@ -174,6 +182,7 @@ impl JobRegistry {
                 elapsed: r.started.elapsed(),
                 files: r.files.clone(),
                 last_progress: r.last_progress.clone(),
+                rounds: r.rounds,
             }),
             None => JobStatus::Idle {
                 last: state.last.clone(),
@@ -213,6 +222,42 @@ impl JobRegistry {
         }
     }
 
+    fn set_rounds(&self, id: u64, rounds: u32) {
+        let mut state = self.0.state();
+        if let Some(running) = state.running.as_mut().filter(|r| r.id == id) {
+            running.rounds = rounds;
+        }
+    }
+
+    /// One short line about the background job for the model's next turn: what runs now, or
+    /// what ended in the last [`RECENT_END`]. `None` when there is nothing worth saying. It is
+    /// the model's source of truth about jobs, so it never has to guess from memory.
+    pub fn turn_note(&self) -> Option<String> {
+        Some(match self.status() {
+            JobStatus::Running(job) => format!(
+                "A background task IS running: \"{}\", {} so far, round {}, {} file(s) written.",
+                job.title,
+                describe_duration(job.elapsed),
+                job.rounds,
+                job.files.len()
+            ),
+            JobStatus::Idle { last: Some(job) } if job.finished_at.elapsed() < RECENT_END => {
+                let how = match job.outcome {
+                    JobOutcome::Done => "finished",
+                    JobOutcome::Unfinished => "stopped unfinished",
+                    JobOutcome::Failed => "FAILED",
+                    JobOutcome::Cancelled => "was cancelled",
+                };
+                format!(
+                    "No background task is running. The last one, \"{}\", {how} {} ago.",
+                    job.title,
+                    describe_duration(job.finished_at.elapsed())
+                )
+            }
+            JobStatus::Idle { .. } => return None,
+        })
+    }
+
     fn report(&self, id: u64, files: Option<Vec<String>>, message: Option<String>) {
         let mut state = self.0.state();
         let Some(running) = state.running.as_mut().filter(|r| r.id == id) else {
@@ -242,6 +287,7 @@ impl JobRegistry {
             outcome,
             summary,
             files: running.files,
+            rounds: running.rounds,
             elapsed: running.started.elapsed(),
             finished_at: Instant::now(),
         };
@@ -277,6 +323,11 @@ pub struct JobReporter {
 }
 
 impl JobReporter {
+    /// Record how many model rounds the job has finished.
+    pub fn rounds(&self, rounds: u32) {
+        self.registry.set_rounds(self.id, rounds);
+    }
+
     /// Record the files written so far and/or the latest progress message.
     pub fn progress(&self, files: Option<Vec<String>>, message: Option<String>) {
         self.registry.report(self.id, files, message);

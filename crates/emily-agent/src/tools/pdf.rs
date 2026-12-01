@@ -589,7 +589,11 @@ impl Tool for MakePdf {
 
     fn confirm_summary(&self, input: &Value) -> Option<String> {
         let path = summary_excerpt(opt_str_field(input, "path")?, 60);
-        input.get("html").and_then(Value::as_str)?;
+        if input.get("html").and_then(Value::as_str).is_none()
+            && input.get("html_path").and_then(Value::as_str).is_none()
+        {
+            return None;
+        }
         Some(format!("make a PDF at {path}"))
     }
 
@@ -617,18 +621,22 @@ impl Tool for MakePdf {
                  with all CSS inline in a <style> tag (no scripts, no web fonts, no images from \
                  the internet: the page is printed offline; pictures only as data: URLs). Put \
                  `@page {{ size: A4; margin: 14mm }}` in the CSS for the paper size and margins. \
-                 Keep it compact, because a very long call is cut off. It never replaces an \
-                 existing file unless `overwrite` is true; to \"edit\" a PDF, read it with \
-                 read_pdf and save the new version under a new name.{where_}"
+                 Short document: pass it inline as `html`. Long document: a long call is cut \
+                 off, so write the HTML to a file first in pieces (write_file, then \
+                 append_file) and pass its path as `html_path` instead (exactly one of the \
+                 two). It never replaces an existing file unless `overwrite` is true; to \
+                 \"edit\" a PDF, read it with read_pdf and save the new version under a new \
+                 name.{where_}"
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": path_help},
-                    "html": {"type": "string", "description": "The complete HTML document with inline CSS."},
+                    "html": {"type": "string", "description": "The complete HTML document with inline CSS (short documents). Not together with html_path."},
+                    "html_path": {"type": "string", "description": "Path of an .html file (workspace-relative or under ~) holding the complete document, for long documents. Not together with html."},
                     "overwrite": {"type": "boolean", "description": "Replace the file if it exists (default false). The old file is kept so undo_change can bring it back."}
                 },
-                "required": ["path", "html"],
+                "required": ["path"],
                 "additionalProperties": false
             }),
         }
@@ -640,11 +648,6 @@ impl Tool for MakePdf {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let rel = str_field(&input, "path")?;
-        let html = input
-            .get("html")
-            .and_then(Value::as_str)
-            .ok_or_else(|| err("missing required string argument `html`"))?
-            .to_owned();
         let overwrite = input
             .get("overwrite")
             .and_then(Value::as_bool)
@@ -652,8 +655,9 @@ impl Tool for MakePdf {
         if !has_pdf_name(rel) {
             return Err(err("the file name must end in .pdf"));
         }
+        let html = self.load_html(&input, ctx)?;
         if html.trim().is_empty() {
-            return Err(err("`html` is empty"));
+            return Err(err("the HTML is empty"));
         }
         if html.len() > MAX_HTML_BYTES {
             return Err(err(format!(
@@ -729,6 +733,44 @@ impl Tool for MakePdf {
             .await
         });
         ctx.stage_or_run(action).await
+    }
+}
+
+impl MakePdf {
+    /// The document: the inline `html`, or the content of the file `html_path` (exactly one).
+    /// The file is read here, once, so what is staged for the user's yes is what gets printed.
+    fn load_html(&self, input: &Value, ctx: &ToolContext) -> Result<String, AgentError> {
+        let inline = input.get("html").and_then(Value::as_str);
+        let from_file = input.get("html_path").and_then(Value::as_str);
+        match (inline, from_file) {
+            (Some(_), Some(_)) => Err(err("give either `html` or `html_path`, not both")),
+            (None, None) => Err(err(
+                "missing the document: pass `html` (short) or `html_path` (an .html file you wrote)",
+            )),
+            (Some(html), None) => Ok(html.to_owned()),
+            (None, Some(rel)) => {
+                let name = rel.trim().to_ascii_lowercase();
+                if !(name.ends_with(".html") || name.ends_with(".htm")) {
+                    return Err(err("`html_path` must name an .html file"));
+                }
+                let full = match &self.0 {
+                    None => resolve_existing(&ctx.workspace, rel)?,
+                    Some(ops) => ops.resolve(ctx, rel, Mode::Existing)?.full,
+                };
+                let meta = std::fs::metadata(&full)?;
+                if !meta.is_file() {
+                    return Err(err("`html_path` is not a regular file"));
+                }
+                if meta.len() > MAX_HTML_BYTES as u64 {
+                    return Err(err(format!(
+                        "the HTML file is too large ({} bytes, limit {MAX_HTML_BYTES})",
+                        meta.len()
+                    )));
+                }
+                let bytes = std::fs::read(&full)?;
+                String::from_utf8(bytes).map_err(|_| err("the HTML file is not valid UTF-8"))
+            }
+        }
     }
 }
 
@@ -983,6 +1025,62 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("html"), "{e}");
+        // `html` and `html_path` exclude each other; the file must exist and be html.
+        std::fs::write(ws.join("doc.html"), "<p>hello</p>").unwrap();
+        std::fs::write(ws.join("doc.txt"), "<p>hello</p>").unwrap();
+        std::fs::write(ws.join("empty.html"), " \n").unwrap();
+        let e = tool
+            .call(
+                json!({"path": "a.pdf", "html": html, "html_path": "doc.html"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not both"), "{e}");
+        let e = tool
+            .call(json!({"path": "a.pdf", "html_path": "doc.txt"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(".html"), "{e}");
+        let e = tool
+            .call(json!({"path": "a.pdf", "html_path": "nope.html"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no such file"), "{e}");
+        let e = tool
+            .call(json!({"path": "a.pdf", "html_path": "../doc.html"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(".."), "{e}");
+        let e = tool
+            .call(json!({"path": "a.pdf", "html_path": "empty.html"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("empty"), "{e}");
+        std::fs::write(ws.join("big.html"), "x".repeat(MAX_HTML_BYTES + 1)).unwrap();
+        let e = tool
+            .call(json!({"path": "a.pdf", "html_path": "big.html"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("too large"), "{e}");
+        // A good file passes loading; only the missing browser or the existing target can stop it.
+        assert_eq!(
+            tool.load_html(&json!({"path": "a.pdf", "html_path": "doc.html"}), &ctx)
+                .unwrap(),
+            "<p>hello</p>"
+        );
+        let e = tool
+            .call(json!({"path": "old.pdf", "html_path": "doc.html"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("already exists"), "{e}");
         let e = tool
             .call(json!({"path": "../a.pdf", "html": html}), &ctx)
             .await
@@ -1013,6 +1111,11 @@ mod tests {
         assert!(t.sensitive_for(&json!({"path": "a.pdf", "html": "x"})));
         assert_eq!(
             t.confirm_summary(&json!({"path": "a.pdf", "html": "x"}))
+                .unwrap(),
+            "make a PDF at a.pdf"
+        );
+        assert_eq!(
+            t.confirm_summary(&json!({"path": "a.pdf", "html_path": "d.html"}))
                 .unwrap(),
             "make a PDF at a.pdf"
         );

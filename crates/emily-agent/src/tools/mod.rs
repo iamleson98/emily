@@ -290,9 +290,24 @@ pub struct ToolRegistry {
     tools: Vec<(String, Arc<dyn Tool>)>,
     /// The project folder chosen with `set_project` (shared with that tool).
     project: project::ProjectState,
+    /// The background jobs behind `deep_work` / `task_status`, when those are registered.
+    pub(crate) jobs: Option<JobRegistry>,
 }
 
 impl ToolRegistry {
+    /// A one-line note about the background job for the model's next turn (see
+    /// [`JobRegistry::turn_note`]); `None` without `deep_work` or when there is nothing to say.
+    pub fn job_note(&self) -> Option<String> {
+        self.jobs.as_ref().and_then(JobRegistry::turn_note)
+    }
+
+    /// Whether a background job is running right now.
+    pub fn job_running(&self) -> bool {
+        self.jobs
+            .as_ref()
+            .is_some_and(|j| matches!(j.status(), crate::jobs::JobStatus::Running(_)))
+    }
+
     /// An empty registry.
     pub fn new() -> Self {
         Self::default()
@@ -443,15 +458,21 @@ impl ToolRegistry {
             }
             if let Some(profile) = deep {
                 let mut profile = profile.clone();
-                if let Some(effort) = &cfg.tools.deep_work_effort {
-                    profile.reasoning_effort = Some(effort.clone());
-                }
+                // Medium unless configured: `high` once thought for 10 minutes on a CV before
+                // writing a word. A job can still ask for more (`effort`).
+                profile.reasoning_effort = Some(
+                    cfg.tools
+                        .deep_work_effort
+                        .clone()
+                        .unwrap_or_else(|| deep_work::DEFAULT_EFFORT.into()),
+                );
                 reg.register(Arc::new(deep_work::DeepWork::new(
                     smart,
                     &profile,
                     jobs.clone(),
                     research,
                 )));
+                reg.jobs = Some(jobs.clone());
                 reg.register(Arc::new(task::TaskStatus::new(jobs.clone())));
                 reg.register(Arc::new(task::CancelTask::new(jobs)));
             }
