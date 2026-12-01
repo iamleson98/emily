@@ -1,0 +1,639 @@
+//! Scoring an attempt against a known target, from the model's frame probabilities.
+//!
+//! Ported from the Phase 0 bench (`tools/pronounce-ja/bench.py`). The model hears hiragana
+//! (CTC, one frame per 20 ms). The target is force-aligned (CTC Viterbi), and so is each likely
+//! mistake ("competing mistakes": つ said as す, a long vowel cut short, い said as え...). A
+//! mistake that explains the audio clearly better than the target, by more than a margin in log
+//! likelihood, is reported. Free decoding alone is not used to judge: it raises false alarms.
+
+use std::collections::HashMap;
+
+/// Small kana that join the mora before them.
+const SMALL: &str = "ゃゅょぁぃぅぇぉゎ";
+
+/// The vowel rows.
+const VOWEL_ROWS: [(char, &str); 5] = [
+    ('a', "あかさたなはまやらわがざだばぱぁゃ"),
+    ('i', "いきしちにひみりぎじぢびぴぃ"),
+    ('u', "うくすつぬふむゆるぐずづぶぷぅゅ"),
+    ('e', "えけせてねへめれげぜでべぺぇ"),
+    ('o', "おこそとのほもよろをごぞどぼぽぉょ"),
+];
+
+/// The plain kana of each consonant row, in vowel order a i u e o (`-` = none).
+const CONSONANT_ROWS: [&str; 15] = [
+    "あいうえお",
+    "かきくけこ",
+    "さしすせそ",
+    "たちつてと",
+    "なにぬねの",
+    "はひふへほ",
+    "まみむめも",
+    "や-ゆ-よ",
+    "らりるれろ",
+    "わ---を",
+    "がぎぐげご",
+    "ざじずぜぞ",
+    "だぢづでど",
+    "ばびぶべぼ",
+    "ぱぴぷぺぽ",
+];
+
+/// Likely confusions of a single kana, beyond voicing.
+const CONFUSE: [(char, &[&str]); 14] = [
+    ('つ', &["す", "ちゅ", "ず"]),
+    ('ず', &["じゅ", "ぞ"]),
+    ('づ', &["じゅ", "ぞ"]),
+    ('ざ', &["じゃ"]),
+    ('ぜ', &["じぇ"]),
+    ('ぞ', &["じょ"]),
+    ('ひ', &["し"]),
+    ('し', &["ひ"]),
+    ('ふ', &["ほ", "ぷ"]),
+    ('ら', &["だ", "な"]),
+    ('り', &["ぢ", "に"]),
+    ('る', &["づ", "ぬ"]),
+    ('れ', &["で", "ね"]),
+    ('ろ', &["ど", "の"]),
+];
+
+const UNVOICED: &str = "かきくけこさしすせそたちつてとはひふへほ";
+const VOICED: &str = "がぎぐげござじずぜぞだぢづでどばびぶべぼ";
+/// A vowel followed by one of these may wrongly gain a small っ.
+const NEEDS_PAUSE: &str = "かきくけこさしすせそたちつてとぱぴぷぺぽ";
+
+/// Targets with at most this many moras are also checked against every kana of the same row
+/// and column (a beginner's kana drill: い said as え, し as さ). On longer words this raised
+/// false alarms on right takes (かき, びる), so it is for single kana only.
+const WIDE_CHECK_MORAS: usize = 1;
+
+fn vowel_of(c: char) -> Option<char> {
+    VOWEL_ROWS
+        .iter()
+        .find(|(_, chars)| chars.contains(c))
+        .map(|(v, _)| *v)
+}
+
+fn vowel_kana(v: char) -> char {
+    match v {
+        'a' => 'あ',
+        'i' => 'い',
+        'u' => 'う',
+        'e' => 'え',
+        _ => 'お',
+    }
+}
+
+fn voicing_partner(c: char) -> Option<char> {
+    let pos = |s: &str| s.chars().position(|x| x == c);
+    if let Some(i) = pos(UNVOICED) {
+        return VOICED.chars().nth(i);
+    }
+    pos(VOICED).and_then(|i| UNVOICED.chars().nth(i))
+}
+
+/// Katakana to hiragana; everything that is not hiragana (or ー) is dropped.
+pub fn to_hiragana(text: &str) -> Vec<char> {
+    text.chars()
+        .map(|c| match c as u32 {
+            0x30A1..=0x30F6 => char::from_u32(c as u32 - 0x60).unwrap_or(c),
+            _ => c,
+        })
+        .filter(|&c| ('ぁ'..='ゖ').contains(&c) || c == 'ー')
+        .collect()
+}
+
+/// The moras of `kana` as `(start, end)` character spans.
+pub fn moras(kana: &[char]) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (i, &c) in kana.iter().enumerate() {
+        match spans.last_mut() {
+            Some(last) if SMALL.contains(c) => last.1 = i + 1,
+            _ => spans.push((i, i + 1)),
+        }
+    }
+    spans
+}
+
+/// Spellings the model may use for the sound at `kana[j]` (spelling vs sound: は read as わ,
+/// a long vowel written ー or as the vowel).
+fn equivalents(kana: &[char], j: usize) -> Vec<char> {
+    let c = kana[j];
+    let mut alt = vec![c];
+    match c {
+        'わ' => alt.push('は'),
+        'え' => alt.push('へ'),
+        'お' => alt.push('を'),
+        'ず' => alt.push('づ'),
+        'じ' => alt.push('ぢ'),
+        _ => {}
+    }
+    let pv = j.checked_sub(1).and_then(|p| vowel_of(kana[p]));
+    if let Some(pv) = pv {
+        if c == 'ー' {
+            alt.push(vowel_kana(pv));
+        }
+        if "あいうえお".contains(c) && vowel_of(c) == Some(pv) {
+            alt.push('ー');
+        }
+        if pv == 'o' && "うお".contains(c) {
+            alt.extend(['う', 'お', 'ー']);
+        }
+        if pv == 'e' && "いえ".contains(c) {
+            alt.extend(['い', 'え', 'ー']);
+        }
+    }
+    alt.sort_unstable();
+    alt.dedup();
+    alt
+}
+
+/// What kind of length mora `kana[j]` is, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Long {
+    Geminate,
+    Vowel,
+    N,
+}
+
+fn long_kind(kana: &[char], j: usize) -> Option<Long> {
+    let c = kana[j];
+    match c {
+        'っ' => return Some(Long::Geminate),
+        'ん' => return Some(Long::N),
+        'ー' => return Some(Long::Vowel),
+        _ => {}
+    }
+    let pv = j.checked_sub(1).and_then(|p| vowel_of(kana[p]))?;
+    let own = vowel_of(c);
+    ("あいうえお".contains(c)
+        && (own == Some(pv) || (pv == 'o' && c == 'う') || (pv == 'e' && c == 'い')))
+        .then_some(Long::Vowel)
+}
+
+/// A likely mistake: the kana as the learner might say it, the target mora it is about, and
+/// what to tell them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Variant {
+    /// The mistaken kana.
+    pub kana: Vec<char>,
+    /// Index of the target mora.
+    pub mora: usize,
+    /// What went wrong.
+    pub fault: Fault,
+}
+
+/// What a learner did wrong on one mora.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    /// Said another sound (the kana they said).
+    Sound(String),
+    /// Left out the small っ pause.
+    MissingPause,
+    /// Added a small っ pause.
+    ExtraPause,
+    /// Cut a long vowel short.
+    TooShort,
+    /// Made a short vowel long.
+    TooLong,
+    /// Left out ん.
+    MissingN,
+    /// Split a sound like きょ into two (きよ).
+    Split(String),
+}
+
+impl Fault {
+    /// One short English phrase, with Japanese in 「」 so it is spoken in Japanese.
+    pub fn describe(&self, mora: &str) -> String {
+        match self {
+            Self::Sound(said) => format!("that sounded like 「{said}」, not 「{mora}」"),
+            Self::MissingPause => "add the little pause of the small 「っ」".to_owned(),
+            Self::ExtraPause => format!("no pause after 「{mora}」"),
+            Self::TooShort => format!("hold 「{mora}」 longer, it's a long sound"),
+            Self::TooLong => format!("make 「{mora}」 short"),
+            Self::MissingN => "don't drop the 「ん」".to_owned(),
+            Self::Split(said) => format!("「{mora}」 is one sound, you said 「{said}」"),
+        }
+    }
+}
+
+/// Every plain kana sharing the consonant or the vowel of `head` (for short targets).
+fn neighbours(head: char) -> Vec<char> {
+    let mut out = Vec::new();
+    for row in CONSONANT_ROWS {
+        let chars: Vec<char> = row.chars().collect();
+        if let Some(i) = chars.iter().position(|&c| c == head) {
+            out.extend(chars.iter().copied().filter(|&c| c != '-' && c != head));
+            for other in CONSONANT_ROWS {
+                if let Some(&c) = other.chars().collect::<Vec<_>>().get(i)
+                    && c != '-'
+                    && c != head
+                {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The likely mistakes for `kana`.
+pub fn variants(kana: &[char]) -> Vec<Variant> {
+    let spans = moras(kana);
+    let wide = spans.len() <= WIDE_CHECK_MORAS;
+    let mut out = Vec::new();
+    for (mi, &(a, b)) in spans.iter().enumerate() {
+        let mut put = |rep: &[char], fault: Fault, end: usize| {
+            let mut v = kana[..a].to_vec();
+            v.extend_from_slice(rep);
+            v.extend_from_slice(&kana[end..]);
+            if v != kana && !out.iter().any(|o: &Variant| o.kana == v) {
+                out.push(Variant {
+                    kana: v,
+                    mora: mi,
+                    fault,
+                });
+            }
+        };
+        match long_kind(kana, a) {
+            Some(Long::Geminate) => put(&[], Fault::MissingPause, b),
+            Some(Long::Vowel) => put(&[], Fault::TooShort, b),
+            Some(Long::N) => put(&[], Fault::MissingN, b),
+            None => {
+                let head = kana[a];
+                let tail = &kana[a + 1..b];
+                let mut sounds: Vec<String> = CONFUSE
+                    .iter()
+                    .find(|(c, _)| *c == head)
+                    .map(|(_, list)| list.iter().map(|s| (*s).to_owned()).collect())
+                    .unwrap_or_default();
+                sounds.extend(voicing_partner(head).map(String::from));
+                if wide && tail.is_empty() {
+                    sounds.extend(neighbours(head).into_iter().map(String::from));
+                }
+                for sound in sounds {
+                    let mut rep: Vec<char> = sound.chars().collect();
+                    rep.extend_from_slice(tail);
+                    let said: String = rep.iter().collect();
+                    put(&rep, Fault::Sound(said), b);
+                }
+                if let [small] = tail
+                    && let Some(i) = "ゃゅょ".chars().position(|c| c == *small)
+                {
+                    let big = "やゆよ".chars().nth(i).unwrap_or('や');
+                    put(&[head, big], Fault::Split(format!("{head}{big}")), b);
+                    put(&[head], Fault::Sound(head.to_string()), b);
+                }
+                let v = vowel_of(kana[b - 1]);
+                if v.is_some() && b < kana.len() && NEEDS_PAUSE.contains(kana[b]) {
+                    let mut rep = kana[a..b].to_vec();
+                    rep.push('っ');
+                    put(&rep, Fault::ExtraPause, b);
+                }
+                // "Vowel too long" is not checked: on synthetic voices it raised 7 false alarms
+                // for 1 real catch, and it matters least for a beginner.
+            }
+        }
+    }
+    out
+}
+
+/// Frame log probabilities over blank (column 0) and the model's kana (the other columns),
+/// normalised over those columns only.
+#[derive(Debug, Clone)]
+pub struct LogProbs {
+    frames: usize,
+    cols: usize,
+    data: Vec<f32>,
+    index: HashMap<char, usize>,
+    alphabet: Vec<char>,
+}
+
+impl LogProbs {
+    /// From raw logits `[frames][vocab]`: keep blank (`blank_id`) and `kana` (char, vocab id),
+    /// then log-softmax over them.
+    pub fn from_logits(
+        logits: &[f32],
+        vocab: usize,
+        blank_id: usize,
+        kana: &[(char, usize)],
+    ) -> Self {
+        let frames = logits.len().checked_div(vocab).unwrap_or(0);
+        let cols = kana.len() + 1;
+        let ids: Vec<usize> = std::iter::once(blank_id)
+            .chain(kana.iter().map(|(_, id)| *id))
+            .collect();
+        let mut data = Vec::with_capacity(frames * cols);
+        for t in 0..frames {
+            let row = &logits[t * vocab..(t + 1) * vocab];
+            let sub: Vec<f32> = ids
+                .iter()
+                .map(|&i| row.get(i).copied().unwrap_or(-1e9))
+                .collect();
+            let max = sub.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = sub.iter().map(|x| (x - max).exp()).sum();
+            let log_sum = max + sum.ln();
+            data.extend(sub.iter().map(|x| x - log_sum));
+        }
+        let alphabet: Vec<char> = std::iter::once('\0')
+            .chain(kana.iter().map(|(c, _)| *c))
+            .collect();
+        let index = alphabet
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(i, &c)| (c, i))
+            .collect();
+        Self {
+            frames,
+            cols,
+            data,
+            index,
+            alphabet,
+        }
+    }
+
+    /// Number of frames.
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    fn at(&self, t: usize, col: usize) -> f32 {
+        self.data[t * self.cols + col]
+    }
+
+    /// For each target position, the best log probability per frame over its spellings.
+    fn emissions(&self, kana: &[char]) -> Vec<Vec<f32>> {
+        (0..kana.len())
+            .map(|j| {
+                let cols: Vec<usize> = equivalents(kana, j)
+                    .iter()
+                    .filter_map(|c| self.index.get(c).copied())
+                    .collect();
+                (0..self.frames)
+                    .map(|t| {
+                        cols.iter()
+                            .map(|&c| self.at(t, c))
+                            .fold(-30.0_f32, f32::max)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// CTC Viterbi: the best log score of `kana`, and each character's first and last frame.
+    pub fn align(&self, kana: &[char]) -> Alignment {
+        let em = self.emissions(kana);
+        viterbi(self.frames, |t| self.at(t, 0), &em, kana)
+    }
+
+    /// Greedy decoding: what the model heard on its own (for messages and "heard nothing").
+    pub fn greedy(&self) -> String {
+        let mut out = String::new();
+        let mut prev = 0;
+        for t in 0..self.frames {
+            let best = (0..self.cols)
+                .max_by(|&a, &b| self.at(t, a).total_cmp(&self.at(t, b)))
+                .unwrap_or(0);
+            if best != prev && best != 0 {
+                out.push(self.alphabet[best]);
+            }
+            prev = best;
+        }
+        out
+    }
+}
+
+/// A forced alignment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alignment {
+    /// Total log likelihood (higher is better).
+    pub score: f64,
+    /// First frame of each target character.
+    pub first: Vec<usize>,
+    /// Last frame of each target character.
+    pub last: Vec<usize>,
+}
+
+fn viterbi(
+    frames: usize,
+    blank: impl Fn(usize) -> f32,
+    em: &[Vec<f32>],
+    kana: &[char],
+) -> Alignment {
+    const NEG: f64 = -1e18;
+    let n = kana.len();
+    let states = 2 * n + 1;
+    if frames == 0 {
+        return Alignment {
+            score: NEG,
+            first: vec![0; n],
+            last: vec![0; n],
+        };
+    }
+    let emit = |t: usize, s: usize| -> f64 {
+        if s.is_multiple_of(2) {
+            f64::from(blank(t))
+        } else {
+            f64::from(em[(s - 1) / 2][t])
+        }
+    };
+    let skip: Vec<bool> = (0..states)
+        .map(|s| s >= 3 && s % 2 == 1 && kana[(s - 1) / 2] != kana[(s - 3) / 2])
+        .collect();
+    let mut dp = vec![NEG; states];
+    dp[0] = emit(0, 0);
+    if n > 0 {
+        dp[1] = emit(0, 1);
+    }
+    let mut back = vec![0u8; frames * states];
+    for t in 1..frames {
+        let mut next = vec![NEG; states];
+        for s in 0..states {
+            let mut best = dp[s];
+            let mut arg = 0u8;
+            if s >= 1 && dp[s - 1] > best {
+                best = dp[s - 1];
+                arg = 1;
+            }
+            if skip[s] && dp[s - 2] > best {
+                best = dp[s - 2];
+                arg = 2;
+            }
+            next[s] = best + emit(t, s);
+            back[t * states + s] = arg;
+        }
+        dp = next;
+    }
+    let mut s = if n == 0 || dp[states - 1] >= dp[states - 2] {
+        states - 1
+    } else {
+        states - 2
+    };
+    let score = dp[s];
+    let mut first = vec![usize::MAX; n];
+    let mut last = vec![usize::MAX; n];
+    for t in (0..frames).rev() {
+        if s % 2 == 1 {
+            let j = (s - 1) / 2;
+            if last[j] == usize::MAX {
+                last[j] = t;
+            }
+            first[j] = t;
+        }
+        s -= usize::from(back[t * states + s]);
+    }
+    for j in 0..n {
+        if first[j] == usize::MAX {
+            first[j] = 0;
+            last[j] = 0;
+        }
+    }
+    Alignment { score, first, last }
+}
+
+/// The result of checking one attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    /// What the model heard on its own (hiragana; may be empty).
+    pub heard: String,
+    /// For each target mora: the best competing mistake's gain over the target (0 = none
+    /// better), and that mistake.
+    pub moras: Vec<(f64, Option<Fault>)>,
+}
+
+impl Check {
+    /// The worst mora above `margin`: its index, and the fault.
+    pub fn worst(&self, margin: f64) -> Option<(usize, &Fault)> {
+        self.moras
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (gain, fault))| Some((i, *gain, fault.as_ref()?)))
+            .filter(|(_, gain, _)| *gain > margin)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _, fault)| (i, fault))
+    }
+
+    /// Whether every mora is fine at `margin`.
+    pub fn passed(&self, margin: f64) -> bool {
+        self.worst(margin).is_none()
+    }
+}
+
+/// Check an attempt at `kana` (hiragana).
+pub fn check(lp: &LogProbs, kana: &[char]) -> Check {
+    let base = lp.align(kana).score;
+    let spans = moras(kana);
+    let mut out: Vec<(f64, Option<Fault>)> = vec![(0.0, None); spans.len()];
+    for v in variants(kana) {
+        let gain = lp.align(&v.kana).score - base;
+        if gain > out[v.mora].0 {
+            out[v.mora] = (gain, Some(v.fault));
+        }
+    }
+    Check {
+        heard: lp.greedy(),
+        moras: out,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn k(text: &str) -> Vec<char> {
+        to_hiragana(text)
+    }
+
+    /// The alphabet the tests use (column order = this order after blank).
+    pub(crate) const ALPHABET: &str = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをんがぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽゃゅょっー";
+
+    /// Log probs that strongly say `spoken`: each char for 3 frames, blank between.
+    pub(crate) fn speaking(spoken: &str) -> LogProbs {
+        let alphabet: Vec<(char, usize)> = ALPHABET
+            .chars()
+            .enumerate()
+            .map(|(i, c)| (c, i + 1))
+            .collect();
+        let vocab = alphabet.len() + 1;
+        let mut logits = Vec::new();
+        let mut frame = |hot: usize| {
+            let mut row = vec![0.0_f32; vocab];
+            row[hot] = 12.0;
+            logits.extend(row);
+        };
+        frame(0);
+        for c in spoken.chars() {
+            let id = alphabet.iter().find(|(x, _)| *x == c).unwrap().1;
+            for _ in 0..3 {
+                frame(id);
+            }
+            frame(0);
+        }
+        frame(0);
+        LogProbs::from_logits(&logits, vocab, 0, &alphabet)
+    }
+
+    #[test]
+    fn moras_join_small_kana() {
+        assert_eq!(moras(&k("きょう")), [(0, 2), (2, 3)]);
+        assert_eq!(moras(&k("キッテ")), [(0, 1), (1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn a_right_attempt_passes() {
+        for word in ["い", "こんにちは", "がっこう", "おばあさん", "きょう"] {
+            let spoken = word.replace('は', "わ");
+            let result = check(&speaking(&spoken), &k(word));
+            assert!(result.passed(5.0), "{word}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_kana_is_named() {
+        let result = check(&speaking("え"), &k("い"));
+        assert_eq!(result.worst(5.0), Some((0, &Fault::Sound("え".into()))));
+        let result = check(&speaking("さ"), &k("し"));
+        assert_eq!(result.worst(5.0), Some((0, &Fault::Sound("さ".into()))));
+        assert_eq!(result.heard, "さ");
+    }
+
+    #[test]
+    fn length_mistakes_are_named() {
+        let short = check(&speaking("おばさん"), &k("おばあさん"));
+        assert_eq!(short.worst(5.0), Some((2, &Fault::TooShort)));
+        let pause = check(&speaking("がこう"), &k("がっこう"));
+        assert_eq!(pause.worst(5.0), Some((1, &Fault::MissingPause)));
+        let split = check(&speaking("きよう"), &k("きょう"));
+        assert_eq!(split.worst(5.0), Some((0, &Fault::Split("きよ".into()))));
+    }
+
+    #[test]
+    fn long_words_are_not_checked_against_every_neighbour() {
+        let many = variants(&k("い")).len();
+        assert!(many > 15, "{many}");
+        let few = variants(&k("ありがとう")).len();
+        assert!(few < 20, "{few}");
+    }
+
+    #[test]
+    fn silence_is_heard_as_nothing() {
+        let lp = speaking("");
+        assert_eq!(lp.greedy(), "");
+        assert_eq!(lp.frames(), 2);
+    }
+
+    #[test]
+    fn faults_read_as_short_english() {
+        assert_eq!(
+            Fault::Sound("え".into()).describe("い"),
+            "that sounded like 「え」, not 「い」"
+        );
+        assert_eq!(
+            Fault::TooShort.describe("あ"),
+            "hold 「あ」 longer, it's a long sound"
+        );
+    }
+}

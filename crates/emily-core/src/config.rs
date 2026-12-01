@@ -308,6 +308,11 @@ impl Config {
                 "tts.speed must be between 0.5 and 2.0".into(),
             ));
         }
+        if !(0.5..=1.5).contains(&self.tts.japanese_speed) {
+            return Err(CoreError::Invalid(
+                "tts.japanese_speed must be between 0.5 and 1.5".into(),
+            ));
+        }
         if self.audio.max_utterance_secs == 0 {
             return Err(CoreError::Invalid(
                 "audio.max_utterance_secs must be > 0".into(),
@@ -526,6 +531,9 @@ pub struct TtsConfig {
     pub voice: String,
     /// Speaking rate multiplier, 0.5–2.0.
     pub speed: f32,
+    /// Speaking rate of the Japanese voice (VOICEVOX), 0.5–1.5. Separate from `speed` so a fast
+    /// English voice does not rush Japanese for a learner.
+    pub japanese_speed: f32,
     /// Kokoro model id from the catalog (see `emily models list`). The default depends on the
     /// processor: see [`default_kokoro_model`].
     pub kokoro_model: String,
@@ -566,6 +574,7 @@ impl Default for TtsConfig {
             backend: TtsBackend::Kokoro,
             voice: "af_heart".into(),
             speed: 1.0,
+            japanese_speed: 1.0,
             kokoro_model: default_kokoro_model().into(),
             openai_model: "gpt-4o-mini-tts".into(),
             voices: BTreeMap::from([

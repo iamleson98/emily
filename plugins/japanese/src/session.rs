@@ -8,12 +8,15 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::NaiveDate;
-use emily_plugin::{CardSink, ListenPolicy};
+use emily_plugin::{Card, CardSink, ListenPolicy, TurnInput, TurnReply};
 
 use crate::config::Config;
 use crate::content::{Pack, Vocab};
+use crate::drill::{Drill, DrillItem, Kind, Step};
+use crate::heard::{Heard, classify};
 use crate::progress::Progress;
 use crate::reading::Analyzer;
+use crate::score::Checker;
 
 /// Most items `start` hands over.
 pub const MAX_START_ITEMS: usize = 8;
@@ -67,6 +70,8 @@ pub struct Item {
     pub gloss: String,
     /// The one line the model reads.
     pub line: String,
+    /// The item as a drill practises it.
+    pub drill: DrillItem,
 }
 
 /// `word (reading, romaji): meaning`, plus `. e.g. example` when asked.
@@ -91,6 +96,14 @@ fn vocab_item(v: &Vocab) -> Item {
         ruby: (v.reading != v.word).then(|| v.reading.clone()),
         gloss: v.meaning.clone(),
         line: vocab_line(v, true),
+        drill: DrillItem {
+            key: v.word.clone(),
+            text: v.word.clone(),
+            kana: v.reading.clone(),
+            romaji: v.romaji.clone(),
+            meaning: Some(v.meaning.clone()),
+            hint: None,
+        },
     }
 }
 
@@ -103,6 +116,8 @@ struct State {
     correct: u32,
     /// Words answered wrong and not yet right again, newest last.
     weak: Vec<String>,
+    /// The drill that runs by itself, if any.
+    drill: Option<Drill>,
 }
 
 /// Everything the tool and the plugin share.
@@ -110,6 +125,7 @@ pub struct Shared {
     pub(crate) config: Config,
     pub(crate) pack: &'static Pack,
     pub(crate) analyzer: Arc<dyn Analyzer>,
+    pub(crate) checker: Arc<dyn Checker>,
     pub(crate) ui: CardSink,
     today: Box<dyn Fn() -> NaiveDate + Send + Sync>,
     state: Mutex<State>,
@@ -122,6 +138,7 @@ impl Shared {
         pack: &'static Pack,
         progress: Progress,
         analyzer: Arc<dyn Analyzer>,
+        checker: Arc<dyn Checker>,
         ui: CardSink,
         today: impl Fn() -> NaiveDate + Send + Sync + 'static,
     ) -> Self {
@@ -129,6 +146,7 @@ impl Shared {
             config,
             pack,
             analyzer,
+            checker,
             ui,
             today: Box::new(today),
             state: Mutex::new(State {
@@ -137,6 +155,7 @@ impl Shared {
                 done: 0,
                 correct: 0,
                 weak: Vec::new(),
+                drill: None,
             }),
         }
     }
@@ -170,12 +189,84 @@ impl Shared {
             keep += 1;
         }
         items.truncate(keep);
+        // With the scorer, words, phrases and kana run as a drill that grades by listening.
+        state.drill = None;
+        if focus != Focus::Conversation && self.checker.available() {
+            let kind = if focus == Focus::Kana {
+                Kind::Kana
+            } else {
+                Kind::Word
+            };
+            let drill_items = items.iter().map(|i| i.drill.clone()).collect();
+            state.drill = Drill::new(kind, drill_items, self.credit());
+            self.checker.prewarm();
+        }
         items
+    }
+
+    /// The first line and card of the drill `start` began, if it began one.
+    pub fn drill_opening(&self) -> Option<(String, Card)> {
+        self.lock().drill.as_ref().map(Drill::opening)
+    }
+
+    /// The credit the card shows for the Japanese voice.
+    fn credit(&self) -> Option<String> {
+        let speaker = self.config.voice_spec().split('/').next()?.trim();
+        (!speaker.is_empty()).then(|| format!("VOICEVOX:{speaker}"))
+    }
+
+    /// Whether this turn belongs to the running drill (an attempt or a drill command).
+    pub fn claims(&self, turn: &TurnInput) -> bool {
+        let state = self.lock();
+        let Some(drill) = &state.drill else {
+            return false;
+        };
+        classify(&turn.text, seconds(&turn.audio), drill.current()) != Heard::Other
+    }
+
+    /// Answer a claimed turn: grade the attempt (blocking: the scorer may load) or act on the
+    /// command, save the result, and say what comes next.
+    pub fn answer(&self, turn: &TurnInput) -> TurnReply {
+        let (heard, item) = {
+            let state = self.lock();
+            let Some(drill) = &state.drill else {
+                return TurnReply::default();
+            };
+            let item = drill.current().clone();
+            (classify(&turn.text, seconds(&turn.audio), &item), item)
+        };
+        let check = match heard {
+            Heard::Attempt => self.checker.check(&turn.audio, &item.kana),
+            _ => None,
+        };
+        let mut state = self.lock();
+        let Some(drill) = state.drill.as_mut() else {
+            return TurnReply::default();
+        };
+        // The drill may have moved on while scoring (it cannot today; be safe).
+        if drill.current().key != item.key {
+            return TurnReply::default();
+        }
+        let step: Step = match heard {
+            Heard::Command(command) => drill.command(command),
+            _ => drill.attempt(check.as_ref(), self.config.strictness.margin()),
+        };
+        if step.finished {
+            state.drill = None;
+        }
+        if let Some((key, correct)) = &step.record {
+            self.note_result(&mut state, key, *correct);
+        }
+        TurnReply {
+            speech: step.speech,
+            card: Some(step.card),
+        }
     }
 
     /// Switch practice off; returns the one-line summary.
     pub fn stop(&self) -> String {
         let mut state = self.lock();
+        state.drill = None;
         let was_on = state.focus.take().is_some();
         let summary = match (was_on, state.done) {
             (false, _) => "Practice was not on.".to_owned(),
@@ -207,19 +298,24 @@ impl Shared {
                 .map_or_else(|| text.to_owned(), |v| v.word.clone())
         };
         let mut state = self.lock();
-        state.progress.record(&key, correct, (self.today)());
+        self.note_result(&mut state, &key, correct);
+        let focus = state.focus.unwrap_or(Focus::Words);
+        self.items(&state, focus).into_iter().next()
+    }
+
+    /// Save one result and count it in today's session.
+    fn note_result(&self, state: &mut State, key: &str, correct: bool) {
+        state.progress.record(key, correct, (self.today)());
         if let Err(error) = state.progress.save() {
             tracing::warn!(%error, "could not save the Japanese progress");
         }
         state.done += 1;
-        state.weak.retain(|w| *w != key);
+        state.weak.retain(|w| w != key);
         if correct {
             state.correct += 1;
         } else {
-            state.weak.push(key);
+            state.weak.push(key.to_owned());
         }
-        let focus = state.focus.unwrap_or(Focus::Words);
-        self.items(&state, focus).into_iter().next()
     }
 
     /// What to practise now for `focus`: due items, then new ones.
@@ -271,6 +367,14 @@ impl Shared {
                         ruby: None,
                         gloss: k.romaji.clone(),
                         line: format!("{} ({})", k.char, k.romaji),
+                        drill: DrillItem {
+                            key: k.char.clone(),
+                            text: k.char.clone(),
+                            kana: k.char.clone(),
+                            romaji: k.romaji.clone(),
+                            meaning: None,
+                            hint: crate::hints::shape(&k.char),
+                        },
                     })
                     .collect()
             }
@@ -304,6 +408,10 @@ impl Shared {
             note.push_str(&format!("; weak: {}", weak.join(", ")));
         }
         note.push('.');
+        if let Some(drill) = &state.drill {
+            note.push(' ');
+            note.push_str(&drill.note());
+        }
         Some(note)
     }
 
@@ -314,4 +422,9 @@ impl Shared {
             min_end_silence_ms: Some(self.config.pause_ms),
         })
     }
+}
+
+/// Seconds of 16 kHz audio.
+fn seconds(audio: &[f32]) -> f32 {
+    audio.len() as f32 / 16_000.0
 }

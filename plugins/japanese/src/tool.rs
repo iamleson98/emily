@@ -20,12 +20,13 @@ use crate::session::{Focus, Item, Shared, vocab_line};
 pub const TEACHING_RULES: &str = "\
 Teaching rules:
 1. You are a patient Japanese tutor for a complete beginner. Speak English; keep each reply to one or two short sentences.
-2. Write every Japanese word in Japanese script inside 「」, never romaji, so the Japanese voice says it.
+2. Write every Japanese word in Japanese script inside 「」, never romaji, so the Japanese voice says it. Say each Japanese item once per reply.
 3. One item at a time: call japanese show for a new word, say it, then \"Repeat after me: 「…」\".
-4. The user's attempt arrives as a transcript and may be imperfect. If it roughly matches, praise briefly and call japanese result correct=true. If not, say it again split into syllables (「お・は・よう」) and let them try once more; after a second miss call result correct=false and move on.
-5. After every 3-4 items, a quick review: give the English, the user says the Japanese.
+4. Transcripts of short Japanese are unreliable (い may arrive as \"E\", し as \"Sir\"). Never call an attempt right only because the transcript looks close; if you cannot tell, ask for one more try. If it clearly matches, praise briefly and call japanese result correct=true; after a second miss say it split into syllables (「お・は・よう」), call result correct=false and move on.
+5. After every 3-4 items, a quick review: a kana is shown and the user reads it aloud; for a word, give the English and the user says the Japanese.
 6. Explain grammar only when asked, briefly, with one example. Answer side questions, then return to practice.
-7. When the user wants to stop, call japanese stop and give a one-sentence summary.";
+7. When the user wants to stop, call japanese stop and give a one-sentence summary.
+8. When start says a drill runs by itself, do not run the items yourself: the drill grades each attempt by listening and you only get questions. Answer briefly, then end with the prompt the note gives.";
 
 /// `japanese`: start and stop practice, show a word, look one up, record a result.
 pub struct JapaneseTool(pub(crate) Arc<Shared>);
@@ -108,11 +109,22 @@ impl Tool for JapaneseTool {
 /// `start`: practice on, the rules, today's items, and the "Today's practice" card.
 fn start(shared: &Shared, focus: Focus) -> String {
     let items = shared.start(focus);
-    shared.ui.show(Some(practice_card(&items)));
+    let opening = shared.drill_opening();
+    let card = match &opening {
+        Some((_, card)) => card.clone(),
+        None => practice_card(&items),
+    };
+    shared.ui.show(Some(card));
     let mut out = format!("{TEACHING_RULES}\n\nPractice on ({}).", focus.name());
     if items.is_empty() {
         out.push_str(" Nothing is due and no new items are left today.");
         return out;
+    }
+    if let Some((line, _)) = opening {
+        out.push_str(&format!(
+            " A drill runs by itself now and grades each attempt by listening. \
+             Reply with exactly this and nothing else: \"{line}\""
+        ));
     }
     out.push_str(" Today:");
     for item in &items {
@@ -272,9 +284,15 @@ mod tests {
         tool: Arc<dyn Tool>,
         cards: Arc<Mutex<Vec<Option<Card>>>>,
         dir: tempfile::TempDir,
+        fake: Arc<crate::score::fake::Fake>,
     }
 
     fn rig_with(config: Config) -> Rig {
+        rig_scoring(config, crate::score::fake::Fake::default())
+    }
+
+    fn rig_scoring(config: Config, checker: crate::score::fake::Fake) -> Rig {
+        let fake = Arc::new(checker);
         let dir = tempfile::tempdir().unwrap();
         let cards = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&cards);
@@ -283,6 +301,7 @@ mod tests {
             dir.path().join("progress.json"),
             CardSink::new(move |card| log.lock().unwrap().push(card)),
             Arc::new(Fake),
+            Arc::clone(&fake) as Arc<dyn crate::score::Checker>,
             || NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
         );
         let tool = plugin.tools().remove(0);
@@ -291,6 +310,7 @@ mod tests {
             tool,
             cards,
             dir,
+            fake,
         }
     }
 
@@ -554,6 +574,91 @@ mod tests {
         assert_eq!(rig.plugin.listen_policy(), None);
         assert_eq!(rig.plugin.note(), None);
         assert_eq!(rig.cards.lock().unwrap().last(), Some(&None));
+    }
+
+    fn turn(text: &str) -> emily_plugin::TurnInput {
+        emily_plugin::TurnInput {
+            text: text.into(),
+            language: Some("en".into()),
+            confidence: Some(0.7),
+            audio: Arc::from(vec![0.0_f32; 9_600]),
+        }
+    }
+
+    #[tokio::test]
+    async fn with_the_scorer_start_runs_a_drill_that_claims_attempts() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(
+            out.contains("Reply with exactly this and nothing else: \"5 kana today. Repeat after me: 「あ」.\""),
+            "{out}"
+        );
+        assert_eq!(rig.last_card().unwrap().title, "Repeat after me");
+        assert!(
+            rig.plugin
+                .note()
+                .unwrap()
+                .contains("A drill runs by itself")
+        );
+
+        // "Ah." is an attempt; a question is not.
+        assert!(rig.plugin.claims(&turn("Ah.")));
+        assert!(!rig.plugin.claims(&turn("Why does it look like that?")));
+        let reply = rig.plugin.answer(turn("Ah.")).await;
+        assert!(reply.speech.ends_with("Next: 「い」."), "{}", reply.speech);
+        assert_eq!(reply.card.unwrap().rows[0][0].text, "い");
+
+        // The recogniser wrote "E." but the audio sounded like え: corrected, then moved on.
+        rig.fake.say("え");
+        let reply = rig.plugin.answer(turn("E.")).await;
+        assert_eq!(
+            reply.speech,
+            "Close: that sounded like 「え」, not 「い」. Again: 「い」."
+        );
+        assert!(rig.plugin.claims(&turn("Slower.")));
+        let reply = rig.plugin.answer(turn("Skip.")).await;
+        assert!(reply.speech.ends_with("Next: 「う」."), "{}", reply.speech);
+        assert_eq!(
+            rig.plugin.shared().entry("い"),
+            None,
+            "the repeat pass records nothing"
+        );
+
+        rig.ok(json!({"action": "stop"})).await;
+        assert!(!rig.plugin.claims(&turn("Ah.")));
+    }
+
+    #[tokio::test]
+    async fn the_recall_pass_records_results_and_the_end_hands_back() {
+        let config = Config {
+            new_per_day: 1,
+            ..Config::default()
+        };
+        let rig = rig_scoring(config, crate::score::fake::Fake::saying("こんにちわ"));
+        let out = rig.ok(json!({"action": "start"})).await;
+        assert!(
+            out.contains("one word today. Repeat after me: 「こんにちは」."),
+            "{out}"
+        );
+        let reply = rig.plugin.answer(turn("Konnichiwa.")).await;
+        assert!(
+            reply
+                .speech
+                .contains("How do you say \"Hello / Good afternoon\"?"),
+            "{}",
+            reply.speech
+        );
+        let reply = rig.plugin.answer(turn("Konnichiwa.")).await;
+        assert!(reply.speech.contains("1 of 1 right"), "{}", reply.speech);
+        assert_eq!(rig.plugin.shared().entry("こんにちは").unwrap().correct, 1);
+        assert!(
+            !rig.plugin.claims(&turn("Konnichiwa.")),
+            "the drill is over"
+        );
+        assert_eq!(
+            rig.plugin.note().as_deref(),
+            Some("Japanese practice on (words). Today: 1 done, 1 correct.")
+        );
     }
 
     #[tokio::test]

@@ -258,6 +258,7 @@ vocabulary = ["Nvidia", "Saigon"]
 
 [tts]
 kanji_language = "ja"          # language of kanji-only text with no kana around it: "ja" | "zh"
+japanese_speed = 1.0           # speed of the Japanese voice (VOICEVOX), 0.5–1.5; separate from speed
 
 [tts.voices]                   # voices for other languages: "kokoro:<voice>", "system:<macOS voice>", "openai:<voice>", "voicevox:<speaker>/<style>"
 ja = "voicevox:No.7/アナウンス"   # natural Japanese (emily models download voicevox); falls back to "system:Kyoko" if not installed

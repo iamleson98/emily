@@ -150,12 +150,8 @@ Result:
 - [x] Accent check on VOICEVOX audio with deliberate wrong accents (works for はし; あめ inconclusive)
 - [ ] Duration check for long vowels
 - [ ] **Your recordings** → final thresholds, go/no-go per check
-- [ ] Choose the Rust runtime for the scorer. VOICEVOX ships its own onnxruntime, loaded dynamically, and Emily links sherpa-onnx's statically. Options:
-  - reuse VOICEVOX's runtime through `ort` with dynamic loading;
-  - or run the scorer in `tract` (pure Rust).
-
-  Measure both.
-- [ ] Delete the losing models (base, ReazonSpeech, fp32 large, Suzumatsu voice) and the Python venv
+- [x] Rust runtime for the scorer: the ONNX Runtime 1.17.1 that sherpa-onnx already links statically, called through its C API (`plugins/japanese/src/score/ort.rs`). No second runtime, no download.
+- [x] Deleted the losing models (base, ReazonSpeech, fp32 large, Suzumatsu and Himari voices) and the Python venv (2026-12-01). Kept: the int8 scorer (now in `models/ja-scorer`), VOICEVOX test files, the No.7 reference clips for `record.py`, and the synthetic Kyoko takes for the bench.
 
 ### Phase 1 — plugin system + voice
 
@@ -163,11 +159,18 @@ Result:
 - `voicevox` TTS backend in `emily-tts`; Japanese everywhere uses No.7.
 - Tutor plugin, first part: practice tool, ListenPolicy, card, content pack, activities without scoring.
 
-### Phase 2 — scoring
+### Phase 2 — scoring (built 2026-12-01)
 
-- `emily-japanese` scorer module: alignment, competing mistakes, durations, YIN pitch.
-- `handle_turn` drills with template feedback; mora map card.
-- Tests use synthetic VOICEVOX fixtures with injected mistakes, never private recordings.
+Why it mattered: the first real lessons showed whisper writing short Japanese as English (い, う, え → "E."; し → "Sir."), so the model praised attempts it could not judge.
+
+- [x] Scorer (`score/`): CTC Viterbi, competing mistakes, plus every kana of the same row and column for targets of 1–3 moras (い said as え). Strictness `gentle`/`normal`/`strict` = margin 7/5/3.
+- [x] Drill (`drill.rs`) that runs without the model: repeat pass, then a recall pass (read the kana / say the word from English) that alone is recorded; one retry with a precise hint; "again", "slower", "skip", "I don't know"; mora map and set summary cards; shape hints for kana (`hints.rs`).
+- [x] Attempt vs question (`heard.rs`) from transcript words and speech length; questions go to the model, whose note says where the drill is.
+- [x] `tts.japanese_speed` (default 1.0), separate from `tts.speed`.
+- [x] Rust scorer on the real model, synthetic takes (`bench_on_the_test_set`), strictness normal: Kyoko 21/26 caught, 1/55 false alarms; VOICEVOX No.7 21/26 caught, 3/55 (Python bench: 21/26, 4/55). The row/column check is for single kana only and "vowel too long" is not checked: both raised false alarms on right takes.
+- [ ] Durations for long vowels, YIN pitch on words.
+- [ ] Tune margins on the user's recordings.
+- [ ] Ship the model: host the int8 file (needs the user's OK to publish) and add `emily models download ja-scorer`. Until then it is copied by hand.
 
 ### Phase 3 — progress
 
