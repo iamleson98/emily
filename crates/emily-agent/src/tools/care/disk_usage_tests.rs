@@ -335,7 +335,7 @@ async fn duplicate_files_are_reported_never_removed() {
         .unwrap();
     assert!(
         out.starts_with(
-            "I found 1 group of identical files; removing the extra copies would free about 6"
+            "I found 1 group of identical files; removing the extra copies would free up to 6"
         ),
         "{out}"
     );
@@ -379,4 +379,33 @@ async fn an_unknown_action_is_refused() {
             .contains("action must be usage, largest_files or duplicates"),
         "{e}"
     );
+}
+
+#[tokio::test]
+async fn files_that_are_only_in_the_cloud_are_counted_and_not_compared() {
+    let fx = fixture(&[]);
+    for p in ["Downloads/a.iso", "Documents/a copy.iso"] {
+        let path = fx.home.join(p);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![5u8; 3_000_000]).unwrap();
+    }
+    // Two files that claim 3 MB and hold nothing here (like iCloud files not downloaded).
+    for p in ["Documents/cloud1.iso", "Desktop/cloud2.iso"] {
+        let path = fx.home.join(p);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(3_000_000)
+            .unwrap();
+    }
+    let out = limited(&fx, LIMIT, BIG_FILE, 2_000_000)
+        .call(json!({"action": "duplicates"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(
+        out.contains("2 iCloud files not on this Mac were not compared."),
+        "{out}"
+    );
+    assert!(out.contains("would free up to 3"), "{out}");
+    assert!(!out.contains("cloud1") && !out.contains("cloud2"), "{out}");
 }

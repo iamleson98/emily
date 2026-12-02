@@ -357,6 +357,44 @@ impl Transfer {
     }
 }
 
+/// A binary property list holding an array with one string, which is how Finder keeps
+/// `kMDItemWhereFroms` (an XML one is not shown in Get Info). `None` for an address that is not
+/// plain ASCII or is too long for this small writer.
+fn where_from_bplist(url: &str) -> Option<Vec<u8>> {
+    let text = url.as_bytes();
+    if !url.is_ascii() || text.len() > 60_000 {
+        return None;
+    }
+    let mut out = b"bplist00".to_vec();
+    // Object 0: an array of one object (object 1).
+    let array = out.len();
+    out.extend([0xA1, 0x01]);
+    // Object 1: an ASCII string.
+    let string = out.len();
+    if text.len() < 15 {
+        out.push(0x50 | text.len() as u8);
+    } else {
+        out.push(0x5F);
+        if text.len() < 256 {
+            out.extend([0x10, text.len() as u8]);
+        } else {
+            out.push(0x11);
+            out.extend((text.len() as u16).to_be_bytes());
+        }
+    }
+    out.extend(text);
+    // The offsets of the two objects, two bytes each, and the trailer.
+    let table = out.len();
+    out.extend((array as u16).to_be_bytes());
+    out.extend((string as u16).to_be_bytes());
+    out.extend([0u8; 5]);
+    out.extend([0, 2, 1]); // sort version, offset size, object reference size
+    out.extend(2u64.to_be_bytes()); // objects
+    out.extend(0u64.to_be_bytes()); // the top object
+    out.extend((table as u64).to_be_bytes());
+    Some(out)
+}
+
 /// A file name as it is spoken: at most [`SPOKEN_NAME`] characters.
 fn spoken_name(name: &str) -> String {
     if name.chars().count() <= SPOKEN_NAME {
@@ -622,21 +660,17 @@ impl Transfer {
         let mut shown = from.clone();
         shown.set_query(None);
         shown.set_fragment(None);
-        let escaped = shown
-            .as_str()
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        let plist = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><array><string>{escaped}</string></array></plist>"
-        );
+        let Some(plist) = where_from_bplist(shown.as_str()) else {
+            return;
+        };
+        let hex: String = plist.iter().map(|b| format!("{b:02x}")).collect();
         let path = path.to_string_lossy();
         // Nothing depends on it: a failure is not worth stopping for.
         let _ = self
             .care
             .exec(
                 "xattr",
-                &["-w", "com.apple.metadata:kMDItemWhereFroms", &plist, &path],
+                &["-wx", "com.apple.metadata:kMDItemWhereFroms", &hex, &path],
                 Duration::from_secs(10),
             )
             .await;

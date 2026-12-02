@@ -508,17 +508,24 @@ async fn discover(
             blocking(move || children_item(&home, def, ".Trash", &lim, &|_, _| true)).await
         }
         "user_caches" => user_caches(care, def, limit).await,
-        "dev_caches" => blocking(move || dev_caches(&home, def, &lim)).await,
+        "dev_caches" => {
+            // A running Gradle daemon is using its cache. When that cannot be found out, the
+            // cache stays too.
+            let gradle_busy = match care
+                .exec("pgrep", &["-f", "GradleDaemon"], Duration::from_secs(5))
+                .await
+            {
+                Ok(out) => out.ok && !out.stdout.trim().is_empty(),
+                Err(_) => true,
+            };
+            blocking(move || dev_caches(&home, def, gradle_busy, &lim)).await
+        }
         "project_builds" => {
             let project = care.project.get();
             let now = care.now();
             blocking(move || project_builds(&home, project.as_deref(), now, def, &lim)).await
         }
-        "pnpm_store" => Ok(care.has("pnpm").then(|| {
-            let mut item = Item::new(def);
-            item.count = 1;
-            item
-        })),
+        "pnpm_store" => pnpm_item(care, def, limit).await,
         "old_logs" => {
             let now = care.now();
             blocking(move || old_logs(&home, now, def, &lim)).await
@@ -584,12 +591,15 @@ fn cache_is_offered(name: &str, running: &[super::RunningApp]) -> bool {
         (!id.is_empty()
             && (lower == id
                 || lower.starts_with(&format!("{id}."))
+                // The folder is named by the front of the identifier (`com.google`), or by one
+                // label of it.
+                || id.starts_with(&format!("{lower}."))
                 || id.split('.').any(|label| label == lower)))
             || lower == app.name.to_lowercase()
     })
 }
 
-fn dev_caches(home: &Path, def: &'static Def, limit: &Limit) -> Option<Item> {
+fn dev_caches(home: &Path, def: &'static Def, gradle_busy: bool, limit: &Limit) -> Option<Item> {
     let mut roots = Vec::new();
     for rel in [
         ".npm/_cacache",
@@ -602,6 +612,9 @@ fn dev_caches(home: &Path, def: &'static Def, limit: &Limit) -> Option<Item> {
         ".cargo/registry/src",
         "Library/Developer/CoreSimulator/Caches",
     ] {
+        if rel == ".gradle/caches" && gradle_busy {
+            continue;
+        }
         if let Some(root) = safe_root(home, rel) {
             roots.push(root);
         }
@@ -611,6 +624,11 @@ fn dev_caches(home: &Path, def: &'static Def, limit: &Limit) -> Option<Item> {
     }
     let mut item = item_from_paths(def, roots.clone(), roots.clone(), limit);
     item.roots = roots;
+    if gradle_busy && safe_root(home, ".gradle/caches").is_some() {
+        item.detail =
+            "The Gradle cache is left alone: a Gradle daemon is running, or I could not check."
+                .into();
+    }
     Some(item)
 }
 
@@ -842,6 +860,46 @@ async fn drop_recently_opened(care: &Care, paths: Vec<PathBuf>, now: SystemTime)
         })
         .map(|(path, _)| path)
         .collect()
+}
+
+/// The pnpm store, when pnpm is installed: its size is measured, so what a prune frees can be
+/// told afterwards. Only measured, never deleted from here: pnpm does the pruning.
+async fn pnpm_item(
+    care: &Care,
+    def: &'static Def,
+    limit: &Limit,
+) -> Result<Option<Item>, AgentError> {
+    if !care.has("pnpm") {
+        return Ok(None);
+    }
+    let mut item = Item::new(def);
+    item.count = 1;
+    let path = care
+        .exec("pnpm", &["store", "path"], Duration::from_secs(20))
+        .await
+        .ok()
+        .filter(|o| o.ok)
+        .map(|o| PathBuf::from(o.stdout.trim()));
+    // Only a place under home is measured.
+    let store = path
+        .filter(|p| p.is_absolute())
+        .and_then(|p| p.canonicalize().ok())
+        .filter(|p| p.starts_with(&care.home) && p.is_dir());
+    if let Some(store) = store {
+        let lim = limit.clone();
+        let target = store.clone();
+        let m = blocking(move || super::walk::measure(&target, None, &lim)).await?;
+        item.roots = vec![store.clone()];
+        item.targets = vec![Target {
+            path: store,
+            bytes: m.bytes,
+        }];
+        item.bytes = Some(m.bytes);
+        item.partial = m.partial;
+        item.upper_bound = !m.partial;
+        item.unreadable = m.unreadable;
+    }
+    Ok(Some(item))
 }
 
 async fn brew_item(care: &Care, def: &'static Def) -> Result<Option<Item>, AgentError> {
@@ -1186,8 +1244,9 @@ async fn run_command_item(
                 .sum::<u64>()
         })
     };
-    // Simulators: the size freed is what their folders took before.
-    let simulators = staged.def.id == "simulators";
+    // Simulators and the pnpm store: the size freed is what their folders took before.
+    let simulators =
+        matches!(staged.def.id, "simulators" | "pnpm_store") && !now.targets.is_empty();
     let paths: Vec<PathBuf> = now.targets.iter().map(|t| t.path.clone()).collect();
     let before = if simulators {
         measure_targets(paths.clone()).await?

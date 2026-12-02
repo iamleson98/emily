@@ -290,15 +290,20 @@ impl UninstallApp {
         })
     }
 
-    /// Whether the app is running now.
-    async fn is_running(&self, app: &App) -> Result<bool, AgentError> {
+    /// The running process that belongs to the app, if one runs: the app itself or one of its
+    /// helpers (a bundle identifier that starts with the app's). Gives that process's name, so
+    /// that it can be quit.
+    async fn running_as(&self, app: &App) -> Result<Option<String>, AgentError> {
         let running = self.care.running_apps().await?;
         let helper_prefix = format!("{}.", app.id.to_ascii_lowercase());
-        Ok(running.iter().any(|r| {
-            same(&r.id, &app.id)
-                || r.id.to_ascii_lowercase().starts_with(&helper_prefix)
-                || same(&r.name, &app.name)
-        }))
+        Ok(running
+            .iter()
+            .find(|r| {
+                same(&r.id, &app.id)
+                    || r.id.to_ascii_lowercase().starts_with(&helper_prefix)
+                    || same(&r.name, &app.name)
+            })
+            .map(|r| r.name.clone()))
     }
 
     /// The exact-match leftovers, measured.
@@ -505,7 +510,7 @@ impl Tool for UninstallApp {
             require_confirmation(ctx)?;
         }
         let app = or_cancelled(&ctx.cancel, self.find_app(str_field(&input, "name")?)).await??;
-        let running = or_cancelled(&ctx.cancel, self.is_running(&app)).await?;
+        let running = or_cancelled(&ctx.cancel, self.running_as(&app)).await?;
         let limit = Limit {
             deadline: Instant::now() + LIMIT,
             cancel: ctx.cancel.clone(),
@@ -515,10 +520,15 @@ impl Tool for UninstallApp {
         let cask = or_cancelled(&ctx.cancel, self.cask_of(&app)).await?;
         let left_bytes: u64 = left.iter().map(|l| l.bytes).sum();
 
-        if running.as_ref().is_ok_and(|r| *r) {
+        if let Ok(Some(process)) = &running {
+            let who = if same(process, &app.name) {
+                String::new()
+            } else {
+                format!(" (\"{process}\" is running)")
+            };
             let text = format!(
-                "{} is running, so I did not touch it. Tell the user it has to be quit first and \
-                 offer to quit it (the apps tool can); then try again.",
+                "{} is running{who}, so I did not touch it. Tell the user it has to be quit first \
+                 and offer to quit it: the apps tool can quit \"{process}\"; then try again.",
                 app.name
             );
             return if remove {
@@ -616,9 +626,9 @@ impl Tool for UninstallApp {
                     app.name
                 )));
             }
-            if this.is_running(&app).await? {
+            if let Some(process) = this.running_as(&app).await? {
                 return Err(AgentError::tool(format!(
-                    "{} is running now, so I did not touch it. It has to be quit first",
+                    "{} is running now (\"{process}\"), so I did not touch it. It has to be quit first",
                     app.name
                 )));
             }
@@ -823,11 +833,35 @@ impl UninstallApp {
             .care
             .spotlight_dates(&top, &["kMDItemLastUsedDate"])
             .await;
+        // Which of them are Apple's: their bundle identifier says so.
+        let mut apple = Vec::new();
+        for path in &top {
+            let plist = path.join("Contents/Info.plist");
+            let id = self
+                .care
+                .exec(
+                    "plutil",
+                    &[
+                        "-extract",
+                        "CFBundleIdentifier",
+                        "raw",
+                        "-o",
+                        "-",
+                        &plist.to_string_lossy(),
+                    ],
+                    Duration::from_secs(5),
+                )
+                .await
+                .ok()
+                .filter(|o| o.ok)
+                .map(|o| o.stdout.trim().to_ascii_lowercase());
+            apple.push(id.is_some_and(|id| id.starts_with("com.apple.")));
+        }
         let mut out = format!(
             "The {} biggest apps, with when each was last used (Spotlight):",
             rows.len()
         );
-        for ((path, bytes), when) in rows.iter().zip(dates) {
+        for (((path, bytes), when), is_apple) in rows.iter().zip(dates).zip(apple) {
             let name = path
                 .file_stem()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -836,8 +870,9 @@ impl UninstallApp {
                 |d| d.format("%Y-%m-%d").to_string(),
             );
             out.push_str(&format!(
-                "\n- {}: {}, last used {used}",
+                "\n- {}{}: {}, last used {used}",
                 summary_excerpt(&name, 40),
+                if is_apple { " (part of macOS)" } else { "" },
                 human_size(*bytes)
             ));
         }

@@ -522,7 +522,17 @@ fn undo_blocking(
                     }
                     std::fs::rename(t, &entry.path)
                         .map_err(|e| err(format!("could not put it back: {e}")))?;
-                    Ok(format!("put {label} back from the Trash"))
+                    // A launch agent is read when the user logs in.
+                    let again = if entry
+                        .path
+                        .components()
+                        .any(|c| c.as_os_str() == "LaunchAgents")
+                    {
+                        "; it starts again at next login"
+                    } else {
+                        ""
+                    };
+                    Ok(format!("put {label} back from the Trash{again}"))
                 }
                 // It was there once and is gone: the Trash was emptied, or it was put back.
                 Some(_) => Ok(format!(
@@ -831,6 +841,16 @@ mod tests {
         let said = undo_blocking(&env, &entry(Some(root.join("Trash/here"))), false).unwrap();
         assert_eq!(said, "put Slack back from the Trash");
         assert!(root.join("Slack.app").exists());
+        // A launch agent is only read at login.
+        std::fs::create_dir_all(root.join("Trash/agent")).unwrap();
+        let mut agent = entry(Some(root.join("Trash/agent")));
+        agent.path = root.join("Library/LaunchAgents/x.plist");
+        agent.label = "Slack leftover LaunchAgents/x.plist".into();
+        let said = undo_blocking(&env, &agent, false).unwrap();
+        assert_eq!(
+            said,
+            "put Slack leftover LaunchAgents/x.plist back from the Trash; it starts again at next login"
+        );
     }
 
     #[test]

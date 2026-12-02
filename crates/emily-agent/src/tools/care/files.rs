@@ -8,6 +8,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::Metadata;
 use std::io::Read;
+use std::os::macos::fs::MetadataExt as MacMetadataExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -41,8 +42,25 @@ pub(super) struct Big {
 #[derive(Debug, Default)]
 pub(super) struct Notes {
     pub unreadable: Vec<PathBuf>,
-    /// The walk stopped early (time or cancel).
+    /// The walk stopped early (time or cancel), or looked at fewer files than there were.
     pub partial: bool,
+    /// Big files whose content is not on this Mac (iCloud Drive keeps them in the cloud):
+    /// reading one would download it, so none was opened.
+    pub not_local: usize,
+}
+
+/// `SF_DATALESS`: the file's content is not on this disk (`st_flags`).
+const SF_DATALESS: u32 = 0x4000_0000;
+
+fn flags_say_dataless(flags: u32) -> bool {
+    flags & SF_DATALESS != 0
+}
+
+/// Whether a file's content is not on this Mac: it has the dataless flag, or it claims a size
+/// but takes no space. Reading such a file could download it from iCloud. Decided from the
+/// file's metadata alone.
+pub(super) fn is_dataless(meta: &Metadata) -> bool {
+    flags_say_dataless(meta.st_flags()) || (meta.blocks() == 0 && meta.len() > 0)
 }
 
 /// Visit every file below `root` that a report may name.
@@ -166,13 +184,34 @@ pub(super) fn duplicates(
     min: u64,
     limit: &Limit,
 ) -> (Vec<DuplicateGroup>, Notes) {
+    duplicates_capped(roots, home, min, MAX_CANDIDATES, limit)
+}
+
+/// [`duplicates`] looking at no more than `max_candidates` files.
+fn duplicates_capped(
+    roots: &[PathBuf],
+    home: &Path,
+    min: u64,
+    max_candidates: usize,
+    limit: &Limit,
+) -> (Vec<DuplicateGroup>, Notes) {
     let mut notes = Notes::default();
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut count = 0usize;
+    let (mut not_local, mut capped) = (0usize, false);
     for root in roots {
         walk_files(root, home, limit, &mut notes, |path, meta| {
-            if meta.len() < min || count >= MAX_CANDIDATES {
+            if meta.len() < min {
+                return;
+            }
+            // Never open what is not on this Mac: that would download it.
+            if is_dataless(meta) {
+                not_local += 1;
+                return;
+            }
+            if count >= max_candidates {
+                capped = true;
                 return;
             }
             // Two names of one file are not two copies.
@@ -186,6 +225,9 @@ pub(super) fn duplicates(
                 .push(path.to_path_buf());
         });
     }
+    notes.not_local = not_local;
+    // Files beyond the limit were not compared: the answer is not complete.
+    notes.partial |= capped;
     let mut groups = Vec::new();
     'sizes: for (bytes, paths) in by_size.into_iter().filter(|(_, p)| p.len() > 1) {
         let mut by_head: HashMap<Digest32, Vec<PathBuf>> = HashMap::new();
@@ -265,6 +307,67 @@ mod tests {
             .collect();
         assert_eq!(names, ["b.bin", "a.mov"], "{rows:?}");
         assert!(!notes.partial && notes.unreadable.is_empty());
+    }
+
+    #[test]
+    fn a_file_whose_content_is_not_on_this_mac_is_never_opened_or_compared() {
+        let tmp = TempDir::new("care-dups-cloud");
+        let home = tmp.path().canonicalize().unwrap();
+        let size = 3_000_000u64;
+        // A real copy and a file that claims the same size but holds nothing (a sparse file has
+        // no blocks, like an iCloud file that is only in the cloud).
+        big(&home.join("Documents/real.iso"), size as usize, 4);
+        let ghost = home.join("Documents/ghost.iso");
+        std::fs::File::create(&ghost)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let meta = ghost.symlink_metadata().unwrap();
+        assert!(
+            is_dataless(&meta),
+            "blocks {} len {}",
+            meta.blocks(),
+            meta.len()
+        );
+        assert!(!is_dataless(
+            &home.join("Documents/real.iso").symlink_metadata().unwrap()
+        ));
+        let (groups, notes) = duplicates(&[home.join("Documents")], &home, 2_000_000, &limit());
+        assert!(groups.is_empty(), "{groups:?}");
+        assert_eq!(notes.not_local, 1);
+        // An empty file is not "not local".
+        std::fs::write(home.join("Documents/empty"), "").unwrap();
+        assert!(!is_dataless(
+            &home.join("Documents/empty").symlink_metadata().unwrap()
+        ));
+    }
+
+    #[test]
+    fn the_dataless_flag_is_recognised() {
+        assert!(flags_say_dataless(0x4000_0000));
+        assert!(flags_say_dataless(0x4000_0020));
+        assert!(!flags_say_dataless(0x0000_0020));
+        assert!(!flags_say_dataless(0));
+    }
+
+    #[test]
+    fn a_search_with_too_many_candidates_says_it_is_incomplete() {
+        let tmp = TempDir::new("care-dups-cap");
+        let home = tmp.path().canonicalize().unwrap();
+        // Three candidates are compared at most here.
+        for i in 0..5 {
+            big(
+                &home.join(format!("Documents/f{i}.bin")),
+                3_000_000,
+                i as u8,
+            );
+        }
+        let (_, notes) =
+            duplicates_capped(&[home.join("Documents")], &home, 2_000_000, 3, &limit());
+        assert!(notes.partial);
+        let (_, notes) =
+            duplicates_capped(&[home.join("Documents")], &home, 2_000_000, 10, &limit());
+        assert!(!notes.partial);
     }
 
     #[test]

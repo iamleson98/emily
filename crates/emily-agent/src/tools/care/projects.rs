@@ -4,6 +4,7 @@
 //! environment also needs its own `pyvenv.cfg` and a lock or requirements file beside it,
 //! because without one it cannot be rebuilt.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -100,6 +101,27 @@ fn has_any(dir: &Path, names: &[&str]) -> bool {
     names.iter().any(|n| is_file(&dir.join(n)))
 }
 
+/// Whether the `.gitignore` of `project` has a line that ignores the folder `name`: `name`,
+/// `name/`, `/name` or `/name/`.
+fn gitignore_lists(project: &Path, name: &str) -> bool {
+    let path = project.join(".gitignore");
+    if !is_file(&path) {
+        return false;
+    }
+    let Ok(text) = std::fs::read(&path) else {
+        return false;
+    };
+    // A huge file is not a .gitignore worth trusting.
+    if text.len() > 1024 * 1024 {
+        return false;
+    }
+    String::from_utf8_lossy(&text).lines().any(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix('/').unwrap_or(line);
+        line.strip_suffix('/').unwrap_or(line) == name
+    })
+}
+
 /// Whether `dir` holds a requirements file or a lock file for Python packages.
 fn has_python_lock(dir: &Path) -> bool {
     if has_any(dir, &["poetry.lock", "Pipfile.lock", "uv.lock"]) {
@@ -130,7 +152,7 @@ fn verdict(project: &Path, name: &str) -> Verdict {
     let ok = match name {
         "node_modules" | ".next" => has_any(project, &["package.json"]),
         "target" => is_file(&dir.join("CACHEDIR.TAG")) || has_any(project, &["Cargo.toml"]),
-        "Pods" => has_any(project, &["Podfile"]),
+        "Pods" => has_any(project, &["Podfile.lock"]),
         ".gradle" => has_any(
             project,
             &[
@@ -140,15 +162,9 @@ fn verdict(project: &Path, name: &str) -> Verdict {
                 "settings.gradle.kts",
             ],
         ),
-        "build" => has_any(
-            project,
-            &[
-                "package.json",
-                "build.gradle",
-                "build.gradle.kts",
-                "CMakeLists.txt",
-            ],
-        ),
+        // A folder called `build` is often checked-in source: only CMake's own cache or the
+        // project's `.gitignore` proves it is output.
+        "build" => is_file(&dir.join("CMakeCache.txt")) || gitignore_lists(project, "build"),
         ".venv" | "venv" => {
             if !is_file(&dir.join("pyvenv.cfg")) {
                 return Verdict::No;
@@ -166,6 +182,27 @@ fn verdict(project: &Path, name: &str) -> Verdict {
     } else {
         Verdict::No
     }
+}
+
+/// The newest time a build folder, or anything directly in it, was modified or changed (a
+/// changed time cannot be set back). `None` when it cannot be read or the walk was stopped.
+fn build_touched(build: &Path, limit: &Limit) -> Option<SystemTime> {
+    let mut newest = SystemTime::UNIX_EPOCH;
+    let mut fold = |meta: &std::fs::Metadata| {
+        let changed =
+            SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(meta.ctime()).unwrap_or(0));
+        for t in [meta.modified().ok(), Some(changed)].into_iter().flatten() {
+            newest = newest.max(t);
+        }
+    };
+    fold(&build.symlink_metadata().ok()?);
+    for entry in std::fs::read_dir(build).ok()?.flatten() {
+        if limit.hit() {
+            return None;
+        }
+        fold(&entry.path().symlink_metadata().ok()?);
+    }
+    Some(newest)
 }
 
 /// The newest modification time of anything in `project` except its build folders. `None` when
@@ -235,8 +272,13 @@ pub(super) fn find(roots: Vec<PathBuf>, idle: Duration, now: SystemTime, limit: 
                 }
             }
             if !rebuildable.is_empty() {
-                let idle_enough = newest_source(&dir, limit)
-                    .is_some_and(|t| now.duration_since(t).is_ok_and(|age| age > idle));
+                // Nothing in the project, and nothing in or on its build folders, may be recent:
+                // a fresh install or build in an old project means someone is using it.
+                let old_enough = |t: SystemTime| now.duration_since(t).is_ok_and(|age| age > idle);
+                let idle_enough = newest_source(&dir, limit).is_some_and(old_enough)
+                    && rebuildable
+                        .iter()
+                        .all(|b| build_touched(b, limit).is_some_and(old_enough));
                 if idle_enough {
                     candidates.extend(rebuildable.into_iter().map(|b| (b, dir.clone())));
                 }
@@ -283,6 +325,25 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             cancel: Default::default(),
         }
+    }
+
+    /// The clock of these tests: 200 days ahead, so that what the tests create (whose changed
+    /// time is now and cannot be set back) is old, unless a test marks it as recent.
+    fn late() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(200 * 24 * 3600)
+    }
+
+    /// Mark a path as touched one day before [`late`].
+    fn recent(path: &Path) {
+        let t = late() - Duration::from_secs(24 * 3600);
+        File::open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(t).set_accessed(t))
+            .unwrap();
+    }
+
+    fn idle() -> Duration {
+        Duration::from_secs(IDLE_DAYS * 24 * 3600)
     }
 
     fn put(path: &Path, bytes: usize) {
@@ -346,6 +407,10 @@ mod tests {
         // A recent project.
         put(&home.join("Developer/fresh/package.json"), 10);
         put(&home.join("Developer/fresh/node_modules/x.js"), 50_000);
+        // Touched a day ago (by the clock of this test).
+        for f in ["package.json", "node_modules/x.js", "node_modules", ""] {
+            recent(&home.join("Developer/fresh").join(f));
+        }
         for old in ["web", "rs", "misc", "odd", "py", "py2", "py3"] {
             age_tree(&home.join("Developer").join(old), 90);
         }
@@ -354,7 +419,7 @@ mod tests {
         let found = find(
             roots,
             Duration::from_secs(IDLE_DAYS * 24 * 3600),
-            SystemTime::now(),
+            late(),
             &limit(),
         );
         let got = names(&found, &home);
@@ -373,6 +438,98 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_called_build_needs_proof_that_it_is_output() {
+        let tmp = TempDir::new("care-projects-build");
+        let home = tmp.path().canonicalize().unwrap();
+        // Checked-in source called `build`, next to a manifest: not output.
+        put(&home.join("code/tracked/package.json"), 10);
+        put(&home.join("code/tracked/build/scripts/make.js"), 5_000);
+        // The same, listed in .gitignore in each of its spellings.
+        for (name, line) in [
+            ("a", "build"),
+            ("b", "build/"),
+            ("c", "/build"),
+            ("d", "/build/"),
+        ] {
+            put(&home.join(format!("code/{name}/package.json")), 10);
+            put(&home.join(format!("code/{name}/.gitignore")), 10);
+            std::fs::write(
+                home.join(format!("code/{name}/.gitignore")),
+                format!("# output\nnode_modules/\n{line}\n"),
+            )
+            .unwrap();
+            put(&home.join(format!("code/{name}/build/out.js")), 5_000);
+        }
+        // `builds` or `rebuild` in .gitignore is not `build`.
+        put(&home.join("code/e/package.json"), 10);
+        std::fs::write(
+            home.join("code/e/.gitignore"),
+            "builds\nrebuild/\n/build-old\n",
+        )
+        .unwrap();
+        put(&home.join("code/e/build/out.js"), 5_000);
+        // CMake's own cache proves it.
+        put(&home.join("code/cmake/CMakeLists.txt"), 10);
+        put(&home.join("code/cmake/build/CMakeCache.txt"), 10);
+        put(&home.join("code/cmake/build/obj.o"), 5_000);
+        // A CMake project whose `build` has no cache: not proven.
+        put(&home.join("code/nocache/CMakeLists.txt"), 10);
+        put(&home.join("code/nocache/build/hand-written.cmake"), 5_000);
+        age_tree(&home.join("code"), 90);
+        let found = find(search_roots(&home, None), idle(), late(), &limit());
+        assert_eq!(
+            names(&found, &home),
+            [
+                "code/a/build",
+                "code/b/build",
+                "code/c/build",
+                "code/cmake/build",
+                "code/d/build"
+            ]
+        );
+    }
+
+    #[test]
+    fn pods_need_a_lock_file_not_just_a_podfile() {
+        let tmp = TempDir::new("care-projects-pods");
+        let home = tmp.path().canonicalize().unwrap();
+        put(&home.join("src/a/Podfile"), 10);
+        put(&home.join("src/a/Pods/x/y.h"), 5_000);
+        put(&home.join("src/b/Podfile"), 10);
+        put(&home.join("src/b/Podfile.lock"), 10);
+        put(&home.join("src/b/Pods/x/y.h"), 5_000);
+        age_tree(&home.join("src"), 90);
+        let found = find(search_roots(&home, None), idle(), late(), &limit());
+        assert_eq!(names(&found, &home), ["src/b/Pods"]);
+    }
+
+    #[test]
+    fn a_fresh_install_in_an_old_project_means_it_is_in_use() {
+        let tmp = TempDir::new("care-projects-fresh-install");
+        let home = tmp.path().canonicalize().unwrap();
+        for name in ["old", "dir_touched", "child_touched", "deep_untouched"] {
+            put(&home.join(format!("code/{name}/package.json")), 10);
+            put(&home.join(format!("code/{name}/src/index.js")), 10);
+            put(
+                &home.join(format!("code/{name}/node_modules/dep/index.js")),
+                5_000,
+            );
+        }
+        age_tree(&home.join("code"), 90);
+        // `npm install` touched the folder itself.
+        recent(&home.join("code/dir_touched/node_modules"));
+        // ... or something directly in it.
+        recent(&home.join("code/child_touched/node_modules/dep"));
+        // Something deeper in it does not count (only the folder and its children are looked at).
+        recent(&home.join("code/deep_untouched/node_modules/dep/index.js"));
+        let found = find(search_roots(&home, None), idle(), late(), &limit());
+        assert_eq!(
+            names(&found, &home),
+            ["code/deep_untouched/node_modules", "code/old/node_modules"]
+        );
+    }
+
+    #[test]
     fn one_recent_file_keeps_the_whole_project() {
         let tmp = TempDir::new("care-projects-recent");
         let home = tmp.path().canonicalize().unwrap();
@@ -384,16 +541,17 @@ mod tests {
         let found = find(
             search_roots(&home, None),
             Duration::from_secs(IDLE_DAYS * 24 * 3600),
-            SystemTime::now(),
+            late(),
             &limit(),
         );
         assert_eq!(found.builds.len(), 1);
         // Someone edits a source file.
         put(&home.join("code/app/src/new.js"), 10);
+        recent(&home.join("code/app/src/new.js"));
         let found = find(
             search_roots(&home, None),
             Duration::from_secs(IDLE_DAYS * 24 * 3600),
-            SystemTime::now(),
+            late(),
             &limit(),
         );
         assert!(found.builds.is_empty(), "{:?}", found.builds);
@@ -420,7 +578,7 @@ mod tests {
         let found = find(
             search_roots(&home, None),
             Duration::from_secs(IDLE_DAYS * 24 * 3600),
-            SystemTime::now(),
+            late(),
             &limit(),
         );
         // Six levels down is found, seven is not; nothing through the link or in hidden folders.

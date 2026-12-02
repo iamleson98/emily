@@ -663,7 +663,7 @@ async fn an_app_macos_will_not_move_is_explained_and_nothing_else_is_touched() {
 }
 
 #[tokio::test]
-async fn helpers_of_the_app_count_as_the_app_running() {
+async fn helpers_of_the_app_count_as_the_app_running_and_are_named_so_they_can_be_quit() {
     let fx = fixture(&["plutil", "osascript"]);
     fx.runner.reply(
         "osascript",
@@ -676,6 +676,16 @@ async fn helpers_of_the_app_count_as_the_app_running() {
         .await
         .unwrap();
     assert!(out.contains("Slack is running"), "{out}");
+    assert!(out.contains("\"Slack Helper\" is running"), "{out}");
+    assert!(
+        out.contains("the apps tool can quit \"Slack Helper\""),
+        "{out}"
+    );
+    let e = tool(&fx)
+        .call(json!({"name": "Slack", "action": "remove"}), &ctx(&fx, 0))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("\"Slack Helper\""), "{e}");
 }
 
 #[tokio::test]
@@ -758,4 +768,17 @@ async fn the_list_shows_apps_by_size_with_their_last_use() {
     assert!(!out.contains("Hidden"), "only one level of folders: {out}");
     // Nothing was staged or run besides Spotlight.
     assert!(fx.reg.question().is_none());
+}
+
+#[tokio::test]
+async fn the_list_marks_apple_apps() {
+    let fx = fixture(&["plutil", "mdls"]);
+    let apps = fx.root.join("Applications");
+    make_app(&fx, &apps, "Chess", "com.apple.Chess");
+    fx.runner.reply("mdls", true, "(null)\0");
+    let out = tool(&fx)
+        .call(json!({"action": "list"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(out.contains("- Chess (part of macOS): "), "{out}");
 }

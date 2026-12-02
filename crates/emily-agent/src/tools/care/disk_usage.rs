@@ -473,7 +473,7 @@ impl DiskUsage {
         } else {
             let wasted: u64 = groups.iter().map(|g| g.wasted()).sum();
             lines.push(essential(format!(
-                "I found {} of identical files; removing the extra copies would free about {}.",
+                "I found {} of identical files; removing the extra copies would free up to {}.",
                 count_of(groups.len(), "group", "groups"),
                 human_size(wasted)
             )));
@@ -494,6 +494,16 @@ impl DiskUsage {
             lines.push(optional(
                 "Copies made with Finder's Duplicate can share space and free less. I only report: use delete_file to remove one.",
             ));
+        }
+        if notes.not_local > 0 {
+            lines.push(essential(if notes.not_local == 1 {
+                "1 iCloud file not on this Mac was not compared.".to_owned()
+            } else {
+                format!(
+                    "{} iCloud files not on this Mac were not compared.",
+                    notes.not_local
+                )
+            }));
         }
         self.finish_notes(&mut lines, &notes, partial);
         Ok((assemble(lines, MAX_CHARS), partial))

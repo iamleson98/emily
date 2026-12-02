@@ -880,10 +880,21 @@ async fn xcode_build_data_is_left_alone_while_xcode_runs() {
 
 #[tokio::test]
 async fn developer_caches_cover_the_wider_list_and_pnpm_is_a_command() {
-    let fx = fixture(&["osascript", "pnpm"]);
+    let fx = fixture(&["osascript", "pnpm", "pgrep"]);
     fx.runner.reply("osascript", true, "");
+    // No Gradle daemon (pgrep finds nothing and says so with a failure).
+    fx.runner.reply("pgrep -f GradleDaemon", false, "");
+    // The pnpm store is measured before and after the prune; the prune empties it.
+    let store = fx.home.join("Library/pnpm/store/v3");
+    file(&store.join("files/aa/pkg"), 300_000);
+    fx.runner
+        .reply("pnpm store path", true, &format!("{}\n", store.display()));
     fx.runner
         .reply("pnpm store prune", true, "Removed 12 packages\n");
+    let emptied = store.join("files");
+    fx.runner.effect("pnpm store prune", move || {
+        std::fs::remove_dir_all(&emptied).unwrap()
+    });
     for rel in [
         "Library/Caches/Yarn/v6/x",
         ".gradle/caches/modules/x",
@@ -903,10 +914,7 @@ async fn developer_caches_cover_the_wider_list_and_pnpm_is_a_command() {
         scan.contains("dev_caches: npm, pip, Yarn, uv, Go, Gradle and Cargo caches"),
         "{scan}"
     );
-    assert!(
-        scan.contains("pnpm_store: pnpm store, size not known"),
-        "{scan}"
-    );
+    assert!(scan.contains("pnpm_store: pnpm store, up to 3"), "{scan}");
     tool(&fx)
         .call(
             json!({"action": "clean", "ids": ["dev_caches", "pnpm_store"]}),
@@ -918,10 +926,7 @@ async fn developer_caches_cover_the_wider_list_and_pnpm_is_a_command() {
         panic!("did not run");
     };
     assert!(said.contains("cleared developer caches, freed"), "{said}");
-    assert!(
-        said.contains("cleared the pnpm store, freed an amount I could not measure"),
-        "{said}"
-    );
+    assert!(said.contains("cleared the pnpm store, freed 3"), "{said}");
     for rel in [
         "Library/Caches/Yarn",
         ".gradle/caches",
@@ -1006,4 +1011,48 @@ async fn the_total_leaves_out_what_only_goes_to_the_trash() {
         s.items.iter().filter_map(|i| i.bytes).sum()
     };
     assert!(with_downloads > total);
+}
+
+#[tokio::test]
+async fn the_gradle_cache_stays_while_a_gradle_daemon_runs_or_when_that_cannot_be_checked() {
+    for (programs, found) in [
+        (vec!["osascript", "pgrep"], true),
+        (vec!["osascript"], false),
+    ] {
+        let fx = fixture(&programs);
+        fx.runner.reply("osascript", true, "");
+        if found {
+            fx.runner.reply("pgrep -f GradleDaemon", true, "4242\n");
+        }
+        file(&fx.home.join(".gradle/caches/modules/x"), 100_000);
+        file(&fx.home.join(".cache/uv/x"), 100_000);
+        let scan = tool(&fx)
+            .call(json!({"action": "scan"}), &ctx(&fx, 0))
+            .await
+            .unwrap();
+        assert!(scan.contains("The Gradle cache is left alone"), "{scan}");
+        tool(&fx)
+            .call(
+                json!({"action": "clean", "ids": ["dev_caches"]}),
+                &ctx(&fx, 0),
+            )
+            .await
+            .unwrap();
+        let Resolution::Ran(_) = say(&fx, 1, "yes").await else {
+            panic!("did not run");
+        };
+        assert!(fx.home.join(".gradle/caches/modules/x").exists());
+        assert!(!fx.home.join(".cache/uv").exists());
+    }
+}
+
+#[test]
+fn a_cache_named_by_the_front_of_a_running_bundle_id_is_running() {
+    let running = vec![app("com.google.Chrome", "Google Chrome")];
+    // "com.google" is not a cache name we would offer, but the rule holds for any name.
+    assert!(!cache_is_offered("com.google", &running));
+    let running = vec![app("com.vendor.tool.helper", "Tool Helper")];
+    // A cache folder `com.vendor.tool` is the front of the helper's identifier.
+    assert!(!cache_is_offered("com.vendor.tool", &running));
+    assert!(cache_is_offered("com.vendor.other", &running));
 }

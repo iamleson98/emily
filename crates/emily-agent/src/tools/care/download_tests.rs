@@ -201,11 +201,14 @@ async fn it_asks_with_name_size_and_source_then_downloads_in_the_background() {
     );
     // Where it came from, without the query.
     assert!(
-        calls[1].starts_with("xattr -w com.apple.metadata:kMDItemWhereFroms <?xml")
-            && calls[1].contains("<string>http://127.0.0.1:")
-            && calls[1].contains("/files/ubuntu.iso</string>")
+        calls[1].starts_with("xattr -wx com.apple.metadata:kMDItemWhereFroms 62706c697374")
             && calls[1].ends_with("Downloads/ubuntu.iso"),
         "{calls:?}"
+    );
+    let written = String::from_utf8_lossy(&hex_bytes(&calls[1])).into_owned();
+    assert!(
+        written.contains("http://127.0.0.1:") && written.contains("/files/ubuntu.iso"),
+        "{written}"
     );
 }
 
@@ -575,6 +578,48 @@ async fn a_sub_agent_cannot_download_and_the_call_reaches_the_network_so_it_is_e
     assert_eq!(target.shown, "contact releases.ubuntu.com/x.iso");
 }
 
+/// The bytes of the hex argument of an `xattr -wx name HEX path` command line.
+fn hex_bytes(call: &str) -> Vec<u8> {
+    let hex = call.split(' ').nth(3).expect("a hex argument");
+    (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn the_origin_is_a_binary_plist_the_system_can_read() {
+    for url in [
+        "https://a.io/x",
+        "https://example.com/some/path/file.iso",
+        &format!("https://example.com/{}", "p".repeat(300)),
+    ] {
+        let bytes = where_from_bplist(url).unwrap();
+        assert!(bytes.starts_with(b"bplist00"));
+        // The real `plutil` reads it back (it only reads a file in a temp folder).
+        let plutil = std::path::Path::new("/usr/bin/plutil");
+        if !plutil.exists() {
+            continue;
+        }
+        let tmp = crate::testutil::TempDir::new("bplist");
+        let file = tmp.path().join("origin.plist");
+        std::fs::write(&file, &bytes).unwrap();
+        let out = std::process::Command::new(plutil)
+            .args(["-p"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{shown} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(shown.contains(url), "{shown}");
+        assert!(shown.trim_start().starts_with('['), "an array: {shown}");
+    }
+    assert!(where_from_bplist("https://exämple.com/").is_none());
+}
+
 fn sha256_hex(body: &[u8]) -> String {
     Sha256::digest(body)
         .iter()
@@ -812,12 +857,16 @@ async fn where_the_file_came_from_is_noted_without_the_query() {
         .unwrap();
     say(&fx, 1, "yes").await;
     finish(&fx).await;
-    let calls = fx.runner.calls.lock().unwrap().join("\n");
-    assert!(calls.contains("kMDItemWhereFroms"), "{calls}");
-    assert!(calls.contains("/f.bin</string>"), "{calls}");
+    let calls = fx.runner.calls.lock().unwrap().clone();
+    let origin = calls
+        .iter()
+        .find(|c| c.contains("kMDItemWhereFroms"))
+        .expect("the origin was noted");
+    let written = String::from_utf8_lossy(&hex_bytes(origin)).into_owned();
+    assert!(written.contains("/f.bin"), "{written}");
     assert!(
-        !calls.contains("SECRET") && !calls.contains("frag"),
-        "{calls}"
+        !written.contains("SECRET") && !written.contains("frag") && !origin.contains("SECRET"),
+        "{written}"
     );
 }
 
