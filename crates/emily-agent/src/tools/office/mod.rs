@@ -12,6 +12,9 @@
 pub mod calc;
 pub mod docx;
 pub mod read;
+// Used by `read_doc` where there is no `textutil`; tested everywhere.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) mod rtf;
 pub mod theme;
 pub mod xlsx;
 

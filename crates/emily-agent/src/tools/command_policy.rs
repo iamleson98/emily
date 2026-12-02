@@ -114,8 +114,32 @@ pub fn deletes(command: &str) -> bool {
 }
 
 /// Whether `command` can read outside the workspace: a path that starts with `/` or `~`, a `..`,
-/// or a program that reads system state (`mdfind`, `defaults`, ...). Errs towards yes.
+/// or a program that reads system state (`mdfind`, `defaults`, ...). Errs towards yes. On
+/// Windows also a drive (`C:\x`, `-Path:D:/y`), a rooted or network path (`\x`, `\\server`)
+/// and the profile through PowerShell (`$env:USERPROFILE`, `$HOME`, `GetFolderPath`).
 pub fn reads_outside_workspace(command: &str) -> bool {
+    reads_outside_rules(command, cfg!(windows))
+}
+
+/// Whether `word` names a Windows place outside the workspace (see [`reads_outside_workspace`]).
+fn windows_outside(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    let b = word.as_bytes();
+    let drive = (0..b.len().saturating_sub(1)).any(|i| {
+        b[i].is_ascii_alphabetic()
+            && b[i + 1] == b':'
+            && (i == 0 || matches!(b[i - 1], b'=' | b':' | b','))
+            && b.get(i + 2).is_none_or(|c| matches!(c, b'\\' | b'/'))
+    });
+    drive
+        || word.starts_with('\\')
+        || lower.contains("$env:")
+        || lower.contains("${env:")
+        || lower.contains("$home")
+        || lower.contains("getfolderpath")
+}
+
+fn reads_outside_rules(command: &str, windows: bool) -> bool {
     const SYSTEM_READERS: &[&str] = &[
         "mdfind",
         "defaults",
@@ -140,6 +164,7 @@ pub fn reads_outside_workspace(command: &str) -> bool {
                 || w.contains("=/")
                 || w.contains("=~")
                 || SYSTEM_READERS.contains(&base_name(w).as_str())
+                || (windows && windows_outside(w))
         })
 }
 
@@ -1326,7 +1351,30 @@ mod loose_tests {
         }
         for no in ["git status", "ls -la", "cat notes.txt", "python3 main.py"] {
             assert!(!reads_outside_workspace(no), "{no}");
+        } // Windows places (the rules run on every system).
+        for yes in [
+            "Get-Content C:\\Users\\me\\secret.txt",
+            "Get-ChildItem D:/",
+            "Get-ChildItem C:",
+            "Get-Content -Path:C:\\x",
+            "type \\\\server\\share\\x",
+            "Get-Content \\Windows\\win.ini",
+            "Get-Content $env:USERPROFILE\\x",
+            "Get-ChildItem $HOME",
+            "[Environment]::GetFolderPath('Desktop')",
+        ] {
+            assert!(reads_outside_rules(yes, true), "{yes}");
         }
+        for no in [
+            "Get-Content notes.txt",
+            "Get-ChildItem src\\lib",
+            "Invoke-WebRequest https://example.com",
+            "git status",
+        ] {
+            assert!(!reads_outside_rules(no, true), "{no}");
+        }
+        // macOS is unchanged: a drive-like word is no place there.
+        assert!(!reads_outside_rules("cat C:x", false));
     }
 
     #[test]

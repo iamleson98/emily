@@ -71,7 +71,20 @@ jobs:
           set -o pipefail
           # The test programs find the shared speech DLLs through PATH.
           export PATH="/c/emily-target/debug:$PATH"
+          # Tests note what they could not check here (and a few results) in this file.
+          export EMILY_CI_FACTS='C:\ci-log\facts.txt'
           cargo test --workspace --no-fail-fast 2>&1 | tee /c/ci-log/test.txt
+      # A passing test can still have skipped a check (no Recycle Bin, no symlink right...):
+      # those notes are shown as one notice.
+      - name: Test facts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if [ -s /c/ci-log/facts.txt ]; then
+            echo "::notice title=Test facts::$(sort -u /c/ci-log/facts.txt | tr -d '\r' | paste -sd'|' - | sed 's/|/ || /g')"
+          else
+            echo "::notice title=Test facts::none recorded"
+          fi
       # What the runner has (voices): shown as notices, since a skipped check passes quietly.
       - name: Windows facts
         if: ${{ !cancelled() }}

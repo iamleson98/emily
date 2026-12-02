@@ -46,7 +46,7 @@ use super::platform_paths::{
 };
 use super::project::ProjectState;
 use super::size;
-use super::undo::{UndoChange, UndoJournal};
+use super::undo::{TrashPlace, UndoChange, UndoJournal};
 use super::{Tool, ToolContext, str_field, summary_excerpt};
 use crate::confirm::PendingAction;
 use crate::error::AgentError;
@@ -354,8 +354,9 @@ pub fn resolve_user_path(
 
 /// Moves a path to the Trash (Windows: Recycle Bin) and says where it went, when that is
 /// known; replaced in tests.
-pub(crate) type TrashFn =
-    Arc<dyn Fn(PathBuf) -> BoxFuture<'static, Result<Option<PathBuf>, AgentError>> + Send + Sync>;
+pub(crate) type TrashFn = Arc<
+    dyn Fn(PathBuf) -> BoxFuture<'static, Result<Option<TrashPlace>, AgentError>> + Send + Sync,
+>;
 
 /// What the home-capable file tools share.
 #[derive(Clone)]
@@ -402,7 +403,6 @@ impl FileOps {
 
     /// Replace the Trash (tests must never trash anything real).
     #[cfg(test)]
-    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     pub(crate) fn with_trash(mut self, trash: TrashFn) -> Self {
         self.trash = trash;
         self
@@ -993,7 +993,7 @@ pub(crate) const TRASH_SCRIPT: &str = r#"function run(argv) {
 
 /// macOS: the JXA script above (`NSFileManager`); answers with the place in the Trash.
 #[cfg(target_os = "macos")]
-async fn move_to_trash(path: &Path) -> Result<Option<PathBuf>, AgentError> {
+async fn move_to_trash(path: &Path) -> Result<Option<TrashPlace>, AgentError> {
     let arg = path.to_string_lossy();
     let out = osa::run(
         osa::Lang::JavaScript,
@@ -1004,20 +1004,27 @@ async fn move_to_trash(path: &Path) -> Result<Option<PathBuf>, AgentError> {
     .await
     .map_err(|e| err(format!("could not move it to the Trash: {e}")))?;
     let place = out.trim();
-    Ok(place.starts_with('/').then(|| PathBuf::from(place)))
+    Ok(place
+        .starts_with('/')
+        .then(|| TrashPlace::Path(PathBuf::from(place))))
 }
 
 /// Windows (Recycle Bin) and other systems (the freedesktop Trash), through the `trash` crate
-/// (the path is one argument to its API; no shell is involved).
-/// The place in the bin is not reported, so an undo tells the user where to find it instead.
+/// (the path is one argument to its API; no shell is involved). Answers with the id of its
+/// item in the bin when it is found there, so an undo can restore exactly that item.
 #[cfg(not(target_os = "macos"))]
-async fn move_to_trash(path: &Path) -> Result<Option<PathBuf>, AgentError> {
+async fn move_to_trash(path: &Path) -> Result<Option<TrashPlace>, AgentError> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || trash::delete(&path))
+    let id = tokio::task::spawn_blocking(move || super::recycle_bin::delete(&path))
         .await
         .map_err(|e| err(format!("delete failed: {e}")))?
-        .map_err(|e| err(format!("could not move it to the Recycle Bin: {e}")))?;
-    Ok(None)
+        .map_err(|e| {
+            err(format!(
+                "could not move it to the {}: {e}",
+                platform_paths::trash_name()
+            ))
+        })?;
+    Ok(id.map(TrashPlace::BinItem))
 }
 
 /// Moves a file or folder to the Trash after confirmation.
@@ -1202,15 +1209,44 @@ async fn do_move(src: PathBuf, dst: PathBuf) -> Result<(), AgentError> {
     .map_err(|e| err(format!("move failed: {e}")))?
 }
 
-/// The macOS fixture: a fake home with `Library`, symlinks. (Windows has its own tests below.)
-#[cfg(all(test, unix))]
+/// A fake home with its protected folder (`Library` on macOS, `AppData` on Windows) and links.
+/// Runs on every system; the Windows-only rules have their own tests below.
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::confirm::{ConfirmRegistry, Resolution};
-    use crate::testutil::{TempDir, test_ctx};
-    use std::os::unix::fs::symlink;
+    use crate::testutil::{TempDir, make_link, skipped, test_ctx};
     use std::sync::Mutex;
     use tokio_util::sync::CancellationToken;
+
+    /// The protected folder in the home folder (`~/Library`, `~\AppData`).
+    const LIB: &str = if WINDOWS { "AppData" } else { "Library" };
+    /// Emily's data folder, relative to the home folder.
+    const DATA_REL: &str = if WINDOWS {
+        "AppData/Roaming/emily"
+    } else {
+        "Library/Application Support/emily"
+    };
+
+    /// `path` under the protected folder, as the user would say it (`~/Library/x`).
+    fn lib(rest: &str) -> String {
+        if rest.is_empty() {
+            format!("~/{LIB}")
+        } else {
+            format!("~/{LIB}/{rest}")
+        }
+    }
+
+    /// Makes a link for a test, or says why the test skips that part (`None`).
+    fn link(test: &str, target: &Path, at: &Path) -> Option<()> {
+        match make_link(target, at) {
+            Ok(_) => Some(()),
+            Err(why) => {
+                skipped(test, &why);
+                None
+            }
+        }
+    }
 
     struct Fixture {
         _tmp: TempDir,
@@ -1226,19 +1262,16 @@ mod tests {
 
     fn fixture() -> Fixture {
         let tmp = TempDir::new("fileops");
-        let root = tmp.path().canonicalize().unwrap();
+        let root = canonicalize(tmp.path()).unwrap();
         let home = root.join("home");
         let ws = home.join("Documents").join("Javis");
-        let data = home
-            .join("Library")
-            .join("Application Support")
-            .join("emily");
+        let data = DATA_REL.split('/').fold(home.clone(), |p, c| p.join(c));
         for d in [
             &ws,
             &data,
             &home.join("Desktop"),
             &home.join(".ssh"),
-            &home.join("Library"),
+            &home.join(LIB),
         ] {
             std::fs::create_dir_all(d).unwrap();
         }
@@ -1325,25 +1358,31 @@ mod tests {
         let in_ws = resolve(&f, f.ws.join("w.txt").to_str().unwrap(), Mode::Existing).unwrap();
         assert!(in_ws.in_workspace);
         // Off limits or outside.
-        for bad in [
-            "~/.ssh",
-            "~/.ssh/id_rsa",
-            "~/Library",
-            "~/library/x",
-            "~/Library/Application Support/emily/config.toml",
-            "/etc/hosts",
-            "/",
-            "~root/x",
-            "../x",
-            "~/Desktop/../.ssh/x",
-            "~/Applications",
-        ] {
+        let mut bad = vec![
+            "~/.ssh".to_owned(),
+            "~/.ssh/id_rsa".into(),
+            lib(""),
+            lib("x").to_lowercase(),
+            format!("~/{DATA_REL}/config.toml"),
+            "/etc/hosts".into(),
+            "/".into(),
+            "~root/x".into(),
+            "../x".into(),
+            "~/Desktop/../.ssh/x".into(),
+        ];
+        if WINDOWS {
+            bad.extend(["C:\\Windows\\win.ini".into(), "C:\\".into()]);
+        } else {
+            bad.push("~/Applications".into());
+        }
+        for bad in &bad {
             assert!(resolve(&f, bad, Mode::Existing).is_err(), "{bad}");
             assert!(resolve(&f, bad, Mode::Write).is_err(), "{bad}");
         }
         // A relative path may not leave the workspace even through a link.
-        symlink(f.home.join("Desktop"), f.ws.join("out")).unwrap();
-        assert!(resolve(&f, "out/a.txt", Mode::Existing).is_err());
+        if link("path_rules", &f.home.join("Desktop"), &f.ws.join("out")).is_some() {
+            assert!(resolve(&f, "out/a.txt", Mode::Existing).is_err());
+        }
         // Home itself can be listed, never changed.
         assert!(resolve(&f, "~", Mode::Existing).is_ok());
         assert!(resolve(&f, "~", Mode::Write).is_err());
@@ -1357,19 +1396,27 @@ mod tests {
 
     #[test]
     fn symlink_escapes_are_refused() {
+        const T: &str = "symlink_escapes_are_refused";
         let f = fixture();
         std::fs::write(f.home.join(".ssh/id"), "key").unwrap();
-        symlink(f.home.join(".ssh"), f.home.join("Desktop/sneaky")).unwrap();
-        symlink(f.home.join(".ssh/id"), f.home.join("Desktop/idlink")).unwrap();
         let outside = f.home.parent().unwrap().join("elsewhere");
         std::fs::create_dir_all(&outside).unwrap();
-        symlink(&outside, f.home.join("Desktop/away")).unwrap();
-        for p in [
+        let mut paths = Vec::new();
+        if link(T, &f.home.join(".ssh"), &f.home.join("Desktop/sneaky")).is_none()
+            || link(T, &outside, &f.home.join("Desktop/away")).is_none()
+        {
+            return;
+        }
+        paths.extend([
             "~/Desktop/sneaky/id",
             "~/Desktop/sneaky",
-            "~/Desktop/idlink",
             "~/Desktop/away/x",
-        ] {
+        ]);
+        // A link to a file needs a symlink (Windows has no junction for a file).
+        if link(T, &f.home.join(".ssh/id"), &f.home.join("Desktop/idlink")).is_some() {
+            paths.push("~/Desktop/idlink");
+        }
+        for p in paths {
             assert!(resolve(&f, p, Mode::Existing).is_err(), "read {p}");
             assert!(resolve(&f, p, Mode::Write).is_err(), "write {p}");
         }
@@ -1382,7 +1429,7 @@ mod tests {
     #[test]
     fn data_dir_outside_library_is_protected_and_not_deletable_via_parent() {
         let tmp = TempDir::new("fileops-data");
-        let root = tmp.path().canonicalize().unwrap();
+        let root = canonicalize(tmp.path()).unwrap();
         let home = root.join("h");
         let data = home.join("Documents/emily-data");
         std::fs::create_dir_all(&data).unwrap();
@@ -1524,7 +1571,15 @@ mod tests {
         // Replace the file by a link to a protected place before the yes.
         std::fs::remove_file(&file).unwrap();
         std::fs::write(f.home.join(".ssh/id"), "key").unwrap();
-        symlink(f.home.join(".ssh/id"), &file).unwrap();
+        if link(
+            "a_link_swapped_in_after_the_question_is_refused",
+            &f.home.join(".ssh/id"),
+            &file,
+        )
+        .is_none()
+        {
+            return;
+        }
         let _ = say(&f, 2, "yes").await;
         // Entry mode trashes the link itself, never its target: the key is untouched.
         assert!(f.home.join(".ssh/id").exists());
@@ -1582,7 +1637,10 @@ mod tests {
         let q = f.reg.question().unwrap();
         assert!(
             q.contains("Move ~/Desktop/keep.txt")
-                && q.contains("Move ~/Desktop/gone.txt to the Trash"),
+                && q.contains(&format!(
+                    "Move ~/Desktop/gone.txt to the {}",
+                    platform_paths::trash_name()
+                )),
             "{q}"
         );
         assert!(matches!(say(&f, 2, "yes").await, Resolution::Ran(_)));
@@ -1734,18 +1792,21 @@ mod tests {
         let f = fixture();
         let home = &f.home;
         // The home folder itself, a folder above it, protected places, Emily's data.
-        for bad in [
+        let mut bad = vec![
             home.clone(),
             home.parent().unwrap().to_path_buf(),
-            home.join("Library"),
-            home.join("Library/Application Support"),
+            home.join(LIB),
+            f.data.parent().unwrap().to_path_buf(),
             home.join(".ssh"),
-            home.join("Applications"),
             f.data.clone(),
             home.join(".config/emily"),
-        ] {
+        ];
+        if !WINDOWS {
+            bad.push(home.join("Applications"));
+        }
+        for bad in bad {
             std::fs::create_dir_all(&bad).unwrap();
-            let canonical = bad.canonicalize().unwrap();
+            let canonical = canonicalize(&bad).unwrap();
             assert!(
                 validate_workspace(&canonical, &f.env).is_err(),
                 "{}",
@@ -1755,14 +1816,14 @@ mod tests {
         // A folder that contains Emily's data folder (here: ~/Library is protected anyway; use
         // a data dir outside Library).
         let tmp = TempDir::new("fileops-ws");
-        let root = tmp.path().canonicalize().unwrap();
+        let root = canonicalize(tmp.path()).unwrap();
         let home2 = root.join("h");
         let data2 = home2.join("Documents/emily-data");
         std::fs::create_dir_all(&data2).unwrap();
         let env2 = FileEnv::new(&home2, &[data2], root.join("b"));
         assert!(validate_workspace(&home2.join("Documents"), &env2).is_err());
         // Normal workspaces are fine, inside or outside home.
-        assert!(validate_workspace(&f.ws.canonicalize().unwrap(), &f.env).is_ok());
+        assert!(validate_workspace(&canonicalize(&f.ws).unwrap(), &f.env).is_ok());
         assert!(validate_workspace(&home2.join("Documents/Javis"), &env2).is_ok());
         assert!(validate_workspace(&root.join("elsewhere"), &env2).is_ok());
     }
@@ -1775,7 +1836,7 @@ mod tests {
         let mut c = ctx(&f, 1, "");
         c.workspace = f.home.clone();
         let (edit, del, mv) = tools(&f);
-        for p in [".zshrc", ".ssh/id", "Library/Application Support/emily/x"] {
+        for p in [".zshrc", ".ssh/id", format!("{DATA_REL}/x").as_str()] {
             let e = resolve_user_path(p, &c.workspace, &f.env, Mode::Existing);
             assert!(e.is_err(), "{p}");
         }
@@ -1907,10 +1968,11 @@ mod tests {
             .await
             .unwrap();
         assert!(staged(&out), "{out}");
+        let bin = platform_paths::trash_name();
         assert!(
-            out.contains(
-                "Move the folder ~/Desktop/old stuff to the Trash (it is 3 items, 2 bytes)"
-            ),
+            out.contains(&format!(
+                "Move the folder ~/Desktop/old stuff to the {bin} (it is 3 items, 2 bytes)"
+            )),
             "{out}"
         );
         assert!(dir.exists());
@@ -1926,10 +1988,13 @@ mod tests {
             .call(json!({"path": "w.txt"}), &ctx(&f, 3, "x"))
             .await
             .unwrap();
-        assert!(out.contains("Move w.txt to the Trash (1 byte)"), "{out}");
+        assert!(
+            out.contains(&format!("Move w.txt to the {bin} (1 byte)")),
+            "{out}"
+        );
         assert!(f.ws.join("w.txt").exists());
         // Off limits and missing.
-        for p in ["~/.ssh", "~/Library", "~", "nothing.txt"] {
+        for p in ["~/.ssh", lib("").as_str(), "~", "nothing.txt"] {
             assert!(
                 del.call(json!({"path": p}), &ctx(&f, 4, "x"))
                     .await
@@ -1988,7 +2053,7 @@ mod tests {
             "1\tmine\n[lines 1-1 of 1]"
         );
         assert!(read.call(json!({"path": "~/.ssh/id"}), &c).await.is_err());
-        assert!(read.call(json!({"path": "~/Library"}), &c).await.is_err());
+        assert!(read.call(json!({"path": lib("")}), &c).await.is_err());
         let big = f.home.join("Desktop/big.bin");
         std::fs::write(&big, vec![b'a'; MAX_READ_BYTES as usize + 1]).unwrap();
         assert!(
@@ -2265,7 +2330,7 @@ mod tests {
             Box::pin(async move {
                 let dest = bin.join(p.file_name().unwrap());
                 std::fs::rename(&p, &dest)?;
-                Ok((*known.lock().unwrap()).then_some(dest))
+                Ok((*known.lock().unwrap()).then_some(TrashPlace::Path(dest)))
             })
         }));
         let del = DeleteFile(ops.clone());
@@ -2279,7 +2344,8 @@ mod tests {
         assert!(!f.ws.join("gone.txt").exists());
         let u = UndoChange(ops.clone());
         let out = u.call(json!({}), &ctx(&f, 3, "")).await.unwrap();
-        assert_eq!(out, "Put gone.txt back from the Trash.");
+        let bin = platform_paths::trash_name();
+        assert_eq!(out, format!("Put gone.txt back from the {bin}."));
         assert_eq!(rd(&f.ws.join("gone.txt")), "precious");
         // A Trash that does not say where: the answer says where to look.
         *known.lock().unwrap() = false;
@@ -2290,7 +2356,10 @@ mod tests {
         ));
         assert!(matches!(say(&f, 5, "yes").await, Resolution::Ran(_)));
         let out = u.call(json!({}), &ctx(&f, 6, "")).await.unwrap();
-        assert!(out.contains("in the Trash, named gone.txt"), "{out}");
+        assert!(
+            out.contains(&format!("in the {bin}, named gone.txt")),
+            "{out}"
+        );
         assert_eq!(ops.journal.len(), 0);
     }
 
@@ -2368,7 +2437,7 @@ mod tests {
         assert!(!f.home.join("Desktop/newdir").exists());
         assert!(matches!(say(&f, 2, "yes").await, Resolution::Ran(_)));
         assert!(f.home.join("Desktop/newdir/inner").is_dir());
-        for bad in ["~/.hidden", "~/Library/x", "../x", "/etc/x"] {
+        for bad in ["~/.hidden", lib("x").as_str(), "../x", "/etc/x"] {
             assert!(
                 mk.call(json!({"path": bad}), &ctx(&f, 3, ""))
                     .await
@@ -2412,9 +2481,7 @@ mod tests {
     #[ignore = "puts one temp file into the real Trash"]
     async fn trashes_a_temp_file() {
         let tmp = TempDir::new("trash-me");
-        let file = tmp
-            .path()
-            .canonicalize()
+        let file = canonicalize(tmp.path())
             .unwrap()
             .join("emily-trash-test.txt");
         std::fs::write(&file, "x").unwrap();
@@ -2551,7 +2618,12 @@ mod tests {
         std::fs::write(f.home.join(".ssh/id_rsa"), "key").unwrap();
         std::fs::write(f.home.join("Desktop/a.txt"), "a").unwrap();
         let w = WriteFile(Some(f.ops.clone()));
-        for path in ["~/.ssh/id_rsa", "~/Library/x.txt", "/etc/hosts", "~/.zshrc"] {
+        for path in [
+            "~/.ssh/id_rsa",
+            lib("x.txt").as_str(),
+            "/etc/hosts",
+            "~/.zshrc",
+        ] {
             assert!(
                 w.call(json!({"path": path, "content": "x"}), &trusting(&f, 1))
                     .await
@@ -2758,5 +2830,145 @@ mod windows_tests {
         // The link itself can be moved or deleted (never what it points to).
         let r = res(&f, "~/Desktop/sneaky", Mode::Entry).unwrap();
         assert_eq!(r.full, link);
+    }
+}
+
+/// The real Recycle Bin (Windows CI): only a file made here, in a temp folder, ever goes to
+/// the bin, and what the test leaves there is removed by its own id.
+#[cfg(all(test, windows))]
+mod recycle_bin_tests {
+    use super::*;
+    use crate::confirm::{ConfirmRegistry, Resolution};
+    use crate::testutil::{TempDir, ci_fact, skipped, test_ctx};
+    use crate::tools::recycle_bin;
+    use crate::tools::undo::UndoKind;
+    use tokio_util::sync::CancellationToken;
+
+    const T: &str = "recycle_bin_round_trip";
+
+    struct Rig {
+        _tmp: TempDir,
+        ws: PathBuf,
+        ops: FileOps,
+        reg: Arc<ConfirmRegistry>,
+        turn: std::cell::Cell<u64>,
+    }
+
+    impl Rig {
+        fn ctx(&self) -> ToolContext {
+            self.turn.set(self.turn.get() + 1);
+            let mut c = test_ctx(&self.ws);
+            c.user_turn = self.turn.get();
+            c.confirm = Some(Arc::clone(&self.reg));
+            c
+        }
+
+        /// Deletes `name` through the tool and a yes; returns the tool's words after the yes.
+        async fn delete(&self, name: &str) -> String {
+            let out = DeleteFile(self.ops.clone())
+                .call(json!({ "path": name }), &self.ctx())
+                .await
+                .unwrap();
+            assert!(out.contains("to the Recycle Bin"), "{out}");
+            self.reg.hear_question();
+            self.turn.set(self.turn.get() + 1);
+            match self
+                .reg
+                .resolve(self.turn.get(), "yes", None, 0.6, &CancellationToken::new())
+                .await
+            {
+                Resolution::Ran(t) => t,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// The bin item id the journal holds for the newest delete, if any.
+        fn bin_id(&self) -> Option<std::ffi::OsString> {
+            let entry = self.ops.journal().latest(None, 1).pop()?;
+            match entry.kind {
+                UndoKind::Trashed {
+                    trashed: Some(TrashPlace::BinItem(id)),
+                } => Some(id),
+                _ => None,
+            }
+        }
+
+        async fn undo(&self) -> Result<String, AgentError> {
+            UndoChange(self.ops.clone())
+                .call(json!({}), &self.ctx())
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn recycle_bin_round_trip() {
+        let tmp = TempDir::new("recycle");
+        let root = canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let ws = home.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let env = Arc::new(FileEnv::new(&home, &[], root.join("backups")));
+        let rig = Rig {
+            _tmp: tmp,
+            ws: ws.clone(),
+            ops: FileOps::new(env),
+            reg: Arc::new(ConfirmRegistry::new()),
+            turn: std::cell::Cell::new(0),
+        };
+        let name = "emily-bin-test.bin";
+        let file = ws.join(name);
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
+        std::fs::write(&file, &bytes).unwrap();
+
+        let said = rig.delete(name).await;
+        if !said.contains("moved") {
+            skipped(T, &format!("the delete did not happen here: {said}"));
+            return;
+        }
+        assert!(!file.exists(), "{said}");
+        let Some(id) = rig.bin_id() else {
+            skipped(
+                T,
+                "the file left its folder, but no Recycle Bin item was found for it (this \
+                 account may have no Recycle Bin)",
+            );
+            // The undo must not claim it put the file back.
+            let out = rig.undo().await.unwrap();
+            assert!(out.contains("open the Recycle Bin"), "{out}");
+            assert!(!file.exists());
+            return;
+        };
+        assert!(recycle_bin::holds(&id).unwrap());
+
+        // Undo: the same bytes are back, and the item has left the bin.
+        let out = rig.undo().await.unwrap();
+        assert_eq!(out, format!("Put {name} back from the Recycle Bin."));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert!(!recycle_bin::holds(&id).unwrap());
+
+        // Something new at the old place: nothing is moved, the item stays in the bin.
+        let said = rig.delete(name).await;
+        assert!(said.contains("moved"), "{said}");
+        let id2 = rig.bin_id().expect("found the second time too");
+        std::fs::write(&file, "new").unwrap();
+        let e = rig.undo().await.unwrap_err().to_string();
+        assert!(e.contains("already exists"), "{e}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert!(recycle_bin::holds(&id2).unwrap());
+
+        // Gone from the bin (emptied by hand): the undo says so and never claims success.
+        std::fs::remove_file(&file).unwrap();
+        assert!(recycle_bin::purge(&id2).unwrap());
+        let out = rig.undo().await.unwrap();
+        assert!(
+            out.starts_with(&format!("I cannot put {name} back")),
+            "{out}"
+        );
+        assert!(out.contains("open the Recycle Bin"), "{out}");
+        assert!(!file.exists());
+        ci_fact(
+            "Recycle Bin round trip: deleted, put back with the same bytes, refused over a new \
+             file, and not claimed after the item was purged",
+        );
     }
 }

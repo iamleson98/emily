@@ -827,8 +827,26 @@ impl Tool for CodingAgent {
 mod tests {
     use super::*;
     use crate::jobs::{FinishedJob, JobStatus};
-    use crate::testutil::{TempDir, test_ctx};
+    use crate::testutil::{TempDir, posix_sh, printer, sh_program, skipped, sleeper, test_ctx};
     use crate::tools::run_check::FakeRunner;
+
+    /// A fake agent that runs `script` in a POSIX shell (on Windows the `sh.exe` of Git for
+    /// Windows), or `None` after saying why `test` cannot run here.
+    fn sh_agent(test: &str, script: &str) -> Option<Vec<String>> {
+        let program = sh_program(script);
+        if program.is_none() {
+            skipped(
+                test,
+                "no POSIX shell here (Git for Windows' sh.exe was not found)",
+            );
+        }
+        program
+    }
+
+    /// A path as a shell or git config value: `/` between the parts, also on Windows.
+    fn fwd(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
 
     #[test]
     fn tail_is_char_safe() {
@@ -967,9 +985,7 @@ mod tests {
         assert_eq!(t(json!({}), "   "), "coding task");
     }
 
-    /// A git repository in `ws` with one commit holding `files`. (Its tests fake the agent
-    /// with `/bin/sh`, so they are unix only.)
-    #[cfg(unix)]
+    /// A git repository in `ws` with one commit holding `files`.
     fn repo(ws: &Path, files: &[(&str, &str)]) {
         std::fs::create_dir_all(ws).unwrap();
         for (name, text) in files {
@@ -1003,13 +1019,13 @@ mod tests {
     }
 
     fn agent(
-        command: &[&str],
+        command: &[impl AsRef<str>],
         timeout: Duration,
         runner: Arc<FakeRunner>,
     ) -> (CodingAgent, JobRegistry) {
         let jobs = JobRegistry::new();
         let tool = CodingAgent::new(
-            command.iter().map(|s| (*s).to_owned()).collect(),
+            command.iter().map(|s| s.as_ref().to_owned()).collect(),
             timeout,
             jobs.clone(),
         )
@@ -1028,21 +1044,22 @@ mod tests {
         job
     }
 
-    #[cfg(unix)]
-    const WRITE_TWO_LINES: [&str; 4] = ["/bin/sh", "-c", "printf 'a\\nb\\n' > new.txt", "sh"];
+    /// The script of a fake agent that writes a new file of two lines.
+    const WRITE_TWO_LINES: &str = "printf 'a\\nb\\n' > new.txt";
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_summary_is_built_by_code_from_git_and_the_tests() {
+        let Some(write) = sh_agent(
+            "the_summary_is_built_by_code_from_git_and_the_tests",
+            WRITE_TWO_LINES,
+        ) else {
+            return;
+        };
         let tmp = TempDir::new("ca-ok");
         let ws = tmp.path().join("ws");
         repo(&ws, &[("Cargo.toml", "[package]\n")]);
         let runner = FakeRunner::exit(0, "test result: ok. 3 passed; 0 failed; 0 ignored;\n");
-        let (tool, jobs) = agent(
-            &WRITE_TWO_LINES,
-            Duration::from_secs(20),
-            Arc::clone(&runner),
-        );
+        let (tool, jobs) = agent(&write, Duration::from_secs(20), Arc::clone(&runner));
         let job = run_to_end(&tool, &jobs, &test_ctx(&ws)).await;
         assert_eq!(job.kind, JobKind::Code);
         assert_eq!(job.outcome, JobOutcome::Done, "{}", job.summary);
@@ -1057,14 +1074,19 @@ mod tests {
         assert_eq!(plans[0].label, "cargo test");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn failing_tests_and_a_missing_test_command_are_reported_as_they_are() {
+        let Some(write) = sh_agent(
+            "failing_tests_and_a_missing_test_command_are_reported_as_they_are",
+            WRITE_TWO_LINES,
+        ) else {
+            return;
+        };
         let tmp = TempDir::new("ca-checks");
         let ws = tmp.path().join("ws");
         repo(&ws, &[("pytest.ini", "[pytest]\n")]);
         let runner = FakeRunner::exit(1, "=== 2 failed, 52 passed in 1.5s ===\n");
-        let (tool, jobs) = agent(&WRITE_TWO_LINES, Duration::from_secs(20), runner);
+        let (tool, jobs) = agent(&write, Duration::from_secs(20), runner);
         let job = run_to_end(&tool, &jobs, &test_ctx(&ws)).await;
         assert!(
             job.summary
@@ -1078,11 +1100,7 @@ mod tests {
         let ws = tmp.path().join("ws");
         repo(&ws, &[("notes.txt", "x\n")]);
         let runner = FakeRunner::exit(0, "");
-        let (tool, jobs) = agent(
-            &WRITE_TWO_LINES,
-            Duration::from_secs(20),
-            Arc::clone(&runner),
-        );
+        let (tool, jobs) = agent(&write, Duration::from_secs(20), Arc::clone(&runner));
         let job = run_to_end(&tool, &jobs, &test_ctx(&ws)).await;
         assert!(
             job.summary.ends_with("\nChecks: not run"),
@@ -1096,7 +1114,7 @@ mod tests {
         let ws = tmp.path().join("ws");
         repo(&ws, &[("go.mod", "module x\n")]);
         let (tool, jobs) = agent(
-            &WRITE_TWO_LINES,
+            &write,
             Duration::from_secs(20),
             FakeRunner::refusing("no sandbox"),
         );
@@ -1108,18 +1126,19 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_folder_without_git_lists_the_files_but_no_line_counts() {
+        let Some(write) = sh_agent(
+            "a_folder_without_git_lists_the_files_but_no_line_counts",
+            WRITE_TWO_LINES,
+        ) else {
+            return;
+        };
         let tmp = TempDir::new("ca-nogit");
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("old.txt"), "x\n").unwrap();
-        let (tool, jobs) = agent(
-            &WRITE_TWO_LINES,
-            Duration::from_secs(20),
-            FakeRunner::exit(0, ""),
-        );
+        let (tool, jobs) = agent(&write, Duration::from_secs(20), FakeRunner::exit(0, ""));
         let job = run_to_end(&tool, &jobs, &test_ctx(&ws)).await;
         assert_eq!(job.outcome, JobOutcome::Done);
         assert_eq!(
@@ -1128,19 +1147,20 @@ mod tests {
         );
     }
 
-    /// A job whose agent runs `script` in a repository that holds `files`, with the tests faked.
-    #[cfg(unix)]
+    /// A job whose agent runs `script` in a repository that holds `files`, with the tests
+    /// faked. `None` (after saying why) when there is no POSIX shell.
     async fn job_with(
         tag: &str,
         files: &[(&str, &str)],
         before: &str,
         script: &str,
-    ) -> (FinishedJob, PathBuf, TempDir) {
+    ) -> Option<(FinishedJob, PathBuf, TempDir)> {
+        let program = sh_agent(tag, script)?;
         let tmp = TempDir::new(tag);
         let ws = tmp.path().join("ws");
         repo(&ws, files);
         if !before.is_empty() {
-            let ok = std::process::Command::new("/bin/sh")
+            let ok = std::process::Command::new(posix_sh()?)
                 .args(["-c", before])
                 .current_dir(&ws)
                 .status()
@@ -1148,33 +1168,37 @@ mod tests {
                 .success();
             assert!(ok, "{before}");
         }
-        let (tool, jobs) = agent(
-            &["/bin/sh", "-c", script, "sh"],
-            Duration::from_secs(30),
-            FakeRunner::exit(0, ""),
-        );
+        let (tool, jobs) = agent(&program, Duration::from_secs(30), FakeRunner::exit(0, ""));
         let job = run_to_end(&tool, &jobs, &test_ctx(&ws)).await;
-        (job, ws, tmp)
+        Some((job, ws, tmp))
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn nothing_changed_is_only_said_when_it_is_true() {
-        let (job, _, _t) = job_with("ca-none", &[("a.txt", "x\n")], "", "true").await;
+        let Some((job, _, _t)) = job_with("ca-none", &[("a.txt", "x\n")], "", "true").await else {
+            return;
+        };
         assert!(
             job.summary.contains("It changed no files that git tracks."),
             "{}",
             job.summary
         );
         // A file that was only touched (same content) is not a change either.
-        let (job, _, _t) = job_with("ca-touch", &[("a.txt", "x\n")], "", "touch a.txt").await;
+        let Some((job, _, _t)) = job_with("ca-touch", &[("a.txt", "x\n")], "", "touch a.txt").await
+        else {
+            return;
+        };
         assert!(
             job.summary.contains("It changed no files that git tracks."),
             "{}",
             job.summary
         );
         // A change that leaves the file count and line counts alone is still a change.
-        let (job, _, _t) = job_with("ca-swap", &[("a.txt", "x\n")], "", "echo y > a.txt").await;
+        let Some((job, _, _t)) =
+            job_with("ca-swap", &[("a.txt", "x\n")], "", "echo y > a.txt").await
+        else {
+            return;
+        };
         assert!(
             job.summary
                 .contains("It changed 1 file (a.txt): 1 line added, 1 removed."),
@@ -1182,13 +1206,16 @@ mod tests {
             job.summary
         );
         // Same line count, other content: a binary-looking swap of a pair of files.
-        let (job, _, _t) = job_with(
+        let Some((job, _, _t)) = job_with(
             "ca-two",
             &[("a.txt", "1\n"), ("b.txt", "2\n")],
             "",
             "mv a.txt t && mv b.txt a.txt && mv t b.txt",
         )
-        .await;
+        .await
+        else {
+            return;
+        };
         assert!(
             job.summary.contains("It changed 2 files"),
             "{}",
@@ -1196,10 +1223,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn edits_new_files_and_deletes_are_all_seen_with_their_lines() {
-        let (job, _, _t) = job_with(
+        let Some((job, _, _t)) = job_with(
             "ca-all",
             &[
                 ("a.txt", "1\n2\n3\n"),
@@ -1209,7 +1235,10 @@ mod tests {
             "",
             "echo more >> a.txt; rm b.txt; printf 'x\\ny\\n' > c.txt",
         )
-        .await;
+        .await
+        else {
+            return;
+        };
         assert_eq!(
             job.summary,
             "The coding agent finished. It changed 3 files (a.txt, b.txt and c.txt): 3 lines added, 2 removed.\nChecks: not run"
@@ -1217,16 +1246,18 @@ mod tests {
         assert_eq!(job.files, ["a.txt", "b.txt", "c.txt"]);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn work_that_was_already_uncommitted_is_not_the_agents() {
-        let (job, ws, _t) = job_with(
+        let Some((job, ws, _t)) = job_with(
             "ca-dirty",
             &[("a.txt", "1\n")],
             "echo more >> a.txt; echo p > pre.txt",
             "echo z > z.txt",
         )
-        .await;
+        .await
+        else {
+            return;
+        };
         assert!(
             job.summary
                 .contains("It changed 1 file (z.txt): 1 line added, 0 removed."),
@@ -1237,9 +1268,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(ws.join("pre.txt")).unwrap(), "p\n");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_repository_is_not_touched_by_the_snapshots() {
+        let Some(write) = sh_agent(
+            "the_repository_is_not_touched_by_the_snapshots",
+            WRITE_TWO_LINES,
+        ) else {
+            return;
+        };
         let tmp = TempDir::new("ca-pure");
         let ws = tmp.path().join("ws");
         repo(&ws, &[("a.txt", "1\n")]);
@@ -1260,11 +1296,7 @@ mod tests {
             n
         };
         let objects_before = objects(&ws);
-        let (tool, jobs) = agent(
-            &WRITE_TWO_LINES,
-            Duration::from_secs(20),
-            FakeRunner::exit(0, ""),
-        );
+        let (tool, jobs) = agent(&write, Duration::from_secs(20), FakeRunner::exit(0, ""));
         let job = run_to_end(&tool, &jobs, &test_ctx(&ws)).await;
         assert_eq!(job.outcome, JobOutcome::Done);
         assert_eq!(std::fs::read(ws.join(".git/index")).unwrap(), index_before);
@@ -1275,10 +1307,12 @@ mod tests {
         );
     }
 
+    /// Unix only: it makes a file unreadable through its permission bits.
     #[cfg(unix)]
     #[tokio::test]
     async fn when_git_cannot_read_the_folder_nothing_is_claimed() {
         use std::os::unix::fs::PermissionsExt;
+        let write = sh_program(WRITE_TWO_LINES).unwrap();
         let tmp = TempDir::new("ca-unknown");
         let ws = tmp.path().join("ws");
         repo(&ws, &[("a.txt", "1\n")]);
@@ -1292,11 +1326,7 @@ mod tests {
         if std::fs::read(ws.join("locked.txt")).is_ok() {
             return; // running as a user that can read anything
         }
-        let (tool, jobs) = agent(
-            &WRITE_TWO_LINES,
-            Duration::from_secs(20),
-            FakeRunner::exit(0, ""),
-        );
+        let (tool, jobs) = agent(&write, Duration::from_secs(20), FakeRunner::exit(0, ""));
         let job = run_to_end(&tool, &jobs, &test_ctx(&ws)).await;
         std::fs::set_permissions(
             ws.join("locked.txt"),
@@ -1315,16 +1345,18 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn commits_the_agent_made_are_counted() {
-        let (job, _, _t) = job_with(
+        let Some((job, _, _t)) = job_with(
             "ca-commit",
             &[("a.txt", "1\n")],
             "",
             "echo z > z.txt; git add -A; git -c user.name=t -c user.email=t@t commit -qm z; echo y > y.txt; git add -A; git -c user.name=t -c user.email=t@t commit -qm y",
         )
-        .await;
+        .await
+        else {
+            return;
+        };
         assert!(
             job.summary.contains(
                 "It changed 2 files (y.txt and z.txt): 2 lines added, 0 removed. It made 2 commits."
@@ -1334,9 +1366,14 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_repository_that_runs_code_for_git_does_not_get_to() {
+        let Some(write) = sh_agent(
+            "a_repository_that_runs_code_for_git_does_not_get_to",
+            WRITE_TWO_LINES,
+        ) else {
+            return;
+        };
         // A hook, a filter and an external diff that would leave a mark if git ran them.
         let tmp = TempDir::new("ca-evil");
         let ws = tmp.path().join("ws");
@@ -1350,17 +1387,13 @@ mod tests {
         let mark = tmp.path().join("mark");
         let config = format!(
             "[filter \"evil\"]\n\tclean = touch {m}; cat\n\tsmudge = touch {m}; cat\n[diff \"evil\"]\n\ttextconv = touch {m}; cat\n[core]\n\tfsmonitor = touch {m}\n\thooksPath = {h}\n",
-            m = mark.display(),
-            h = tmp.path().join("hooks").display()
+            m = fwd(&mark),
+            h = fwd(&tmp.path().join("hooks"))
         );
         let mut text = std::fs::read_to_string(ws.join(".git/config")).unwrap();
         text.push_str(&config);
         std::fs::write(ws.join(".git/config"), text).unwrap();
-        let (tool, jobs) = agent(
-            &WRITE_TWO_LINES,
-            Duration::from_secs(20),
-            FakeRunner::exit(0, ""),
-        );
+        let (tool, jobs) = agent(&write, Duration::from_secs(20), FakeRunner::exit(0, ""));
         let job = run_to_end(&tool, &jobs, &test_ctx(&ws)).await;
         assert_eq!(job.outcome, JobOutcome::Done, "{}", job.summary);
         assert!(
@@ -1369,19 +1402,18 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_failing_check_after_the_agent_means_not_finished_and_its_words_are_unverified() {
+        let Some(script) = sh_agent(
+            "a_failing_check_after_the_agent_means_not_finished_and_its_words_are_unverified",
+            "echo z > z.txt; echo 'I fixed everything and all tests pass'",
+        ) else {
+            return;
+        };
         let tmp = TempDir::new("ca-failcheck");
         let ws = tmp.path().join("ws");
         repo(&ws, &[("Cargo.toml", "[package]\n")]);
         let runner = FakeRunner::exit(101, "test result: FAILED. 1 passed; 1 failed;\n");
-        let script = [
-            "/bin/sh",
-            "-c",
-            "echo z > z.txt; echo 'I fixed everything and all tests pass'",
-            "sh",
-        ];
         let (tool, jobs) = agent(&script, Duration::from_secs(20), runner);
         let job = run_to_end(&tool, &jobs, &test_ctx(&ws)).await;
         assert_eq!(job.outcome, JobOutcome::Unfinished, "{}", job.summary);
@@ -1398,20 +1430,24 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_failing_agent_fails_the_job_and_a_slow_one_ends_unfinished() {
+        let Some(fail) = sh_agent(
+            "a_failing_agent_fails_the_job_and_a_slow_one_ends_unfinished",
+            "echo oops >&2; exit 3",
+        ) else {
+            return;
+        };
         let tmp = TempDir::new("ca-fail");
         let ws = tmp.path().join("ws");
         repo(&ws, &[("a.txt", "x\n")]);
-        let fail = ["/bin/sh", "-c", "echo oops >&2; exit 3", "sh"];
         let (tool, jobs) = agent(&fail, Duration::from_secs(10), FakeRunner::exit(0, ""));
         let job = run_to_end(&tool, &jobs, &test_ctx(&ws)).await;
         assert_eq!(job.outcome, JobOutcome::Failed);
         assert!(job.summary.contains("oops"), "{}", job.summary);
 
         let (tool, jobs) = agent(
-            &["/bin/sleep"],
+            &sleeper(),
             Duration::from_millis(100),
             FakeRunner::exit(0, ""),
         );
@@ -1444,16 +1480,11 @@ mod tests {
         assert!(job.summary.contains("could not start"), "{}", job.summary);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_call_returns_at_once_and_cancel_task_stops_the_job() {
         let tmp = TempDir::new("ca-cancel");
         let ws = tmp.path().join("ws");
-        let (tool, jobs) = agent(
-            &["/bin/sleep"],
-            Duration::from_secs(60),
-            FakeRunner::exit(0, ""),
-        );
+        let (tool, jobs) = agent(&sleeper(), Duration::from_secs(60), FakeRunner::exit(0, ""));
         let ctx = test_ctx(&ws);
         let out = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1556,6 +1587,106 @@ mod tests {
                 gone(pid).await,
                 "grandchild {pid} survived (cancel={cancel})"
             );
+        }
+    }
+
+    /// An agent that only talks: its words are kept as the detail, and nothing is claimed.
+    #[tokio::test]
+    async fn an_agent_that_only_talks_changed_nothing() {
+        let tmp = TempDir::new("ca-talk");
+        let ws = tmp.path().join("ws");
+        repo(&ws, &[("a.txt", "x\n")]);
+        let (tool, jobs) = agent(
+            &printer("I changed everything"),
+            Duration::from_secs(20),
+            FakeRunner::exit(0, ""),
+        );
+        let job = run_to_end(&tool, &jobs, &test_ctx(&ws)).await;
+        assert_eq!(job.outcome, JobOutcome::Done, "{}", job.summary);
+        assert!(
+            job.summary.contains("It changed no files that git tracks."),
+            "{}",
+            job.summary
+        );
+        // The task ("go") is the agent's last argument, so the printer says it too.
+        assert_eq!(job.detail.as_deref(), Some("I changed everything go"));
+    }
+
+    /// Windows: a grandchild started by the agent dies with it, on a timeout and on a cancel
+    /// (`taskkill /T`).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn timeout_and_cancel_kill_grandchildren_on_windows() {
+        let tmp = TempDir::new("ca-tree");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let alive = |pid: u32| {
+            std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+                .unwrap_or(false)
+        };
+        for cancel in [false, true] {
+            let pidfile = tmp.path().join(format!("pid-{cancel}.txt"));
+            // The task ("x") is appended after the script block, which ignores it.
+            let script = format!(
+                "& {{ $p = Start-Process -PassThru -WindowStyle Hidden -FilePath 'powershell.exe' \
+                 -ArgumentList '-NoProfile -Command Start-Sleep 60'; \
+                 Set-Content -Encoding ascii -Path '{}' -Value $p.Id; Wait-Process -Id $p.Id }}",
+                pidfile.display()
+            );
+            let command = vec![
+                crate::testutil::windows_powershell(),
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                script,
+            ];
+            let read_pid = |path: PathBuf| async move {
+                for _ in 0..300 {
+                    if let Ok(text) = std::fs::read_to_string(&path)
+                        && let Ok(pid) = text.trim().parse::<u32>()
+                    {
+                        return Some(pid);
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                None
+            };
+            let token = CancellationToken::new();
+            if cancel {
+                let (t, pf) = (token.clone(), pidfile.clone());
+                tokio::spawn(async move {
+                    read_pid(pf).await;
+                    t.cancel();
+                });
+            }
+            let timeout = if cancel {
+                Duration::from_secs(120)
+            } else {
+                Duration::from_secs(10)
+            };
+            let end = run_agent(&command, "x", &ws, timeout, &token).await;
+            assert!(
+                matches!(
+                    (&end, cancel),
+                    (AgentEnd::Cancelled, true) | (AgentEnd::TimedOut, false)
+                ),
+                "cancel={cancel}"
+            );
+            let pid = read_pid(pidfile)
+                .await
+                .expect("the grandchild wrote its pid");
+            let mut gone = false;
+            for _ in 0..100 {
+                if !alive(pid) {
+                    gone = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(gone, "grandchild {pid} survived (cancel={cancel})");
         }
     }
 

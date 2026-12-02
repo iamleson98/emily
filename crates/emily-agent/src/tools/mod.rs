@@ -57,6 +57,7 @@ pub mod pdf;
 pub(crate) mod platform_paths;
 pub mod project;
 pub mod recall;
+pub(crate) mod recycle_bin;
 pub mod run_check;
 pub mod run_command;
 pub(crate) mod sandbox;
@@ -1443,19 +1444,24 @@ mod tests {
         }
         expected.sort();
         assert_eq!(egress, expected);
-        #[cfg(target_os = "macos")]
-        for name in [
+        // What the app tools read from the computer is private text (Windows has no Messages).
+        let mut private = vec![
             "clipboard_read",
             "screen_read",
             "screen_context",
             "ui_look",
             "notes_search",
             "notes_read",
-            "messages_read",
             "calendar_events",
-        ] {
-            let tool = reg.get(name).unwrap_or_else(|| panic!("{name}"));
-            assert_eq!(tool.source(), super::trust::Source::Private, "{name}");
+        ];
+        if cfg!(target_os = "macos") {
+            private.push("messages_read");
+        }
+        if cfg!(any(target_os = "macos", windows)) {
+            for name in private {
+                let tool = reg.get(name).unwrap_or_else(|| panic!("{name}"));
+                assert_eq!(tool.source(), super::trust::Source::Private, "{name}");
+            }
         }
         // Files outside the workspace are the user's private text too.
         assert!(reg.get("read_file").unwrap().source().is_private());

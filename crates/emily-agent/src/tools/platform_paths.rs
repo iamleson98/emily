@@ -49,6 +49,11 @@ pub(crate) fn trash_name() -> &'static str {
     if WINDOWS { "Recycle Bin" } else { "Trash" }
 }
 
+/// What the bin's own command to undo a delete is called, for messages.
+pub(crate) fn put_back_name() -> &'static str {
+    if WINDOWS { "Restore" } else { "Put Back" }
+}
+
 /// What the user's file browser is called, for messages.
 pub(crate) fn file_manager_name() -> &'static str {
     if WINDOWS { "File Explorer" } else { "Finder" }

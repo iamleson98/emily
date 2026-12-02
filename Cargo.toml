@@ -94,6 +94,11 @@ calamine = { version = "0.39", default-features = false, features = ["dates"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 zip = { version = "9.8", default-features = false, features = ["deflate"] }
 quick-xml = { version = "0.41", default-features = false }
+# old text encodings in RTF files (already used by calamine)
+encoding_rs = "0.8.44"
+codepage = "0.1.3"
+# PDF text where there is no PDFKit (Windows, Linux)
+pdf-extract = "0.12.1"
 
 # tar.bz2 extraction for model bundles
 tar = "0.4"

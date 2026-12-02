@@ -216,6 +216,8 @@ fn needs_speech_engine(command: &Command) -> bool {
             | Command::IconSet { .. }
             | Command::InstallLoginItem
             | Command::UninstallLoginItem
+            // It runs no speech; it reports a processor that is too old (cpu.rs) itself.
+            | Command::Doctor
     )
 }
 
@@ -288,6 +290,8 @@ mod tests {
         assert!(needs_speech_engine(&cmd(&["listen"])));
         assert!(!needs_speech_engine(&cmd(&["keys", "list"])));
         assert!(!needs_speech_engine(&cmd(&["uninstall-login-item"])));
+        // The doctor must run on an old processor: it is what reports it.
+        assert!(!needs_speech_engine(&cmd(&["doctor"])));
     }
 
     #[test]

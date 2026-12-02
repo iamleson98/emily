@@ -319,14 +319,23 @@ impl Tool for SetProject {
     }
 }
 
-// The fixtures use unix symlinks and macOS folder names; the shared rules are tested on
-// Windows through platform_paths and file_ops.
-#[cfg(all(test, unix))]
+// Every system: the protected folder is `~/Library` on macOS and `~\AppData` on Windows.
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::confirm::{ConfirmRegistry, Resolution};
-    use crate::testutil::{TempDir, test_ctx};
+    use crate::testutil::{TempDir, make_link, skipped, test_ctx};
+    use crate::tools::platform_paths::{WINDOWS, canonicalize};
     use tokio_util::sync::CancellationToken;
+
+    /// The protected folder in the home folder.
+    const LIB: &str = if WINDOWS { "AppData" } else { "Library" };
+    /// Emily's data folder, relative to the home folder.
+    const DATA_REL: &str = if WINDOWS {
+        "AppData/Roaming/emily"
+    } else {
+        "Library/Application Support/emily"
+    };
 
     struct Fx {
         _tmp: TempDir,
@@ -340,13 +349,10 @@ mod tests {
 
     fn fx() -> Fx {
         let tmp = TempDir::new("project");
-        let root = tmp.path().canonicalize().unwrap();
+        let root = canonicalize(tmp.path()).unwrap();
         let home = root.join("home");
         let ws = home.join("Documents").join("Scratch");
-        let data = home
-            .join("Library")
-            .join("Application Support")
-            .join("emily");
+        let data = DATA_REL.split('/').fold(home.clone(), |p, c| p.join(c));
         for d in [
             &ws,
             &data,
@@ -479,15 +485,17 @@ mod tests {
         std::fs::create_dir_all(f.home.join("Documents/proj/.git")).unwrap();
         let outside = f.home.parent().unwrap().join("elsewhere");
         std::fs::create_dir_all(&outside).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, f.home.join("Documents/link")).unwrap();
+        if let Err(why) = make_link(&outside, &f.home.join("Documents/link")) {
+            skipped("unsafe_folders_are_refused (the link)", &why);
+        }
         std::fs::write(f.home.join("Documents/file.txt"), "x").unwrap();
+        let (lib, data) = (format!("~/{LIB}"), format!("~/{DATA_REL}"));
         for bad in [
             "~",
             "~/",
             "~/.ssh",
-            "~/Library",
-            "~/Library/Application Support/emily",
+            lib.as_str(),
+            data.as_str(),
             "~/Documents",
             "~/Desktop",
             "~/Documents/proj/.git",
@@ -504,7 +512,7 @@ mod tests {
         assert!(f.state.get().is_none());
         // A folder that holds Emily's data is not allowed either.
         let tmp = TempDir::new("project-data");
-        let root = tmp.path().canonicalize().unwrap();
+        let root = canonicalize(tmp.path()).unwrap();
         let home = root.join("h");
         let data = home.join("Documents/proj/emily-data");
         std::fs::create_dir_all(&data).unwrap();
@@ -527,8 +535,9 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
         let outside = f.home.parent().unwrap().join("elsewhere2");
         std::fs::create_dir_all(&outside).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        if let Err(why) = make_link(&outside, &dir) {
+            skipped("the_folder_is_checked_again_after_the_yes", &why);
+        }
         match yes(&f, 2).await {
             Resolution::Ran(t) => assert!(!t.contains("now working"), "{t}"),
             other => panic!("{other:?}"),

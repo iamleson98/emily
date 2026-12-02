@@ -64,8 +64,11 @@ struct Live {
     origin: (f64, f64),
     /// The primary display's pixels per point.
     scale: f64,
-    /// The pointer is over the orb, so the window catches the mouse.
+    /// The window catches the mouse (the pointer is over the orb). Set only once the system
+    /// call that switched it succeeded, so a failed call is tried again at the next poll.
     over: bool,
+    /// The orb is drawn as hovered.
+    hover: bool,
 }
 
 /// The overlay: what to show, and (when needed) a window to show it in.
@@ -257,6 +260,7 @@ impl Overlay {
         self.next_draw = None;
         if let Some(live) = &mut self.live {
             live.over = false;
+            live.hover = false;
             self.pending.push(NativeOp::Hide);
         }
         // The pointer is no longer over the orb; the next conversation starts from rest.
@@ -320,13 +324,15 @@ impl Overlay {
         let Some(live) = &mut self.live else { return };
         let over = native::cursor_global(live.scale)
             .is_some_and(|cursor| geometry::over_orb(cursor, live.origin));
-        if over == live.over {
-            return;
+        // `live.over` follows in `flush`, once the call succeeded.
+        if over != live.over {
+            self.pending.push(NativeOp::Passthrough(!over));
         }
-        live.over = over;
-        self.pending.push(NativeOp::Passthrough(!over));
-        self.anim.set_hover(over, now);
-        self.schedule_draw(now);
+        if over != live.hover {
+            live.hover = over;
+            self.anim.set_hover(over, now);
+            self.schedule_draw(now);
+        }
     }
 
     fn create(&self, placement: Placement, now: Instant, cx: &mut App) -> Result<Live> {
@@ -370,6 +376,7 @@ impl Overlay {
             origin,
             scale,
             over: false,
+            hover: false,
         })
     }
 }
@@ -383,6 +390,15 @@ impl Overlay {
         }
         let ops = std::mem::take(&mut self.pending);
         let Some(window) = cx.update(|cx| self.raw_window(cx)) else {
+            // A new window that cannot be prepared (no handle to it) may not stay on screen as
+            // it is: it could catch the mouse over the apps underneath.
+            if ops.iter().any(|op| matches!(op, NativeOp::Prepare)) {
+                tracing::error!("the overlay window gave no handle to prepare it");
+                cx.update(|cx| {
+                    self.broken = true;
+                    self.destroy(cx);
+                });
+            }
             return;
         };
         // Outside the update now; nothing awaits before the handle is dropped.
@@ -405,7 +421,11 @@ impl Overlay {
                     native::set_visible(&window, false);
                 }
                 NativeOp::Passthrough(on) => {
-                    if !native::set_passthrough(&window, on) {
+                    if native::set_passthrough(&window, on) {
+                        if let Some(live) = &mut self.live {
+                            live.over = !on;
+                        }
+                    } else {
                         tracing::warn!("could not change the overlay's mouse handling");
                     }
                 }

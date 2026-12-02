@@ -4,7 +4,9 @@
 //! Neither needs anything installed besides what the system already has:
 //! - the extraction uses PDFKit through `osascript` on the Mac. The path is passed as an argument of
 //!   a constant script, never spliced into it. Windows has no text extraction in its built-in PDF
-//!   API (`Windows.Data.Pdf` only draws pages), so there the tool says it is not available yet.
+//!   API (`Windows.Data.Pdf` only draws pages), so there (and on Linux) the pure-Rust
+//!   `pdf-extract` crate reads the text, page by page, on a blocking thread; a page it cannot
+//!   read (or panics on) is named as unreadable instead of failing the whole file.
 //! - `make_pdf` on the Mac prints with the WebKit that ships with macOS, through a small helper
 //!   program next to Emily (`emily-pdf-helper`, see `crates/emily-pdf-helper`): no browser needs
 //!   to be installed. The page runs in a sandbox of its own: a content security policy first in
@@ -133,19 +135,69 @@ pub(crate) async fn extract_text(full: &Path) -> Result<String, AgentError> {
     Ok(clean_text(&text))
 }
 
-/// Windows has `Windows.Data.Pdf`, but it only draws pages; it cannot give the text. Saying so
-/// is better than a fake.
+/// How long the text extraction may take where it runs in Emily's own process.
 #[cfg(not(target_os = "macos"))]
-pub(crate) async fn extract_text(_full: &Path) -> Result<String, AgentError> {
-    Err(err(
-        "reading PDFs is not available on this system yet (it needs macOS). Tell the user so; \
-         do not try another way.",
-    ))
+const EXTRACT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Windows and Linux: `Windows.Data.Pdf` only draws pages and cannot give the text, so the
+/// pure-Rust `pdf-extract` reads it. Same output as on the Mac: each page after a
+/// `--- page N ---` line. A scan (pages of pictures) gives pages without text, which
+/// [`pdf_text_window`] reports as such.
+#[cfg(not(target_os = "macos"))]
+pub(crate) async fn extract_text(full: &Path) -> Result<String, AgentError> {
+    let bytes = tokio::fs::read(full)
+        .await
+        .map_err(|e| err(format!("could not read the PDF: {e}")))?;
+    let job = tokio::task::spawn_blocking(move || pages_text(&bytes));
+    let text = tokio::time::timeout(EXTRACT_TIMEOUT, job)
+        .await
+        .map_err(|_| err("reading the PDF took too long and was stopped"))?
+        .map_err(|e| err(format!("could not read the PDF: {e}")))?
+        .map_err(|e| err(format!("could not read the PDF: {e}")))?;
+    Ok(clean_text(&text))
+}
+
+/// The text of every page of the PDF in `bytes`, each after a `--- page N ---` line. A page the
+/// reader fails on (or panics on: `pdf-extract` asserts on some odd files) gets a line saying
+/// so, never made-up text.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn pages_text(bytes: &[u8]) -> Result<String, String> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let loaded = catch_unwind(AssertUnwindSafe(|| pdf_extract::Document::load_mem(bytes)))
+        .map_err(|_| "the PDF reader could not open this file (it may be damaged)".to_owned())?;
+    let mut doc = loaded.map_err(|e| {
+        if bytes.windows(8).any(|w| w == b"/Encrypt") {
+            "the PDF is password protected".to_owned()
+        } else {
+            format!("this file could not be opened as a PDF ({e})")
+        }
+    })?;
+    if doc.is_encrypted() && doc.decrypt("").is_err() {
+        return Err("the PDF is password protected".into());
+    }
+    let numbers: Vec<u32> = doc.get_pages().keys().copied().collect();
+    if numbers.is_empty() {
+        return Err("the PDF has no pages".into());
+    }
+    let mut out = Vec::with_capacity(numbers.len());
+    for (i, n) in numbers.into_iter().enumerate() {
+        let mut text = String::new();
+        let done = catch_unwind(AssertUnwindSafe(|| {
+            let mut dev = pdf_extract::PlainTextOutput::new(&mut text);
+            pdf_extract::output_doc_page(&doc, &mut dev, n).map_err(|e| e.to_string())
+        }));
+        let body = match done {
+            Ok(Ok(())) => text.trim().to_owned(),
+            Ok(Err(e)) => format!("(this page could not be read: {e})"),
+            Err(_) => "(this page could not be read)".to_owned(),
+        };
+        out.push(format!("--- page {} ---\n{body}", i + 1));
+    }
+    Ok(out.join("\n"))
 }
 
 /// Tidy extracted text: no NULs or other control characters (but tabs and newlines), no trailing
 /// spaces.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn clean_text(text: &str) -> String {
     text.replace("\r\n", "\n")
         .chars()
@@ -2273,5 +2325,221 @@ mod tests {
         .await
         .unwrap();
         assert!(bytes.starts_with(b"%PDF"));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // PDF fixtures, built here byte by byte (the repo has no PDF files): read by PDFKit on the
+    // Mac and by `pdf-extract` elsewhere, so the same test checks both readers.
+    // -----------------------------------------------------------------------------------------
+
+    /// A PDF of `objects` (object 1 first), with a correct cross-reference table.
+    fn build_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend(o);
+            out.extend(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn pdf_stream(body: &str) -> Vec<u8> {
+        format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()).into_bytes()
+    }
+
+    /// A PDF with one page per content stream in `pages`, the font resources `fonts` and the
+    /// objects `extra` (numbered from 3 + 2 × pages).
+    fn fixture_pdf(pages: &[&str], fonts: &str, extra: Vec<Vec<u8>>) -> Vec<u8> {
+        let n = pages.len();
+        let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + i)).collect();
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).into_bytes(),
+        ];
+        for i in 0..n {
+            objects.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font \
+                     << {fonts} >> >> /Contents {} 0 R >>",
+                    3 + n + i
+                )
+                .into_bytes(),
+            );
+        }
+        objects.extend(pages.iter().map(|p| pdf_stream(p)));
+        objects.extend(extra);
+        build_pdf(&objects)
+    }
+
+    /// Two pages of Helvetica text with accented letters.
+    fn latin_pdf() -> Vec<u8> {
+        fixture_pdf(
+            &[
+                "BT /F1 18 Tf 72 700 Td (Hello Emily) Tj 0 -24 Td (Caf\\351 r\\351sum\\351) Tj ET",
+                "BT /F1 12 Tf 72 700 Td (Second page) Tj ET",
+            ],
+            "/F1 7 0 R",
+            vec![
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                    .to_vec(),
+            ],
+        )
+    }
+
+    /// Japanese text in a CID font (Identity-H) with a ToUnicode map, as Japanese PDFs have.
+    fn japanese_pdf() -> Vec<u8> {
+        let chars = "日本語のテキスト";
+        let (mut map, mut codes) = (String::new(), String::new());
+        for (i, c) in chars.chars().enumerate() {
+            map.push_str(&format!("<{:04X}> <{:04X}>\n", i + 1, c as u32));
+            codes.push_str(&format!("{:04X}", i + 1));
+        }
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << \
+             /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName \
+             /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\n\
+             endcodespacerange\n{} beginbfchar\n{map}endbfchar\nendcmap\nCMapName currentdict \
+             /CMap defineresource pop\nend\nend",
+            chars.chars().count()
+        );
+        fixture_pdf(
+            &[&format!("BT /F1 16 Tf 72 700 Td <{codes}> Tj ET")],
+            "/F1 5 0 R",
+            vec![
+                b"<< /Type /Font /Subtype /Type0 /BaseFont /KozMinPr6N-Regular /Encoding \
+                  /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>"
+                    .to_vec(),
+                b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /KozMinPr6N-Regular \
+                  /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> \
+                  /FontDescriptor 8 0 R /DW 1000 >>"
+                    .to_vec(),
+                pdf_stream(&cmap),
+                b"<< /Type /FontDescriptor /FontName /KozMinPr6N-Regular /Flags 4 /FontBBox \
+                  [0 -200 1000 900] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 \
+                  /StemV 80 >>"
+                    .to_vec(),
+            ],
+        )
+    }
+
+    /// A page with only a drawn square, like a scan: no text at all.
+    fn scan_pdf() -> Vec<u8> {
+        fixture_pdf(&["0 0 1 rg 72 72 200 200 re f"], "", vec![])
+    }
+
+    #[tokio::test]
+    async fn read_doc_reads_latin_and_japanese_pdfs_and_says_a_scan_has_no_text() {
+        let tmp = TempDir::new("pdffixtures");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("latin.pdf"), latin_pdf()).unwrap();
+        std::fs::write(ws.join("japanese.pdf"), japanese_pdf()).unwrap();
+        std::fs::write(ws.join("scan.pdf"), scan_pdf()).unwrap();
+        let ctx = test_ctx(&ws);
+        let read = |p: &'static str| ReadDoc(None).call(json!({"path": p}), &ctx);
+        let fact = |name: &str, text: &str| {
+            let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let head: String = flat.chars().take(60).collect();
+            crate::testutil::ci_fact(&format!("pdf fixture {name}: {head}"));
+        };
+
+        let latin = read("latin.pdf").await.unwrap();
+        fact("latin.pdf", &latin);
+        assert!(latin.contains("--- page 1 ---"), "{latin}");
+        assert!(latin.contains("--- page 2 ---"), "{latin}");
+        assert!(latin.contains("Hello Emily"), "{latin}");
+        assert!(latin.contains("Caf\u{e9} r\u{e9}sum\u{e9}"), "{latin}");
+        assert!(latin.contains("Second page"), "{latin}");
+        let first = latin.find("Hello Emily").unwrap();
+        assert!(first < latin.find("--- page 2 ---").unwrap(), "{latin}");
+
+        let japanese = read("japanese.pdf").await.unwrap();
+        fact("japanese.pdf", &japanese);
+        assert!(japanese.contains("日本語のテキスト"), "{japanese}");
+
+        let scan = read("scan.pdf").await.unwrap();
+        fact("scan.pdf", &scan);
+        assert!(scan.contains("no text found"), "{scan}");
+        assert!(scan.contains("scan"), "{scan}");
+    }
+
+    /// `pdf-extract` panics on some odd files ("Descendant fonts required" here): that page is
+    /// named as unreadable, the others are still read, and nothing is made up.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_page_the_reader_fails_on_is_named_and_the_others_are_read() {
+        let broken = fixture_pdf(
+            &[
+                "BT /F1 16 Tf 72 700 Td <0001> Tj ET",
+                "BT /F2 12 Tf 72 700 Td (Still here) Tj ET",
+            ],
+            "/F1 7 0 R /F2 8 0 R",
+            vec![
+                b"<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H >>".to_vec(),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ],
+        );
+        let text = pages_text(&broken).unwrap();
+        let (one, two) = text.split_once("--- page 2 ---").unwrap();
+        assert!(one.contains("(this page could not be read"), "{text}");
+        assert!(two.contains("Still here"), "{text}");
+        // Not a PDF inside: an error, not an empty text.
+        let e = pages_text(b"%PDF-1.4\nrubbish\n%%EOF\n").unwrap_err();
+        assert!(!e.is_empty());
+    }
+
+    /// `make_pdf` (headless Edge on Windows) then `read_doc` (`pdf-extract`). Skipped, with the
+    /// reason printed, when this machine cannot make a PDF (no Chromium browser, or it does not
+    /// start here).
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn make_pdf_then_read_doc_round_trip() {
+        let tmp = TempDir::new("pdfroundtrip");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = test_ctx(&ws);
+        let html = "<!doctype html><html><head><meta charset=utf-8></head><body>\
+                    <h1>Round trip</h1><p>Caf\u{e9} r\u{e9}sum\u{e9}</p><p>日本語のテキスト</p>\
+                    </body></html>";
+        let made = MakePdf(None)
+            .call(json!({"path": "rt.pdf", "html": html}), &ctx)
+            .await;
+        let made = match made {
+            Ok(m) => m,
+            Err(e) => {
+                crate::testutil::skipped(
+                    "make_pdf_then_read_doc_round_trip",
+                    &format!("make_pdf failed here: {e}"),
+                );
+                return;
+            }
+        };
+        assert!(made.starts_with("Made rt.pdf"), "{made}");
+        let text = ReadDoc(None)
+            .call(json!({"path": "rt.pdf"}), &ctx)
+            .await
+            .unwrap();
+        let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        crate::testutil::ci_fact(&format!(
+            "make_pdf round trip read back: {}",
+            flat.chars().take(120).collect::<String>()
+        ));
+        assert!(text.contains("--- page 1 ---"), "{text}");
+        assert!(text.contains("Round trip"), "{text}");
+        assert!(text.contains("Caf\u{e9}"), "{text}");
     }
 }

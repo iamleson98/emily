@@ -34,6 +34,8 @@ calamine.workspace = true
 pulldown-cmark.workspace = true
 zip.workspace = true
 quick-xml.workspace = true
+encoding_rs.workspace = true
+codepage.workspace = true
 
 # Windows: real paths without the verbatim prefix, and the Recycle Bin.
 [target.'cfg(windows)'.dependencies]
@@ -43,8 +45,10 @@ dunce.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 sha2.workspace = true
 
+# Windows, Linux: the Recycle Bin (Trash) and PDF text (macOS uses PDFKit).
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 trash.workspace = true
+pdf-extract.workspace = true
 
 [lints]
 workspace = true
