@@ -36,10 +36,26 @@ jobs:
         shell: pwsh
         run: New-Item -ItemType Directory -Force C:\emily-target\debug\deps, C:\emily-target\debug\examples, C:\emily-test-tmp | Out-Null
       - name: Check (all errors at once)
-        run: cargo check --workspace --all-targets --keep-going
-      - name: Test
-        shell: pwsh
+        shell: bash
         run: |
+          set -o pipefail
+          mkdir -p /c/ci-log
+          cargo check --workspace --all-targets --keep-going 2>&1 | tee /c/ci-log/check.txt
+      - name: Clippy
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets --keep-going -- -D warnings 2>&1 | tee /c/ci-log/clippy.txt
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
           # The test programs find the shared speech DLLs through PATH.
-          $env:PATH = "C:\emily-target\debug;$env:PATH"
-          cargo test --workspace --no-fail-fast
+          export PATH="/c/emily-target/debug:$PATH"
+          cargo test --workspace --no-fail-fast 2>&1 | tee /c/ci-log/test.txt
+      # Job logs need a signed-in account to download; annotations are public. On failure,
+      # copy the errors into annotations so they can be read without logging in.
+      - name: Errors as annotations
+        if: failure()
+        shell: bash
+        run: python scripts/ci-annotate.py /c/ci-log/check.txt /c/ci-log/clippy.txt /c/ci-log/test.txt
