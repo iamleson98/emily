@@ -96,6 +96,8 @@ def blocks_of(lines):
 
 
 def main():
+    # Windows runners default to cp1252; non-ASCII log text must not kill the annotations.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     seen = set()
     text_blocks = []
     for path in sys.argv[1:]:
@@ -118,9 +120,9 @@ def main():
             if b not in done:
                 done.add(b)
                 text_blocks.append(b)
-        if not blocks:
-            tail = [l for l in lines if not PROGRESS.match(l)][-TAIL_LINES:]
-            text_blocks.append("(tail)\n" + "\n".join(tail))
+        # Always show the tail: a crash after some warnings prints no error block.
+        tail = [l for l in lines if not PROGRESS.match(l)][-TAIL_LINES:]
+        text_blocks.append("(tail)\n" + "\n".join(tail))
     # Pack whole blocks into parts of at most PART_CHARS (a longer block is cut).
     parts = []
     cur = ""
