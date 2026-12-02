@@ -28,6 +28,12 @@ ignore.workspace = true
 globset.workspace = true
 sysinfo.workspace = true
 rusqlite.workspace = true
+rust_xlsxwriter.workspace = true
+docx-rs.workspace = true
+calamine.workspace = true
+pulldown-cmark.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
 
 # Windows: real paths without the verbatim prefix, and the Recycle Bin.
 [target.'cfg(windows)'.dependencies]

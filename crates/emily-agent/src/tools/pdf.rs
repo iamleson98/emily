@@ -1,7 +1,8 @@
-//! PDF tools: `read_pdf` (extract the text of a PDF) and `make_pdf` (render HTML to a PDF).
+//! PDF tools: the text extraction behind `read_doc` (see [`super::office::read`]) and `make_pdf`
+//! (render HTML to a PDF).
 //!
 //! Neither needs anything installed besides what the system already has:
-//! - `read_pdf` uses PDFKit through `osascript` on the Mac. The path is passed as an argument of
+//! - the extraction uses PDFKit through `osascript` on the Mac. The path is passed as an argument of
 //!   a constant script, never spliced into it. Windows has no text extraction in its built-in PDF
 //!   API (`Windows.Data.Pdf` only draws pages), so there the tool says it is not available yet.
 //! - `make_pdf` prints an HTML file with a headless Chromium browser (Chrome, Edge, Brave or
@@ -11,7 +12,8 @@
 //!   temp folder that is removed afterwards.
 //!
 //! Path rules are those of `read_file` / `write_file` ([`super::file_ops`]): a workspace path, or
-//! with home reach a path under `~`. `make_pdf` is as sensitive as `write_file`: in the workspace
+//! with home reach a path under `~`. `make_pdf` adds a built-in print stylesheet for its `style`
+//! ([`super::office::theme`]) and is as sensitive as `write_file`: in the workspace
 //! it writes at once, outside it the write is staged for the user's yes (or run at once in trust
 //! mode), never overwrites unless asked, and keeps the undo journal and the backup folder in step.
 
@@ -30,13 +32,13 @@ use super::file_write::{self, Replace};
 use super::files::{
     LineView, display_rel, line_window, regular_file_meta, resolve_existing, size_text,
 };
+use super::office::theme::{PdfStyle, with_theme};
 use super::platform_paths::is_workspace_relative;
-use super::trust::Source;
 use super::{Tool, ToolContext, opt_str_field, str_field, summary_excerpt};
 use crate::confirm::PendingAction;
 use crate::error::AgentError;
 
-/// Largest PDF `read_pdf` opens.
+/// Largest PDF `read_doc` opens.
 pub const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
 /// Largest HTML `make_pdf` accepts.
 pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
@@ -44,9 +46,9 @@ pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_PDF_BYTES: usize = 50 * 1024 * 1024;
 /// How long the browser may take to print.
 pub const RENDER_TIMEOUT: Duration = Duration::from_secs(60);
-/// How `read_pdf` shows the extracted text in parts.
+/// How `read_doc` shows the extracted text of a PDF in parts.
 const PDF_VIEW: LineView = LineView {
-    tool: "read_pdf",
+    tool: "read_doc",
     what: "PDF text",
     numbers: false,
 };
@@ -70,75 +72,11 @@ fn has_pdf_name(path: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// read_pdf
+// Reading (the tool is `read_doc`)
 // ---------------------------------------------------------------------------------------------
 
-/// Extracts the text of a PDF in the workspace (or, with [`FileOps`], under the home folder).
-pub struct ReadPdf(pub(crate) Option<FileOps>);
-
-#[async_trait]
-impl Tool for ReadPdf {
-    /// Like `read_file`: a PDF from outside the workspace (a download, an attachment) may carry
-    /// text that addresses the model.
-    fn untrusted_for(&self, input: &Value) -> bool {
-        self.0.is_some() && path_outside_workspace(input)
-    }
-
-    /// The user's own files (read from outside the workspace).
-    fn source(&self) -> Source {
-        Source::UserFiles
-    }
-
-    fn spec(&self) -> ToolSpec {
-        let path_help = if self.0.is_some() {
-            "Workspace-relative or ~/ path of a PDF, e.g. \"~/Downloads/cv.pdf\"."
-        } else {
-            "Path of a PDF relative to the workspace."
-        };
-        ToolSpec {
-            name: "read_pdf".into(),
-            description:
-                "Read the text of a PDF (max 20 MB): pages in order, each starting with a \
-                          \"--- page N ---\" line. Text only: no pictures or layout, and a \
-                          scanned PDF has none. Long PDFs come in parts: the end of the answer \
-                          names the next `start_line`. A PDF cannot be edited: see make_pdf."
-                    .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": path_help},
-                    "start_line": {"type": "integer", "minimum": 1, "description": "First line to show (default 1)."},
-                    "line_count": {"type": "integer", "minimum": 1, "description": "How many lines to show at most (default: as many as fit)."}
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }),
-        }
-    }
-
-    fn fixed_hint(&self) -> Option<String> {
-        Some("Reading the PDF.".into())
-    }
-
-    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
-        let rel = str_field(&input, "path")?;
-        let number = |key: &str| input.get(key).and_then(Value::as_u64).map(|n| n as usize);
-        let (start, count) = (number("start_line"), number("line_count"));
-        if !has_pdf_name(rel) {
-            return Err(err("that is not a PDF: the file name must end in .pdf"));
-        }
-        let full = match &self.0 {
-            None => resolve_existing(&ctx.workspace, rel)?,
-            Some(ops) => ops.resolve(ctx, rel, Mode::Existing)?.full,
-        };
-        check_pdf_file(&full)?;
-        let text = extract_text(&full).await?;
-        Ok(pdf_text_window(&text, start.unwrap_or(1).max(1), count))
-    }
-}
-
 /// The file must be a regular PDF of a sane size.
-fn check_pdf_file(full: &Path) -> Result<(), AgentError> {
+pub(crate) fn check_pdf_file(full: &Path) -> Result<(), AgentError> {
     let meta = regular_file_meta(full)?;
     if meta.len() > MAX_PDF_BYTES {
         return Err(err(format!(
@@ -177,7 +115,7 @@ pub(crate) const EXTRACT_SCRIPT: &str = r#"function run(argv) {
 }"#;
 
 #[cfg(target_os = "macos")]
-async fn extract_text(full: &Path) -> Result<String, AgentError> {
+pub(crate) async fn extract_text(full: &Path) -> Result<String, AgentError> {
     use super::mac::osa;
     let arg = full.to_string_lossy();
     let text = osa::run(
@@ -222,7 +160,7 @@ fn clean_text(text: &str) -> String {
 }
 
 /// The extracted text from line `start` (1-based), in parts like `read_file`.
-fn pdf_text_window(text: &str, start: usize, count: Option<usize>) -> String {
+pub(crate) fn pdf_text_window(text: &str, start: usize, count: Option<usize>) -> String {
     if text
         .lines()
         .all(|l| l.trim().is_empty() || l.starts_with("--- page "))
@@ -542,23 +480,26 @@ impl Tool for MakePdf {
         ToolSpec {
             name: "make_pdf".into(),
             description: format!(
-                "Make a PDF from HTML you write in full: one page with all CSS inline in a <style> \
-                 tag, no scripts, web fonts or internet images (it is printed offline; pictures \
-                 only as data: URLs), with `@page {{ size: A4; margin: 14mm }}`. Short \
-                 document: pass it as `html`. Long document: a long call is cut off, so write \
-                 the HTML to a file in pieces (write_file, then append_file) and pass its path \
-                 as `html_path` (exactly one of the two). It never replaces an existing file \
-                 unless `overwrite` is true. To change a PDF: read_pdf it, rewrite the whole \
-                 document keeping unchanged text word for word, and save it under a new name \
-                 next to the original (\"<name> (updated).pdf\"); then say where it is and \
-                 offer to open it (open_file).{where_}"
+                "Make a PDF from HTML you write. `style` (default report; cv, letter or \
+                 slides) adds the page, fonts, colours and table look, so write only body \
+                 HTML: h1-h3, p, ul, table; for slides one <section> per 16:9 page. No scripts, \
+                 web fonts or internet images (it is printed offline; pictures only as data: \
+                 URLs); your own <style> wins over the theme. Short document: pass it as \
+                 `html`. Long document: a long call is cut off, so write the HTML to a file in \
+                 pieces (write_file, then append_file) and pass its path as `html_path` \
+                 (exactly one of the two). It never replaces an existing file unless \
+                 `overwrite` is true. To change a PDF: read_doc it, rewrite the whole document \
+                 keeping unchanged text word for word, and save it under a new name next to the \
+                 original (\"<name> (updated).pdf\"); then say where it is and offer to open \
+                 it (open_file).{where_}"
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": path_help},
-                    "html": {"type": "string", "description": "The complete HTML document (short documents). Not with html_path."},
-                    "html_path": {"type": "string", "description": "Path of an .html file holding the complete document (long documents). Not with html."},
+                    "html": {"type": "string", "description": "The HTML (short documents). Not with html_path."},
+                    "html_path": {"type": "string", "description": "Path of an .html file holding the HTML (long documents). Not with html."},
+                    "style": {"type": "string", "enum": ["report", "cv", "letter", "slides"]},
                     "overwrite": {"type": "boolean", "description": "Replace an existing file (default false); undo_change can restore it."}
                 },
                 "required": ["path"],
@@ -580,6 +521,14 @@ impl Tool for MakePdf {
         if !has_pdf_name(rel) {
             return Err(err("the file name must end in .pdf"));
         }
+        let style = match opt_str_field(&input, "style") {
+            None => PdfStyle::Report,
+            Some(s) => PdfStyle::parse(s).ok_or_else(|| {
+                err(format!(
+                    "style \"{s}\" is not one of report, cv, letter, slides"
+                ))
+            })?,
+        };
         let html = self.load_html(&input, ctx)?;
         if html.trim().is_empty() {
             return Err(err("the HTML is empty"));
@@ -601,6 +550,9 @@ impl Tool for MakePdf {
         if existed && !overwrite {
             return Err(err(ALREADY_EXISTS));
         }
+        let html_size = size_text(html.len());
+        // The theme goes in last: it is not the model's text, so it does not count against it.
+        let html = with_theme(&html, style);
         // Fail before anybody is asked when nothing can render it.
         let browser = find_browser()?;
         let shown = match &self.0 {
@@ -609,8 +561,7 @@ impl Tool for MakePdf {
         };
         let description = if existed {
             format!(
-                "Replace {shown} with a new PDF; a backup of the original is kept ({} of HTML)",
-                size_text(html.len())
+                "Replace {shown} with a new PDF; a backup of the original is kept ({html_size} of HTML)"
             )
         } else {
             format!("Create the PDF {shown}")
@@ -644,7 +595,7 @@ impl Tool for MakePdf {
     }
 }
 
-const ALREADY_EXISTS: &str = "a file with that name already exists; choose another name (for \
+pub(crate) const ALREADY_EXISTS: &str = "a file with that name already exists; choose another name (for \
 example add \"(updated)\"), or pass overwrite true only if the user wants it replaced";
 
 impl MakePdf {
@@ -728,6 +679,7 @@ impl PdfJob {
 mod tests {
     use super::*;
     use crate::testutil::{TempDir, test_ctx};
+    use crate::tools::office::read::ReadDoc;
 
     fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: Vec<(String, String)> = pairs
@@ -875,7 +827,7 @@ mod tests {
         let next = pdf_text_window(&text, n + 1, Some(2));
         assert!(next.starts_with(&format!("line number {} ", n + 1)));
         assert!(next.ends_with(&format!(
-            "[lines {}-{} of 400; call read_pdf again with start_line={} for the next part]",
+            "[lines {}-{} of 400; call read_doc again with start_line={} for the next part]",
             n + 1,
             n + 2,
             n + 3
@@ -890,7 +842,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_pdf_checks_the_file_before_anything_else() {
+    async fn read_doc_checks_a_pdf_before_anything_else() {
         let tmp = TempDir::new("readpdf");
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -899,7 +851,7 @@ mod tests {
         std::fs::write(ws.join("big.pdf"), b"%PDF-1.4").unwrap();
         std::fs::create_dir(ws.join("dir.pdf")).unwrap();
         let ctx = test_ctx(&ws);
-        let tool = ReadPdf(None);
+        let tool = ReadDoc(None);
         let call = |p: &str| tool.call(json!({"path": p}), &ctx);
         let e = call("notes.txt").await.unwrap_err().to_string();
         assert!(e.contains(".pdf"), "{e}");
@@ -914,7 +866,7 @@ mod tests {
         let e = call("dir.pdf").await.unwrap_err().to_string();
         assert!(e.contains("folder"), "{e}");
         assert!(check_pdf_file(&ws.join("big.pdf")).is_ok());
-        assert!(tool.spoken_hint(&json!({})).unwrap().contains("PDF"));
+        assert!(tool.spoken_hint(&json!({})).unwrap().contains("document"));
         // Only a file from outside the workspace is untrusted, and only with home reach.
         assert!(!tool.untrusted_for(&json!({"path": "~/Downloads/a.pdf"})));
     }
@@ -1025,6 +977,39 @@ mod tests {
         assert_eq!(std::fs::read(ws.join("old.pdf")).unwrap(), b"%PDF-old");
     }
 
+    #[tokio::test]
+    async fn make_pdf_checks_its_style() {
+        let tmp = TempDir::new("pdfstyle");
+        let ctx = test_ctx(tmp.path());
+        let e = MakePdf(None)
+            .call(
+                json!({"path": "a.pdf", "html": "<p>x</p>", "style": "fancy"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("report, cv, letter, slides"), "{e}");
+    }
+
+    #[test]
+    fn the_page_is_the_theme_then_the_models_own_style_under_the_policy() {
+        let own = "<!doctype html><html><head><style>h1{color:red}</style></head><body><h1>x</h1></body></html>";
+        let page = with_csp(&with_theme(own, PdfStyle::Cv));
+        let csp = page.find("Content-Security-Policy").unwrap();
+        let theme = page.find("@page { size: A4; margin: 14mm }").unwrap();
+        let theirs = page.find("h1{color:red}").unwrap();
+        assert!(
+            csp < theme && theme < theirs,
+            "policy first, theme, then theirs"
+        );
+        // The policy still allows the theme's inline style.
+        assert!(CSP_META.contains("style-src 'unsafe-inline'"));
+        // Slides: a 16:9 page per section.
+        let slides = with_theme("<section>a</section><section>b</section>", PdfStyle::Slides);
+        assert!(slides.contains("13.333in 7.5in") && slides.contains("page-break-after: always"));
+    }
+
     #[test]
     fn make_pdf_is_sensitive_like_write_file() {
         let t = MakePdf(None);
@@ -1045,7 +1030,8 @@ mod tests {
         assert!(t.spoken_hint(&json!({})).unwrap().contains("PDF"));
         let spec = t.spec();
         assert_eq!(spec.name, "make_pdf");
-        assert!(spec.description.contains("read_pdf") && spec.description.contains("@page"));
+        assert!(spec.description.contains("read_doc") && spec.description.contains("slides"));
+        assert!(spec.description.len() < 1400, "{}", spec.description.len());
     }
 
     /// Needs Google Chrome (or Edge, Brave, Chromium) and macOS; opens no window. Run with
@@ -1070,7 +1056,7 @@ mod tests {
         assert!(out.starts_with("Made out/cv.pdf"), "{out}");
         let bytes = std::fs::read(ws.join("out/cv.pdf")).unwrap();
         assert!(bytes.starts_with(b"%PDF"));
-        let text = ReadPdf(None)
+        let text = ReadDoc(None)
             .call(json!({"path": "out/cv.pdf"}), &ctx)
             .await
             .unwrap();
@@ -1098,7 +1084,7 @@ mod tests {
             .await
             .unwrap();
         assert!(again.starts_with("Replaced out/cv.pdf"), "{again}");
-        let text = ReadPdf(None)
+        let text = ReadDoc(None)
             .call(json!({"path": "out/cv.pdf"}), &ctx)
             .await
             .unwrap();

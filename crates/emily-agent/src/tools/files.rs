@@ -1,5 +1,5 @@
 //! Workspace file tools: `read_file`, `write_file`, `append_file`, `list_files`, `open_file`,
-//! `read_pdf`, `make_pdf` (the last two live in [`super::pdf`]).
+//! `read_doc` and `make_pdf` (living in [`super::office`] and [`super::pdf`]).
 //!
 //! All paths are relative to the workspace folder. Absolute paths, `..` components and symlinks
 //! (on Windows also junctions) that lead outside the workspace are rejected. On Windows the
@@ -47,7 +47,7 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(AppendFile),
         Arc::new(ListFiles(None)),
         Arc::new(OpenFile),
-        Arc::new(super::pdf::ReadPdf(None)),
+        Arc::new(super::office::read::ReadDoc(None)),
         Arc::new(super::pdf::MakePdf(None)),
     ]
 }

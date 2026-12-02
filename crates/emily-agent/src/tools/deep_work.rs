@@ -18,6 +18,7 @@ use emily_llm::{ContentPart, LlmProvider, Message, ToolSpec};
 use serde_json::{Value, json};
 
 use super::files::{file_tools, resolve_existing};
+use super::office::{docx::MakeDocx, xlsx::MakeXlsx};
 use super::{Tool, ToolContext, ToolProgress, ToolRegistry, str_field};
 use crate::agent::{DEEP_WORK_COMPACT_CHARS, LoopConfig, LoopEnd, RoundReport, run_loop};
 use crate::error::AgentError;
@@ -172,22 +173,25 @@ impl Tool for Recording {
 }
 
 /// The sub-agent's tools: the file tools minus `open_file` (it has no business opening apps on
-/// the user's desktop), with `write_file` and `append_file` calls recorded into `written`, plus
-/// the `research` tools.
+/// the user's desktop), plus `make_xlsx` and `make_docx` (only here, so the conversation pays no
+/// tokens for them), with the calls that write files recorded into `written`, plus the
+/// `research` tools.
 fn sub_agent_registry(
     written: &WrittenFiles,
     workspace: &Path,
     research: &[Arc<dyn Tool>],
 ) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    for tool in file_tools() {
+    let office: [Arc<dyn Tool>; 2] = [Arc::new(MakeXlsx(None)), Arc::new(MakeDocx(None))];
+    for tool in file_tools().into_iter().chain(office) {
         match tool.spec().name.as_str() {
             "open_file" => {}
-            "write_file" | "append_file" | "make_pdf" => registry.register(Arc::new(Recording {
-                inner: tool,
-                written: written.clone(),
-                workspace: workspace.to_path_buf(),
-            })),
+            "write_file" | "append_file" | "make_pdf" | "make_xlsx" | "make_docx" => registry
+                .register(Arc::new(Recording {
+                    inner: tool,
+                    written: written.clone(),
+                    workspace: workspace.to_path_buf(),
+                })),
             _ => registry.register(tool),
         }
     }
@@ -309,8 +313,39 @@ fn synthesize_summary(files: &[String], suffix: &str) -> String {
     )
 }
 
-/// Whether the last write of the run was followed by a successful read of a file or PDF, so the
-/// output was checked after it last changed.
+/// The path a tool call names, as one key (`./a.txt` and `a.txt` are the same file).
+fn path_key(input: &Value) -> String {
+    let path = input
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    path.strip_prefix("./").unwrap_or(path).to_owned()
+}
+
+/// The files a `make_*` call reads its content from (`html_path`, `markdown_path`, and the
+/// `rows_path` of each sheet).
+fn source_paths(input: &Value) -> Vec<String> {
+    let key = |p: &str| p.trim().strip_prefix("./").unwrap_or(p.trim()).to_owned();
+    let mut out: Vec<String> = ["html_path", "markdown_path"]
+        .iter()
+        .filter_map(|k| input.get(k).and_then(Value::as_str))
+        .map(key)
+        .collect();
+    if let Some(sheets) = input.get("sheets").and_then(Value::as_array) {
+        out.extend(
+            sheets
+                .iter()
+                .filter_map(|s| s.get("rows_path").and_then(Value::as_str))
+                .map(key),
+        );
+    }
+    out
+}
+
+/// Whether every file the run wrote was read back, after its last change, by `read_file` or
+/// `read_doc` (which opens PDF, Word and Excel files) with the same path: a read of some other
+/// file proves nothing about it.
 fn output_verified(history: &[Message]) -> bool {
     let failed: HashSet<&str> = history
         .iter()
@@ -324,18 +359,41 @@ fn output_verified(history: &[Message]) -> bool {
             _ => None,
         })
         .collect();
-    let mut verified = false;
+    // Each written file, and whether it was read back since.
+    let mut files: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut any_read = false;
     for part in history.iter().flat_map(|m| &m.content) {
-        let ContentPart::ToolUse { id, name, .. } = part else {
+        let ContentPart::ToolUse { id, name, input } = part else {
             continue;
         };
+        let ok = !failed.contains(id.as_str());
         match name.as_str() {
-            "write_file" | "append_file" | "edit_file" | "make_pdf" => verified = false,
-            "read_file" | "read_pdf" if !failed.contains(id.as_str()) => verified = true,
+            // A write that failed changed nothing.
+            "write_file" | "append_file" | "edit_file" | "make_pdf" | "make_xlsx" | "make_docx"
+                if ok =>
+            {
+                files.insert(path_key(input), false);
+                // A file a make_* tool was built from has been read by that tool.
+                for source in source_paths(input) {
+                    if let Some(read) = files.get_mut(&source) {
+                        *read = true;
+                    }
+                }
+            }
+            "read_file" | "read_doc" if ok => {
+                any_read = true;
+                if let Some(read) = files.get_mut(&path_key(input)) {
+                    *read = true;
+                }
+            }
             _ => {}
         }
     }
-    verified
+    if files.is_empty() {
+        any_read
+    } else {
+        files.values().all(|v| *v)
+    }
 }
 
 impl Worker {
@@ -902,8 +960,10 @@ mod tests {
                 "write_file",
                 "append_file",
                 "list_files",
-                "read_pdf",
-                "make_pdf"
+                "read_doc",
+                "make_pdf",
+                "make_xlsx",
+                "make_docx"
             ]
         );
         assert_eq!(reqs[1].messages.len(), 3);
@@ -1274,7 +1334,7 @@ mod tests {
         assert!(!output_verified(&chat(vec![("a", "write_file", false)])));
         assert!(output_verified(&chat(vec![
             ("a", "write_file", false),
-            ("b", "read_pdf", false)
+            ("b", "read_doc", false)
         ])));
         // A read that failed, or one before the last write, checks nothing.
         assert!(!output_verified(&chat(vec![
@@ -1285,6 +1345,88 @@ mod tests {
             ("a", "write_file", false),
             ("b", "read_file", false),
             ("c", "make_pdf", false)
+        ])));
+    }
+
+    #[test]
+    fn each_written_file_must_be_read_back_by_its_own_path() {
+        use emily_llm::Role;
+        let call = |id: &str, name: &str, path: &str| {
+            (id.to_owned(), name.to_owned(), json!({"path": path}))
+        };
+        let history = |calls: Vec<(String, String, Value)>| {
+            let mut h = vec![Message::user_text("task")];
+            for (id, name, input) in calls {
+                h.push(Message {
+                    role: Role::Assistant,
+                    content: vec![ContentPart::ToolUse {
+                        id: id.clone(),
+                        name,
+                        input,
+                    }],
+                });
+                h.push(Message {
+                    role: Role::User,
+                    content: vec![ContentPart::ToolResult {
+                        tool_use_id: id,
+                        content: "r".into(),
+                        is_error: false,
+                    }],
+                });
+            }
+            h
+        };
+        // Reading some other file proves nothing.
+        assert!(!output_verified(&history(vec![
+            call("a", "make_xlsx", "budget.xlsx"),
+            call("b", "read_doc", "other.xlsx"),
+        ])));
+        assert!(output_verified(&history(vec![
+            call("a", "make_xlsx", "budget.xlsx"),
+            call("b", "read_doc", "./budget.xlsx"),
+        ])));
+        // A source file given to a make_* tool counts as read, if that call succeeded.
+        let mut with_source = history(vec![
+            ("w".into(), "write_file".into(), json!({"path": "in.md"})),
+            (
+                "m".into(),
+                "make_docx".into(),
+                json!({"path": "a.docx", "markdown_path": "./in.md"}),
+            ),
+            call("r", "read_doc", "a.docx"),
+        ]);
+        assert!(output_verified(&with_source));
+        if let Some(ContentPart::ToolResult { is_error, .. }) = with_source[4].content.first_mut() {
+            *is_error = true; // the make_docx result
+        }
+        assert!(!output_verified(&with_source));
+        // A failed write changed nothing: the earlier read still stands.
+        let mut failed_write = history(vec![
+            call("a", "make_docx", "a.docx"),
+            call("b", "read_doc", "a.docx"),
+            call("c", "make_docx", "a.docx"),
+        ]);
+        if let Some(ContentPart::ToolResult { is_error, .. }) = failed_write[6].content.first_mut()
+        {
+            *is_error = true;
+        }
+        assert!(output_verified(&failed_write));
+        // Two files: both must be read after their last write.
+        assert!(!output_verified(&history(vec![
+            call("a", "make_docx", "a.docx"),
+            call("b", "make_xlsx", "b.xlsx"),
+            call("c", "read_doc", "a.docx"),
+        ])));
+        assert!(!output_verified(&history(vec![
+            call("a", "make_docx", "a.docx"),
+            call("b", "read_doc", "a.docx"),
+            call("c", "make_docx", "a.docx"),
+        ])));
+        assert!(output_verified(&history(vec![
+            call("a", "make_docx", "a.docx"),
+            call("b", "make_xlsx", "b.xlsx"),
+            call("c", "read_doc", "b.xlsx"),
+            call("d", "read_doc", "a.docx"),
         ])));
     }
 

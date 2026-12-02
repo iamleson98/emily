@@ -381,7 +381,7 @@ mod tests {
         assert_eq!(c.trust(), Trust::On);
         c.note_taint_from("run_command", Source::UserCommands);
         assert_eq!(c.trust(), Trust::On);
-        c.note_taint_from("read_pdf", Source::UserFiles);
+        c.note_taint_from("read_doc", Source::UserFiles);
         assert_eq!(
             c.trust(),
             Trust::Tainted("I just read a file from outside my workspace".into())
@@ -426,7 +426,7 @@ mod tests {
         for tool in &tools {
             let name = tool.spec().name;
             match name.as_str() {
-                "read_file" | "list_files" | "read_pdf" | "search_files" | "find_files" => {
+                "read_file" | "list_files" | "read_doc" | "search_files" | "find_files" => {
                     assert_eq!(tool.source(), Source::UserFiles, "{name}")
                 }
                 "write_file" | "edit_file" | "make_folder" | "make_pdf" => {

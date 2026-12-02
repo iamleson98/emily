@@ -44,6 +44,7 @@ mod win_ui_host {
 }
 pub mod memory;
 pub mod msgraph;
+pub mod office;
 mod page_text;
 pub mod pdf;
 pub(crate) mod platform_paths;
@@ -1073,7 +1074,7 @@ mod tests {
             "read_file",
             "list_files",
             "open_file",
-            "read_pdf",
+            "read_doc",
             "search_files",
             "find_files",
             "edit_file",

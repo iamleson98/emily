@@ -378,16 +378,18 @@ in one call. Keep each piece under about 150 lines. Start a long file with write
 continue it with append_file, in order, one call at a time.\n\
 3. Write what others depend on first; the entry point and README last. Keep names consistent.\n\
 4. Long PDF (a CV, a report): write the HTML in pieces (write_file, then append_file) and render\n\
-it with make_pdf using html_path, never with a huge inline html argument.\n\
+it with make_pdf using html_path, never with a huge inline html argument. Spreadsheets and Word\n\
+files: make_xlsx and make_docx; make_pdf takes a style (report, cv, letter, slides). Give content\n\
+and structure, never styling: code applies the look.\n\
 5. If a call comes back cut off or failed, write a smaller piece. Never repeat the same large call.\n\
 6. Older tool results (page contents, search output) get shortened to save tokens as the work\n\
 grows, and your earlier write calls are shown with their text replaced by its size (the file\n\
 holds it), so write key facts with their sources into your output files as you go.\n\
 7. Check that a tool or library exists before relying on it (list_files, or a quick test), and\n\
-prefer the tools you have (read_pdf, make_pdf, write_file) over installing packages or writing\n\
+prefer the tools you have (read_doc, make_pdf, make_xlsx, make_docx, write_file) over installing packages or writing\n\
 scripts that need them.\n\
-8. Verify before you finish: read the files back (read_file); for a PDF, read_pdf the output and\n\
-check that the content is complete and the page count (the \"--- page N ---\" lines) is sensible.\n\
+8. Verify before you finish: read the files back (read_file); for a PDF, Word or Excel file, read_doc the output\n\
+and check that the content is complete (for a PDF also the page count, the \"--- page N ---\" lines).\n\
 Fix what is wrong, but make at most ONE fix-up pass after checking a PDF or other visual output.\n\
 Never claim a file exists that you did not see written or read back.\n\
 9. Stop when done: once the output passes your check (content right, page count right), reply\n\
@@ -941,7 +943,7 @@ mod tests {
             "edit_file",
             "search_files",
             "run_command",
-            "read_pdf",
+            "read_doc",
             "make_pdf",
             "set_project",
         ] {
@@ -1024,7 +1026,7 @@ mod tests {
             prompt.len()
         );
         // The instructions about a tool live in its description, not again in the prompt.
-        for name in ["read_pdf", "make_pdf", "remember", "ask_expert"] {
+        for name in ["read_doc", "make_pdf", "remember", "ask_expert"] {
             let mentions = prompt.matches(name).count();
             assert!(
                 mentions <= 1,

@@ -299,10 +299,33 @@ fn compact_keeping(history: &mut [Message], trigger: usize, keep_rounds: usize) 
 }
 
 /// Tools whose call arguments carry the text of a file being written.
-const WRITE_TOOLS: &[&str] = &["write_file", "append_file", "edit_file", "make_pdf"];
+const WRITE_TOOLS: &[&str] = &[
+    "write_file",
+    "append_file",
+    "edit_file",
+    "make_pdf",
+    "make_xlsx",
+    "make_docx",
+];
 
 /// Argument strings of a write call above this many characters are kept out of the history.
 const WRITTEN_STUB_MIN_CHARS: usize = 400;
+
+/// The `rows` of every `make_xlsx` sheet become "[N rows written]", whatever their size: a
+/// thousand short cells are far more tokens than any one string the generic stub looks at.
+fn stub_sheet_rows(input: &mut serde_json::Value) {
+    let Some(sheets) = input.get_mut("sheets").and_then(|s| s.as_array_mut()) else {
+        return;
+    };
+    for sheet in sheets {
+        let Some(rows) = sheet.get("rows").and_then(|r| r.as_array()).map(Vec::len) else {
+            continue;
+        };
+        if rows > 3 {
+            sheet["rows"] = serde_json::Value::String(format!("[{rows} rows written]"));
+        }
+    }
+}
 
 /// Replace the file text in the arguments of write calls with a short stub, before the message is
 /// stored. The model has just produced that text and the tool gets its own copy of the call; the
@@ -329,6 +352,9 @@ pub(crate) fn stub_written_content(parts: &mut [ContentPart]) {
         if let ContentPart::ToolUse { name, input, .. } = part
             && WRITE_TOOLS.contains(&name.as_str())
         {
+            if name == "make_xlsx" {
+                stub_sheet_rows(input);
+            }
             stub(input);
         }
     }
@@ -3087,6 +3113,39 @@ mod tests {
         );
         assert_eq!(input(4), json!({"path": "b.md", "content": "short"}));
         assert_eq!(input(5), json!({"query": big}));
+    }
+
+    #[test]
+    fn spreadsheet_rows_are_stubbed_by_count() {
+        let rows: Vec<Vec<u32>> = (0..50).map(|i| vec![i, i + 1]).collect();
+        let mut parts = vec![
+            ContentPart::ToolUse {
+                id: "x".into(),
+                name: "make_xlsx".into(),
+                input: json!({"path": "a.xlsx", "sheets": [
+                    {"name": "S", "columns": [{"header": "A"}], "rows": rows},
+                    {"name": "T", "columns": [{"header": "A"}], "rows": [[1]]}]}),
+            },
+            ContentPart::ToolUse {
+                id: "y".into(),
+                name: "make_docx".into(),
+                input: json!({"path": "a.docx", "markdown": "z".repeat(900)}),
+            },
+        ];
+        stub_written_content(&mut parts);
+        let ContentPart::ToolUse { input, .. } = &parts[0] else {
+            panic!()
+        };
+        assert_eq!(input["sheets"][0]["rows"], json!("[50 rows written]"));
+        assert_eq!(input["sheets"][1]["rows"], json!([[1]]));
+        assert_eq!(input["sheets"][0]["columns"], json!([{"header": "A"}]));
+        let ContentPart::ToolUse { input, .. } = &parts[1] else {
+            panic!()
+        };
+        assert_eq!(
+            input["markdown"],
+            json!("[900 chars written; read the file to see them]")
+        );
     }
 
     /// Records what a `write_file` call really got.

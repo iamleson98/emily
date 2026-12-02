@@ -588,7 +588,7 @@ pub fn conversation_tools_with(
         Arc::new(ReadFile(Some(ops.clone()))),
         Arc::new(WriteFile(Some(ops.clone()))),
         Arc::new(ListFiles(Some(ops.clone()))),
-        Arc::new(super::pdf::ReadPdf(Some(ops.clone()))),
+        Arc::new(super::office::read::ReadDoc(Some(ops.clone()))),
         Arc::new(super::pdf::MakePdf(Some(ops.clone()))),
         Arc::new(SearchFiles(ops.clone())),
         Arc::new(FindFiles(ops.clone())),
