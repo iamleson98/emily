@@ -3,7 +3,7 @@
 //! The same checked client as `fetch_url` (public hosts only, the address pinned to what was
 //! checked, redirects followed by hand, at most five). A call only looks at the link (name, size,
 //! final host) and stages the question; after the yes the transfer runs as a background job:
-//! written to `<name>.part`, never over an existing file, renamed when complete, marked as
+//! written to `<name>.emily-download`, never over an existing file, renamed when complete, marked as
 //! downloaded from the internet (quarantine) so macOS checks it before it runs, and never opened
 //! or run. A cancelled or failed transfer leaves no part file behind.
 
@@ -311,27 +311,48 @@ impl Drop for PartFile {
     }
 }
 
-/// Remove part files in `dir` that are more than a day old: what an earlier download left when
-/// the app was closed.
-fn sweep_stale_parts(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let stale = path
-            .symlink_metadata()
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > STALE_PART);
-        if stale
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("part"))
-        {
-            let _ = std::fs::remove_file(&path);
+/// The ending of the file a download is written to until it is complete.
+const PART_SUFFIX: &str = ".emily-download";
+/// The extended attribute that marks a part file as Emily's.
+const PART_MARK: &str = "ai.emily.partial";
+
+impl Transfer {
+    /// Remove Emily's own part files in the download folder that are more than a day old (what
+    /// an earlier download left when the app was closed). A file counts as hers only with both
+    /// the ending `.emily-download` and the `ai.emily.partial` mark; anything else, such as
+    /// another app's `.part` file, is never touched. Without `xattr` nothing can be checked, so
+    /// nothing is removed.
+    async fn sweep_stale_parts(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let stale = path
+                .symlink_metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > STALE_PART);
+            let ours = path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(PART_SUFFIX));
+            if !(stale && ours) {
+                continue;
+            }
+            let marked = self
+                .care
+                .exec(
+                    "xattr",
+                    &["-p", PART_MARK, &path.to_string_lossy()],
+                    Duration::from_secs(5),
+                )
+                .await
+                .is_ok_and(|out| out.ok);
+            if marked {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 }
@@ -416,12 +437,14 @@ impl Transfer {
         cancel: &CancellationToken,
         reporter: &crate::jobs::JobReporter,
     ) -> Result<(PathBuf, u64, bool), AgentError> {
-        sweep_stale_parts(&self.dir);
+        self.sweep_stale_parts().await;
         // The part file: a name nobody uses yet.
         let mut guard = None;
         let mut file = None;
         for n in 1..1000 {
-            let path = self.dir.join(format!("{}.part", numbered(&self.name, n)));
+            let path = self
+                .dir
+                .join(format!("{}{PART_SUFFIX}", numbered(&self.name, n)));
             match tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -429,6 +452,15 @@ impl Transfer {
                 .await
             {
                 Ok(f) => {
+                    // Mark it as Emily's, so a later sweep knows it is.
+                    let _ = self
+                        .care
+                        .exec(
+                            "xattr",
+                            &["-w", PART_MARK, "1", &path.to_string_lossy()],
+                            Duration::from_secs(5),
+                        )
+                        .await;
                     guard = Some(PartFile { path, armed: true });
                     file = Some(f);
                     break;

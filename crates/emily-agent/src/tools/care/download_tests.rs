@@ -173,7 +173,7 @@ async fn it_asks_with_name_size_and_source_then_downloads_in_the_background() {
     };
     assert!(said.contains("started downloading ubuntu.iso"), "{said}");
     finish(&fx).await;
-    assert_eq!(downloads(&fx), ["ubuntu.iso"], "no .part file is left");
+    assert_eq!(downloads(&fx), ["ubuntu.iso"], "no part file is left");
     assert_eq!(
         std::fs::read(fx.home.join("Downloads/ubuntu.iso")).unwrap(),
         body
@@ -187,7 +187,13 @@ async fn it_asks_with_name_size_and_source_then_downloads_in_the_background() {
     );
     // Marked as downloaded from the internet; never opened or run.
     let calls = fx.runner.calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(
+        calls[0].starts_with("xattr -w ai.emily.partial 1")
+            && calls[0].ends_with("ubuntu.iso.emily-download"),
+        "{calls:?}"
+    );
+    let calls = calls[1..].to_vec();
     assert!(
         calls[0].starts_with("xattr -w com.apple.quarantine 0083;")
             && calls[0].ends_with("Downloads/ubuntu.iso"),
@@ -447,7 +453,7 @@ async fn cancelling_removes_the_part_file() {
         .unwrap();
     say(&fx, 1, "yes").await;
     // Wait until the part file exists and has something in it.
-    let part = fx.home.join("Downloads/big.bin.part");
+    let part = fx.home.join("Downloads/big.bin.emily-download");
     for _ in 0..200 {
         if part.metadata().is_ok_and(|m| m.len() > 0) {
             break;
@@ -816,15 +822,34 @@ async fn where_the_file_came_from_is_noted_without_the_query() {
 }
 
 #[tokio::test]
-async fn old_part_files_are_swept_when_a_download_starts_and_nothing_else() {
+async fn only_emilys_own_old_part_files_are_swept_when_a_download_starts() {
     let fx = fixture(&["xattr"]);
-    fx.runner.reply("xattr", true, "");
     let dl = fx.home.join("Downloads");
-    for name in ["old.part", "fresh.part", "keep.txt", "old.iso"] {
+    // Marked as hers: the xattr check says yes, except for the one that lacks the mark.
+    fx.runner.reply(
+        &format!(
+            "xattr -p ai.emily.partial {}",
+            dl.join("unmarked.emily-download").display()
+        ),
+        false,
+        "",
+    );
+    fx.runner.reply("xattr", true, "");
+    let names = [
+        "old.emily-download",
+        "unmarked.emily-download",
+        "fresh.emily-download",
+        // Other apps' files: never touched, however old.
+        "foo.part",
+        "movie.mkv.part",
+        "keep.txt",
+        "old.iso",
+    ];
+    for name in names {
         std::fs::write(dl.join(name), "x").unwrap();
     }
     let two_days = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
-    for name in ["old.part", "keep.txt", "old.iso"] {
+    for name in names.iter().filter(|n| **n != "fresh.emily-download") {
         std::fs::File::open(dl.join(name))
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(two_days))
@@ -836,15 +861,87 @@ async fn old_part_files_are_swept_when_a_download_starts_and_nothing_else() {
         .await
         .unwrap();
     // Nothing is touched before the yes.
-    assert!(dl.join("old.part").exists());
+    assert!(dl.join("old.emily-download").exists());
     say(&fx, 1, "yes").await;
     finish(&fx).await;
     assert_eq!(
         downloads(&fx),
-        ["f.bin", "fresh.part", "keep.txt", "old.iso"],
+        [
+            "f.bin",
+            "foo.part",
+            "fresh.emily-download",
+            "keep.txt",
+            "movie.mkv.part",
+            "old.iso",
+            "unmarked.emily-download"
+        ],
         "{:?}",
         downloads(&fx)
     );
+}
+
+#[tokio::test]
+async fn nothing_is_swept_when_the_mark_cannot_be_checked() {
+    // No `xattr` program: no file can be proven to be Emily's.
+    let fx = fixture(&[]);
+    let dl = fx.home.join("Downloads");
+    std::fs::write(dl.join("old.emily-download"), "x").unwrap();
+    let two_days = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+    std::fs::File::open(dl.join("old.emily-download"))
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(two_days))
+        .unwrap();
+    let (addr, _) = serve(|_, _, _| Resp::ok(bytes(100))).await;
+    tool(&fx, MAX_DOWNLOAD_BYTES)
+        .call(json!({"url": url(addr, "/f.bin")}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    say(&fx, 1, "yes").await;
+    finish(&fx).await;
+    assert!(dl.join("old.emily-download").exists());
+}
+
+#[tokio::test]
+async fn the_part_file_is_named_and_marked_as_emilys_while_it_downloads() {
+    let fx = fixture(&["xattr"]);
+    fx.runner.reply("xattr", true, "");
+    let (addr, _) = serve(|_, _, _| Resp {
+        status: 200,
+        length: true,
+        declared: Some(1_000_000),
+        body: bytes(1000),
+        slow: Some((200, Duration::from_millis(20))),
+        ..Resp::default()
+    })
+    .await;
+    tool(&fx, MAX_DOWNLOAD_BYTES)
+        .call(json!({"url": url(addr, "/big.bin")}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    say(&fx, 1, "yes").await;
+    let part = fx.home.join("Downloads/big.bin.emily-download");
+    for _ in 0..200 {
+        if part.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(part.exists());
+    for _ in 0..100 {
+        if fx.runner.called("xattr -w ai.emily.partial 1") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        fx.runner
+            .called(&format!("xattr -w ai.emily.partial 1 {}", part.display())),
+        "{:?}",
+        fx.runner.calls.lock().unwrap()
+    );
+    fx.care.jobs.cancel_one(Some("big.bin"));
+    finish(&fx).await;
+    assert!(downloads(&fx).is_empty());
 }
 
 #[tokio::test]
