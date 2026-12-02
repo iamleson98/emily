@@ -134,14 +134,14 @@ jobs:
         shell: bash
         run: |
           export PATH="/c/emily-target/release:$PATH"
-          before=$(ls -d "$APPDATA/emily" "$LOCALAPPDATA/emily" 2>/dev/null | sort)
+          before=$(ls -d "$APPDATA/emily" "$LOCALAPPDATA/emily" 2>/dev/null | sort || true)
           set +e
           env -u EMILY_CONFIG -u EMILY_DATA_DIR /c/emily-target/release/emily.exe run --smoke 30 \
             --smoke-report 'C:\emily-refuse\report.json' > /c/ci-log/refuse.txt 2>&1
           code=$?
           set -e
           cat /c/ci-log/refuse.txt
-          after=$(ls -d "$APPDATA/emily" "$LOCALAPPDATA/emily" 2>/dev/null | sort)
+          after=$(ls -d "$APPDATA/emily" "$LOCALAPPDATA/emily" 2>/dev/null | sort || true)
           test "$code" -ne 0 || { echo "::error title=smoke guard::ran without EMILY_CONFIG"; exit 1; }
           grep -q "EMILY_CONFIG" /c/ci-log/refuse.txt || { echo "::error title=smoke guard::no reason given"; exit 1; }
           test ! -e /c/emily-refuse || { echo "::error title=smoke guard::wrote a report"; exit 1; }
