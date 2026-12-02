@@ -20,17 +20,26 @@ if [[ -z "$id" ]]; then
 fi
 
 mkdir -p "$target/release/deps"   # sherpa-rs build script expects it to exist
-(cd "$root" && cargo build --release -p emily)
+(cd "$root" && cargo build --release -p emily -p emily-pdf-helper)
+
+for built in "$target/release/emily" "$target/release/emily-pdf-helper"; do
+  [[ -x "$built" ]] || { echo "error: $built was not built" >&2; exit 1; }
+done
 
 tmp="$dest/.emily.new"
+helper_tmp="$dest/.emily-pdf-helper.new"
 mkdir -p "$dest"
 cp "$target/release/emily" "$tmp"
+cp "$target/release/emily-pdf-helper" "$helper_tmp"   # make_pdf looks for it next to emily
 if [[ -n "$id" ]]; then
   codesign --force --sign "$id" --identifier dev.emily.agent --timestamp=none "$tmp"
+  codesign --force --sign "$id" --identifier dev.emily.agent.pdf-helper --timestamp=none "$helper_tmp"
   echo "signed with a stable identity"
 else
   codesign --force --sign - --identifier dev.emily.agent "$tmp"
+  codesign --force --sign - --identifier dev.emily.agent.pdf-helper "$helper_tmp"
   echo "warning: no signing identity found; signed ad-hoc (expect permission prompts after rebuilds)" >&2
 fi
+mv -f "$helper_tmp" "$dest/emily-pdf-helper"
 mv -f "$tmp" "$dest/emily"   # atomic replace: a running Emily keeps its old copy
-echo "installed $dest/emily"
+echo "installed $dest/emily and $dest/emily-pdf-helper"
