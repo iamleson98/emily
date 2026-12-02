@@ -11,6 +11,7 @@ Usage: ci-annotate.py LOG [LOG...]
 import re
 import sys
 
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 MAX_ANNOTATIONS = 10
 MAX_CHARS = 60000  # GitHub keeps up to 64 KB of annotation message
 
@@ -25,7 +26,7 @@ def interesting(lines):
     n = len(lines)
     while i < n:
         line = lines[i]
-        if re.match(r"^(error|warning: unused)(\[E\d+\])?:", line) or line.startswith("failures:") \
+        if re.match(r"^(error|warning)(\[E\d+\])?(: |:$)", line) or line.startswith("failures:") \
                 or "panicked at" in line or line.startswith("---- "):
             block = [line]
             i += 1
@@ -43,7 +44,7 @@ def main():
     for path in sys.argv[1:]:
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                lines = f.read().splitlines()
+                lines = ANSI.sub("", f.read()).splitlines()
         except OSError:
             continue
         blocks = interesting(lines)

@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   CARGO_TARGET_DIR: C:\emily-target
   # Test folders outside %TEMP% (which is under ~\AppData, a place Emily's file tools refuse).
