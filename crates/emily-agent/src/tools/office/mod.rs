@@ -578,13 +578,14 @@ mod conversation_tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("already exists"), "{e}");
-        // Off limits stays off limits, and so does leaving the folder with `..`.
-        for bad in [
-            "~/Library/x.docx",
-            "~/.ssh/x.docx",
-            "../x.docx",
-            "/tmp/x.docx",
-        ] {
+        // Off limits stays off limits, and so does leaving the folder with `..`. (The system's
+        // own folder in the home folder is `~/Library` on macOS, `~/AppData` on Windows.)
+        let system_folder = if cfg!(windows) {
+            "~/AppData/x.docx"
+        } else {
+            "~/Library/x.docx"
+        };
+        for bad in [system_folder, "~/.ssh/x.docx", "../x.docx", "/tmp/x.docx"] {
             assert!(
                 MakeDocx(Some(f.ops.clone()))
                     .call(cv(bad), &ctx(&f, 5))
