@@ -146,9 +146,22 @@ pub(crate) fn resolve_existing(workspace: &Path, rel: &str) -> Result<PathBuf, A
 /// Resolve a path for writing: the file may not exist yet and neither may its parent folders.
 /// Returns the (non-canonical) target path; parents are verified to stay inside the workspace.
 pub(crate) fn resolve_for_write(workspace: &Path, rel: &str) -> Result<PathBuf, AgentError> {
+    let full = resolve_for_write_inner(workspace, rel)?;
+    // A link inside the workspace may lead into git's data: look at where it really goes.
+    let root = workspace_root(workspace)?;
+    if platform_paths::has_git_component(full.strip_prefix(&root).unwrap_or(&full)) {
+        return Err(path_error(platform_paths::GIT_DATA_REFUSED));
+    }
+    Ok(full)
+}
+
+fn resolve_for_write_inner(workspace: &Path, rel: &str) -> Result<PathBuf, AgentError> {
     let rel = lexical_relative(rel)?;
     if rel.as_os_str().is_empty() {
         return Err(path_error("path is empty"));
+    }
+    if platform_paths::has_git_component(&rel) {
+        return Err(path_error(platform_paths::GIT_DATA_REFUSED));
     }
     let root = workspace_root(workspace)?;
     let target = root.join(rel);
@@ -892,6 +905,64 @@ mod tests {
         }
         assert!(resolve_for_write(&ws, "").is_err());
         assert!(resolve_for_write(&ws, ".").is_err());
+    }
+
+    #[tokio::test]
+    async fn git_data_is_never_written_by_the_workspace_tools() {
+        let tmp = TempDir::new("gitdata");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(ws.join("nested/.git")).unwrap();
+        std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+        let c = ctx(&ws);
+        for bad in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "./.git/hooks/post-checkout",
+            "nested/.git/config",
+            "nested/.GIT/config",
+            ".Git/x",
+            ".git",
+        ] {
+            assert!(resolve_for_write(&ws, bad).is_err(), "{bad}");
+            for tool in [
+                WriteFile(None)
+                    .call(json!({"path": bad, "content": "x"}), &c)
+                    .await,
+                AppendFile
+                    .call(json!({"path": bad, "content": "x"}), &c)
+                    .await,
+            ] {
+                let err = tool.unwrap_err().to_string();
+                assert!(err.contains(".git"), "{bad}: {err}");
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".git/config")).unwrap(),
+            "[core]\n"
+        );
+        assert!(!ws.join(".git/hooks/pre-commit").exists());
+        // Files that merely look alike are ordinary.
+        for ok in [
+            ".gitignore",
+            ".gitattributes",
+            "git/config",
+            "x.git/a",
+            "my.git",
+        ] {
+            assert!(resolve_for_write(&ws, ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_git_data_is_refused_too() {
+        let tmp = TempDir::new("gitlink");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::os::unix::fs::symlink(ws.join(".git/hooks"), ws.join("h")).unwrap();
+        assert!(resolve_for_write(&ws, "h/pre-commit").is_err());
+        assert!(resolve_for_write(&ws, "h").is_err());
     }
 
     #[test]

@@ -6,6 +6,96 @@ const MAX_GLOSSARY_CHARS: usize = 160;
 const MAX_PROMPT_CHARS: usize = 220;
 /// Previous text shorter than this budget is not worth including.
 const MIN_PREVIOUS_CHARS: usize = 12;
+/// The previous utterance is only put in the prompt for clips at least this long: on a short
+/// clip whisper tends to echo the prompt back instead of hearing the new word.
+pub(crate) const PREVIOUS_TEXT_MIN_SECS: f32 = 2.5;
+/// A transcript that repeats the previous utterance is kept only above this confidence.
+const ECHO_KEEP_CONFIDENCE: f32 = 0.80;
+
+/// Lowercase letters and digits only, words joined by single spaces.
+fn normalize_words(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// True when `needle` occurs in `haystack` on word boundaries (both normalised).
+fn contains_words(haystack: &str, needle: &str) -> bool {
+    format!(" {haystack} ").contains(&format!(" {needle} "))
+}
+
+/// The previous utterance as far as this clip is concerned: only a clip of at least
+/// [`PREVIOUS_TEXT_MIN_SECS`] gets it in its prompt, so only then can it be echoed back.
+pub(crate) fn prompt_previous(previous: Option<&str>, audio_secs: f32) -> Option<&str> {
+    previous.filter(|_| audio_secs >= PREVIOUS_TEXT_MIN_SECS)
+}
+
+/// Characters added to a repeat of the previous text that still count as an echo of it (the
+/// character version of "under 3 words").
+const CJK_ECHO_EXTRA_CHARS: usize = 6;
+
+/// Whether `text` has kana or CJK ideographs.
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c as u32,
+            0x3040..=0x30ff   // hiragana, katakana
+            | 0x31f0..=0x31ff // katakana extensions
+            | 0x3400..=0x4dbf // CJK extension A
+            | 0x4e00..=0x9fff // CJK ideographs
+            | 0xf900..=0xfaff // compatibility ideographs
+            | 0xff66..=0xff9f // half-width katakana
+        )
+    })
+}
+
+/// Letters and digits only, lowercased, with nothing between them.
+fn normalize_chars(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// [`is_prompt_echo`] for text that has no word boundaries: the transcript sits wholly inside
+/// the previous utterance, or contains it and adds only a few characters.
+fn is_char_echo(text: &str, previous: &str) -> bool {
+    let (text, prev) = (normalize_chars(text), normalize_chars(previous));
+    if text.is_empty() || prev.is_empty() {
+        return false;
+    }
+    if prev.contains(&text) {
+        return true;
+    }
+    text.contains(&prev)
+        && text.chars().count().saturating_sub(prev.chars().count()) < CJK_ECHO_EXTRA_CHARS
+}
+
+/// Did whisper just echo the initial prompt? The transcript equals or sits wholly inside the
+/// previous utterance (or contains it and adds under 3 words) and the confidence is below
+/// [`ECHO_KEEP_CONFIDENCE`]. A confident repeat is a genuine repeat and is kept.
+pub(crate) fn is_prompt_echo(text: &str, previous: Option<&str>, confidence: f32) -> bool {
+    if confidence >= ECHO_KEEP_CONFIDENCE {
+        return false;
+    }
+    let previous = previous.unwrap_or_default();
+    // Japanese and Chinese have no spaces between words: a partial echo ("ありがとう" of
+    // "ありがとうございます") only shows when characters are compared.
+    if has_cjk(text) || has_cjk(previous) {
+        return is_char_echo(text, previous);
+    }
+    let text = normalize_words(text);
+    let prev = normalize_words(previous);
+    if text.is_empty() || prev.is_empty() {
+        return false;
+    }
+    if contains_words(&prev, &text) {
+        return true;
+    }
+    let (t, p) = (text.split(' ').count(), prev.split(' ').count());
+    contains_words(&text, &prev) && t.saturating_sub(p) < 3
+}
 
 /// Build the whisper `initial_prompt`: `"Glossary: Tokio, NVDA."` followed by the user's previous
 /// utterance for continuity. The glossary comes first and keeps whole entries only; previous
@@ -241,6 +331,62 @@ pub fn confidence(token_probs: &[f32], no_speech_probs: &[f32]) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn echo_of_the_previous_utterance_is_caught() {
+        let prev = Some("I wonder if I can't.");
+        assert!(is_prompt_echo("I wonder if I can't", prev, 0.5));
+        assert!(is_prompt_echo("I wonder", prev, 0.6));
+        assert!(is_prompt_echo("I wonder if I can't. Okay.", prev, 0.6));
+    }
+
+    #[test]
+    fn a_short_clip_has_no_previous_text_so_a_short_yes_is_not_an_echo() {
+        let prev = Some("yes please stop the music now");
+        assert_eq!(prompt_previous(prev, 1.0), None);
+        assert_eq!(prompt_previous(prev, 2.49), None);
+        assert_eq!(prompt_previous(prev, 2.5), prev);
+        // "stop" sits inside the previous words: with the gated text it is kept.
+        assert!(is_prompt_echo("stop", prev, 0.5));
+        assert!(!is_prompt_echo("stop", prompt_previous(prev, 1.0), 0.5));
+    }
+
+    #[test]
+    fn a_japanese_partial_echo_is_caught_by_characters() {
+        let prev = Some("ありがとうございます。");
+        // A part of the previous words, with no spaces to find it by.
+        assert!(is_prompt_echo("ありがとう", prev, 0.5));
+        assert!(is_prompt_echo("ありがとうございます", prev, 0.5));
+        assert!(is_prompt_echo("ありがとうございます。はい", prev, 0.5));
+        // A confident repeat, new words, and nothing to compare stay.
+        assert!(!is_prompt_echo("ありがとう", prev, 0.9));
+        assert!(!is_prompt_echo("天気はどうですか", prev, 0.5));
+        assert!(!is_prompt_echo(
+            "ありがとうございます。明日の天気を教えてください",
+            prev,
+            0.5
+        ));
+        assert!(!is_prompt_echo("ありがとう", None, 0.5));
+        // Mixed text uses the same rule when either side has Japanese.
+        assert!(is_prompt_echo("OK", Some("OKです"), 0.5));
+        assert!(!is_prompt_echo("yes", Some("はい"), 0.5));
+    }
+
+    #[test]
+    fn genuine_repeat_different_or_missing_text_is_kept() {
+        let prev = Some("I wonder if I can't.");
+        assert!(!is_prompt_echo("I wonder if I can't.", prev, 0.9));
+        assert!(!is_prompt_echo("What is kanji?", prev, 0.5));
+        assert!(!is_prompt_echo(
+            "I wonder if I can't. Tell me about the weather today",
+            prev,
+            0.5
+        ));
+        assert!(!is_prompt_echo("hello", None, 0.1));
+        assert!(!is_prompt_echo("", prev, 0.1));
+        // Word boundaries: "can" is not inside "scan".
+        assert!(!is_prompt_echo("can", Some("scan it"), 0.5));
+    }
+
     #[test]
     fn a_preferred_language_goes_first_only_when_it_is_allowed() {
         let allowed = vec!["en".to_owned(), "ja".to_owned()];

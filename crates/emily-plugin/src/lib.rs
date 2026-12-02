@@ -130,6 +130,9 @@ pub struct ListenPolicy {
     /// opens one more time (a learner who is thinking is not left in silence, and one who has
     /// gone is let go).
     pub nudge: Option<String>,
+    /// Words the recogniser should lean toward (a subject's own terms). Added together across
+    /// plugins, not first-wins.
+    pub vocabulary: Vec<String>,
 }
 
 /// What a plugin is given when it is built.

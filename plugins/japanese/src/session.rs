@@ -1234,9 +1234,21 @@ impl Shared {
             min_follow_up_secs: Some(FOLLOW_UP_SECS),
             keep_doubtful: Some(true),
             nudge: Some(if drilling { NUDGE } else { PLAIN_NUDGE }.to_owned()),
+            vocabulary: STT_TERMS.iter().map(|t| (*t).to_owned()).collect(),
         })
     }
 }
+
+/// Words about the subject itself that the recogniser must not turn into "But you can't see."
+const STT_TERMS: &[&str] = &[
+    "Kanji",
+    "Hiragana",
+    "Katakana",
+    "kana",
+    "dakuten",
+    "handakuten",
+    "romaji",
+];
 
 /// What is said when the learner has been quiet through a follow-up window.
 const NUDGE: &str = "Take your time. Say \"I don't know\" if you're stuck.";

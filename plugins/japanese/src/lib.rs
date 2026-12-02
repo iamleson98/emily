@@ -272,6 +272,7 @@ mod tests {
         let names: Vec<String> = set.tools().iter().map(|t| t.spec().name).collect();
         assert_eq!(names, ["japanese"]);
         assert_eq!(set.listen_policy(), ListenPolicy::default());
+        assert!(set.listen_policy().vocabulary.is_empty());
         assert!(set.notes().is_empty());
     }
 
@@ -295,6 +296,17 @@ mod tests {
         plugin.shared().start(session::Focus::Kana, None);
         let policy = plugin.listen_policy().unwrap();
         assert_eq!(policy.audio_graded, None, "no drill without the scorer");
+        for term in [
+            "Kanji",
+            "Hiragana",
+            "Katakana",
+            "kana",
+            "dakuten",
+            "handakuten",
+            "romaji",
+        ] {
+            assert!(policy.vocabulary.iter().any(|t| t == term), "{term}");
+        }
         let turn = emily_plugin::TurnInput {
             text: "あ".into(),
             language: Some("ja".into()),

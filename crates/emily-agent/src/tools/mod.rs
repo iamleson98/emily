@@ -45,6 +45,10 @@ mod win_ui_host {
     pub mod policy;
     pub mod scripts;
 }
+pub(crate) mod check_log;
+pub(crate) mod check_plan;
+pub(crate) mod check_result;
+pub(crate) mod dev_tools;
 pub mod memory;
 pub mod msgraph;
 pub mod office;
@@ -53,7 +57,9 @@ pub mod pdf;
 pub(crate) mod platform_paths;
 pub mod project;
 pub mod recall;
+pub mod run_check;
 pub mod run_command;
+pub(crate) mod sandbox;
 pub mod search;
 pub mod size;
 pub mod stock;
@@ -745,7 +751,7 @@ impl ToolRegistry {
                 )));
                 reg.jobs = Some(jobs.clone());
                 reg.register(Arc::new(task::TaskStatus::new(jobs.clone())));
-                reg.register(Arc::new(task::CancelTask::new(jobs)));
+                reg.register(Arc::new(task::CancelTask::new(jobs.clone())));
             }
         }
         if let Some(profile) = expert_profile(cfg) {
@@ -790,7 +796,14 @@ impl ToolRegistry {
             reg.register(Arc::new(coding_agent::CodingAgent::new(
                 cfg.agent.coding_agent_command.clone(),
                 Duration::from_secs(cfg.agent.coding_agent_timeout_secs),
+                jobs.clone(),
             )));
+            // The coding agent is a background job too: the user can ask about it and stop it.
+            if reg.get("task_status").is_none() {
+                reg.jobs = Some(jobs.clone());
+                reg.register(Arc::new(task::TaskStatus::new(jobs.clone())));
+                reg.register(Arc::new(task::CancelTask::new(jobs)));
+            }
         }
         pack_tools.finish(cfg, &mut reg);
         reg
@@ -1166,7 +1179,14 @@ mod tests {
         cfg.agent.coding_agent_command = vec!["claude".into(), "-p".into()];
         assert_eq!(
             builtin_names(&cfg),
-            ["get_time", "web_search", "ask_expert", "coding_agent"]
+            [
+                "get_time",
+                "web_search",
+                "ask_expert",
+                "coding_agent",
+                "task_status",
+                "cancel_task"
+            ]
         );
     }
 

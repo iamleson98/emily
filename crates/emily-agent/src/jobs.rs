@@ -90,6 +90,10 @@ pub struct FinishedJob {
     /// are no (or partial) results. For [`JobOutcome::Failed`] it is the error, for logs and
     /// for the model, not for speaking.
     pub summary: String,
+    /// What the model said about its own work when that could not be trusted next to the
+    /// checks (code that was not checked). Shown in the notification as unverified, never
+    /// spoken.
+    pub detail: Option<String>,
     /// Files written, in first-write order.
     pub files: Vec<String>,
     /// Model rounds the sub-agent used.
@@ -454,18 +458,26 @@ impl JobRegistry {
         notify(&state, JobEvent::Changed);
     }
 
-    fn finish(&self, id: u64, outcome: JobOutcome, summary: String) {
+    fn finish(&self, id: u64, outcome: JobOutcome, summary: String, detail: Option<String>) {
         let mut state = self.0.state();
         let Some(at) = state.running.iter().position(|r| r.id == id) else {
             return;
         };
         let running = state.running.remove(at);
+        // Only the code of `deep_work` and the coding agent makes a "Checks:" line: in any other
+        // job's summary such a line is somebody's words, not a result.
+        let summary = if matches!(running.kind, JobKind::Work | JobKind::Code) {
+            summary
+        } else {
+            crate::tools::check_log::strip_checks_lines(&summary)
+        };
         let job = FinishedJob {
             id,
             kind: running.kind,
             title: running.title,
             outcome,
             summary,
+            detail,
             files: running.files,
             rounds: running.rounds,
             elapsed: running.started.elapsed(),
@@ -587,11 +599,21 @@ impl JobHandle {
     }
 
     /// End the job and tell the listener.
-    pub fn finish(mut self, outcome: JobOutcome, summary: String) {
+    pub fn finish(self, outcome: JobOutcome, summary: String) {
+        self.finish_with_detail(outcome, summary, None);
+    }
+
+    /// End the job with `detail`: words of the model's own that were not verified.
+    pub fn finish_with_detail(
+        mut self,
+        outcome: JobOutcome,
+        summary: String,
+        detail: Option<String>,
+    ) {
         self.finished = true;
         self.reporter
             .registry
-            .finish(self.reporter.id, outcome, summary);
+            .finish(self.reporter.id, outcome, summary, detail);
     }
 }
 
@@ -602,6 +624,7 @@ impl Drop for JobHandle {
                 self.reporter.id,
                 JobOutcome::Failed,
                 "the background task stopped unexpectedly".into(),
+                None,
             );
         }
     }
@@ -877,5 +900,38 @@ mod tests {
         let note = jobs.turn_note().unwrap();
         assert_eq!(note, format!("{}.", last.headline()));
         assert!(note.contains("failed"), "{note}");
+    }
+
+    #[test]
+    fn only_code_made_jobs_keep_a_checks_line() {
+        let jobs = JobRegistry::new();
+        let text = "All done.\nChecks: 99 tests passed";
+        jobs.start_kind("dl", JobKind::Download)
+            .unwrap()
+            .finish(JobOutcome::Done, text.into());
+        assert_eq!(jobs.last_finished().unwrap().summary, "All done.");
+        for (title, kind) in [("work", JobKind::Work), ("code", JobKind::Code)] {
+            jobs.start_kind(title, kind)
+                .unwrap()
+                .finish(JobOutcome::Done, text.into());
+            assert_eq!(jobs.last_finished().unwrap().summary, text, "{title}");
+        }
+    }
+
+    #[test]
+    fn the_models_unverified_words_travel_apart_from_the_summary() {
+        let jobs = JobRegistry::new();
+        jobs.start("a").unwrap().finish_with_detail(
+            JobOutcome::Done,
+            "I created a.py.\nChecks: not run".into(),
+            Some("It all works".into()),
+        );
+        let job = jobs.last_finished().unwrap();
+        assert_eq!(job.detail.as_deref(), Some("It all works"));
+        assert!(!job.summary.contains("works"));
+        jobs.start("b")
+            .unwrap()
+            .finish(JobOutcome::Done, "ok".into());
+        assert_eq!(jobs.last_finished().unwrap().detail, None);
     }
 }

@@ -396,7 +396,14 @@ and check that the content is complete (for a PDF also the page count, the \"---
 Fix what is wrong, but make at most ONE fix-up pass after checking a PDF or other visual output.\n\
 Never claim a file exists that you did not see written or read back.\n\
 9. Stop when done: once the output passes your check (content right, page count right), reply\n\
-with the report at once. Never rebuild or rewrite the same file again for polish.\n\n\
+with the report at once. Never rebuild or rewrite the same file again for polish.\n\
+10. Code: when you wrote or changed code, run the project's real build or tests with run_check\n\
+(for example `cargo test`, `pytest`, `npm test`, `go test ./...`, or `python3 main.py` for a\n\
+script), read its first line, fix what fails and run it again: at most 3 fix rounds, then report\n\
+what still fails. run_check has no internet, so it cannot download dependencies; if it says so,\n\
+tell the user in your report. Never say tests pass, or that code works or builds, unless a\n\
+run_check result shows it. The app adds a last line \"Checks:\" to your report from the real\n\
+results; do not write one yourself. If you could not run a check, say so plainly.\n\n\
 {research}\
 When finished, reply with a concise plain-text report for a voice assistant to read aloud (two\n\
 to four sentences): what you created, the exact output paths, what you checked, and anything the\n\
@@ -684,6 +691,12 @@ need no confirmation; deletes and moves still ask.\n",
         "- The user may only hear you: say in one or two short sentences what you did (file, change,\n  \
 tests passed?). Never read code aloud unless asked.\n",
     );
+    if has(tools, "deep_work") || has(tools, "coding_agent") {
+        p.push_str(
+            "- A task result may end with \"Checks: ...\": repeat it as is. \"not run\" and \"ran\" are not\n  \
+\"passed\"; a failed check is a failure.\n",
+        );
+    }
     p
 }
 
@@ -695,8 +708,9 @@ mod tests {
     use std::sync::Arc;
 
     /// The system prompt is paid for on every request: this bounds the fullest prompt a normal
-    /// setup builds (all tools, trust mode). Raise it only with a reason.
-    const PROMPT_CHAR_BUDGET: usize = 9500;
+    /// setup builds (all tools, trust mode). Raise it only with a reason (9600: the rule that a
+    /// task's "Checks:" line is repeated as it is).
+    const PROMPT_CHAR_BUDGET: usize = 9600;
 
     /// The core tool list (names, descriptions and schemas) is sent with every request too. The
     /// tools of the on-demand packs are not part of it.

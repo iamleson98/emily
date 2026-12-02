@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use emily_agent::JobOutcome;
+use emily_agent::tools::run_check::split_checks_line;
 use emily_audio::Cue;
 use emily_core::AssistantState;
 use emily_core::config::{AssistantMode, Config, HotkeyMode};
@@ -73,6 +74,8 @@ pub const MAX_QUEUED_ANNOUNCEMENTS: usize = 4;
 /// Longest spoken summary in an announcement, in characters: about two sentences. The whole
 /// summary is in the notification.
 const MAX_SPOKEN_SUMMARY_CHARS: usize = 220;
+/// Room below which a summary's text is left out so that a line made by code stays whole.
+const MIN_BODY_ROOM: usize = 40;
 /// Said after a summary that was cut short.
 const MORE_IN_NOTIFICATION: &str = "The rest is in the notification.";
 
@@ -543,7 +546,22 @@ pub fn announcement(title: &str, outcome: JobOutcome, summary: &str) -> Option<S
         JobOutcome::Failed => (errors::say(Msg::TaskFailed(title)), false),
         JobOutcome::Cancelled => return None,
     };
-    let summary = brief(summary, MAX_SPOKEN_SUMMARY_CHARS);
+    // The "Checks:" line is made by code from what really ran: it is always spoken whole, and
+    // the model's text is shortened around it.
+    let (body, checks) = split_checks_line(summary);
+    let room = MAX_SPOKEN_SUMMARY_CHARS.saturating_sub(checks.map_or(0, |c| c.chars().count() + 1));
+    // Too little room left for a whole sentence: say only the line.
+    let mut summary = if room < MIN_BODY_ROOM {
+        String::new()
+    } else {
+        brief(body, room)
+    };
+    if let Some(checks) = checks {
+        if !summary.is_empty() {
+            summary.push(' ');
+        }
+        summary.push_str(checks);
+    }
     Some(if with_summary && !summary.is_empty() {
         format!("{head} {summary}")
     } else {
@@ -4520,6 +4538,52 @@ mod tests {
         assert_eq!(
             announcement("report", JobOutcome::Done, "  ").as_deref(),
             Some("Your report is ready.")
+        );
+    }
+
+    #[test]
+    fn a_long_checks_line_leaves_no_stray_text() {
+        let line = format!(
+            "Checks: cargo test: passed (54 tests); cargo clippy: passed; {}",
+            "npm run build: passed; ".repeat(9)
+        );
+        assert!(line.chars().count() > MAX_SPOKEN_SUMMARY_CHARS - MIN_BODY_ROOM);
+        let text = announcement(
+            "calc",
+            JobOutcome::Done,
+            &format!("I wrote a program. It is long.\n{line}"),
+        )
+        .unwrap();
+        assert_eq!(text, format!("Your calc is ready. {}", line.trim()));
+    }
+
+    #[test]
+    fn the_checks_line_is_always_spoken_whole() {
+        let line = "Checks: cargo test: passed (54 tests)";
+        let long = format!(
+            "{}\n{line}",
+            "I wrote a long program with many parts. ".repeat(20)
+        );
+        let text = announcement("calc", JobOutcome::Done, &long).unwrap();
+        assert!(text.ends_with(line), "{text}");
+        assert!(text.contains(MORE_IN_NOTIFICATION), "{text}");
+        // A short summary keeps it after the model's words.
+        assert_eq!(
+            announcement(
+                "calc",
+                JobOutcome::Done,
+                &format!("I wrote calc dot py.\n{line}")
+            )
+            .as_deref(),
+            Some(&*format!("Your calc is ready. I wrote calc dot py. {line}"))
+        );
+        // Only the line: nothing else is said.
+        assert_eq!(
+            announcement("calc", JobOutcome::Unfinished, "Checks: not run").as_deref(),
+            Some(&*format!(
+                "{} Checks: not run",
+                errors::say(Msg::TaskUnfinished("calc"))
+            ))
         );
     }
 
