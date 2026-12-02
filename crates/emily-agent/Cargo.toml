@@ -34,11 +34,14 @@ calamine.workspace = true
 pulldown-cmark.workspace = true
 zip.workspace = true
 quick-xml.workspace = true
-sha2.workspace = true
 
 # Windows: real paths without the verbatim prefix, and the Recycle Bin.
 [target.'cfg(windows)'.dependencies]
 dunce.workspace = true
+
+# Computer care (`tools/care`, macOS only for now) checks downloads against a SHA-256.
+[target.'cfg(target_os = "macos")'.dependencies]
+sha2.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 trash.workspace = true

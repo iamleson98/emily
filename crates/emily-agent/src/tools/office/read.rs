@@ -15,7 +15,6 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use calamine::{Data, Reader};
@@ -52,7 +51,8 @@ const NUMBER_DECIMALS: usize = 10;
 /// Empty rows between two rows that are shown as blank lines; more are counted.
 const EMPTY_ROWS_SHOWN: u32 = 20;
 /// How long `textutil` may take.
-const TEXTUTIL_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(target_os = "macos")]
+const TEXTUTIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const DOC_VIEW: LineView = LineView {
     tool: "read_doc",
@@ -843,6 +843,7 @@ mod tests {
     use super::*;
     use crate::testutil::{TempDir, test_ctx};
     use std::io::Write;
+    use std::time::Duration;
 
     #[test]
     fn kinds_by_name() {

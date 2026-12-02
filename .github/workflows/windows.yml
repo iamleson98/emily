@@ -23,7 +23,7 @@ env:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -34,28 +34,47 @@ jobs:
       # layout no longer creates; without it the build script fails. See scripts/build-windows.ps1.
       - name: Prepare the target folders
         shell: pwsh
-        run: New-Item -ItemType Directory -Force C:\emily-target\debug\deps, C:\emily-target\debug\examples, C:\emily-test-tmp | Out-Null
+        run: New-Item -ItemType Directory -Force C:\emily-target\debug\deps, C:\emily-target\debug\examples, C:\emily-target\release\deps, C:\emily-test-tmp | Out-Null
       - name: Check (all errors at once)
         shell: bash
         run: |
           set -o pipefail
           mkdir -p /c/ci-log
           cargo check --workspace --all-targets --keep-going 2>&1 | tee /c/ci-log/check.txt
+      # Clippy, the tests and the release build run even when an earlier step failed, so one
+      # push shows every kind of error at once (the job still fails).
       - name: Clippy
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -o pipefail
           cargo clippy --workspace --all-targets --keep-going -- -D warnings 2>&1 | tee /c/ci-log/clippy.txt
       - name: Test
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -o pipefail
           # The test programs find the shared speech DLLs through PATH.
           export PATH="/c/emily-target/debug:$PATH"
           cargo test --workspace --no-fail-fast 2>&1 | tee /c/ci-log/test.txt
+      # Release build: only it compiles gpui's shaders (fxc.exe) and links with LTO, so
+      # `cargo check` alone does not prove the shipped exe builds and starts.
+      - name: Release build
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release -p emily 2>&1 | tee /c/ci-log/release.txt
+      - name: Release exe starts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          export PATH="/c/emily-target/release:$PATH"
+          /c/emily-target/release/emily.exe --version 2>&1 | tee -a /c/ci-log/release.txt
       # Job logs need a signed-in account to download; annotations are public. On failure,
       # copy the errors into annotations so they can be read without logging in.
       - name: Errors as annotations
         if: failure()
         shell: bash
-        run: python scripts/ci-annotate.py /c/ci-log/check.txt /c/ci-log/clippy.txt /c/ci-log/test.txt
+        run: python scripts/ci-annotate.py /c/ci-log/check.txt /c/ci-log/clippy.txt /c/ci-log/test.txt /c/ci-log/release.txt

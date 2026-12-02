@@ -67,7 +67,9 @@ pub trait Checker: Send + Sync {
     fn available(&self) -> bool;
 }
 
-/// The loaded model.
+/// The loaded model. On Windows it is never made yet (scoring there is Batch 1 of the Windows
+/// plan), so its parts are unused.
+#[cfg_attr(windows, allow(dead_code))]
 struct Model {
     #[cfg(not(windows))]
     session: ort::Session,
@@ -142,6 +144,7 @@ impl Model {
 }
 
 /// Zero mean, unit variance (the model's preprocessing).
+#[cfg_attr(windows, allow(dead_code))]
 fn normalise(audio: &[f32]) -> Vec<f32> {
     let n = audio.len().max(1) as f64;
     let mean = audio.iter().map(|&x| f64::from(x)).sum::<f64>() / n;

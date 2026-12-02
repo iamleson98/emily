@@ -132,7 +132,7 @@ pub(crate) async fn extract_text(full: &Path) -> Result<String, AgentError> {
 /// Windows has `Windows.Data.Pdf`, but it only draws pages; it cannot give the text. Saying so
 /// is better than a fake.
 #[cfg(not(target_os = "macos"))]
-async fn extract_text(_full: &Path) -> Result<String, AgentError> {
+pub(crate) async fn extract_text(_full: &Path) -> Result<String, AgentError> {
     Err(err(
         "reading PDFs is not available on this system yet (it needs macOS). Tell the user so; \
          do not try another way.",

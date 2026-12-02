@@ -252,6 +252,8 @@ impl UndoJournal {
     /// Like [`UndoJournal::record_trash`], for what computer care moved to the Trash (an app and
     /// its leftovers, Xcode archives). Their places (`/Applications`, `~/Library`) are off limits to the file tools, so
     /// the undo of such an entry is checked by [`UndoRun::check`] in its own way.
+    // Computer care is macOS only until Batch 3 of the Windows plan.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn record_care_trash(
         &self,
         path: &Path,
@@ -272,6 +274,7 @@ impl UndoJournal {
     }
 
     /// A number for entries that are undone together.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn new_group(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
