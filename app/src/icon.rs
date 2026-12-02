@@ -46,7 +46,9 @@ pub enum IconKind {
 
 impl IconKind {
     /// Only the off icon is a template image (the system tints it for light and dark menu
-    /// bars); the others keep their colours.
+    /// bars); the others keep their colours. Template images are a macOS idea; elsewhere only
+    /// the tests ask.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn is_template(self) -> bool {
         matches!(self, Self::Off)
     }
