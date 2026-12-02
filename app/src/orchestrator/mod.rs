@@ -54,7 +54,7 @@ use self::intent::looks_unfinished;
 use crate::calibrate::{self, Recorder, Step, TrainError};
 use crate::errors::{self, Msg};
 use crate::mode_store;
-use crate::runtime::{Needs, Runtime, stt_vocabulary};
+use crate::runtime::{Needs, Runtime, stt_vocabulary_with};
 use crate::speak::{
     AudioOut, PlayGate, Rearm, SayHandle, SpeechSink, TurnObserver, drive_turn, interrupted_prefix,
     question_played, speak_notice_then_question, speak_once,
@@ -221,6 +221,8 @@ struct SttInputs {
     /// A plugin grades the turn from the audio: decode fast (the primary language, greedy).
     graded: bool,
     memory: Option<Arc<emily_memory::MemoryStore>>,
+    /// Terms the active plugins want recognised (see `ListenPolicy::vocabulary`).
+    plugin_terms: Vec<String>,
     previous_text: Option<String>,
 }
 
@@ -234,7 +236,7 @@ impl SttInputs {
             } else {
                 self.languages
             },
-            vocabulary: stt_vocabulary(&self.cfg, self.memory.as_deref()),
+            vocabulary: stt_vocabulary_with(&self.cfg, &self.plugin_terms, self.memory.as_deref()),
             // A graded turn is a single kana: the last text ("Okay.") would bias the decoder
             // to hear it again.
             previous_text: if self.graded {
@@ -1030,10 +1032,16 @@ impl Orchestrator {
                     "background task finished"
                 );
                 if job.outcome != JobOutcome::Cancelled {
-                    (self.notifier)(
-                        self.rt.cfg.agent.display_name(),
-                        &format!("{}: {}", job.title, job.summary),
-                    );
+                    // What the model said about unchecked work goes here, labelled, never into
+                    // the spoken announcement.
+                    let note = match &job.detail {
+                        Some(detail) => format!(
+                            "{}: {}\n(unverified, in the agent's own words) {detail}",
+                            job.title, job.summary
+                        ),
+                        None => format!("{}: {}", job.title, job.summary),
+                    };
+                    (self.notifier)(self.rt.cfg.agent.display_name(), &note);
                 }
                 let event = Event::TaskFinished {
                     title: job.title,
@@ -2045,6 +2053,7 @@ impl Orchestrator {
             languages: policy
                 .languages
                 .unwrap_or_else(|| self.rt.cfg.stt.languages.clone()),
+            plugin_terms: policy.vocabulary,
             cfg: Arc::clone(&self.rt.cfg),
             memory: self.rt.memory.clone(),
             previous_text: self.last_user_text.clone(),
@@ -5996,6 +6005,7 @@ mod tests {
             min_follow_up_secs: None,
             keep_doubtful: None,
             nudge: None,
+            vocabulary: Vec::new(),
         };
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -6037,6 +6047,7 @@ mod tests {
             min_follow_up_secs: None,
             keep_doubtful: None,
             nudge: None,
+            vocabulary: Vec::new(),
         }));
         let fast = o.stt_inputs().options(Arc::clone(&cancel));
         assert_eq!(fast.languages, ["en"]);
@@ -6109,6 +6120,7 @@ mod tests {
                 min_follow_up_secs: None,
                 keep_doubtful: None,
                 nudge: None,
+                vocabulary: Vec::new(),
             }));
             assert_eq!(o.capture_options().end_silence, Duration::from_millis(want));
         }

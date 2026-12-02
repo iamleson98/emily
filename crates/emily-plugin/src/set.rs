@@ -49,6 +49,11 @@ impl PluginSet {
             merged.min_follow_up_secs = merged.min_follow_up_secs.or(policy.min_follow_up_secs);
             merged.keep_doubtful = merged.keep_doubtful.or(policy.keep_doubtful);
             merged.nudge = merged.nudge.or(policy.nudge);
+            for word in policy.vocabulary {
+                if !merged.vocabulary.contains(&word) {
+                    merged.vocabulary.push(word);
+                }
+            }
         }
         merged
     }
@@ -192,6 +197,7 @@ mod tests {
             min_follow_up_secs: None,
             keep_doubtful: None,
             nudge: None,
+            vocabulary: vec!["Kanji".into()],
         });
         let mut b = Fake::new("b", "x");
         b.policy = Some(ListenPolicy {
@@ -201,6 +207,7 @@ mod tests {
             min_follow_up_secs: Some(30),
             keep_doubtful: Some(true),
             nudge: Some("Take your time.".into()),
+            vocabulary: vec!["Kanji".into(), "kana".into()],
         });
         let set = PluginSet::new(vec![
             Arc::new(a),
@@ -216,6 +223,7 @@ mod tests {
                 min_follow_up_secs: Some(30),
                 keep_doubtful: Some(true),
                 nudge: Some("Take your time.".into()),
+                vocabulary: vec!["Kanji".into(), "kana".into()],
             }
         );
     }

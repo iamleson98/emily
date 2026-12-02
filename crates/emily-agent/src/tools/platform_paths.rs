@@ -113,6 +113,17 @@ pub(crate) fn strip_base(path: &Path, base: &Path) -> Option<PathBuf> {
     strip_prefix_rules(path, base, WINDOWS)
 }
 
+/// Whether `path` has a `.git` component (any case: the common file systems ignore it): git's
+/// own data, which runs code (hooks, config) outside any sandbox when git next runs.
+pub(crate) fn has_git_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+}
+
+/// The error for a change to git's own data.
+pub(crate) const GIT_DATA_REFUSED: &str =
+    "git's own data (a .git folder) is never changed by these tools: use git itself";
+
 /// Whether the home-relative `rel` is a protected place: `~/Library` and `~/Applications` on
 /// macOS, `~\AppData` (and its old junction names) on Windows, and on both any component
 /// starting with `.` (`~/.ssh`, Emily's own config).

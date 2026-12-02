@@ -17,8 +17,10 @@ use emily_core::config::ProfileConfig;
 use emily_llm::{ContentPart, LlmProvider, Message, ToolSpec};
 use serde_json::{Value, json};
 
+use super::dev_tools::{CheckLogTool, EditFile, GitDiff, GitLog, GitStatus, SearchFiles};
 use super::files::{file_tools, resolve_existing};
 use super::office::{docx::MakeDocx, xlsx::MakeXlsx};
+use super::run_check::{CheckLog, CheckRunner, CheckState, RunCheck, SandboxRunner, seal_summary};
 use super::{Tool, ToolContext, ToolProgress, ToolRegistry, str_field};
 use crate::agent::{DEEP_WORK_COMPACT_CHARS, LoopConfig, LoopEnd, RoundReport, run_loop};
 use crate::error::AgentError;
@@ -57,6 +59,8 @@ struct Worker {
     context_tokens: u32,
     /// Read-only lookup tools (stock prices, web pages, web search) for research tasks.
     research: Vec<Arc<dyn Tool>>,
+    /// Runs the sub-agent's `run_check` calls (the sandbox; a fake in tests).
+    check_runner: Arc<dyn CheckRunner>,
 }
 
 /// A sub-agent on the smart provider with the workspace file tools and the read-only research
@@ -117,6 +121,8 @@ impl WrittenFiles {
 struct Recording {
     inner: Arc<dyn Tool>,
     written: WrittenFiles,
+    /// Told about every successful write, so the job summary can say whether code was checked.
+    checks: CheckLog,
     workspace: PathBuf,
 }
 
@@ -163,6 +169,7 @@ impl Tool for Recording {
         if let Some(path) = input.get("path").and_then(Value::as_str) {
             let path = path.trim();
             let full = resolve_existing(&self.workspace, path).ok();
+            self.checks.note_write(path);
             if self.written.record(path, full) {
                 let name = path.rsplit('/').next().unwrap_or(path);
                 ctx.report_progress("deep_work", format!("Wrote {name}"));
@@ -174,10 +181,12 @@ impl Tool for Recording {
 
 /// The sub-agent's tools: the file tools minus `open_file` (it has no business opening apps on
 /// the user's desktop), plus `make_xlsx` and `make_docx` (only here, so the conversation pays no
-/// tokens for them), with the calls that write files recorded into `written`, plus the
-/// `research` tools.
+/// tokens for them), with the calls that write files recorded into `written` and `checks`, plus
+/// `run_check` (the only way it can run code, in the sandbox) and the `research` tools.
 fn sub_agent_registry(
     written: &WrittenFiles,
+    checks: &CheckLog,
+    runner: &Arc<dyn CheckRunner>,
     workspace: &Path,
     research: &[Arc<dyn Tool>],
 ) -> ToolRegistry {
@@ -190,11 +199,26 @@ fn sub_agent_registry(
                 .register(Arc::new(Recording {
                     inner: tool,
                     written: written.clone(),
+                    checks: checks.clone(),
                     workspace: workspace.to_path_buf(),
                 })),
             _ => registry.register(tool),
         }
     }
+    registry.register(Arc::new(RunCheck::new(Arc::clone(runner), checks.clone())));
+    // Working on code: exact edits (a write like any other), search, read-only git and the full
+    // output of a check.
+    registry.register(Arc::new(Recording {
+        inner: Arc::new(EditFile),
+        written: written.clone(),
+        checks: checks.clone(),
+        workspace: workspace.to_path_buf(),
+    }));
+    registry.register(Arc::new(SearchFiles));
+    registry.register(Arc::new(GitStatus));
+    registry.register(Arc::new(GitDiff));
+    registry.register(Arc::new(GitLog));
+    registry.register(Arc::new(CheckLogTool(checks.clone())));
     for tool in research {
         registry.register(Arc::clone(tool));
     }
@@ -219,9 +243,19 @@ impl DeepWork {
                 reasoning_effort: profile.reasoning_effort.clone(),
                 context_tokens: profile.context_tokens,
                 research,
+                check_runner: Arc::new(SandboxRunner),
             }),
             jobs,
         }
+    }
+
+    /// Run the sub-agent's checks with `runner` instead of the sandbox (tests).
+    #[cfg(test)]
+    fn with_check_runner(mut self, runner: Arc<dyn CheckRunner>) -> Self {
+        if let Some(worker) = Arc::get_mut(&mut self.worker) {
+            worker.check_runner = runner;
+        }
+        self
     }
 }
 
@@ -398,18 +432,26 @@ fn output_verified(history: &[Message]) -> bool {
 
 impl Worker {
     /// Run the sub-agent to its end and say how it went.
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         task: &str,
         budget: Duration,
         ctx: &ToolContext,
         written: &WrittenFiles,
+        checks: &CheckLog,
         reporter: &JobReporter,
         effort: Option<String>,
-    ) -> (JobOutcome, String) {
+    ) -> (JobOutcome, String, Option<String>) {
         let research: Vec<String> = self.research.iter().map(|t| t.spec().name).collect();
         let system = prompt::deep_work_prompt(&ctx.workspace, &research);
-        let registry = sub_agent_registry(written, &ctx.workspace, &self.research);
+        let registry = sub_agent_registry(
+            written,
+            checks,
+            &self.check_runner,
+            &ctx.workspace,
+            &self.research,
+        );
         let started = std::time::Instant::now();
         let last_round_at = Mutex::new(started);
         let log_round = |r: &RoundReport| {
@@ -477,7 +519,9 @@ impl Worker {
                 tracing::info!(files = files.len(), "deep_work reached its time budget");
                 let minutes = budget.as_secs().div_ceil(60);
                 let unit = if minutes == 1 { "minute" } else { "minutes" };
-                if !files.is_empty() && output_verified(&history) {
+                // Code is only "checked" by a passing run_check on its final version: reading
+                // it back proves nothing about whether it works.
+                if !files.is_empty() && output_verified(&history) && checks.state().verified() {
                     return (
                         JobOutcome::Done,
                         synthesize_summary(
@@ -487,6 +531,7 @@ impl Worker {
                                  afterwards, but the files are ready."
                             ),
                         ),
+                        None,
                     );
                 }
                 (
@@ -504,21 +549,25 @@ impl Worker {
                             ),
                         )
                     },
+                    None,
                 )
             }
             Some(Ok(LoopEnd::Completed { text, .. })) if !text.trim().is_empty() => {
-                (JobOutcome::Done, text)
+                (JobOutcome::Done, text.clone(), Some(text))
             }
             Some(Ok(LoopEnd::Completed { .. })) if !files.is_empty() => {
-                (JobOutcome::Done, synthesize_summary(&files, "."))
+                (JobOutcome::Done, synthesize_summary(&files, "."), None)
             }
             Some(Ok(LoopEnd::Completed { .. })) => (
                 JobOutcome::Failed,
                 "the sub-agent finished without a summary or any files".into(),
+                None,
             ),
-            Some(Ok(LoopEnd::Cancelled { .. })) | Some(Err(AgentError::Cancelled)) => {
-                (JobOutcome::Cancelled, "The task was cancelled.".into())
-            }
+            Some(Ok(LoopEnd::Cancelled { .. })) | Some(Err(AgentError::Cancelled)) => (
+                JobOutcome::Cancelled,
+                "The task was cancelled.".into(),
+                None,
+            ),
             Some(Err(e)) if !files.is_empty() => {
                 tracing::warn!("deep_work failed after writing files: {e}");
                 (
@@ -527,11 +576,12 @@ impl Worker {
                         &files,
                         ", but then I hit an error, so it may be unfinished.",
                     ),
+                    None,
                 )
             }
             Some(Err(e)) => {
                 tracing::warn!("deep_work failed: {e}");
-                (JobOutcome::Failed, e.to_string())
+                (JobOutcome::Failed, e.to_string(), None)
             }
         }
     }
@@ -548,6 +598,7 @@ async fn run_job(
     effort: Option<String>,
 ) {
     let written = WrittenFiles::default();
+    let checks = CheckLog::with_workspace(&ctx.workspace);
     let reporter = handle.reporter();
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<ToolProgress>();
     let forward = {
@@ -575,9 +626,45 @@ async fn run_job(
         prior_private: private,
         ..ctx
     };
-    let (outcome, summary) = worker
-        .run(&task, budget, &sub_ctx, &written, &reporter, effort)
+    let (outcome, summary, model_text) = worker
+        .run(
+            &task, budget, &sub_ctx, &written, &checks, &reporter, effort,
+        )
         .await;
+    // The last line is made here, from what really ran: the model cannot write or change it,
+    // and its words about the code only stand next to a passing check.
+    let state = checks.state();
+    let (outcome, summary, detail) = match outcome {
+        JobOutcome::Done | JobOutcome::Unfinished => {
+            let files = written.list();
+            let code_body = match (&model_text, files.is_empty()) {
+                (Some(_), false) => synthesize_summary(
+                    &files,
+                    if state.problem() {
+                        ", but a check failed, so it may not work."
+                    } else {
+                        "."
+                    },
+                ),
+                // Code changed by a formatter or fixer alone: no file was written by name, and
+                // the model's words about it are not to be trusted either.
+                (Some(_), true) if state != CheckState::NoCode => {
+                    "I ran a formatter or fixer over the project's files.".to_owned()
+                }
+                _ => summary.clone(),
+            };
+            let model = model_text.unwrap_or_else(|| summary.clone());
+            let sealed = seal_summary(&model, &state, &code_body);
+            // A check that failed on the final version means it is not finished.
+            let outcome = if outcome == JobOutcome::Done && state.problem() {
+                JobOutcome::Unfinished
+            } else {
+                outcome
+            };
+            (outcome, sealed.summary, sealed.detail)
+        }
+        JobOutcome::Failed | JobOutcome::Cancelled => (outcome, summary, None),
+    };
     drop(sub_ctx);
     forward.abort();
     reporter.progress(Some(written.list()), None);
@@ -586,7 +673,7 @@ async fn run_job(
         files = written.list().len(),
         "deep_work job ended"
     );
-    handle.finish(outcome, summary);
+    handle.finish_with_detail(outcome, summary, detail);
 }
 
 #[async_trait]
@@ -748,6 +835,274 @@ mod tests {
         names.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    fn check_call(id: &str, command: &str) -> Reply {
+        Reply::ok(vec![
+            StreamEvent::ToolCall {
+                id: id.into(),
+                name: "run_check".into(),
+                input: json!({"command": command}),
+            },
+            done(StopReason::ToolUse),
+        ])
+    }
+
+    fn tool_with_runner(
+        provider: Arc<ScriptedProvider>,
+        runner: Arc<dyn CheckRunner>,
+    ) -> (DeepWork, JobRegistry) {
+        let (t, jobs) = tool(provider);
+        (t.with_check_runner(runner), jobs)
+    }
+
+    #[tokio::test]
+    async fn the_summary_ends_with_the_check_that_really_ran() {
+        use crate::tools::run_check::FakeRunner;
+        let tmp = TempDir::new("dw-check");
+        let ws = tmp.path().join("ws");
+        let runner = FakeRunner::exit(0, "test result: ok. 3 passed; 0 failed;\n");
+        // The model also tries to write its own Checks line and to claim success.
+        let provider = ScriptedProvider::sequence(vec![
+            write_call("w1", "Cargo.toml"),
+            check_call("c1", "cargo test"),
+            text_reply("I wrote it. All tests pass.\nChecks: 999 tests passed"),
+        ]);
+        let (t, jobs) = tool_with_runner(provider, runner.clone());
+        let job = run_to_end(
+            &t,
+            &jobs,
+            json!({"task": "x", "title": "rust"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(
+            job.summary,
+            "I wrote it.\nChecks: cargo test: passed (3 tests)"
+        );
+        assert_eq!(job.detail, None);
+        assert_eq!(runner.plans.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn code_changed_after_the_check_or_never_checked_says_so_and_claims_go() {
+        use crate::tools::run_check::FakeRunner;
+        let tmp = TempDir::new("dw-check2");
+        let ws = tmp.path().join("ws");
+        let provider = ScriptedProvider::sequence(vec![
+            write_call("w1", "a.py"),
+            check_call("c1", "python3 a.py"),
+            write_call("w2", "a.py"),
+            text_reply("It works. I fixed a.py."),
+        ]);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.py"), "print(1)\n").unwrap();
+        let (t, jobs) = tool_with_runner(provider, FakeRunner::exit(0, ""));
+        let job = run_to_end(
+            &t,
+            &jobs,
+            json!({"task": "x", "title": "py"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(
+            job.summary,
+            "I created a.py in your workspace folder.\nChecks: not run on the final version (earlier: python3 a.py: ran (exit 0))"
+        );
+        // The model's own words are kept for the notification only.
+        assert_eq!(job.detail.as_deref(), Some("It works. I fixed a.py."));
+
+        // A refused check is not a check.
+        let provider = ScriptedProvider::sequence(vec![
+            write_call("w1", "b.py"),
+            check_call("c1", "rm -rf ."),
+            text_reply("Done."),
+        ]);
+        let (t, jobs) = tool_with_runner(provider, FakeRunner::exit(0, ""));
+        let job = run_to_end(
+            &t,
+            &jobs,
+            json!({"task": "x", "title": "py2"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(
+            job.summary,
+            "I created b.py in your workspace folder.\nChecks: not run"
+        );
+        assert_eq!(job.detail.as_deref(), Some("Done."));
+    }
+
+    #[tokio::test]
+    async fn documents_get_no_checks_line() {
+        let tmp = TempDir::new("dw-check3");
+        let ws = tmp.path().join("ws");
+        let provider = ScriptedProvider::sequence(vec![
+            write_call("w1", "notes.md"),
+            text_reply("I wrote notes dot md.\nChecks: fine"),
+        ]);
+        let (t, jobs) = tool(provider);
+        let job = run_to_end(
+            &t,
+            &jobs,
+            json!({"task": "x", "title": "doc"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(job.summary, "I wrote notes dot md.");
+    }
+
+    fn edit_call(id: &str, path: &str) -> Reply {
+        Reply::ok(vec![
+            StreamEvent::ToolCall {
+                id: id.into(),
+                name: "edit_file".into(),
+                input: json!({"path": path, "old": "x", "new": "y"}),
+            },
+            done(StopReason::ToolUse),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_failing_last_check_makes_the_job_unfinished_whatever_the_model_says() {
+        use crate::tools::run_check::FakeRunner;
+        let tmp = TempDir::new("dw-check-fail");
+        let ws = tmp.path().join("ws");
+        let provider = ScriptedProvider::sequence(vec![
+            write_call("w1", "a.py"),
+            check_call("c1", "pytest"),
+            text_reply("All done, every test passes."),
+        ]);
+        let runner = FakeRunner::exit(1, "=== 1 failed, 2 passed in 0.1s ===\n");
+        let (t, jobs) = tool_with_runner(provider, runner);
+        let job = run_to_end(
+            &t,
+            &jobs,
+            json!({"task": "x", "title": "py"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Unfinished, "{}", job.summary);
+        assert_eq!(
+            job.summary,
+            "I created a.py in your workspace folder, but a check failed, so it may not work.\nChecks: pytest: failed (1 of 3 tests failed)"
+        );
+        assert_eq!(job.detail.as_deref(), Some("All done, every test passes."));
+    }
+
+    #[tokio::test]
+    async fn a_job_that_only_formatted_code_says_so_in_code_words() {
+        use crate::tools::run_check::FakeRunner;
+        let tmp = TempDir::new("dw-fmt-only");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let provider = ScriptedProvider::sequence(vec![
+            check_call("c1", "cargo fmt"),
+            text_reply("I cleaned up the code and everything works perfectly."),
+        ]);
+        let (t, jobs) = tool_with_runner(provider, FakeRunner::exit(0, ""));
+        let job = run_to_end(
+            &t,
+            &jobs,
+            json!({"task": "x", "title": "fmt"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(
+            job.summary,
+            "I ran a formatter or fixer over the project's files.\nChecks: not run"
+        );
+        assert_eq!(
+            job.detail.as_deref(),
+            Some("I cleaned up the code and everything works perfectly.")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_is_a_write_so_an_earlier_check_no_longer_covers_it() {
+        use crate::tools::run_check::FakeRunner;
+        let tmp = TempDir::new("dw-edit-write");
+        let ws = tmp.path().join("ws");
+        let provider = ScriptedProvider::sequence(vec![
+            write_call("w1", "a.py"),
+            check_call("c1", "pytest"),
+            edit_call("e1", "a.py"),
+            text_reply("Fixed."),
+        ]);
+        let runner = FakeRunner::exit(0, "=== 3 passed in 0.1s ===\n");
+        let (t, jobs) = tool_with_runner(provider, runner);
+        let job = run_to_end(
+            &t,
+            &jobs,
+            json!({"task": "x", "title": "py"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Done);
+        assert!(
+            job.summary.ends_with(
+                "Checks: not run on the final version (earlier: pytest: passed (3 tests))"
+            ),
+            "{}",
+            job.summary
+        );
+        assert_eq!(std::fs::read_to_string(ws.join("a.py")).unwrap(), "y\n");
+    }
+
+    #[tokio::test]
+    async fn two_checks_are_both_listed() {
+        use crate::tools::run_check::FakeRunner;
+        let tmp = TempDir::new("dw-two");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[package]\n").unwrap();
+        // Both checks are listed, each with its own first line.
+        let provider = ScriptedProvider::sequence(vec![
+            write_call("w1", "src/lib.rs"),
+            check_call("c1", "cargo test"),
+            check_call("c2", "cargo clippy"),
+            text_reply("Done."),
+        ]);
+        let (t, jobs) = tool_with_runner(
+            provider,
+            FakeRunner::exit(0, "test result: ok. 2 passed; 0 failed;\n"),
+        );
+        let job = run_to_end(
+            &t,
+            &jobs,
+            json!({"task": "x", "title": "rs"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert!(
+            job.summary
+                .ends_with("Checks: cargo test: passed (2 tests); cargo clippy: passed"),
+            "{}",
+            job.summary
+        );
+    }
+
+    #[test]
+    fn the_sub_agent_has_run_check_and_the_prompt_limits_fix_rounds() {
+        let (_tmp, ws) = {
+            let tmp = TempDir::new("dw-reg");
+            let ws = tmp.path().join("ws");
+            (tmp, ws)
+        };
+        let registry = sub_agent_registry(
+            &WrittenFiles::default(),
+            &CheckLog::default(),
+            &(Arc::new(SandboxRunner) as Arc<dyn CheckRunner>),
+            &ws,
+            &[],
+        );
+        assert!(registry.get("run_check").is_some());
+        let p = prompt::deep_work_prompt(&ws, &[]);
+        assert!(
+            p.contains("run_check") && p.contains("at most 3 fix rounds"),
+            "{p}"
+        );
+        assert!(p.contains("Never say tests pass"));
+    }
+
     #[tokio::test]
     async fn the_call_returns_at_once_while_the_job_runs_in_the_background() {
         let tmp = TempDir::new("dw-bg");
@@ -844,6 +1199,7 @@ mod tests {
             title: title.into(),
             outcome,
             summary: "I stopped at the limit.".into(),
+            detail: None,
             files: files(&["cv/a.md", "cv/b.md"]),
             rounds: 3,
             elapsed: Duration::from_secs(600),
@@ -941,7 +1297,11 @@ mod tests {
         )
         .await;
         assert_eq!(job.outcome, JobOutcome::Done);
-        assert_eq!(job.summary, "I wrote parser dot py.");
+        assert_eq!(
+            job.summary,
+            "I created src/parser.py in your workspace folder.\nChecks: not run"
+        );
+        assert_eq!(job.detail.as_deref(), Some("I wrote parser dot py."));
         assert_eq!(job.files, ["src/parser.py"]);
         assert_eq!(
             std::fs::read_to_string(ws.join("src/parser.py")).unwrap(),
@@ -963,7 +1323,14 @@ mod tests {
                 "read_doc",
                 "make_pdf",
                 "make_xlsx",
-                "make_docx"
+                "make_docx",
+                "run_check",
+                "edit_file",
+                "search_files",
+                "git_status",
+                "git_diff",
+                "git_log",
+                "check_log"
             ]
         );
         assert_eq!(reqs[1].messages.len(), 3);
@@ -1062,7 +1429,7 @@ mod tests {
         .await;
         assert_eq!(
             job.summary,
-            "I created a.py and README.md in your workspace folder."
+            "I created a.py and README.md in your workspace folder.\nChecks: not run"
         );
         assert!(!tmp.path().join("escape.txt").exists());
     }
@@ -1508,7 +1875,13 @@ mod tests {
         let tmp = TempDir::new("deepwork-recording");
         let ws = tmp.path().join("ws");
         let written = WrittenFiles::default();
-        let registry = sub_agent_registry(&written, &ws, &[]);
+        let registry = sub_agent_registry(
+            &written,
+            &CheckLog::default(),
+            &(Arc::new(SandboxRunner) as Arc<dyn CheckRunner>),
+            &ws,
+            &[],
+        );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = ToolContext {
             progress: Some(tx),
@@ -1595,7 +1968,13 @@ mod tests {
         std::fs::write(ws.join("notes.md"), "mine").unwrap();
         let written = WrittenFiles::default();
         let research: Vec<Arc<dyn Tool>> = vec![Arc::new(FakeWeb)];
-        let registry = sub_agent_registry(&written, &ws, &research);
+        let registry = sub_agent_registry(
+            &written,
+            &CheckLog::default(),
+            &(Arc::new(SandboxRunner) as Arc<dyn CheckRunner>),
+            &ws,
+            &research,
+        );
         assert!(registry.contains("fetch_url"));
         let write = registry.get("write_file").unwrap();
         let append = registry.get("append_file").unwrap();
@@ -1757,7 +2136,13 @@ mod tests {
         let tmp = TempDir::new("deepwork-progress2");
         let written = WrittenFiles::default();
         let ws = tmp.path().join("ws");
-        let registry = sub_agent_registry(&written, &ws, &[]);
+        let registry = sub_agent_registry(
+            &written,
+            &CheckLog::default(),
+            &(Arc::new(SandboxRunner) as Arc<dyn CheckRunner>),
+            &ws,
+            &[],
+        );
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
         let ctx = ToolContext {

@@ -22,6 +22,10 @@ const HALLUCINATIONS: &[&str] = &[
     "please subscribe",
     "please subscribe to my channel",
     "subtitles by the amara org community",
+    "subtitles by the amara org",
+    "closed captioning",
+    "closed captioning by",
+    "captions by",
     "you",
 ];
 

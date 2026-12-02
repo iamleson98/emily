@@ -1371,7 +1371,22 @@ pub fn glossary_from_memories(memories: &[Memory]) -> Vec<String> {
 /// Words to bias recognition toward: the configured vocabulary plus names found in the pinned
 /// and profile memories (see [`glossary_from_memories`]).
 pub fn stt_vocabulary(cfg: &Config, memory: Option<&MemoryStore>) -> Vec<String> {
+    stt_vocabulary_with(cfg, &[], memory)
+}
+
+/// [`stt_vocabulary`] plus the active plugins' terms: configured words first, then the plugins'
+/// words, then names from memory (the glossary is capped, so the order decides what survives).
+pub fn stt_vocabulary_with(
+    cfg: &Config,
+    plugin_terms: &[String],
+    memory: Option<&MemoryStore>,
+) -> Vec<String> {
     let mut terms: Vec<String> = cfg.stt.vocabulary.clone();
+    for word in plugin_terms {
+        if !terms.iter().any(|t| t.eq_ignore_ascii_case(word)) {
+            terms.push(word.clone());
+        }
+    }
     if let Some(store) = memory {
         for word in glossary_from_memories(&store.all()) {
             if !terms.iter().any(|t| t.eq_ignore_ascii_case(&word)) {
@@ -1914,5 +1929,16 @@ mod tests {
             1
         );
         assert_eq!(stt_vocabulary(&cfg, None), cfg.stt.vocabulary);
+
+        // Plugin terms follow the configured words and come before memory names.
+        let plugin: Vec<String> = ["Kanji", "Hiragana", "emily"].map(String::from).to_vec();
+        let with = stt_vocabulary_with(&cfg, &plugin, Some(&store));
+        assert_eq!(&with[..4], ["NVIDIA", "emily", "Kanji", "Hiragana"]);
+        assert!(with.contains(&"Ghibli".to_owned()));
+        assert!(
+            with.iter().position(|t| t == "Hiragana") < with.iter().position(|t| t == "Ghibli")
+        );
+        // Plugin off: no terms, no Kanji.
+        assert!(!stt_vocabulary_with(&cfg, &[], Some(&store)).contains(&"Kanji".to_owned()));
     }
 }

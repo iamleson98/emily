@@ -203,6 +203,28 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use crate::jobs::JobKind;
+
+    #[test]
+    fn unverified_words_are_not_given_to_the_main_model() {
+        let job = FinishedJob {
+            id: 1,
+            kind: JobKind::Work,
+            title: "calc".into(),
+            outcome: JobOutcome::Done,
+            summary: "I created calc.py.\nChecks: not run".into(),
+            detail: Some("Everything works".into()),
+            files: vec!["calc.py".into()],
+            rounds: 2,
+            elapsed: Duration::from_secs(5),
+            finished_at: tokio::time::Instant::now(),
+        };
+        let text = describe_finished(&job);
+        assert!(text.contains("Checks: not run"), "{text}");
+        // The model's unverified words stay in the notification: the main model never sees them.
+        assert!(!text.contains("Everything works"), "{text}");
+    }
+
     use super::*;
     use crate::jobs::JobStatus;
     use crate::testutil::{Reply, ScriptedProvider, TempDir, test_ctx};

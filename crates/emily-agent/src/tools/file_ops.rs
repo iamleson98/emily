@@ -40,8 +40,9 @@ use super::files::{MAX_READ_BYTES, MAX_WRITE_BYTES, write_atomic};
 #[cfg(target_os = "macos")]
 use super::mac::osa;
 use super::platform_paths::{
-    self, WINDOWS, canonicalize, check_user_path_text, is_link_like, is_workspace_relative,
-    normalize_separators, path_starts_with, protected_by_name, strip_base,
+    self, GIT_DATA_REFUSED, WINDOWS, canonicalize, check_user_path_text, has_git_component,
+    is_link_like, is_workspace_relative, normalize_separators, path_starts_with, protected_by_name,
+    strip_base,
 };
 use super::project::ProjectState;
 use super::size;
@@ -315,6 +316,12 @@ pub fn resolve_user_path(
         }
     };
     let in_workspace = path_starts_with(&full, &ws);
+    // Git's own data is never changed (its hooks and config run code later, unsandboxed).
+    if matches!(mode, Mode::Write | Mode::New)
+        && has_git_component(strip_base(&full, &ws).as_deref().unwrap_or(&full))
+    {
+        return Err(err(GIT_DATA_REFUSED));
+    }
     if in_workspace {
         if mode != Mode::Existing && full == ws {
             return Err(err("the workspace folder itself cannot be changed"));
@@ -1696,6 +1703,25 @@ mod tests {
             .is_err()
         );
         assert!(f.home.join("Desktop/n.txt").exists());
+    }
+
+    #[test]
+    fn git_data_cannot_be_written_or_made_by_the_conversation_tools() {
+        let f = fixture();
+        std::fs::create_dir_all(f.ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(f.ws.join("sub/.git")).unwrap();
+        for bad in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "sub/.git/config",
+            "sub/.GIT/x",
+            f.ws.join(".git/config").to_str().unwrap(),
+        ] {
+            assert!(resolve(&f, bad, Mode::Write).is_err(), "write {bad}");
+            assert!(resolve(&f, bad, Mode::New).is_err(), "new {bad}");
+        }
+        // Lookalikes are ordinary.
+        assert!(resolve(&f, "a.git/x", Mode::Write).is_ok());
     }
 
     // ---- workspace validation (a workspace of ~ must not open ~/.zshrc) --------------------

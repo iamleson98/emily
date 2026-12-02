@@ -277,7 +277,7 @@ async fn pump<R: tokio::io::AsyncRead + Unpin>(mut reader: R, tail: Arc<Mutex<Ta
 /// SIGKILL the whole process group led by `pgid` (the crate forbids `unsafe`, so this goes
 /// through `kill(1)`). Failures are ignored: the group may already be gone.
 #[cfg(unix)]
-fn kill_group(pgid: Option<u32>) {
+pub(crate) fn kill_group(pgid: Option<u32>) {
     let Some(pgid) = pgid else { return };
     let status = std::process::Command::new("/bin/kill")
         .args(["-KILL", "--"])
@@ -293,7 +293,7 @@ fn kill_group(pgid: Option<u32>) {
 
 /// Windows: stop the shell and everything it started (`taskkill /T /F`).
 #[cfg(windows)]
-fn kill_group(pid: Option<u32>) {
+pub(crate) fn kill_group(pid: Option<u32>) {
     super::coding_agent::kill_process_tree(pid);
 }
 

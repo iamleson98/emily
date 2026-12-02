@@ -364,7 +364,8 @@ impl SpeechToText for WhisperStt {
             audio.resize(MIN_SAMPLES, 0.0);
         }
 
-        let prompt = support::build_initial_prompt(&opts.vocabulary, opts.previous_text.as_deref());
+        let previous = support::prompt_previous(opts.previous_text.as_deref(), audio_secs);
+        let prompt = support::build_initial_prompt(&opts.vocabulary, previous);
         let mut state = self
             .state
             .lock()
@@ -435,11 +436,17 @@ impl SpeechToText for WhisperStt {
         drop(state);
 
         let Pass {
-            text,
+            mut text,
             language,
             confidence,
             ..
         } = best;
+        // Only the previous text that was really put in the prompt can have been echoed: on a
+        // short clip it was left out, and a genuine "yes" or "stop" is not an echo.
+        if support::is_prompt_echo(&text, previous, confidence) {
+            tracing::info!("transcript repeated the previous utterance; treated as not heard");
+            text.clear();
+        }
         let elapsed = started.elapsed();
         tracing::debug!(
             audio_secs,
