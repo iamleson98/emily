@@ -252,7 +252,7 @@ fn allowed_commands_become_plans() {
     let plan = plan_check("npx vitest run", None, &ws).unwrap();
     assert_eq!(plan.label, "npx vitest");
     assert!(
-        plan.program.ends_with("node_modules/.bin/vitest"),
+        Path::new(&plan.program).ends_with("node_modules/.bin/vitest"),
         "{}",
         plan.program
     );
@@ -407,6 +407,9 @@ fn npx_never_installs() {
     assert!(plan_check("npx jest", Some("sub"), &ws).is_ok());
 }
 
+// Windows virtualenvs keep their programs in `Scripts\` as `.exe` files; planning checks there
+// comes with the Windows sandbox (Batch 4 of docs/plans/windows-parity.md).
+#[cfg(unix)]
 #[test]
 fn a_virtualenv_is_preferred() {
     let (_tmp, ws) = workspace("rc-venv");
@@ -653,6 +656,8 @@ fn the_sandbox_profile_starts_from_deny_default() {
     }
 }
 
+// The profile is for macOS: its paths are joined with `/`, which Windows would write as `\`.
+#[cfg(unix)]
 #[test]
 fn the_sandbox_profile_limits_reading_to_the_system_and_the_toolchains() {
     let p = sandbox_profile(&paths());
@@ -715,6 +720,8 @@ fn the_sandbox_profile_limits_reading_to_the_system_and_the_toolchains() {
     }
 }
 
+// The profile is for macOS: its paths are joined with `/`, which Windows would write as `\`.
+#[cfg(unix)]
 #[test]
 fn the_sandbox_profile_limits_writing_and_protects_git() {
     let p = sandbox_profile(&paths());

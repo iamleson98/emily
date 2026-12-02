@@ -1789,7 +1789,9 @@ mod tests {
     // ---- trust mode ----------------------------------------------------------------------
 
     impl Rig {
-        /// The context of the next user turn, with trust mode on.
+        /// The context of the next user turn, with trust mode on. (Its tests run commands
+        /// through `zsh`, so they are unix only.)
+        #[cfg(unix)]
         fn trusting(&self) -> ToolContext {
             crate::testutil::with_trust(self.ctx(), true)
         }

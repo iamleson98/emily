@@ -131,6 +131,7 @@ mod tests {
             .await;
         // Close without saving: stop the process.
         let _ = child.kill();
+        let _ = child.wait();
         let _ = std::process::Command::new("taskkill")
             .args(["/IM", "notepad.exe", "/F"])
             .output();

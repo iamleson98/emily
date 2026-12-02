@@ -967,7 +967,9 @@ mod tests {
         assert_eq!(t(json!({}), "   "), "coding task");
     }
 
-    /// A git repository in `ws` with one commit holding `files`.
+    /// A git repository in `ws` with one commit holding `files`. (Its tests fake the agent
+    /// with `/bin/sh`, so they are unix only.)
+    #[cfg(unix)]
     fn repo(ws: &Path, files: &[(&str, &str)]) {
         std::fs::create_dir_all(ws).unwrap();
         for (name, text) in files {

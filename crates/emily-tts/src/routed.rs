@@ -988,7 +988,14 @@ garbage line without locale
         // zh routes to Kokoro, whose model is absent: synthesis falls back to the system voice.
         let mut cfg = system_cfg();
         cfg.voice = String::new();
-        let r = router(&cfg, all_voices);
+        // The fake list is macOS's `say` voices. Windows (SAPI) cannot select those, so there
+        // no voice is listed and the system's own default voice speaks.
+        let installed: fn() -> Vec<InstalledVoice> = if cfg!(target_os = "macos") {
+            all_voices
+        } else {
+            Vec::new
+        };
+        let r = router(&cfg, installed);
         // The call only succeeds if the fallback ran (a missing model is an error otherwise).
         let speech = r.synthesize("今天天气怎么样？").unwrap();
         // The Windows voices on a plain PC (often English only) speak Chinese text as silence,

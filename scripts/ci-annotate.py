@@ -71,10 +71,14 @@ def blocks_of(lines):
         elif line.startswith("---- "):
             # A failed test's own output: keep the panic and the assertion text.
             block = [line]
+            skipping = False  # the backtrace (RUST_BACKTRACE=1) is left out
             i += 1
             while i < n and not lines[i].startswith("---- ") and not lines[i].startswith("failures:") \
                     and not lines[i].startswith("test result:"):
-                if lines[i].strip() and not lines[i].startswith("note: run with `RUST_BACKTRACE"):
+                if lines[i].startswith("stack backtrace:"):
+                    skipping = True
+                if lines[i].strip() and not skipping \
+                        and not lines[i].startswith("note: run with `RUST_BACKTRACE"):
                     block.append(lines[i])
                 i += 1
             out.append("\n".join(block[:TEST_LINES]))
