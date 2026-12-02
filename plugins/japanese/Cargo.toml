@@ -27,6 +27,10 @@ tracing.workspace = true
 [target.'cfg(not(windows))'.dependencies]
 sherpa-rs-sys = { version = "0.6.8", default-features = false, features = ["download-binaries", "tts", "static"] }
 
+# Windows: ONNX Runtime is sherpa-onnx's onnxruntime.dll next to emily.exe, loaded at run time.
+[target.'cfg(windows)'.dependencies]
+libloading = "0.8"
+
 [dev-dependencies]
 tempfile = "3"
 reqwest.workspace = true

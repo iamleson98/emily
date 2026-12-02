@@ -86,13 +86,25 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: C:\emily-target
+      # whisper.cpp for any x86-64 PC from about 2013 (AVX2, FMA, F16C, BMI2), not for this
+      # runner's processor: otherwise emily.exe can stop with "illegal instruction" on other
+      # PCs. whisper-rs-sys hands GGML_* variables to CMake.
+      GGML_NATIVE: "OFF"
+      GGML_SSE42: "ON"
+      GGML_AVX: "ON"
+      GGML_AVX2: "ON"
+      GGML_FMA: "ON"
+      GGML_F16C: "ON"
+      GGML_BMI2: "ON"
+      GGML_AVX512: "OFF"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> C:\\emily-target"
-          key: release
+          # whisper-rs-sys does not rebuild when the GGML_* flags change: a new key does.
+          key: release-ggml-portable-1
       - name: Version
         id: version
         shell: pwsh
@@ -110,6 +122,13 @@ jobs:
           foreach ($p in 'debug', 'release') { foreach ($s in 'deps', 'examples') { New-Item -ItemType Directory -Force "C:\emily-target\$p\$s" | Out-Null } }
       - name: Build emily.exe
         run: cargo build --release -p emily
+      - name: Check the whisper.cpp CPU flags
+        shell: bash
+        run: |
+          cache=$(ls /c/emily-target/release/build/whisper-rs-sys-*/out/build/CMakeCache.txt | head -1)
+          grep -E "^GGML_(NATIVE|AVX2|AVX512):" "$cache"
+          grep -q "^GGML_NATIVE:[A-Z]*=OFF" "$cache"
+          grep -q "^GGML_AVX512:[A-Z]*=OFF" "$cache"
       - name: Stage the files (exe, speech DLLs, Visual C++ runtime)
         shell: pwsh
         run: |

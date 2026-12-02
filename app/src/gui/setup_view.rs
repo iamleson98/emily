@@ -522,11 +522,7 @@ impl SetupView {
         let Some(init) = self.model.init() else {
             return div().into_any_element();
         };
-        let place = if init.windows {
-            "system tray"
-        } else {
-            "menu bar"
-        };
+        let place = self.model.icon_place();
         v_flex()
             .child(heading(format!("Hi, I\u{2019}m {}.", init.name)))
             .child(paragraph(format!(
@@ -678,12 +674,19 @@ impl SetupView {
 
     fn microphone(&self, cx: &mut Context<Self>) -> AnyElement {
         let mic = &self.model.mic;
+        let settings_button = self.model.mic_settings_link().map(|link| {
+            h_flex().pb_3().child(
+                Button::new("mic-settings")
+                    .label("Open microphone settings")
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.send(Some(Request::OpenLink { link }));
+                    })),
+            )
+        });
         v_flex()
             .child(heading("Microphone"))
-            .child(paragraph(
-                "Let me check that I can hear you. Your computer may ask if I can use the \
-                 microphone. Please say yes.",
-            ))
+            .child(paragraph(self.model.mic_intro()))
+            .children(settings_button)
             .child(
                 card(cx)
                     .child(muted_label("Microphone", cx))
@@ -883,9 +886,8 @@ impl SetupView {
             .into_any_element()
     }
 
-    // TODO(windows): the Microsoft step is only in the list on Windows (`plan` adds it there).
-    // It is drawn the same on both systems but has not been tried on Windows yet: the code box,
-    // the sign-in page opening and the saved-account text all need a check there.
+    // The Microsoft step is only in the list on Windows (`plan` adds it there; the model tests
+    // check it with Windows facts). How it looks there is checked on a real PC.
     fn microsoft(&self, cx: &mut Context<Self>) -> AnyElement {
         let ms = &self.model.microsoft;
         let code = ms.code.clone().map(|code| {
@@ -1003,11 +1005,7 @@ impl SetupView {
         let Some(init) = self.model.init() else {
             return div().into_any_element();
         };
-        let place = if init.windows {
-            "system tray"
-        } else {
-            "menu bar"
-        };
+        let place = self.model.icon_place();
         let tips = [
             format!(
                 "Say \u{201C}{}\u{201D} and then ask. For example: \u{201C}What is the weather today?\u{201D}",

@@ -62,6 +62,13 @@ impl SettingsWindow {
         self.handle.update(cx, |_, _, _| ()).is_ok()
     }
 
+    /// Close the window (as its close button would).
+    pub fn close(&self, cx: &mut App) {
+        let _ = self
+            .handle
+            .update(cx, |_, window, _| window.remove_window());
+    }
+
     /// Bring the window to the front.
     pub fn activate(&self, cx: &mut App) {
         let _ = self

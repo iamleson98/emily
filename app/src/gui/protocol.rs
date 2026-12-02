@@ -46,6 +46,9 @@ pub enum GuiKind {
     Settings,
 }
 
+/// Windows Settings, Privacy and security, Microphone.
+pub const MIC_SETTINGS_URI: &str = "ms-settings:privacy-microphone";
+
 /// A page that Emily may open in the browser. A window names it; this program holds the
 /// address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +61,9 @@ pub enum Link {
     MicrosoftDevice,
     /// The project's read-me on the Microsoft account.
     Help,
+    /// Windows' microphone privacy settings (desktop apps are never asked; the switch is
+    /// there).
+    MicrophoneSettings,
 }
 
 impl Link {
@@ -69,6 +75,7 @@ impl Link {
                 "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
             ),
             Self::Help => Some("https://github.com/iamleson98/javis-assistant#readme"),
+            Self::MicrophoneSettings => Some(MIC_SETTINGS_URI),
             Self::MicrosoftDevice => None,
         }
     }
@@ -330,6 +337,11 @@ mod tests {
             assert!(url.starts_with("https://"), "{url}");
         }
         assert_eq!(Link::MicrosoftDevice.fixed_url(), None);
+        // The one page that is not on the web: Windows' own settings.
+        assert_eq!(
+            Link::MicrophoneSettings.fixed_url(),
+            Some("ms-settings:privacy-microphone")
+        );
         for id in [
             "deepseek",
             "anthropic",

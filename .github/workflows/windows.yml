@@ -19,6 +19,17 @@ env:
   # Test folders outside %TEMP% (which is under ~\AppData, a place Emily's file tools refuse).
   EMILY_TEST_TMP: C:\emily-test-tmp
   RUST_BACKTRACE: "1"
+  # whisper.cpp for any x86-64 PC from about 2013 (AVX2, FMA, F16C, BMI2), not for this runner's
+  # processor: otherwise the exe can stop with "illegal instruction" elsewhere. whisper-rs-sys
+  # hands GGML_* variables to CMake (it does not rebuild when they change: see the cache key).
+  GGML_NATIVE: "OFF"
+  GGML_SSE42: "ON"
+  GGML_AVX: "ON"
+  GGML_AVX2: "ON"
+  GGML_FMA: "ON"
+  GGML_F16C: "ON"
+  GGML_BMI2: "ON"
+  GGML_AVX512: "OFF"
 
 jobs:
   windows:
@@ -30,6 +41,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> C:\\emily-target"
+          # Bumped when the GGML_* flags change (the whisper.cpp build is cached otherwise).
+          key: ggml-portable-1
       # sherpa-rs-sys copies its DLLs into target\<profile>\deps, a folder the current cargo
       # layout no longer creates; without it the build script fails. See scripts/build-windows.ps1.
       - name: Prepare the target folders
@@ -57,6 +70,14 @@ jobs:
           # The test programs find the shared speech DLLs through PATH.
           export PATH="/c/emily-target/debug:$PATH"
           cargo test --workspace --no-fail-fast 2>&1 | tee /c/ci-log/test.txt
+      # What the runner has (voices): shown as notices, since a skipped check passes quietly.
+      - name: Windows facts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          export PATH="/c/emily-target/debug:$PATH"
+          cargo test -p emily-tts --lib -- --nocapture onecore sapi_lists 2>&1 \
+            | grep "CI-FACT:" | sed 's/^.*CI-FACT: /::notice title=Windows voices::/' || true
       # Release build: only it compiles gpui's shaders (fxc.exe) and links with LTO, so
       # `cargo check` alone does not prove the shipped exe builds and starts.
       - name: Release build
@@ -72,9 +93,39 @@ jobs:
           set -o pipefail
           export PATH="/c/emily-target/release:$PATH"
           /c/emily-target/release/emily.exe --version 2>&1 | tee -a /c/ci-log/release.txt
+      # The shipped whisper.cpp must not be built for this runner's processor only.
+      - name: Release build CPU flags
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cache=$(ls /c/emily-target/release/build/whisper-rs-sys-*/out/build/CMakeCache.txt | head -1)
+          grep -E "^GGML_(NATIVE|AVX|AVX2|AVX512|FMA|F16C|BMI2):" "$cache" | tee /c/ci-log/flags.txt
+          echo "::notice title=whisper.cpp flags::$(tr '\n' ' ' < /c/ci-log/flags.txt)"
+          grep -q "^GGML_NATIVE:[A-Z]*=OFF" "$cache"
+          grep -q "^GGML_AVX512:[A-Z]*=OFF" "$cache"
+          grep -q "^GGML_AVX2:[A-Z]*=ON" "$cache"
+      # The shell for real: tray icon, hotkey, Settings opened and closed, the overlay and its
+      # window styles, leaving with status 0. No microphone, speaker, network or models; a
+      # scratch config and data folder.
+      - name: Smoke run
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p /c/emily-smoke/data
+          export PATH="/c/emily-target/release:$PATH"
+          export EMILY_CONFIG='C:\emily-smoke\config.toml'
+          export EMILY_DATA_DIR='C:\emily-smoke\data'
+          set +e
+          timeout 180 /c/emily-target/release/emily.exe run --smoke 120 \
+            --smoke-report 'C:\emily-smoke\report.json' > /c/ci-log/smoke.txt 2>&1
+          code=$?
+          set -e
+          echo "exit code $code" >> /c/ci-log/smoke.txt
+          tail -n 40 /c/ci-log/smoke.txt
+          python scripts/ci-smoke-check.py 'C:\emily-smoke\report.json' "$code"
       # Job logs need a signed-in account to download; annotations are public. On failure,
       # copy the errors into annotations so they can be read without logging in.
       - name: Errors as annotations
         if: failure()
         shell: bash
-        run: python scripts/ci-annotate.py /c/ci-log/check.txt /c/ci-log/clippy.txt /c/ci-log/test.txt /c/ci-log/release.txt
+        run: python scripts/ci-annotate.py /c/ci-log/check.txt /c/ci-log/clippy.txt /c/ci-log/test.txt /c/ci-log/release.txt /c/ci-log/smoke.txt

@@ -126,9 +126,11 @@ pub fn provider_name(id: &str) -> String {
 /// Where the user allows microphone access, in the words of the system.
 #[cfg(target_os = "macos")]
 pub const MIC_SETTINGS: &str = "System Settings, Privacy and Security, Microphone";
-/// Where the user allows microphone access, in the words of the system.
+/// Where the user allows microphone access, in the words of the system. Windows never asks
+/// about desktop apps: the switch for them is on that page. Kept short: it is spoken.
 #[cfg(not(target_os = "macos"))]
-pub const MIC_SETTINGS: &str = "Settings, Privacy and security, Microphone";
+pub const MIC_SETTINGS: &str =
+    "Settings, Privacy and security, Microphone, and turn on desktop app access";
 
 /// The tray status line for a denied microphone (the tray is English only).
 #[cfg(target_os = "macos")]
@@ -136,8 +138,8 @@ pub const MIC_PERMISSION_STATUS: &str =
     "Microphone access denied: allow Emily in System Settings, Privacy and Security, Microphone.";
 /// The tray status line for a denied microphone (the tray is English only).
 #[cfg(not(target_os = "macos"))]
-pub const MIC_PERMISSION_STATUS: &str =
-    "Microphone access denied: allow Emily in Settings, Privacy and security, Microphone.";
+pub const MIC_PERMISSION_STATUS: &str = "Microphone access denied: in Settings, Privacy and \
+security, Microphone, turn on \u{201C}Let desktop apps access your microphone\u{201D}.";
 
 /// Spoken (or printed) message for a failed model call. `fallback_provider` names the provider
 /// when the error itself does not (network and protocol errors).

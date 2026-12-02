@@ -12,6 +12,8 @@ mod kokoro;
 mod lang;
 mod mix;
 pub mod models;
+#[cfg(windows)]
+mod onecore;
 mod openai;
 pub mod polish;
 mod routed;

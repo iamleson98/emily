@@ -29,6 +29,15 @@ flate2 = "1"
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "rt", "macros"] }
 
+# Windows' modern (OneCore) voices through WinRT: the ones the Japanese language pack installs.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_SpeechSynthesis",
+    "Storage_Streams",
+] }
+
 # Static sherpa-onnx everywhere except Windows (see the workspace Cargo.toml).
 [target.'cfg(not(windows))'.dependencies]
 sherpa-rs = { workspace = true, features = ["static"] }

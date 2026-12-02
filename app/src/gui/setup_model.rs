@@ -447,6 +447,37 @@ impl SetupModel {
         self.init.as_ref()
     }
 
+    /// This is Windows (the facts say so).
+    fn windows(&self) -> bool {
+        self.init.as_ref().is_some_and(|i| i.windows)
+    }
+
+    /// Where Emily's icon lives, in the words of the system.
+    pub fn icon_place(&self) -> &'static str {
+        if self.windows() {
+            "system tray"
+        } else {
+            "menu bar"
+        }
+    }
+
+    /// The words of the microphone step. macOS asks the person the first time; Windows never
+    /// asks about desktop apps, so the switch must be on in Settings.
+    pub fn mic_intro(&self) -> &'static str {
+        if self.windows() {
+            "Let me check that I can hear you. If I hear nothing, open the microphone settings \
+             and turn on \u{201C}Let desktop apps access your microphone\u{201D}."
+        } else {
+            "Let me check that I can hear you. Your computer may ask if I can use the \
+             microphone. Please say yes."
+        }
+    }
+
+    /// The microphone step's button to the system's microphone settings (Windows only).
+    pub fn mic_settings_link(&self) -> Option<Link> {
+        self.windows().then_some(Link::MicrophoneSettings)
+    }
+
     /// The steps, in order.
     pub fn steps(&self) -> &[StepInfo] {
         self.init.as_ref().map_or(&[], |i| i.steps.as_slice())
@@ -1798,6 +1829,79 @@ mod tests {
             m.microsoft.message.as_ref().map(|l| l.tone),
             Some(Tone::Bad)
         );
+    }
+
+    /// The facts as Windows sends them: the steps `plan` makes there, the Windows key store.
+    fn windows_model() -> SetupModel {
+        let mut facts = init();
+        facts.windows = true;
+        facts.keystore = "Windows Credential Manager".into();
+        facts.hotkey = "Alt+Space".into();
+        facts.steps = super::super::status::plan(
+            &facts.status,
+            &super::super::status::Progress::default(),
+            super::super::status::Facts::default(),
+            true,
+        );
+        let mut m = SetupModel::new();
+        m.apply(GuiEvent::SetupInit(Box::new(facts)));
+        m
+    }
+
+    #[test]
+    fn windows_speaks_of_the_system_tray_and_offers_the_microphone_settings() {
+        let win = windows_model();
+        assert_eq!(win.icon_place(), "system tray");
+        assert!(
+            win.mic_intro()
+                .contains("Let desktop apps access your microphone")
+        );
+        assert!(!win.mic_intro().contains("say yes"));
+        assert_eq!(win.mic_settings_link(), Some(Link::MicrophoneSettings));
+        let mac = loaded();
+        assert_eq!(mac.icon_place(), "menu bar");
+        assert!(mac.mic_intro().contains("say yes"));
+        assert_eq!(mac.mic_settings_link(), None);
+        // Before the facts arrive nothing Windows-only is offered.
+        assert_eq!(SetupModel::new().mic_settings_link(), None);
+    }
+
+    #[test]
+    fn windows_has_the_microsoft_step_between_the_voice_and_login() {
+        let m = windows_model();
+        let ids: Vec<StepId> = m.steps().iter().map(|s| s.id).collect();
+        let at = ids
+            .iter()
+            .position(|id| *id == StepId::Microsoft)
+            .expect("the Microsoft step is there on Windows");
+        assert_eq!(ids[at - 1], StepId::Voice);
+        assert_eq!(ids[at + 1], StepId::Login);
+        assert!(m.steps()[at].skippable, "the Microsoft account is optional");
+        assert!(!loaded().steps().iter().any(|s| s.id == StepId::Microsoft));
+        assert_eq!(
+            m.init().map(|i| i.keystore.as_str()),
+            Some("Windows Credential Manager")
+        );
+    }
+
+    #[test]
+    fn on_windows_the_microsoft_step_can_be_skipped_to_login() {
+        let mut m = windows_model();
+        m.needs_key = false;
+        for row in &mut m.downloads.rows {
+            row.installed = true;
+        }
+        m.apply(GuiEvent::Goto("microsoft".into()));
+        assert_eq!(m.step(), Some(StepId::Microsoft));
+        assert!(m.next_enabled(), "nothing stops the person here");
+        let action = m.next();
+        assert!(
+            action.requests.contains(&Request::StepSkipped {
+                step: "microsoft".into()
+            }),
+            "{action:?}"
+        );
+        assert_eq!(m.step(), Some(StepId::Login));
     }
 
     #[test]

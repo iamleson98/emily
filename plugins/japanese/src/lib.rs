@@ -108,9 +108,7 @@ pub const MANIFEST: Manifest = Manifest {
 /// The tutor's status lines: whether pronunciation scoring is installed in `models_dir`.
 pub fn status(models_dir: &Path) -> Vec<Status> {
     let dir = models_dir.join(score::DIR);
-    let installed = !cfg!(windows)
-        && dir.join(score::MODEL_FILE).is_file()
-        && dir.join(score::VOCAB_FILE).is_file();
+    let installed = dir.join(score::MODEL_FILE).is_file() && dir.join(score::VOCAB_FILE).is_file();
     let (value, description) = if installed {
         (
             "On",
@@ -425,6 +423,6 @@ mod manifest_tests {
         std::fs::write(dir.join(score::MODEL_FILE), "x").unwrap();
         std::fs::write(dir.join(score::VOCAB_FILE), "{}").unwrap();
         let lines = status(models.path());
-        assert_eq!(lines[0].on, !cfg!(windows));
+        assert!(lines[0].on);
     }
 }

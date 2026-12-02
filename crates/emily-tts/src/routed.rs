@@ -20,9 +20,28 @@ use crate::{
     KokoroTts, OpenAiTts, Speech, SystemTts, TextToSpeech, looks_like_kokoro_voice, models,
 };
 
-/// Shown once when a configured macOS voice is not installed.
+/// Shown once when a configured system voice is not installed.
+#[cfg(target_os = "macos")]
 const INSTALL_HINT: &str = "Install a better voice in System Settings › Accessibility › \
 Spoken Content › System Voice › Manage Voices";
+/// Shown once when a configured system voice is not installed.
+#[cfg(not(target_os = "macos"))]
+const INSTALL_HINT: &str = "Install a voice in Settings › Time & language › Speech › \
+Add voices (for Japanese: 日本語)";
+
+/// The system's Japanese voice, as `system:<voice>` names it: Kyoko on macOS; on Windows the
+/// language itself, so whichever Japanese voice is installed (Haruka, Ayumi, Ichiro, Sayaka)
+/// is used.
+pub(crate) const SYSTEM_JA_VOICE: &str = if cfg!(target_os = "macos") {
+    "Kyoko"
+} else {
+    "ja"
+};
+
+/// The Kokoro voice that reads Japanese when Windows has no Japanese voice installed (rather
+/// than an English voice reading Japanese). macOS always has Kyoko to download, so it keeps the
+/// old rule there.
+const KOKORO_JA_VOICE: &str = "jf_alpha";
 
 /// How long a backend that failed to set up (missing model, Keychain denied, no API key) is
 /// left alone before the next attempt. Keeps a broken backend from re-prompting per sentence.
@@ -111,9 +130,22 @@ fn installed_say_voices() -> Vec<InstalledVoice> {
     }
 }
 
-/// The voices SAPI has installed, from a fixed PowerShell script (no quotes in it).
+/// The Windows voices: the modern (OneCore) ones first, then the SAPI ones not already
+/// listed. A language pack installs OneCore voices; SAPI often lists only some of them.
 #[cfg(windows)]
 fn installed_say_voices() -> Vec<InstalledVoice> {
+    let mut voices = crate::onecore::voices();
+    for v in installed_sapi_voices() {
+        if !voices.iter().any(|o| o.name.eq_ignore_ascii_case(&v.name)) {
+            voices.push(v);
+        }
+    }
+    voices
+}
+
+/// The voices SAPI has installed, from a fixed PowerShell script (no quotes in it).
+#[cfg(windows)]
+pub(crate) fn installed_sapi_voices() -> Vec<InstalledVoice> {
     use std::os::windows::process::CommandExt;
     // CREATE_NO_WINDOW: no console window flashes up.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -412,6 +444,11 @@ pub struct RoutedTts {
     hinted: AtomicBool,
     /// Language of Han-only text (`tts.kanji_language`): `"ja"` or `"zh"`.
     kanji: &'static str,
+    /// The Kokoro voice for Japanese when no system Japanese voice is installed (Windows);
+    /// `None` keeps the default voice (macOS).
+    ja_kokoro: Option<&'static str>,
+    /// The Japanese fallback was already logged.
+    ja_fallback_logged: AtomicBool,
     /// Backends whose failure was already warned about (and when), so a fallback logs once per
     /// failure TTL instead of once per sentence.
     warned: Mutex<HashMap<BackendKey, Instant>>,
@@ -499,6 +536,8 @@ impl RoutedTts {
             list_installed,
             hinted: AtomicBool::new(false),
             kanji: kanji_label(&cfg.kanji_language),
+            ja_kokoro: cfg!(windows).then_some(KOKORO_JA_VOICE),
+            ja_fallback_logged: AtomicBool::new(false),
             warned: Mutex::new(HashMap::new()),
         })
     }
@@ -524,17 +563,20 @@ impl RoutedTts {
     }
 
     /// The installed macOS/Windows voice that stands in for the system voice `target` in `lang`
-    /// (the voice itself, another voice of the language, or the default voice).
+    /// (the voice itself, another voice of the language, Kokoro's Japanese voice on Windows, or
+    /// the default voice). A `target` named after the language (`system:ja`) asks for any voice
+    /// of it, so finding one is not a substitution.
     fn resolve_system(&self, target: &Target, lang: &str) -> Target {
         let installed = self.installed.get_or_init(self.list_installed);
+        let any_of_language = target.voice.eq_ignore_ascii_case(lang);
         match pick_system_voice(installed, &target.voice, lang) {
             Some(voice) => {
-                if !voice.eq_ignore_ascii_case(&target.voice) {
+                if !any_of_language && !voice.eq_ignore_ascii_case(&target.voice) {
                     tracing::info!(
                         language = lang,
                         wanted = target.voice.as_str(),
                         using = voice.as_str(),
-                        "macOS voice not installed; using another voice for this language"
+                        "system voice not installed; using another voice for this language"
                     );
                     self.hint_once();
                 }
@@ -543,11 +585,27 @@ impl RoutedTts {
                     voice,
                 }
             }
+            None if lang == "ja" && self.ja_kokoro.is_some() => {
+                let voice = self.ja_kokoro.unwrap_or(KOKORO_JA_VOICE);
+                if !self.ja_fallback_logged.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        wanted = target.voice.as_str(),
+                        using = voice,
+                        "no Japanese system voice is installed; Japanese is read by Kokoro's \
+                         Japanese voice"
+                    );
+                    self.hint_once();
+                }
+                Target {
+                    backend: TtsBackend::Kokoro,
+                    voice: voice.to_owned(),
+                }
+            }
             None => {
                 tracing::warn!(
                     language = lang,
                     wanted = target.voice.as_str(),
-                    "no macOS voice for this language; using the default voice"
+                    "no system voice for this language; using the default voice"
                 );
                 self.hint_once();
                 self.default.clone()
@@ -579,15 +637,16 @@ fn default_target(cfg: &TtsConfig) -> Target {
 impl RoutedTts {
     /// The voice that stands in for `target` when its backend cannot be set up, if it has a
     /// better one than the default voice. VOICEVOX only speaks Japanese, so the default (an
-    /// English voice) would be wrong: Japanese falls back to the system Japanese voice (Kyoko).
+    /// English voice) would be wrong: Japanese falls back to the system Japanese voice
+    /// ([`SYSTEM_JA_VOICE`]: Kyoko on macOS, any Japanese voice on Windows).
     fn fallback_for(&self, target: &Target) -> Option<Target> {
         match target.backend {
             TtsBackend::Voicevox => {
-                let kyoko = Target {
+                let system_ja = Target {
                     backend: TtsBackend::System,
-                    voice: "Kyoko".into(),
+                    voice: SYSTEM_JA_VOICE.into(),
                 };
-                Some(self.resolve_system(&kyoko, "ja"))
+                Some(self.resolve_system(&system_ja, "ja"))
             }
             _ => None,
         }
@@ -939,8 +998,9 @@ garbage line without locale
         fn no_ja() -> Vec<InstalledVoice> {
             vec![voice("Samantha", "en_US"), voice("Tingting", "zh_CN")]
         }
-        let r = router(&system_cfg(), no_ja);
-        // No ja voice at all: default backend, and the hint fires once.
+        let mut r = router(&system_cfg(), no_ja);
+        // The macOS rule: no ja voice at all gives the default backend, and the hint fires once.
+        r.ja_kokoro = None;
         assert_eq!(r.route("今日の天気").voice, "Samantha");
         assert!(r.hinted.load(Ordering::Relaxed));
         fn other_ja() -> Vec<InstalledVoice> {
@@ -948,6 +1008,68 @@ garbage line without locale
         }
         let r = router(&system_cfg(), other_ja);
         assert_eq!(r.route("今日の天気").voice, "Otoya");
+    }
+
+    #[test]
+    fn without_a_japanese_system_voice_windows_reads_japanese_with_kokoro() {
+        fn no_ja() -> Vec<InstalledVoice> {
+            vec![
+                voice("Microsoft David Desktop", "en_US"),
+                voice("Microsoft Zira", "en_US"),
+            ]
+        }
+        let mut cfg = system_cfg();
+        cfg.voices.insert("ja".into(), "system:ja".into());
+        let mut r = router(&cfg, no_ja);
+        r.ja_kokoro = Some(KOKORO_JA_VOICE);
+        let ja = r.route("今日の天気");
+        assert_eq!(
+            (ja.backend, ja.voice.as_str()),
+            (TtsBackend::Kokoro, "jf_alpha")
+        );
+        assert!(r.ja_fallback_logged.load(Ordering::Relaxed));
+        // English is not touched.
+        assert_eq!(r.route("Hello there").voice, "Samantha");
+        // The Kokoro model is missing here: the chunk is still spoken, by the default voice,
+        // not reported as spoken by a voice that did not run.
+        assert!(is_unavailable(
+            &r.backends.speak(&ja, "こんにちは").unwrap_err()
+        ));
+    }
+
+    #[test]
+    fn the_windows_japanese_voice_is_any_installed_japanese_voice() {
+        fn windows_voices() -> Vec<InstalledVoice> {
+            parse_windows_voices(
+                "Microsoft David Desktop\ten-US\nMicrosoft Haruka Desktop\tja-JP\n\
+                 Microsoft Ayumi\tja-JP\n",
+            )
+        }
+        let mut cfg = system_cfg();
+        cfg.voices.insert("ja".into(), "system:ja".into());
+        let mut r = router(&cfg, windows_voices);
+        r.ja_kokoro = Some(KOKORO_JA_VOICE);
+        let ja = r.route("今日の天気");
+        assert_eq!(
+            (ja.backend, ja.voice.as_str()),
+            (TtsBackend::System, "Microsoft Ayumi")
+        );
+        // Asking for any voice of the language is not a substitution: no install hint.
+        assert!(!r.hinted.load(Ordering::Relaxed));
+        assert!(!r.ja_fallback_logged.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_system_japanese_voice_is_kyoko_only_on_macos() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(SYSTEM_JA_VOICE, "Kyoko");
+        } else {
+            assert_eq!(SYSTEM_JA_VOICE, "ja");
+        }
+        assert_eq!(
+            router(&system_cfg(), all_voices).ja_kokoro.is_some(),
+            cfg!(windows)
+        );
     }
 
     #[test]

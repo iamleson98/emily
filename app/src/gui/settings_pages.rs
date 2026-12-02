@@ -277,12 +277,29 @@ fn listening(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &Ap
     ]
 }
 
-/// The voices the Japanese drop-down offers, as the config spells them.
+/// The voices the Japanese drop-down offers, as the config spells them. The last one is the
+/// system's own Japanese voice: Kyoko on macOS; on Windows whichever Japanese voice is
+/// installed (`system:ja`).
 const JAPANESE_VOICES: [(&str, &str); 3] = [
     ("voicevox:No.7/アナウンス", "VOICEVOX No.7, announcer"),
     ("voicevox:No.7/ノーマル", "VOICEVOX No.7, normal"),
-    ("system:Kyoko", "macOS Kyoko"),
+    SYSTEM_JAPANESE_VOICE,
 ];
+
+#[cfg(target_os = "macos")]
+const SYSTEM_JAPANESE_VOICE: (&str, &str) = ("system:Kyoko", "macOS Kyoko");
+#[cfg(not(target_os = "macos"))]
+const SYSTEM_JAPANESE_VOICE: (&str, &str) = ("system:ja", "Windows Japanese voice");
+
+/// What the Japanese voice row says under it.
+#[cfg(target_os = "macos")]
+const JAPANESE_VOICE_NOTE: &str = "Used for Japanese sentences.";
+/// What the Japanese voice row says under it. Windows has a Japanese voice only when the
+/// Japanese speech pack is installed; without it the router reads Japanese with Kokoro.
+#[cfg(not(target_os = "macos"))]
+const JAPANESE_VOICE_NOTE: &str = "Used for Japanese sentences. The Windows Japanese voice \
+needs the Japanese speech pack (Settings, Time & language, Speech); without it I read Japanese \
+with my own Japanese voice.";
 
 fn voice(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
     let state = model.read(cx);
@@ -334,7 +351,7 @@ fn voice(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -
                 |f, v| f.ja_voice = v.to_owned(),
             ),
         )
-        .description("Used for Japanese sentences."),
+        .description(JAPANESE_VOICE_NOTE),
         Row::new(
             "Japanese speed",
             slider(
@@ -1016,6 +1033,14 @@ mod tests {
         for (id, label) in JAPANESE_VOICES {
             assert!(id.contains(':'), "{id}");
             assert!(!label.is_empty());
+        }
+        // macOS keeps Kyoko; Windows offers whichever Japanese voice is installed.
+        let system = JAPANESE_VOICES[2].0;
+        if cfg!(target_os = "macos") {
+            assert_eq!(system, "system:Kyoko");
+        } else {
+            assert_eq!(system, "system:ja");
+            assert!(JAPANESE_VOICE_NOTE.contains("speech pack"));
         }
     }
 }

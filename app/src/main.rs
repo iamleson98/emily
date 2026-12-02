@@ -25,6 +25,7 @@ mod platform;
 mod plugins;
 mod runtime;
 mod shell;
+mod smoke;
 mod speak;
 #[cfg(test)]
 mod testkit;
@@ -40,7 +41,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 
-use cli::{Cli, Command, Ctx};
+use cli::{Cli, Command, Ctx, RunArgs};
 use logging::Sinks;
 
 /// How long to wait for background threads (a blocked stdin read, say) when exiting.
@@ -49,6 +50,8 @@ const RUNTIME_EXIT_GRACE: Duration = Duration::from_millis(500);
 /// Where each command's logs should go.
 fn sinks_for(command: &Command) -> Sinks {
     match command {
+        // The smoke check writes no log file (it must not touch the user's folders).
+        Command::Run(args) if args.smoke.is_some() => Sinks::ConsoleOnly,
         Command::Run(args) if args.no_tray => Sinks::FileAndStderr,
         Command::Run(_) | Command::Listen => Sinks::FileAndConsole,
         Command::Chat(_)
@@ -123,6 +126,11 @@ async fn run_async(command: Command, ctx: &Ctx) -> Result<ExitCode> {
 
 fn execute(command: Command, ctx: Ctx) -> Result<ExitCode> {
     match command {
+        Command::Run(RunArgs {
+            smoke: Some(seconds),
+            smoke_report: Some(report),
+            ..
+        }) => smoke::run(build_runtime()?, &ctx, seconds, report)?,
         Command::Run(args) => {
             let _only_one = match instance::claim(&instance::lock_path()?)? {
                 instance::Claim::Acquired(guard) => guard,
@@ -195,7 +203,14 @@ fn main() -> ExitCode {
     let command = cli.resolved_command();
     // Before anything reads the config or opens the log: carry an old installation over, unless
     // an older copy still has its folders open.
-    let (migrated, skipped) = match upgrade_from_old_name(&command) {
+    // The smoke check (CI) leaves an old installation alone.
+    let smoke = matches!(&command, Command::Run(args) if args.smoke.is_some());
+    let upgrade = if smoke {
+        Ok(Some(Vec::new()))
+    } else {
+        upgrade_from_old_name(&command)
+    };
+    let (migrated, skipped) = match upgrade {
         Ok(Some(outcomes)) => (outcomes, false),
         Ok(None) => (Vec::new(), true),
         Err(e) => {
@@ -246,6 +261,15 @@ mod tests {
             .expect("parse")
             .resolved_command();
         assert_eq!(sinks_for(&keys), Sinks::ConsoleOnly);
+        let smoke =
+            Cli::try_parse_from(["emily", "run", "--smoke", "30", "--smoke-report", "r.json"])
+                .expect("parse")
+                .resolved_command();
+        assert_eq!(sinks_for(&smoke), Sinks::ConsoleOnly);
+        assert!(
+            Cli::try_parse_from(["emily", "run", "--smoke", "30"]).is_err(),
+            "the smoke check needs a report file"
+        );
         let default = Cli::try_parse_from(["emily"])
             .expect("parse")
             .resolved_command();

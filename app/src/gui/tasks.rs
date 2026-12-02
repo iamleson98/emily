@@ -487,15 +487,9 @@ impl Backend {
     }
 
     fn open_link(&self, link: Link) {
-        let url = match link {
-            Link::MicrosoftDevice => locked(&self.microsoft_url).clone(),
-            other => other.fixed_url().map(str::to_owned),
-        };
-        match url {
-            Some(url) if url.starts_with("https://") => {
-                platform::open_detached(Path::new(&url), false);
-            }
-            _ => tracing::warn!("no page to open for {link:?}"),
+        match link_target(link, locked(&self.microsoft_url).as_deref()) {
+            Some(url) => platform::open_detached(Path::new(&url), false),
+            None => tracing::warn!("no page to open for {link:?}"),
         }
     }
 
@@ -931,6 +925,17 @@ fn plugin_infos(cfg: &Config) -> Vec<PluginInfo> {
                 .unwrap_or_default(),
         })
         .collect()
+}
+
+/// What to open for `link`: its fixed address, or the Microsoft sign-in page Emily was given
+/// (`microsoft`), which must be a web page.
+fn link_target(link: Link, microsoft: Option<&str>) -> Option<String> {
+    match link {
+        Link::MicrosoftDevice => microsoft
+            .filter(|url| url.starts_with("https://"))
+            .map(str::to_owned),
+        other => other.fixed_url().map(str::to_owned),
+    }
 }
 
 fn keystore_name() -> &'static str {
@@ -1490,6 +1495,24 @@ mod tests {
             Some("openai/gpt-oss-120b")
         );
         assert_eq!(test_model(&cfg, "xai"), None);
+    }
+
+    #[test]
+    fn links_open_their_fixed_page_and_only_a_web_sign_in_page() {
+        assert_eq!(
+            link_target(Link::MicrophoneSettings, None).as_deref(),
+            Some("ms-settings:privacy-microphone")
+        );
+        assert_eq!(
+            link_target(
+                Link::MicrosoftDevice,
+                Some("https://microsoft.com/devicelogin")
+            )
+            .as_deref(),
+            Some("https://microsoft.com/devicelogin")
+        );
+        assert_eq!(link_target(Link::MicrosoftDevice, Some("file:///x")), None);
+        assert_eq!(link_target(Link::MicrosoftDevice, None), None);
     }
 
     #[test]

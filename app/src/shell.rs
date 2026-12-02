@@ -110,28 +110,46 @@ impl Finished {
     }
 }
 
-/// End the process without running C++ static destructors (`exit` would, and the speech
-/// model's GPU library aborts in one while a model is still loaded).
-#[allow(unsafe_code)] // One libc call; the only unsafe in this crate.
-fn leave_now() -> ! {
-    unsafe extern "C" {
-        fn _exit(code: i32) -> !;
+/// End the process at once with exit status `code`, without running C++ static destructors
+/// (`exit` would, and the speech model's GPU library aborts in one while a model is still
+/// loaded). On Windows even `_exit` still runs every DLL's detach code (ONNX Runtime's,
+/// sherpa-onnx's), which is the same crash, so the process is terminated instead.
+#[allow(unsafe_code)] // One system call each.
+pub(crate) fn leave_now(code: i32) -> ! {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: the current-process pseudo handle is always valid; terminating ourselves
+        // does not return when it works. The exit status is the code's bits.
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), code as u32);
+        }
+        // Only reached if Windows refused, which it does not for the own process.
+        std::process::abort()
     }
-    // SAFETY: `_exit` takes no pointers and never returns.
-    unsafe { _exit(0) }
+    #[cfg(not(windows))]
+    {
+        unsafe extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        // SAFETY: `_exit` takes no pointers and never returns.
+        unsafe { _exit(code) }
+    }
 }
 
 /// The hotkey: the manager that holds the registration, and what is registered now.
-struct Hotkey {
+pub(crate) struct Hotkey {
     manager: Option<GlobalHotKeyManager>,
     current: HotKey,
     /// The id the callback compares against; it is updated when the key changes.
     id: Arc<AtomicU32>,
+    /// The system accepted the first registration.
+    registered: bool,
 }
 
 impl Hotkey {
     /// Register `key`. On failure the message is for the status line.
-    fn start(key: HotKey, inputs: &InputSender) -> (Self, Option<String>) {
+    pub(crate) fn start(key: HotKey, inputs: &InputSender) -> (Self, Option<String>) {
         let id = Arc::new(AtomicU32::new(key.id()));
         {
             let inputs = inputs.clone();
@@ -162,14 +180,21 @@ impl Hotkey {
                 "Could not register the hotkey ({e}); use the Talk menu item."
             ));
         }
+        let registered = manager.is_some() && notice.is_none();
         (
             Self {
                 manager,
                 current: key,
                 id,
+                registered,
             },
             notice,
         )
+    }
+
+    /// The system accepted the key when it was first registered.
+    pub(crate) fn is_registered(&self) -> bool {
+        self.registered
     }
 
     /// Switch to `spec` (the config changed). The old key stays if the new one is refused.
@@ -602,7 +627,7 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
                     let asked = quit_inputs.send(Input::Shutdown);
                     if !(asked && quit_finished.wait(QUIT_BUDGET)) {
                         tracing::warn!("shutdown did not finish in time; leaving at once");
-                        leave_now();
+                        leave_now(0);
                     }
                 }
                 async {}
@@ -647,7 +672,7 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
         });
     // Windows returns here once the app has quit; macOS exits inside `run`.
     finished.wait(QUIT_BUDGET);
-    leave_now()
+    leave_now(0)
 }
 
 /// The shell's task: handle messages and timers until it is time to quit.

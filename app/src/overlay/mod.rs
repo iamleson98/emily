@@ -327,10 +327,12 @@ impl Overlay {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             // A pop-up panel: on every Space, above other windows, without taking the focus. It
-            // is put on screen by `native::set_visible` once it has its first picture.
+            // is put on screen by `native::set_visible` once it has its first picture. Windows
+            // places a gpui window only when gpui shows it, so there it starts shown (without
+            // the focus) and its first picture follows at once.
             kind: WindowKind::PopUp,
             focus: false,
-            show: false,
+            show: cfg!(windows),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
@@ -347,12 +349,16 @@ impl Overlay {
                 cx.new(|cx| OverlayView::new(frame, look, inputs, name, window, cx))
             })
             .context("could not create the overlay window")?;
-        let scale = handle
+        let (prepared, scale) = handle
             .update(cx, |_, window, _| {
-                native::prepare(window);
-                f64::from(window.scale_factor())
+                (native::prepare(window), f64::from(window.scale_factor()))
             })
             .context("could not set up the overlay window")?;
+        if !prepared {
+            // A window the mouse cannot pass through would block the apps underneath.
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            anyhow::bail!("the system did not let the mouse through the overlay window");
+        }
         Ok(Live {
             handle,
             placement,
@@ -360,6 +366,23 @@ impl Overlay {
             scale,
             over: false,
         })
+    }
+}
+
+impl Overlay {
+    /// Run `f` on the overlay window, if there is one (the smoke test reads its styles).
+    pub fn with_window<R>(
+        &self,
+        cx: &mut App,
+        f: impl FnOnce(&mut gpui_kit::Window) -> R,
+    ) -> Option<R> {
+        let live = self.live.as_ref()?;
+        live.handle.update(cx, |_, window, _| f(window)).ok()
+    }
+
+    /// Creating the window failed; the overlay stays off.
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 }
 
