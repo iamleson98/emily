@@ -143,6 +143,11 @@ pub(crate) fn build_request_body(req: &ChatRequest) -> Value {
     }
     if !req.tools.is_empty() {
         let last = req.tools.len() - 1;
+        // A breakpoint after the core tools too: when a pack is appended to the tail, the core
+        // part of the list still reads from cache (the system prompt and history behind the
+        // changed tools are written again once).
+        let core_last =
+            (req.core_tools > 0 && req.core_tools < req.tools.len()).then(|| req.core_tools - 1);
         body["tools"] = req
             .tools
             .iter()
@@ -153,7 +158,7 @@ pub(crate) fn build_request_body(req: &ChatRequest) -> Value {
                     "description": t.description,
                     "input_schema": t.input_schema,
                 });
-                if i == last {
+                if i == last || Some(i) == core_last {
                     tool["cache_control"] = ephemeral();
                 }
                 tool
@@ -171,7 +176,8 @@ pub(crate) fn build_request_body(req: &ChatRequest) -> Value {
 
 /// Put a cache breakpoint on the last content block of the last message, so the next request of a
 /// tool loop (which resends everything) reads the whole prefix from cache. Together with the
-/// system prompt and the last tool this makes three of the four breakpoints Anthropic allows.
+/// system prompt, the last core tool and the last tool this makes all four breakpoints Anthropic
+/// allows (the most it accepts).
 /// Thinking blocks cannot carry `cache_control` and are skipped.
 fn mark_last_block_cacheable(messages: &mut [Value]) {
     let Some(block) = messages
@@ -668,6 +674,7 @@ data: {"type":"content_block_stop","index":0}"#;
 
     fn sample_request() -> ChatRequest {
         ChatRequest {
+            core_tools: 0,
             tool_choice: crate::types::ToolChoice::Auto,
             model: "claude-haiku-5-5".into(),
             system: "Be brief.".into(),
@@ -715,6 +722,33 @@ data: {"type":"content_block_stop","index":0}"#;
             temperature: Some(0.5),
             reasoning_effort: None,
         }
+    }
+
+    #[test]
+    fn a_breakpoint_follows_the_core_tools_and_the_total_stays_within_four() {
+        let mut req = sample_request();
+        let extra = |name: &str| ToolSpec {
+            name: name.into(),
+            description: "d".into(),
+            input_schema: json!({"type": "object"}),
+        };
+        req.tools.push(extra("loaded_a"));
+        req.tools.push(extra("loaded_b"));
+        let marked = |b: &Value| -> Vec<usize> {
+            (0..b["tools"].as_array().unwrap().len())
+                .filter(|&i| b["tools"][i].get("cache_control").is_some())
+                .collect()
+        };
+        // No tail: only the last tool.
+        let b = build_request_body(&req);
+        assert_eq!(marked(&b), [3]);
+        // Two core tools, two appended: the last core tool and the last tool.
+        req.core_tools = 2;
+        let b = build_request_body(&req);
+        assert_eq!(marked(&b), [1, 3]);
+        // System + two tool breakpoints + the last message block: four, the most allowed.
+        let text = b.to_string();
+        assert_eq!(text.matches("cache_control").count(), 4);
     }
 
     #[test]

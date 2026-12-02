@@ -191,6 +191,16 @@ impl ToolContext {
         self.prior_private || !self.private_names().is_empty()
     }
 
+    /// Why a call that reaches the network asks first: "I just read your clipboard".
+    pub(crate) fn private_reason(&self) -> String {
+        let private = self.private_names();
+        if private.is_empty() {
+            "I read private text a moment ago".to_owned()
+        } else {
+            trust::taint_reason(&private)
+        }
+    }
+
     /// Whether `needle` appears in what the user said this turn (ignoring case, spacing and a
     /// final full stop): their own words, so a call naming it is theirs.
     pub fn user_said(&self, needle: &str) -> bool {
@@ -202,7 +212,33 @@ impl ToolContext {
         };
         let needle = norm(needle);
         let needle = needle.trim_end_matches('.');
-        !needle.is_empty() && norm(&self.user_text).contains(needle)
+        if needle.is_empty() {
+            return false;
+        }
+        // "www." is not part of a name here (the needle has none either).
+        let said = norm(&self.user_text).replace("://www.", "://");
+        let said = said
+            .strip_prefix("www.")
+            .unwrap_or(&said)
+            .replace(" www.", " ");
+        let said: Vec<char> = said.chars().collect();
+        let needle: Vec<char> = needle.chars().collect();
+        // Whole-word matches only: "t.co" is not in "microsoft.com".
+        let part = |c: char| c.is_alphanumeric() || c == '-';
+        (0..said.len().saturating_sub(needle.len()) + 1).any(|at| {
+            if said[at..].len() < needle.len() || said[at..at + needle.len()] != needle[..] {
+                return false;
+            }
+            let before_ok = at == 0 || !(part(said[at - 1]) || said[at - 1] == '.');
+            let rest = &said[at + needle.len()..];
+            let after_ok = match rest {
+                [] => true,
+                // A full stop ends a sentence; one inside a name continues it.
+                ['.', next, ..] => !(part(*next) || *next == '.'),
+                [c, ..] => !part(*c),
+            };
+            before_ok && after_ok
+        })
     }
 
     /// Names of the tools that returned untrusted content in this turn only.
@@ -300,6 +336,12 @@ pub trait Tool: Send + Sync {
         trust::Source::Outside
     }
 
+    /// [`Tool::source`] for one specific call: a tool whose reach depends on the arguments
+    /// (`run_command`: `cat ~/x` reads outside the workspace) overrides it.
+    fn source_for(&self, _input: &serde_json::Value) -> trust::Source {
+        self.source()
+    }
+
     /// Whether every effect of this exact call stays inside the workspace folder (a file written
     /// there, a sub-agent confined to it). Trust mode lets such a call run without asking even
     /// when the turn read the user's own files from outside the workspace; see [`trust`].
@@ -326,9 +368,18 @@ pub trait Tool: Send + Sync {
     /// third-party server) has no target and always asks.
     fn egress_target(&self, input: &serde_json::Value) -> Option<EgressTarget> {
         if let Some(url) = opt_str_field(input, "url") {
+            // An address with a name and password in it can hide where it really goes: the
+            // user's words never vouch for it.
+            let rest = url.split_once("://").map_or(url, |(_, r)| r);
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let said = if authority.contains('@') {
+                String::new()
+            } else {
+                url_as_said(url)
+            };
             return Some(EgressTarget {
                 shown: format!("contact {}", summary_url(url)),
-                said: url_as_said(url),
+                said,
             });
         }
         if let Some(place) = opt_str_field(input, "directions_to") {
@@ -409,6 +460,10 @@ pub fn wrap_untrusted(source: &str, text: &str) -> String {
 
 /// Error text for a sensitive call made after untrusted content was read this turn.
 pub const BLOCKED_BY_TAINT: &str = "Blocked for safety: this turn used web content. Tell the user what you want to do and ask them to confirm; then do it in the next turn.";
+
+/// Error text for a call that would send something over the internet after private text was
+/// read, where nobody can be asked (a sub-agent).
+pub const BLOCKED_BY_EGRESS: &str = "Blocked for safety: private text was read this turn, and this call would send something over the internet. Do not retry; tell the user.";
 
 /// Truncate a tool result to [`MAX_TOOL_RESULT_CHARS`], appending a `[truncated]` note.
 pub fn truncate_result(text: String) -> String {
@@ -491,7 +546,8 @@ impl ToolRegistry {
 
     /// Specs of the tools on offer: the core and always-on tools, then the tools of the packs
     /// loaded so far, in load order. Loading only ever appends, so what comes before stays
-    /// the same (and cached).
+    /// the same. (A load still changes the request once: see [`crate::packs`] for what each
+    /// provider keeps cached.)
     pub fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.core_specs();
         specs.extend(self.packs.loaded_specs());
@@ -502,6 +558,12 @@ impl ToolRegistry {
     /// the part that never changes during a session.
     pub fn core_specs(&self) -> Vec<ToolSpec> {
         self.tools.iter().map(|(_, t)| t.spec()).collect()
+    }
+
+    /// How many of the first [`ToolRegistry::specs`] are core and always-on tools (the rest are
+    /// loaded packs).
+    pub fn core_len(&self) -> usize {
+        self.tools.len()
     }
 
     /// The specs of one on-demand pack, loaded or not (empty for any other name).
@@ -536,6 +598,13 @@ impl ToolRegistry {
             .find(|(n, _)| n == name)
             .map(|(_, t)| Arc::clone(t))
             .or_else(|| self.packs.get_loaded(name))
+    }
+
+    /// Like [`ToolRegistry::get`], but a tool of an on-demand pack that is not loaded yet loads
+    /// its pack first (the model called it without `load_tools`). Off packs and switched-off
+    /// groups have no tools, so they stay unknown.
+    pub fn get_or_load(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.get(name).or_else(|| self.packs.load_for_tool(name))
     }
 
     /// Tell every tool that the conversation session ended or was reset, and forget the loaded
@@ -1016,12 +1085,6 @@ mod tests {
             "system_status",
             "run_command",
             "load_tools",
-            // files_admin (always on by default)
-            "make_pdf",
-            "make_folder",
-            "delete_file",
-            "move_file",
-            "undo_change",
         ];
         // Without the on-demand packs (control, apps, finance) in the list.
         for left_out in [
@@ -1038,6 +1101,7 @@ mod tests {
 
         // With every pack always on, the tools of this system are all there.
         let mut all = Config::default();
+        all.tools.packs.files_admin = PackMode::Always;
         all.tools.packs.control = PackMode::Always;
         all.tools.packs.apps = PackMode::Always;
         all.tools.packs.finance = PackMode::Always;
@@ -1184,10 +1248,9 @@ mod tests {
         assert!(matches!(reg.packs().load("finance"), Loaded::Now(s) if s.len() == 2));
         assert!(reg.get("stock_quote").is_some() && reg.get("exchange_rate").is_some());
         assert!(matches!(reg.packs().load("Finance"), Loaded::Already(_)));
-        assert!(matches!(reg.packs().load("files_admin"), Loaded::Always));
-        assert!(matches!(reg.packs().load("bogus"), Loaded::Unknown));
-        // `computer` has no tools yet: always on, nothing to load.
+        assert!(matches!(reg.packs().load("files_admin"), Loaded::Now(s) if s.len() == 5));
         assert!(matches!(reg.packs().load("computer"), Loaded::Unavailable));
+        assert!(matches!(reg.packs().load("bogus"), Loaded::Unknown));
         reg.reset_session();
         assert!(reg.get("stock_quote").is_none());
 
@@ -1222,6 +1285,7 @@ mod tests {
         cfg.tools.packs.control = PackMode::Off;
         cfg.tools.packs.apps = PackMode::Off;
         cfg.tools.packs.finance = PackMode::Off;
+        cfg.tools.packs.files_admin = PackMode::Always;
         assert!(build(&cfg).get("load_tools").is_none());
     }
 
@@ -1238,6 +1302,11 @@ mod tests {
         );
         reg.packs().load("finance");
         assert_eq!(spec(&reg), before, "a stable spec keeps the cache");
+        assert!(
+            before
+                .description
+                .contains("files_admin (delete_file, move_file")
+        );
     }
 
     #[test]
@@ -1288,7 +1357,8 @@ mod tests {
         let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
         let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
         // Everything on offer: core and always-on tools, then (once loaded) the on-demand packs.
-        assert!(reg.len() >= 26, "{} tools", reg.len());
+        assert!(reg.len() >= 20, "{} tools", reg.len());
+        reg.packs().load("files_admin");
         reg.packs().load("apps");
         reg.packs().load("control");
         reg.packs().load("finance");

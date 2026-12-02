@@ -115,7 +115,17 @@ impl Tool for TaskStatus {
 
     async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
         let running = self.jobs.running_jobs();
-        Ok(match running.as_slice() {
+        // Jobs that ended while others still run are reported too (their results were announced).
+        let recent = self.jobs.recent_finished();
+        let ended = if running.is_empty() || recent.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nRecently finished: {}.",
+                crate::jobs::finished_clause(&recent)
+            )
+        };
+        let text = match running.as_slice() {
             [job] => describe_running(job),
             [] => match self.jobs.last_finished() {
                 Some(job) => describe_finished(&job),
@@ -139,7 +149,8 @@ impl Tool for TaskStatus {
                 text.push_str("\nEach result is announced when it is done.");
                 text
             }
-        })
+        };
+        Ok(format!("{text}{ended}"))
     }
 }
 
@@ -299,6 +310,25 @@ mod tests {
         // One left: no title needed.
         let ok = cancel.call(json!({}), &ctx).await.unwrap();
         assert!(ok.contains("\"report\""), "{ok}");
+    }
+
+    #[tokio::test]
+    async fn a_job_that_just_finished_is_listed_while_others_run() {
+        let tmp = TempDir::new("task-recent");
+        let jobs = JobRegistry::new();
+        let _long = jobs.start("long job").unwrap();
+        jobs.start("quick one")
+            .unwrap()
+            .finish(JobOutcome::Done, "ok".into());
+        let out = TaskStatus::new(jobs)
+            .call(json!({}), &test_ctx(tmp.path()))
+            .await
+            .unwrap();
+        assert!(out.contains("\"long job\""), "{out}");
+        assert!(
+            out.contains("Recently finished: \"quick one\" finished"),
+            "{out}"
+        );
     }
 
     #[tokio::test]

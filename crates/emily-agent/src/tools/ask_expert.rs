@@ -164,6 +164,7 @@ impl Tool for AskExpert {
         let context = opt_str_field(&input, "context")
             .map(|c| truncate_with_note(c.to_owned(), MAX_INPUT_CHARS));
         let request = ChatRequest {
+            core_tools: 0,
             model: self.model.clone(),
             system: EXPERT_SYSTEM_PROMPT.to_owned(),
             messages: expert_messages(&ctx.recent_history, &question, context.as_deref()),

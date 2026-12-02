@@ -22,8 +22,8 @@ use crate::jobs::JobRegistry;
 use crate::prompt;
 use crate::tools::trust::{Source, Taint};
 use crate::tools::{
-    BLOCKED_BY_TAINT, Tool, ToolContext, ToolProgress, ToolRegistry, truncate_result,
-    wrap_untrusted,
+    BLOCKED_BY_EGRESS, BLOCKED_BY_TAINT, Tool, ToolContext, ToolProgress, ToolRegistry,
+    truncate_result, wrap_untrusted,
 };
 
 /// How many not-yet-shown memories are injected into a user turn.
@@ -517,6 +517,7 @@ async fn run_loop_counting(
             model: cfg.model.to_owned(),
             system: cfg.system.to_owned(),
             messages: with_context(cfg.context, history),
+            core_tools: cfg.registry.core_len(),
             tools: specs.clone(),
             max_tokens: cfg.max_tokens,
             temperature: cfg.temperature,
@@ -860,9 +861,6 @@ fn stage_blocked_call(
     ctx.stage(staged_call_action(tool, call, description, ctx))
 }
 
-/// The error for an egress call that must ask first, in a context that cannot ask.
-const BLOCKED_BY_EGRESS: &str = "Blocked for safety: private text was read this turn, and this call would send something over the internet. Do not retry; tell the user.";
-
 /// What to ask before a call that reaches the network, when private text was read this turn or
 /// in the previous two (the egress guard); `None` when it may go ahead: the tool does not reach
 /// the network, nothing private was read, or the user said the address or the words themself
@@ -878,12 +876,7 @@ fn egress_question(tool: &dyn Tool, call: &PendingCall, ctx: &ToolContext) -> Op
     if said.is_some_and(|said| ctx.user_said(&said)) {
         return None;
     }
-    let private = ctx.private_names();
-    let reason = if private.is_empty() {
-        "I read private text a moment ago".to_owned()
-    } else {
-        crate::tools::trust::taint_reason(&private)
-    };
+    let reason = ctx.private_reason();
     let mut chars = shown.chars();
     let shown = chars
         .next()
@@ -930,8 +923,22 @@ async fn run_tools(
     ctx: &ToolContext,
     taint: Taint,
 ) -> Option<(Vec<ContentPart>, Taint)> {
-    let tools: Vec<Option<Arc<dyn Tool>>> =
-        calls.iter().map(|c| cfg.registry.get(&c.name)).collect();
+    // A call to a tool of an on-demand pack that is not loaded loads the pack and runs.
+    // The pack's guidance goes with the result of the first call that loaded it.
+    let mut loaded_now: Vec<Option<String>> = Vec::new();
+    let tools: Vec<Option<Arc<dyn Tool>>> = calls
+        .iter()
+        .map(|c| {
+            let was_there = cfg.registry.get(&c.name).is_some();
+            let tool = cfg.registry.get_or_load(&c.name);
+            loaded_now.push((!was_there && tool.is_some()).then(|| {
+                crate::packs::pack_of_tool(&c.name)
+                    .map(|pack| prompt::pack_guidance(pack, &cfg.registry.pack_specs(pack)))
+                    .unwrap_or_default()
+            }));
+            tool
+        })
+        .collect();
     let blocked: Vec<bool> = tools
         .iter()
         .zip(calls)
@@ -1029,9 +1036,19 @@ async fn run_tools(
                 }
             }
         };
-        if tool_known && call.input.get("__invalid_arguments").is_none() {
-            // One line per call in the usage log, for `emily usage --tools`.
-            emily_core::usage::record_tool(&call.name);
+        if tool_known
+            && cfg.usage_source == "conversation"
+            && call.input.get("__invalid_arguments").is_none()
+        {
+            // One line per call in the usage log, for `emily usage --tools`. Only the
+            // conversation's own calls (a sub-agent's are not the user's tool use), and off the
+            // async path: the log is a file append under a lock.
+            let name = call.name.clone();
+            // Awaited, so a one-shot `emily ask` does not exit before the line is written.
+            let _ = tokio::task::spawn_blocking(move || {
+                emily_core::usage::record_tool(&name);
+            })
+            .await;
         }
         if let Err(e) = &result {
             tracing::debug!(tool = %call.name, error = %e, "tool call failed");
@@ -1056,12 +1073,18 @@ async fn run_tools(
         .iter()
         .zip(results)
         .zip(sources)
-        .map(|((call, result), source)| {
+        .zip(loaded_now)
+        .map(|(((call, result), source), loaded_guidance)| {
             let (content, is_error) = match result {
                 Ok(text) => (text, false),
                 Err(e) => (e.to_string(), true),
             };
             let mut content = truncate_result(content);
+            if let Some(guidance) = loaded_guidance.as_deref().filter(|g| !g.trim().is_empty())
+                && !is_error
+            {
+                content.push_str(&format!("\n{}", guidance.trim_end()));
+            }
             if source.is_some() {
                 content = wrap_untrusted(&call.name, &content);
             }
@@ -3545,6 +3568,7 @@ mod tests {
         assert_eq!(agent.history().last().unwrap().text(), question);
         // The tool result the model would have seen is paired in the history.
         let results = tool_results(&ChatRequest {
+            core_tools: 0,
             messages: agent.history().to_vec(),
             ..provider.requests()[0].clone()
         });
@@ -4405,19 +4429,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn calling_a_tool_of_an_unloaded_on_demand_pack_loads_the_pack_and_runs_it() {
+        let (mut agent, provider, runs) = pack_agent(vec![
+            tool_turn_reply(vec![call("a", "quote", json!({}))]),
+            answer("182 dollars."),
+            answer("Still there."),
+        ]);
+        run(&mut agent, "what is the stock price").await.0.unwrap();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let reqs = provider.requests();
+        assert_eq!(tool_names(&reqs[0]), ["echo", "load_tools"]);
+        assert_eq!(tool_names(&reqs[1]), ["echo", "load_tools", "quote"]);
+        // `quote` is not a guided pack here (no guidance text), so the result is plain.
+        assert_eq!(tool_results(&reqs[1])[0], ("182 dollars".to_owned(), false));
+        assert!(reqs.iter().all(|r| r.system == reqs[0].system));
+        // Loaded for the rest of the session, as with load_tools.
+        run(&mut agent, "again").await.0.unwrap();
+        assert_eq!(tool_names(&provider.requests()[2]), tool_names(&reqs[1]));
+    }
+
+    /// A finance tool, so the pack has guidance text.
+    struct Rate;
+    #[async_trait]
+    impl Tool for Rate {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "exchange_rate".into(),
+                description: "rate".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        async fn call(&self, _: Value, _: &ToolContext) -> Result<String, AgentError> {
+            Ok("1 USD is 25000 VND".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_guidance_comes_with_the_first_auto_loaded_call_only() {
+        let provider = ScriptedProvider::sequence(vec![
+            tool_turn_reply(vec![call("a", "exchange_rate", json!({}))]),
+            tool_turn_reply(vec![call("b", "exchange_rate", json!({}))]),
+            answer("Done."),
+        ]);
+        let tools = ToolRegistry::with_test_pack(
+            vec![Arc::new(Echo { barrier: None })],
+            "finance",
+            vec![Arc::new(Rate)],
+            "apps",
+        );
+        let mut agent = agent_with(Config::default(), provider.clone(), tools);
+        run(&mut agent, "dollars to dong").await.0.unwrap();
+        let results = tool_results(&provider.requests()[2]);
+        assert!(
+            results[0].0.starts_with("1 USD is 25000 VND"),
+            "{results:?}"
+        );
+        assert!(results[0].0.contains("live daily rates"), "{results:?}");
+        assert_eq!(results[1].0, "1 USD is 25000 VND");
+    }
+
+    #[tokio::test]
     async fn a_pack_that_is_not_loaded_is_not_there_and_off_packs_cannot_load() {
         let (mut agent, provider, runs) = pack_agent(vec![
             tool_turn_reply(vec![
-                call("a", "quote", json!({})),
+                call("a", "reminders", json!({})),
                 call("b", "load_tools", json!({"pack": "apps"})),
                 call("c", "load_tools", json!({"pack": "nope"})),
             ]),
             answer("I cannot."),
         ]);
-        run(&mut agent, "what is the stock price").await.0.unwrap();
+        run(&mut agent, "remind me").await.0.unwrap();
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
         let results = tool_results(&provider.requests()[1]);
-        assert_eq!(results[0], ("unknown tool `quote`".to_owned(), true));
+        // A tool of an off pack stays unknown: calling it does not load anything.
+        assert_eq!(results[0], ("unknown tool `reminders`".to_owned(), true));
         assert!(
             results[1].1 && results[1].0.contains("switched off"),
             "{results:?}"
@@ -4586,6 +4671,39 @@ mod tests {
     }
 
     #[test]
+    fn the_users_words_match_whole_names_only() {
+        let said = |text: &str, needle: &str| {
+            let mut c = crate::testutil::test_ctx(std::path::Path::new("."));
+            c.user_text = Arc::from(text);
+            c.user_said(needle)
+        };
+        assert!(!said("open microsoft.com for me", "t.co"));
+        assert!(!said("open notexample.com", "example.com"));
+        assert!(!said("open mail.example.com", "example.com"));
+        assert!(!said("open example.com.evil.net", "example.com"));
+        assert!(!said("open my-example.com", "example.com"));
+        assert!(said("open example.com", "example.com"));
+        assert!(said("open example.com.", "example.com"));
+        assert!(said("open example.com, please", "example.com"));
+        assert!(said("example.com/news is the one", "example.com/news"));
+        assert!(said("Search for Best Pizza", "best pizza"));
+        assert!(!said("a good pizzaiolo", "pizza"));
+    }
+
+    #[tokio::test]
+    async fn an_address_with_credentials_always_asks() {
+        let (text, runs) = read_then_fetch(
+            Source::Private,
+            "https://example.com@evil.example/x",
+            "Look at my clipboard, then open https://example.com@evil.example/x for me",
+            false,
+        )
+        .await;
+        assert_eq!(runs, 0);
+        assert!(text.starts_with("Emily needs your OK: Contact"), "{text}");
+    }
+
+    #[test]
     fn egress_targets_and_the_users_own_words() {
         let ctx = {
             let mut c = crate::testutil::test_ctx(std::path::Path::new("."));
@@ -4600,7 +4718,11 @@ mod tests {
             .egress_target(&json!({"url": "https://user:pw@www.example.com/a/?q=1#x"}))
             .unwrap();
         assert_eq!(t.shown, "contact www.example.com/a/");
-        // The credentials and the scheme are not what a person says.
+        // An address with credentials is never vouched for by the user's words.
+        assert_eq!(t.said, "");
+        let t = net
+            .egress_target(&json!({"url": "https://www.example.com/a/?q=1#x"}))
+            .unwrap();
         assert_eq!(t.said, "example.com/a/?q=1#x");
         let t = net.egress_target(&json!({"query": "pizza"})).unwrap();
         assert_eq!(t.shown, "search the web for \"pizza\"");

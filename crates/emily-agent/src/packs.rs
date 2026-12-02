@@ -4,8 +4,13 @@
 //! Each pack is `always`, `on_demand` or `off` (`[tools.packs]` in the config). An `always` pack
 //! is part of the tool list from the start. An `on_demand` pack is left out until the model
 //! calls `load_tools`; its tools are then appended at the *end* of the tool list for the rest of
-//! the session, so the system prompt and the core tools in front of them stay byte-identical and
-//! stay cached. Loaded packs are forgotten when the session is reset. An `off` pack never loads.
+//! the session, so the system prompt and the core tools in front of them stay byte-identical.
+//! What that saves depends on the provider: the Anthropic client puts a cache breakpoint after the
+//! core tools, so the core stays cached, while the system prompt and history (which come after
+//! the tools in its cache order) are written again once after a load. DeepSeek and other
+//! OpenAI-style servers render the tools near the start of the prompt, so a load changes the
+//! cached prefix once as well, and the next requests are cached again. Either way a pack costs
+//! its tokens only in conversations that need it. Loaded packs are forgotten when the session is reset. An `off` pack never loads.
 //!
 //! Which tool belongs to which pack is a fixed table ([`pack_of_tool`]); the tools themselves
 //! are made by the same code as before, so a whole-group switch that is off (`mac_apps`,
@@ -50,7 +55,7 @@ pub fn pack_of_tool(name: &str) -> Option<&'static str> {
 pub fn blurb(pack: &str) -> &'static str {
     match pack {
         CONTROL => "music, volume, apps, clipboard, screen, clicks",
-        FILES_ADMIN => "delete, move, new folders, undo, make PDFs",
+        FILES_ADMIN => "delete_file, move_file, make_folder, undo_change, make_pdf",
         FINANCE => "stocks, exchange rates",
         APPS => "reminders, calendar, notes, contacts, mail, messages",
         COMPUTER => "disk space and clean-up",
@@ -172,6 +177,22 @@ impl PackSet {
                 .find(|(n, _)| n == tool)
                 .map(|(_, t)| Arc::clone(t))
         })
+    }
+
+    /// Load the on-demand pack that holds `tool` (the model called a tool it had not loaded) and
+    /// return the tool. `None` when no on-demand pack has it: an `off` pack has no tools here,
+    /// and a switched-off group never made them.
+    pub fn load_for_tool(&self, tool: &str) -> Option<Arc<dyn Tool>> {
+        let at = self
+            .on_demand
+            .iter()
+            .position(|e| e.tools.iter().any(|(n, _)| n == tool))?;
+        let mut loaded = self.loaded();
+        if !loaded.contains(&at) {
+            loaded.push(at);
+        }
+        drop(loaded);
+        self.get_loaded(tool)
     }
 
     /// Every tool of every on-demand pack, loaded or not.

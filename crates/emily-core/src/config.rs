@@ -1035,7 +1035,7 @@ impl Default for PacksConfig {
     fn default() -> Self {
         Self {
             control: PackMode::OnDemand,
-            files_admin: PackMode::Always,
+            files_admin: PackMode::OnDemand,
             finance: PackMode::OnDemand,
             apps: PackMode::OnDemand,
             computer: PackMode::Always,
@@ -1274,8 +1274,7 @@ mod tests {
     fn tool_packs_default_and_parse() {
         let d = Config::default().tools.packs;
         assert_eq!(d.mode("computer"), Some(PackMode::Always));
-        assert_eq!(d.mode("files_admin"), Some(PackMode::Always));
-        for on_demand in ["control", "finance", "apps"] {
+        for on_demand in ["control", "files_admin", "finance", "apps"] {
             assert_eq!(d.mode(on_demand), Some(PackMode::OnDemand), "{on_demand}");
         }
         assert_eq!(d.mode("nope"), None);

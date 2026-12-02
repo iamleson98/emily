@@ -123,6 +123,12 @@ impl Tool for McpTool {
         true
     }
 
+    /// No target: any argument can carry private text, and a `url` or `query` among them says
+    /// nothing about where the server sends it. After a private read this always asks.
+    fn egress_target(&self, _input: &Value) -> Option<crate::tools::EgressTarget> {
+        None
+    }
+
     fn untrusted(&self) -> bool {
         true
     }

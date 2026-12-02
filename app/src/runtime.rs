@@ -1446,6 +1446,7 @@ mod tests {
             reason: "no key".into(),
         };
         let req = ChatRequest {
+            core_tools: 0,
             tool_choice: emily_llm::ToolChoice::Auto,
             model: "m".into(),
             system: String::new(),

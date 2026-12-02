@@ -690,8 +690,9 @@ mod tests {
     /// tools of the on-demand packs are not part of it.
     const TOOLS_CHAR_BUDGET: usize = 15_000;
 
-    /// The core tools plus the always-on packs of the default setup (`files_admin`).
-    const OFFERED_CHAR_BUDGET: usize = 18_500;
+    /// What the default setup offers from the start: the core tools plus the always-on packs
+    /// (none by default).
+    const OFFERED_CHAR_BUDGET: usize = 15_000;
 
     /// One on-demand pack's tool list, sent only after `load_tools` added it.
     const PACK_CHAR_BUDGET: usize = 9_000;
@@ -1009,7 +1010,7 @@ mod tests {
             .collect();
         let core_chars = spec_chars(&core);
         assert!(core_chars <= TOOLS_CHAR_BUDGET, "core tools: {core_chars}");
-        // With the always-on packs (files_admin by default) the list is longer, but bounded.
+        // The default setup has no always-on pack, so the offered list is the core.
         let offered_chars = spec_chars(&specs);
         assert!(
             offered_chars <= OFFERED_CHAR_BUDGET,
@@ -1111,7 +1112,15 @@ mod tests {
             );
             assert!(!prompt.contains("messages_read") && !prompt.contains("screen_read"));
         }
+        // On-demand files_admin: no delete guidance in the prompt (nothing to delete with yet),
+        // and none about undo; the pack brings it.
+        assert!(!prompt.contains("delete_file") && !prompt.contains("undo_change"));
+        let admin = pack_guidance("files_admin", &reg.pack_specs("files_admin"));
+        assert!(admin.contains("delete_file moves to the Trash"), "{admin}");
         // Always-on files_admin: its guidance is in the prompt.
+        let mut always = cfg.clone();
+        always.tools.packs.files_admin = emily_core::config::PackMode::Always;
+        let prompt = build(&always, &full_registry(&always).core_specs(), Some(""));
         assert!(prompt.contains("delete_file moves to the Trash"));
         assert_eq!(pack_guidance("computer", &[]), "");
     }

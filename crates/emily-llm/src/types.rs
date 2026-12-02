@@ -123,6 +123,10 @@ pub struct ChatRequest {
     pub messages: Vec<Message>,
     /// Tools offered to the model (may be empty).
     pub tools: Vec<ToolSpec>,
+    /// How many of the first `tools` are the stable core (the rest were appended later, such as
+    /// a loaded tool pack). The Anthropic client puts a cache breakpoint after the core, so the
+    /// core stays cached when the tail changes. 0, or `tools.len()` and more: no tail.
+    pub core_tools: usize,
     /// Whether the model may call `tools`.
     pub tool_choice: ToolChoice,
     /// Output token cap.

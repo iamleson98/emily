@@ -347,7 +347,7 @@ pub fn resolve_user_path(
 
 /// Moves a path to the Trash (Windows: Recycle Bin) and says where it went, when that is
 /// known; replaced in tests.
-type TrashFn =
+pub(crate) type TrashFn =
     Arc<dyn Fn(PathBuf) -> BoxFuture<'static, Result<Option<PathBuf>, AgentError>> + Send + Sync>;
 
 /// What the home-capable file tools share.
@@ -378,6 +378,11 @@ impl FileOps {
 
     pub(crate) fn env(&self) -> &Arc<FileEnv> {
         &self.env
+    }
+
+    /// Moves a path to the Trash (a fake in tests).
+    pub(crate) fn trash(&self) -> &TrashFn {
+        &self.trash
     }
 
     pub(crate) fn journal(&self) -> &Arc<UndoJournal> {
@@ -2102,6 +2107,8 @@ mod tests {
             "Removed new/b.txt, which I created."
         );
         assert!(!f.ws.join("new/b.txt").exists());
+        // It went through the Trash (the fake one here), not into thin air.
+        assert_eq!(*f.trashed.lock().unwrap(), [f.ws.join("new/b.txt")]);
         assert_eq!(
             u.call(json!({}), &c).await.unwrap(),
             "Undid the write of a.txt."

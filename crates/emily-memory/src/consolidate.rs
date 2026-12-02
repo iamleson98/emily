@@ -175,6 +175,7 @@ pub async fn consolidate_with(
         return Ok(ConsolidationReport::default());
     };
     let request = ChatRequest {
+        core_tools: 0,
         tool_choice: emily_llm::ToolChoice::Auto,
         model: model.to_string(),
         system: SYSTEM_PROMPT.to_string(),

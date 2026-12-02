@@ -63,7 +63,12 @@ impl Tool for LoadTools {
                 .join(", ")
         };
         match self.packs.load(pack) {
-            Loaded::Now(specs) | Loaded::Already(specs) => {
+            Loaded::Already(specs) => Ok(format!(
+                "The {} tools are already loaded: {}.",
+                pack.trim().to_lowercase(),
+                names(&specs)
+            )),
+            Loaded::Now(specs) => {
                 let key = pack.trim().to_lowercase();
                 let guidance = crate::prompt::pack_guidance(&key, &specs);
                 Ok(format!(

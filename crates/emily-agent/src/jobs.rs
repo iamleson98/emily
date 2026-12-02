@@ -20,6 +20,9 @@ pub const MAX_JOBS: usize = 3;
 const MAX_BACKLOG: usize = 8;
 /// How long after its end a job is still mentioned in [`JobRegistry::turn_note`].
 const RECENT_END: Duration = Duration::from_secs(30 * 60);
+/// Finished jobs remembered for `task_status` and the turn note, so one that just ended is still
+/// reported while others run.
+const MAX_RECENT: usize = 3;
 /// Files remembered per job (the list is for status messages, not an inventory).
 const MAX_FILES: usize = 200;
 
@@ -177,6 +180,8 @@ struct State {
     /// Running jobs, oldest first.
     running: Vec<Running>,
     last: Option<FinishedJob>,
+    /// The last [`MAX_RECENT`] finished jobs, oldest first.
+    recent: Vec<FinishedJob>,
     next_id: u64,
     listener: Option<UnboundedSender<JobEvent>>,
     backlog: Vec<FinishedJob>,
@@ -214,6 +219,19 @@ impl JobRegistry {
     /// already run.
     pub fn start_kind(&self, title: &str, kind: JobKind) -> Result<JobHandle, String> {
         let mut state = self.0.state();
+        // Two running jobs with one title could never be told apart by `cancel_task`.
+        let wanted = title.trim().to_lowercase();
+        if let Some(same) = state
+            .running
+            .iter()
+            .find(|r| r.title.trim().to_lowercase() == wanted)
+        {
+            return Err(format!(
+                "A background task called \"{}\" is already running. Give the new one a \
+                 different title, or wait for that one to finish or cancel it with cancel_task.",
+                same.title
+            ));
+        }
         if state.running.len() >= MAX_JOBS {
             let names: Vec<String> = state
                 .running
@@ -275,6 +293,11 @@ impl JobRegistry {
     /// The job that finished most recently, if any.
     pub fn last_finished(&self) -> Option<FinishedJob> {
         self.0.state().last.clone()
+    }
+
+    /// The last few finished jobs, oldest first.
+    pub fn recent_finished(&self) -> Vec<FinishedJob> {
+        self.0.state().recent.clone()
     }
 
     /// Ask every running job to stop (app shutdown). Returns the title of the oldest, or `None`
@@ -362,17 +385,33 @@ impl JobRegistry {
     /// the model's source of truth about jobs, so it never has to guess from memory.
     pub fn turn_note(&self) -> Option<String> {
         let running = self.running_jobs();
+        let recent: Vec<FinishedJob> = self
+            .recent_finished()
+            .into_iter()
+            .filter(|j| j.finished_at.elapsed() < RECENT_END)
+            .collect();
+        let ended = finished_clause(&recent);
         match running.as_slice() {
-            [] => match self.last_finished() {
-                Some(job) if job.finished_at.elapsed() < RECENT_END => {
-                    Some(format!("{}.", job.headline()))
+            [] => {
+                let last = recent.last()?;
+                let mut note = format!("{}.", last.headline());
+                if recent.len() > 1 {
+                    note.push_str(&format!(
+                        " Before that: {}.",
+                        finished_clause(&recent[..recent.len() - 1])
+                    ));
                 }
-                _ => None,
-            },
+                Some(note)
+            }
             [job] => Some(format!(
-                "{}, {} file(s) written.",
+                "{}, {} file(s) written.{}",
                 job.headline(),
-                job.files.len()
+                job.files.len(),
+                if recent.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Recently finished: {ended}.")
+                }
             )),
             jobs => {
                 let items: Vec<String> = jobs
@@ -387,11 +426,15 @@ impl JobRegistry {
                         )
                     })
                     .collect();
-                Some(format!(
+                let mut note = format!(
                     "{} background tasks ARE running: {}.",
                     jobs.len(),
                     items.join("; ")
-                ))
+                );
+                if !recent.is_empty() {
+                    note.push_str(&format!(" Recently finished: {ended}."));
+                }
+                Some(note)
             }
         }
     }
@@ -429,6 +472,10 @@ impl JobRegistry {
             finished_at: Instant::now(),
         };
         state.last = Some(job.clone());
+        state.recent.push(job.clone());
+        if state.recent.len() > MAX_RECENT {
+            state.recent.remove(0);
+        }
         let delivered = state
             .listener
             .as_ref()
@@ -456,6 +503,21 @@ pub enum CancelResult {
     NotFound(Vec<String>),
     /// More than one job fits; holds those ("title" (kind)).
     Ambiguous(Vec<String>),
+}
+
+/// `"A" finished 3 minutes ago; "B" failed 1 minute ago`, newest last.
+pub fn finished_clause(jobs: &[FinishedJob]) -> String {
+    jobs.iter()
+        .map(|j| {
+            format!(
+                "\"{}\" {} {} ago",
+                j.title,
+                j.outcome.describe(),
+                describe_duration(j.finished_at.elapsed())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn snapshot(r: &Running) -> RunningJob {
@@ -576,6 +638,47 @@ mod tests {
         first.finish(JobOutcome::Done, "ok".into());
         assert!(jobs.is_running(), "two jobs are still running");
         assert!(jobs.start("todo app").is_ok());
+    }
+
+    #[test]
+    fn a_running_title_cannot_be_used_twice() {
+        let jobs = JobRegistry::new();
+        let first = jobs.start("Report").unwrap();
+        let err = jobs.start_kind(" report ", JobKind::Code).err().unwrap();
+        assert!(
+            err.contains("already running") && err.contains("different title"),
+            "{err}"
+        );
+        // After it ends the title is free, and a different one was always fine.
+        assert!(jobs.start("other").is_ok());
+        first.finish(JobOutcome::Done, String::new());
+        assert!(jobs.start("report").is_ok());
+    }
+
+    #[test]
+    fn a_just_finished_job_is_still_reported_while_others_run() {
+        let jobs = JobRegistry::new();
+        let _long = jobs.start("long job").unwrap();
+        for name in ["a", "b", "c", "d"] {
+            jobs.start(name)
+                .unwrap()
+                .finish(JobOutcome::Done, String::new());
+        }
+        let titles: Vec<String> = jobs
+            .recent_finished()
+            .into_iter()
+            .map(|j| j.title)
+            .collect();
+        assert_eq!(titles, ["b", "c", "d"], "only the last three are kept");
+        let note = jobs.turn_note().unwrap();
+        assert!(
+            note.contains("\"long job\"") && note.contains("Recently finished:"),
+            "{note}"
+        );
+        assert!(
+            note.contains("\"d\" finished") && !note.contains("\"a\" finished"),
+            "{note}"
+        );
     }
 
     #[test]

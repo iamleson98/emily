@@ -883,6 +883,7 @@ mod tests {
 
     fn sample_request() -> ChatRequest {
         ChatRequest {
+            core_tools: 0,
             tool_choice: crate::types::ToolChoice::Auto,
             model: "deepseek-chat".into(),
             system: "Be brief.".into(),
@@ -1077,6 +1078,7 @@ mod tests {
         assert!(p.first_event_timeout.is_none());
         let p = p.with_first_event_timeout(Duration::from_millis(150));
         let req = ChatRequest {
+            core_tools: 0,
             tool_choice: crate::types::ToolChoice::Auto,
             model: "m".into(),
             system: String::new(),

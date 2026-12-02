@@ -129,6 +129,7 @@ async fn check_key(cfg: &Config, provider: &str, key: &str) -> (Verdict, Option<
         Err(_) => return (Verdict::Unknown, None),
     };
     let request = ChatRequest {
+        core_tools: 0,
         tool_choice: emily_llm::ToolChoice::Auto,
         model,
         system: String::new(),

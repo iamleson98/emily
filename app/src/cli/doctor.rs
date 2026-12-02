@@ -375,6 +375,7 @@ async fn check_model_request(cfg: &Config, keys_ok: bool) -> Check {
         }
     };
     let request = ChatRequest {
+        core_tools: 0,
         tool_choice: emily_llm::ToolChoice::Auto,
         model: profile.model.clone(),
         system: String::new(),

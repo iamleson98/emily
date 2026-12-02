@@ -99,11 +99,12 @@ impl ToolContext {
     /// Whose content the result of this call is, when it is untrusted at all (`None`: it is the
     /// user's own workspace, or the tool does not read anything). The only place that decides.
     pub fn taint_source_of(&self, tool: &dyn Tool, input: &serde_json::Value) -> Option<Source> {
-        tool.untrusted_for(input).then(|| match tool.source() {
-            source if self.trust_active() => source,
-            source if source.is_private() => Source::Private,
-            _ => Source::Outside,
-        })
+        tool.untrusted_for(input)
+            .then(|| match tool.source_for(input) {
+                source if self.trust_active() => source,
+                source if source.is_private() => Source::Private,
+                _ => Source::Outside,
+            })
     }
 
     /// Trust mode for a call made now. Only the content read in *this* user turn counts: what

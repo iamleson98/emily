@@ -374,6 +374,7 @@ async fn llm_merge(
         ));
     }
     let request = ChatRequest {
+        core_tools: 0,
         tool_choice: emily_llm::ToolChoice::Auto,
         model: step.model.to_string(),
         system: MERGE_PROMPT.to_string(),

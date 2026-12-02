@@ -358,6 +358,17 @@ impl UndoRun {
         let env = std::sync::Arc::clone(self.ops.env());
         let journal = std::sync::Arc::clone(self.ops.journal());
         let entry = self.entry;
+        // A file Emily created goes to the Trash, not into thin air: even an undo stays
+        // reversible by hand.
+        if matches!(entry.kind, UndoKind::Content { before: None, .. }) {
+            let checked = entry.clone();
+            tokio::task::spawn_blocking(move || verify_unchanged(&checked))
+                .await
+                .map_err(|e| err(format!("undo failed: {e}")))??;
+            (self.ops.trash())(entry.path.clone()).await?;
+            journal.remove(entry.id);
+            return Ok(format!("removed {}, which I created", entry.label));
+        }
         tokio::task::spawn_blocking(move || {
             let done = undo_blocking(&env, &entry, in_workspace)?;
             journal.remove(entry.id);
@@ -366,6 +377,26 @@ impl UndoRun {
         .await
         .map_err(|e| err(format!("undo failed: {e}")))?
     }
+}
+
+/// Fails unless the file of a `Content` entry is still there, as Emily left it.
+fn verify_unchanged(entry: &UndoEntry) -> Result<(), AgentError> {
+    let UndoKind::Content { after_hash, .. } = &entry.kind else {
+        return Ok(());
+    };
+    let label = &entry.label;
+    let now = std::fs::read(&entry.path).map_err(|_| {
+        err(format!(
+            "{label} is not there any more, so I cannot undo that"
+        ))
+    })?;
+    if content_hash(&now) != *after_hash {
+        return Err(err(format!(
+            "{label} has changed since my {}, so I did not undo it",
+            entry.what
+        )));
+    }
+    Ok(())
 }
 
 fn undo_blocking(
@@ -403,10 +434,8 @@ fn undo_blocking(
                     }
                     Ok(format!("undid the {} of {label}", entry.what))
                 }
-                None => {
-                    std::fs::remove_file(&entry.path)?;
-                    Ok(format!("removed {label}, which I created"))
-                }
+                // Handled in `run`, through the Trash.
+                None => Err(err("internal: a created file is undone through the Trash")),
             }
         }
         UndoKind::Moved { from } => {
