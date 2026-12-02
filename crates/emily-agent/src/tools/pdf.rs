@@ -372,6 +372,9 @@ fn find_engine() -> Result<Engine, AgentError> {
 /// So the margins passed on are the same ones the page asks for. Values this cannot read (`em`,
 /// `%`, `calc()`) or that make no sense (a paper under 1 inch, margins that leave no room) are
 /// skipped, as if they were not there.
+///
+/// Only the WebKit helper (macOS) uses it; Chromium reads `@page` itself.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn page_geometry(html: &str, style: PdfStyle) -> PageGeometry {
     let mut g = style.geometry();
     for body in page_rule_bodies(&style_text(html)) {
