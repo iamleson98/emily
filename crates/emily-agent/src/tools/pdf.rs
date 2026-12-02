@@ -5,11 +5,15 @@
 //! - the extraction uses PDFKit through `osascript` on the Mac. The path is passed as an argument of
 //!   a constant script, never spliced into it. Windows has no text extraction in its built-in PDF
 //!   API (`Windows.Data.Pdf` only draws pages), so there the tool says it is not available yet.
-//! - `make_pdf` prints an HTML file with a headless Chromium browser (Chrome, Edge, Brave or
-//!   Chromium, whichever is installed). The page runs in a sandbox of its own: no scripts, no
-//!   network (a content security policy first in the document, scripting switched off in the
-//!   browser, and a host resolver that finds nothing), a private profile folder, and a private
-//!   temp folder that is removed afterwards.
+//! - `make_pdf` on the Mac prints with the WebKit that ships with macOS, through a small helper
+//!   program next to Emily (`emily-pdf-helper`, see `crates/emily-pdf-helper`): no browser needs
+//!   to be installed. The page runs in a sandbox of its own: a content security policy first in
+//!   the document, no scripts, nothing loaded from anywhere (a block-all content rule list and a
+//!   navigation policy that allows only the first load, in the helper), a non-persistent data
+//!   store, and a private temp folder that is removed afterwards. Elsewhere it prints with a
+//!   headless Chromium browser (Chrome, Edge, Brave or Chromium, whichever is installed), with
+//!   scripting switched off and a host resolver that finds nothing. On the Mac Chromium is used
+//!   only with `EMILY_PDF_ENGINE=chromium` (to compare the two).
 //!
 //! Path rules are those of `read_file` / `write_file` ([`super::file_ops`]): a workspace path, or
 //! with home reach a path under `~`. `make_pdf` adds a built-in print stylesheet for its `style`
@@ -32,7 +36,7 @@ use super::file_write::{self, Replace};
 use super::files::{
     LineView, display_rel, line_window, regular_file_meta, resolve_existing, size_text,
 };
-use super::office::theme::{PdfStyle, with_theme};
+use super::office::theme::{Margins, PT_PER_MM, PageGeometry, PdfStyle, with_theme};
 use super::platform_paths::is_workspace_relative;
 use super::{Tool, ToolContext, opt_str_field, str_field, summary_excerpt};
 use crate::confirm::PendingAction;
@@ -44,7 +48,7 @@ pub const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 /// Largest PDF `make_pdf` keeps.
 const MAX_OUTPUT_PDF_BYTES: usize = 50 * 1024 * 1024;
-/// How long the browser may take to print.
+/// How long the PDF engine (the helper or the browser) may take to print.
 pub const RENDER_TIMEOUT: Duration = Duration::from_secs(60);
 /// How `read_doc` shows the extracted text of a PDF in parts.
 const PDF_VIEW: LineView = LineView {
@@ -264,13 +268,375 @@ pub(crate) fn pick_browser(
     candidates.iter().find(|p| is_file(p)).cloned()
 }
 
+/// Said when a Chromium browser is the engine (everywhere but the Mac, and on the Mac with
+/// `EMILY_PDF_ENGINE=chromium`) and none is installed.
 const NO_BROWSER: &str = "I cannot make PDFs here: no Chromium browser was found (Google Chrome, \
 Microsoft Edge, Chromium or Brave). Tell the user to install Google Chrome, then try again.";
+
+/// Said on the Mac when Emily's own PDF program is missing from her install.
+#[cfg(target_os = "macos")]
+const NO_HELPER: &str = "I cannot make PDFs right now: Emily's PDF program (emily-pdf-helper) is \
+missing from her install. Tell the user to reinstall Emily, then try again.";
 
 fn find_browser() -> Result<PathBuf, AgentError> {
     let home = super::platform_paths::home_dir();
     let candidates = browser_candidates(Os::current(), home.as_deref(), &|k| std::env::var(k).ok());
     pick_browser(&candidates, Path::is_file).ok_or_else(|| err(NO_BROWSER))
+}
+
+/// What prints the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Engine {
+    /// Emily's helper program, which prints with the WebKit of macOS.
+    #[cfg(target_os = "macos")]
+    WebKit(PathBuf),
+    /// A headless Chromium-based browser.
+    Chromium(PathBuf),
+}
+
+/// The file name of the helper program.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const HELPER_NAME: &str = "emily-pdf-helper";
+
+/// Whether `EMILY_PDF_ENGINE` (its value, when set) asks for the Chromium engine.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn wants_chromium(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("chromium"))
+}
+
+/// Where the helper program may be, best first: the file `EMILY_PDF_HELPER` names, then the one
+/// next to the running program (inside `Emily.app`, and in a cargo `target/<profile>` folder,
+/// both next to `emily`), then, when the running program is a cargo test (it lives somewhere
+/// below `target/debug` or `target/release`, deeper with cargo's newer build layout), the one in
+/// that profile folder.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn helper_candidates(env: Option<&str>, exe: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(e) = env.map(str::trim).filter(|e| !e.is_empty()) {
+        out.push(PathBuf::from(e));
+    }
+    if let Some(dir) = exe.and_then(Path::parent) {
+        out.push(dir.join(HELPER_NAME));
+        // Only in development builds: an installed release app never looks outside its folder.
+        #[cfg(any(test, debug_assertions))]
+        for up in dir.ancestors().skip(1) {
+            if up
+                .file_name()
+                .is_some_and(|n| n == "debug" || n == "release")
+            {
+                out.push(up.join(HELPER_NAME));
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn find_helper() -> Option<PathBuf> {
+    let env = std::env::var("EMILY_PDF_HELPER").ok();
+    // `emily` may be started through a symlink (`~/.local/bin/emily` points into the app).
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|e| e.canonicalize().unwrap_or(e));
+    pick_browser(
+        &helper_candidates(env.as_deref(), exe.as_deref()),
+        Path::is_file,
+    )
+}
+
+/// The engine to print with: on the Mac the WebKit helper (Chromium only when
+/// `EMILY_PDF_ENGINE=chromium`), everywhere else a Chromium browser.
+fn find_engine() -> Result<Engine, AgentError> {
+    #[cfg(target_os = "macos")]
+    if !wants_chromium(std::env::var("EMILY_PDF_ENGINE").ok().as_deref()) {
+        return find_helper()
+            .map(Engine::WebKit)
+            .ok_or_else(|| err(NO_HELPER));
+    }
+    find_browser().map(Engine::Chromium)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Page geometry
+// ---------------------------------------------------------------------------------------------
+
+/// The paper and margins `html` asks for, on top of those of `style`: its `style` defaults
+/// ([`PdfStyle::geometry`], which equal its stylesheet's `@page` rule), then every top-level
+/// `@page` rule of the document in order, each `size` and `margin` declaration replacing what
+/// came before (so the last one wins, a `size` kept when a later rule only sets margins).
+///
+/// The engine needs the numbers itself: WebKit takes the paper from the print job and ignores
+/// `@page { size }`. Its margins it takes from the `@page` rule as well, side by side, and only
+/// the sides the rule does not set come from the print job; they are not added to each other.
+/// So the margins passed on are the same ones the page asks for. Values this cannot read (`em`,
+/// `%`, `calc()`) or that make no sense (a paper under 1 inch, margins that leave no room) are
+/// skipped, as if they were not there.
+pub(crate) fn page_geometry(html: &str, style: PdfStyle) -> PageGeometry {
+    let mut g = style.geometry();
+    for body in page_rule_bodies(&style_text(html)) {
+        for (name, value) in declarations(&body) {
+            let mut next = g;
+            let ok = match name.as_str() {
+                "size" => parse_size(&value, (g.width, g.height)).map(|(w, h)| {
+                    next.width = w;
+                    next.height = h;
+                }),
+                "margin" => parse_margin_shorthand(&value).map(|m| next.margins = m),
+                "margin-top" => parse_length(&value).map(|v| next.margins.top = v),
+                "margin-right" => parse_length(&value).map(|v| next.margins.right = v),
+                "margin-bottom" => parse_length(&value).map(|v| next.margins.bottom = v),
+                "margin-left" => parse_length(&value).map(|v| next.margins.left = v),
+                _ => None,
+            };
+            if ok.is_some() && geometry_is_sane(&next) {
+                g = next;
+            }
+        }
+    }
+    g
+}
+
+/// A paper of 1 to 200 inches either way, and margins that leave at least 1 inch each way.
+fn geometry_is_sane(g: &PageGeometry) -> bool {
+    let m = &g.margins;
+    (72.0..=14400.0).contains(&g.width)
+        && (72.0..=14400.0).contains(&g.height)
+        && [m.top, m.right, m.bottom, m.left]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+        && g.width - m.left - m.right >= 72.0
+        && g.height - m.top - m.bottom >= 72.0
+}
+
+/// The text of every `<style>` element of `html`, in order, without CSS comments.
+fn style_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut css = String::new();
+    let mut from = 0;
+    while let Some(open) = lower[from..].find("<style").map(|i| i + from) {
+        let after = open + "<style".len();
+        // `<styled>` is not a style element.
+        if !lower[after..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c == '/' || c.is_whitespace())
+        {
+            from = after;
+            continue;
+        }
+        let Some(gt) = lower[after..].find('>').map(|i| i + after + 1) else {
+            break;
+        };
+        let end = lower[gt..].find("</style").map_or(html.len(), |i| i + gt);
+        css.push_str(&html[gt..end]);
+        css.push('\n');
+        from = end;
+    }
+    strip_css_comments(&css)
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(i) = rest.find("/*") {
+        out.push_str(&rest[..i]);
+        out.push(' ');
+        rest = match rest[i + 2..].find("*/") {
+            Some(j) => &rest[i + 2 + j + 2..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The text between the braces of every top-level plain `@page` rule (not `@page :first`, not
+/// one inside `@media`), in order.
+fn page_rule_bodies(css: &str) -> Vec<String> {
+    let chars: Vec<char> = css.chars().collect();
+    let mut bodies = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        // The prelude: up to `{` (a block) or `;` (a statement such as @import), outside quotes.
+        let start = i;
+        let mut quote: Option<char> = None;
+        while i < chars.len() {
+            let c = chars[i];
+            match quote {
+                Some(q) => {
+                    if c == '\\' {
+                        i += 1;
+                    } else if c == q {
+                        quote = None;
+                    }
+                }
+                None => match c {
+                    '"' | '\'' => quote = Some(c),
+                    '{' | ';' | '}' => break,
+                    _ => {}
+                },
+            }
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let prelude: String = chars[start..i].iter().collect();
+        if chars[i] != '{' {
+            i += 1; // `;` or a stray `}`
+            continue;
+        }
+        // The block, up to its matching `}`.
+        let body_start = i + 1;
+        let mut depth = 1;
+        i += 1;
+        let mut quote: Option<char> = None;
+        while i < chars.len() && depth > 0 {
+            let c = chars[i];
+            match quote {
+                Some(q) => {
+                    if c == '\\' {
+                        i += 1;
+                    } else if c == q {
+                        quote = None;
+                    }
+                }
+                None => match c {
+                    '"' | '\'' => quote = Some(c),
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                },
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            break; // an unclosed rule is not a rule
+        }
+        if prelude.trim().eq_ignore_ascii_case("@page") {
+            bodies.push(chars[body_start..i - 1].iter().collect());
+        }
+    }
+    bodies
+}
+
+/// `name: value` pairs (name lower case, `!important` dropped) at the top level of a rule body:
+/// margin boxes (`@top-left { ... }`) inside it are left out.
+fn declarations(body: &str) -> Vec<(String, String)> {
+    let mut flat = String::new();
+    let mut depth = 0;
+    for c in body.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    flat.push(';'); // the margin box ends a declaration
+                }
+            }
+            _ if depth == 0 => flat.push(c),
+            _ => {}
+        }
+    }
+    flat.split(';')
+        .filter_map(|d| {
+            let (name, value) = d.split_once(':')?;
+            let value = value
+                .trim()
+                .trim_end_matches("!important")
+                .trim()
+                .to_ascii_lowercase();
+            Some((name.trim().to_ascii_lowercase(), value))
+        })
+        .collect()
+}
+
+/// A CSS length (`12mm`, `0.5in`, `20pt`, `8px`, `0`) in points; `None` for anything else.
+fn parse_length(token: &str) -> Option<f64> {
+    let t = token.trim().to_ascii_lowercase();
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
+        .unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: f64 = num.parse().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    let per_unit = match unit {
+        "" if n == 0.0 => 1.0,
+        "pt" => 1.0,
+        "px" => 0.75,
+        "in" => 72.0,
+        "mm" => PT_PER_MM,
+        "cm" => PT_PER_MM * 10.0,
+        "q" => PT_PER_MM / 4.0,
+        "pc" => 12.0,
+        _ => return None,
+    };
+    Some(n * per_unit)
+}
+
+/// The `margin` shorthand: one to four lengths, in CSS order (top, right, bottom, left).
+fn parse_margin_shorthand(value: &str) -> Option<Margins> {
+    let v: Vec<f64> = value
+        .split_whitespace()
+        .map(parse_length)
+        .collect::<Option<_>>()?;
+    let (top, right, bottom, left) = match v.as_slice() {
+        [a] => (*a, *a, *a, *a),
+        [a, b] => (*a, *b, *a, *b),
+        [a, b, c] => (*a, *b, *c, *b),
+        [a, b, c, d] => (*a, *b, *c, *d),
+        _ => return None,
+    };
+    Some(Margins {
+        top,
+        right,
+        bottom,
+        left,
+    })
+}
+
+/// The portrait size of a named paper, in whole points.
+fn paper_size(name: &str) -> Option<(f64, f64)> {
+    let mm = |w: f64, h: f64| ((w * PT_PER_MM).round(), (h * PT_PER_MM).round());
+    Some(match name {
+        "a5" => mm(148.0, 210.0),
+        "a4" => mm(210.0, 297.0),
+        "a3" => mm(297.0, 420.0),
+        "b5" => mm(176.0, 250.0),
+        "b4" => mm(250.0, 353.0),
+        "jis-b5" => mm(182.0, 257.0),
+        "jis-b4" => mm(257.0, 364.0),
+        "letter" => (612.0, 792.0),
+        "legal" => (612.0, 1008.0),
+        _ => return None,
+    })
+}
+
+/// The `size` property: `auto`, one or two lengths, a paper name and/or `portrait` /
+/// `landscape`. `current` is what a lone orientation turns. `None` when it is `auto` or not
+/// understood.
+fn parse_size(value: &str, current: (f64, f64)) -> Option<(f64, f64)> {
+    let words: Vec<&str> = value.split_whitespace().collect();
+    let orient = |w: &str| matches!(w, "portrait" | "landscape");
+    let oriented = |(w, h): (f64, f64), how: &str| {
+        let (lo, hi) = (w.min(h), w.max(h));
+        if how == "landscape" {
+            (hi, lo)
+        } else {
+            (lo, hi)
+        }
+    };
+    match words.as_slice() {
+        [o] if orient(o) => Some(oriented(current, o)),
+        [p] => paper_size(p).or_else(|| parse_length(p).map(|l| (l, l))),
+        [a, b] if orient(b) => paper_size(a).map(|p| oriented(p, b)),
+        [a, b] if orient(a) => paper_size(b).map(|p| oriented(p, a)),
+        [a, b] => Some((parse_length(a)?, parse_length(b)?)),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -332,6 +698,57 @@ fn leading_doctype_end(html: &str) -> Option<usize> {
         .flatten()
 }
 
+/// `html` without the `<link>` tags that only tell a browser to contact a server ahead of time:
+/// `preconnect`, `dns-prefetch`, `prefetch`, `preload`, `prerender`. A content security policy
+/// does not cover them, and a looked-up host name (`//secret-words.example.com`) can carry text
+/// out of the computer even when nothing is ever loaded. The helper blocks the loads as well;
+/// these tags are removed so that no hint is acted on at all. A `rel` that uses a character
+/// reference (`dns&#45;prefetch`) is removed too: a real `rel` never needs one.
+pub(crate) fn strip_resource_hints(html: &str) -> String {
+    static LINK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static REL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let link = LINK.get_or_init(|| {
+        // A `<link ...>` tag; quoted attribute values may hold `>`.
+        regex::Regex::new(r#"(?is)<link(?:[\s/](?:[^>"']|"[^"]*"|'[^']*')*)?>"#)
+            .unwrap_or_else(|_| unreachable!("constant pattern"))
+    });
+    let rel = REL.get_or_init(|| {
+        regex::Regex::new(r#"(?is)[\s/"']rel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#)
+            .unwrap_or_else(|_| unreachable!("constant pattern"))
+    });
+    link.replace_all(html, |caps: &regex::Captures| {
+        let tag = &caps[0];
+        let hint = rel.captures_iter(tag).any(|c| {
+            let value = c
+                .get(1)
+                .or_else(|| c.get(2))
+                .or_else(|| c.get(3))
+                .map_or("", |m| m.as_str())
+                .to_ascii_lowercase();
+            value.contains('&')
+                || value.split_ascii_whitespace().any(|t| {
+                    matches!(
+                        t,
+                        "preconnect" | "dns-prefetch" | "prefetch" | "preload" | "prerender"
+                    )
+                })
+        });
+        if hint { String::new() } else { tag.to_owned() }
+    })
+    .into_owned()
+}
+
+/// `html` with a `<!doctype html>` at the start unless it has one. Without a doctype a browser
+/// lays the page out in quirks mode (tables do not inherit the font size, boxes size differently),
+/// and the model writes only body HTML.
+pub(crate) fn with_doctype(html: &str) -> String {
+    if leading_doctype_end(html).is_some() {
+        html.to_owned()
+    } else {
+        format!("<!doctype html>{html}")
+    }
+}
+
 /// A `file://` URL for a local path (spaces and other odd characters escaped).
 pub(crate) fn file_url(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
@@ -369,8 +786,155 @@ pub(crate) fn browser_args(page: &Path, pdf: &Path, profile: &Path) -> Vec<Strin
     ]
 }
 
-/// Print `html` to PDF bytes with the browser at `browser`.
+/// Wait for `child` to end. Cancelling kills it; so does `RENDER_TIMEOUT`.
+async fn wait_for_engine(
+    child: &mut tokio::process::Child,
+    who: &str,
+    cancel: &CancellationToken,
+) -> Result<std::process::ExitStatus, AgentError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            Err(AgentError::Cancelled)
+        }
+        r = tokio::time::timeout(RENDER_TIMEOUT, child.wait()) => match r {
+            Ok(r) => r.map_err(|e| err(format!("{who} failed: {e}"))),
+            Err(_) => {
+                let _ = child.kill().await;
+                Err(err(format!(
+                    "making the PDF took longer than {} seconds and was stopped",
+                    RENDER_TIMEOUT.as_secs()
+                )))
+            }
+        },
+    }
+}
+
+/// The PDF the engine wrote at `pdf`, if the engine succeeded and the file is a whole PDF (starts
+/// with `%PDF`, ends with `%%EOF` in its last kilobyte) of a sane size. Otherwise the error, with
+/// `why` (what the exit status says) and the last lines of the engine's own log. When the engine
+/// failed, whatever file it left is removed first: a part written before a crash is never used.
+fn read_pdf(
+    pdf: &Path,
+    log: &Path,
+    who: &str,
+    why: &str,
+    status: std::process::ExitStatus,
+) -> Result<Vec<u8>, AgentError> {
+    let bytes = if status.success() {
+        std::fs::read(pdf).unwrap_or_default()
+    } else {
+        let _ = std::fs::remove_file(pdf);
+        Vec::new()
+    };
+    let tail_of = &bytes[bytes.len().saturating_sub(1024)..];
+    let complete = tail_of.windows(5).any(|w| w == b"%%EOF");
+    if bytes.is_empty() || !bytes.starts_with(b"%PDF") || !complete {
+        let tail = std::fs::read_to_string(log).unwrap_or_default();
+        let tail: Vec<&str> = tail.lines().rev().take(3).collect();
+        return Err(err(format!(
+            "{who} did not produce a PDF ({why}){}",
+            if tail.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ": {}",
+                    tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+                )
+            }
+        )));
+    }
+    if bytes.len() > MAX_OUTPUT_PDF_BYTES {
+        return Err(err("the PDF came out too large; make the document smaller"));
+    }
+    Ok(bytes)
+}
+
+/// Print `html` (the themed document) to PDF bytes with `engine`.
 async fn render_pdf(
+    engine: &Engine,
+    html: &str,
+    style: PdfStyle,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, AgentError> {
+    match engine {
+        #[cfg(target_os = "macos")]
+        Engine::WebKit(helper) => render_pdf_webkit(helper, html, style, cancel).await,
+        Engine::Chromium(browser) => {
+            let _ = style; // Chromium takes the paper from the page's own `@page` rule
+            render_pdf_chromium(browser, html, cancel).await
+        }
+    }
+}
+
+/// The helper's command-line arguments: the page, the PDF, the paper and the margins (points).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn helper_args(page: &Path, pdf: &Path, g: &PageGeometry) -> Vec<String> {
+    let mut a = vec![page.display().to_string(), pdf.display().to_string()];
+    for v in [
+        g.width,
+        g.height,
+        g.margins.top,
+        g.margins.right,
+        g.margins.bottom,
+        g.margins.left,
+    ] {
+        a.push(format!("{v:.3}"));
+    }
+    a
+}
+
+/// What the helper's exit status means (its own codes, see `crates/emily-pdf-helper`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn helper_exit_reason(status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(0) => "it exited without writing a PDF".into(),
+        Some(1) => "it could not set up the page printer".into(),
+        Some(2) => "the page could not be loaded".into(),
+        Some(3) => "printing failed".into(),
+        Some(4) => "it took too long".into(),
+        Some(n) => format!("exit status {n}"),
+        None => format!("it stopped unexpectedly ({status})"),
+    }
+}
+
+/// Print `html` with the WebKit helper: the page in a private folder, the paper and margins on
+/// the command line, a PDF back (or an error with the helper's last words).
+#[cfg(target_os = "macos")]
+async fn render_pdf_webkit(
+    helper: &Path,
+    html: &str,
+    style: PdfStyle,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, AgentError> {
+    let dir = PrivateDir::new().map_err(|e| err(format!("could not make a temp folder: {e}")))?;
+    let page = dir.0.join("page.html");
+    let pdf = dir.0.join("out.pdf");
+    let log = dir.0.join("helper.log");
+    std::fs::write(&page, with_csp(html))?;
+    let log_file = std::fs::File::create(&log)?;
+    let mut cmd = tokio::process::Command::new(helper);
+    cmd.args(helper_args(&page, &pdf, &page_geometry(html, style)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_file))
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| err(format!("could not start the PDF helper: {e}")))?;
+    let status = wait_for_engine(&mut child, "the PDF helper", cancel).await?;
+    read_pdf(
+        &pdf,
+        &log,
+        "the PDF helper",
+        &helper_exit_reason(status),
+        status,
+    )
+}
+
+/// Print `html` to PDF bytes with the browser at `browser`.
+async fn render_pdf_chromium(
     browser: &Path,
     html: &str,
     cancel: &CancellationToken,
@@ -392,43 +956,14 @@ async fn render_pdf(
     let mut child = cmd
         .spawn()
         .map_err(|e| err(format!("could not start the browser: {e}")))?;
-    let status = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            let _ = child.kill().await;
-            return Err(AgentError::Cancelled);
-        }
-        r = tokio::time::timeout(RENDER_TIMEOUT, child.wait()) => match r {
-            Ok(r) => r.map_err(|e| err(format!("the browser failed: {e}")))?,
-            Err(_) => {
-                let _ = child.kill().await;
-                return Err(err(format!(
-                    "making the PDF took longer than {} seconds and was stopped",
-                    RENDER_TIMEOUT.as_secs()
-                )));
-            }
-        },
-    };
-    let bytes = std::fs::read(&pdf).unwrap_or_default();
-    if bytes.is_empty() || !bytes.starts_with(b"%PDF") {
-        let tail = std::fs::read_to_string(&log).unwrap_or_default();
-        let tail: Vec<&str> = tail.lines().rev().take(3).collect();
-        return Err(err(format!(
-            "the browser did not produce a PDF (exit status {status}){}",
-            if tail.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    ": {}",
-                    tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
-                )
-            }
-        )));
-    }
-    if bytes.len() > MAX_OUTPUT_PDF_BYTES {
-        return Err(err("the PDF came out too large; make the document smaller"));
-    }
-    Ok(bytes)
+    let status = wait_for_engine(&mut child, "the browser", cancel).await?;
+    read_pdf(
+        &pdf,
+        &log,
+        "the browser",
+        &format!("exit status {status}"),
+        status,
+    )
 }
 
 /// Renders HTML to a PDF file in the workspace (or, with [`FileOps`], under the home folder).
@@ -552,9 +1087,9 @@ impl Tool for MakePdf {
         }
         let html_size = size_text(html.len());
         // The theme goes in last: it is not the model's text, so it does not count against it.
-        let html = with_theme(&html, style);
+        let html = with_doctype(&strip_resource_hints(&with_theme(&html, style)));
         // Fail before anybody is asked when nothing can render it.
-        let browser = find_browser()?;
+        let engine = find_engine()?;
         let shown = match &self.0 {
             Some(ops) => ops.show(ctx, &full),
             None => display_rel(&ctx.workspace, &full),
@@ -568,7 +1103,8 @@ impl Tool for MakePdf {
         };
         let job = PdfJob {
             ops: self.0.clone(),
-            browser,
+            engine,
+            style,
             html,
             full,
             shown,
@@ -639,7 +1175,8 @@ impl MakePdf {
 /// One PDF to make: render the page, then put the bytes at `full`.
 struct PdfJob {
     ops: Option<FileOps>,
-    browser: PathBuf,
+    engine: Engine,
+    style: PdfStyle,
     html: String,
     full: PathBuf,
     shown: String,
@@ -650,7 +1187,7 @@ struct PdfJob {
 impl PdfJob {
     /// Render and write; the text for the model (or the user) afterwards.
     async fn run(self, cancel: &CancellationToken) -> Result<String, AgentError> {
-        let bytes = render_pdf(&self.browser, &self.html, cancel).await?;
+        let bytes = render_pdf(&self.engine, &self.html, self.style, cancel).await?;
         let len = bytes.len();
         let shown = &self.shown;
         let written = file_write::write_bytes(
@@ -764,6 +1301,58 @@ mod tests {
         let d = with_csp("  \n<!DOCTYPE HTML><!-- <head> --><p>x</p>");
         assert!(d.starts_with("  \n<!DOCTYPE HTML><meta http-equiv"), "{d}");
         assert!(d.ends_with("<!-- <head> --><p>x</p>"), "{d}");
+    }
+
+    #[test]
+    fn a_document_without_a_doctype_gets_one_and_the_policy_still_comes_first_after_it() {
+        assert_eq!(with_doctype("<p>x</p>"), "<!doctype html><p>x</p>");
+        for has in [
+            "<!doctype html><p>x</p>",
+            "  <!DOCTYPE HTML PUBLIC \"x\"><p>x</p>",
+        ] {
+            assert_eq!(with_doctype(has), has);
+        }
+        let page = with_csp(&with_doctype(&with_theme("<p>x</p>", PdfStyle::Cv)));
+        assert!(
+            page.starts_with("<!doctype html><meta http-equiv=\"Content-Security-Policy\""),
+            "{page}"
+        );
+    }
+
+    #[test]
+    fn connection_hints_are_removed_and_other_links_stay() {
+        let hints = [
+            "<link rel=preconnect href=//a.example>",
+            "<LINK REL=\"DNS-Prefetch\" href='//a.example'>",
+            "<link href=\"//a.example\" rel='prefetch'>",
+            "<link rel = \"stylesheet preload\" href=x>",
+            "<link/rel=prerender href=//a.example>",
+            "<link rel=preload as=image href=\"http://a.example/x?a>b\">",
+            "<link rel=\"dns&#45;prefetch\" href=//a.example>",
+            "<link\nrel=dns-prefetch\nhref=//a.example\n>",
+            "<link href=x data-x='rel=y' rel=preconnect>",
+        ];
+        for h in hints {
+            let out = strip_resource_hints(&format!("<p>a</p>{h}<p>b</p>"));
+            assert_eq!(out, "<p>a</p><p>b</p>", "{h}");
+        }
+        for keep in [
+            "<link rel=stylesheet href=x.css>",
+            "<link rel=icon href=x>",
+            "<link href=x>",
+            "<a href=#preload>rel=preload</a>",
+            "<p>link rel=preconnect</p>",
+            "<linked rel=preconnect>",
+        ] {
+            assert_eq!(strip_resource_hints(keep), keep);
+        }
+        // Several tags in one document: only the hints go.
+        assert_eq!(
+            strip_resource_hints(
+                "<head><link rel=icon href=i><link rel=preconnect href=//a><link rel=stylesheet href=s></head>"
+            ),
+            "<head><link rel=icon href=i><link rel=stylesheet href=s></head>"
+        );
     }
 
     #[test]
@@ -1007,7 +1596,9 @@ mod tests {
         assert!(CSP_META.contains("style-src 'unsafe-inline'"));
         // Slides: a 16:9 page per section.
         let slides = with_theme("<section>a</section><section>b</section>", PdfStyle::Slides);
-        assert!(slides.contains("13.333in 7.5in") && slides.contains("page-break-after: always"));
+        assert!(
+            slides.contains("size: 960pt 540pt") && slides.contains("page-break-after: always")
+        );
     }
 
     #[test]
@@ -1034,19 +1625,368 @@ mod tests {
         assert!(spec.description.len() < 1400, "{}", spec.description.len());
     }
 
-    /// Needs Google Chrome (or Edge, Brave, Chromium) and macOS; opens no window. Run with
-    /// `cargo test -p emily-agent pdf_round_trip -- --ignored`.
+    #[test]
+    fn the_content_security_policy_is_exactly_this() {
+        assert_eq!(
+            CSP_META,
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+             style-src 'unsafe-inline'; img-src data:; font-src data:\">"
+        );
+    }
+
+    #[test]
+    fn each_style_has_the_geometry_of_its_own_page_rule() {
+        // The numbers handed to the engine must be what the stylesheet asks for: read the
+        // stylesheet back with the parser, starting from a different style's defaults.
+        for style in [
+            PdfStyle::Report,
+            PdfStyle::Cv,
+            PdfStyle::Letter,
+            PdfStyle::Slides,
+        ] {
+            let doc = format!("<style>{}</style>", style.css());
+            let other = if style == PdfStyle::Slides {
+                PdfStyle::Report
+            } else {
+                PdfStyle::Slides
+            };
+            let parsed = page_geometry(&doc, other);
+            let want = style.geometry();
+            let close = |a: f64, b: f64| (a - b).abs() < 0.01;
+            assert!(
+                close(parsed.width, want.width) && close(parsed.height, want.height),
+                "{style:?}: {parsed:?} vs {want:?}"
+            );
+            let (p, w) = (parsed.margins, want.margins);
+            assert!(
+                close(p.top, w.top)
+                    && close(p.right, w.right)
+                    && close(p.bottom, w.bottom)
+                    && close(p.left, w.left),
+                "{style:?}: {parsed:?} vs {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_document_without_a_page_rule_gets_its_styles_geometry() {
+        for style in [
+            PdfStyle::Report,
+            PdfStyle::Cv,
+            PdfStyle::Letter,
+            PdfStyle::Slides,
+        ] {
+            assert_eq!(page_geometry("<p>hi</p>", style), style.geometry());
+        }
+        let r = page_geometry("<p>hi</p>", PdfStyle::Report);
+        assert_eq!((r.width, r.height), (595.0, 842.0));
+        let s = page_geometry("<section>a</section>", PdfStyle::Slides);
+        assert_eq!((s.width, s.height), (960.0, 540.0));
+        assert_eq!(s.margins, Margins::all(0.0));
+    }
+
+    #[test]
+    fn the_last_page_rule_wins_declaration_by_declaration() {
+        let themed = with_theme(
+            "<style>@page { margin: 10mm 5mm }</style><p>x</p>",
+            PdfStyle::Report,
+        );
+        let g = page_geometry(&themed, PdfStyle::Report);
+        // The theme says A4 and 20mm, the document's later rule only the margins.
+        assert_eq!((g.width, g.height), (595.0, 842.0));
+        let mm = |v: f64| v / PT_PER_MM;
+        assert!((mm(g.margins.top) - 10.0).abs() < 0.01, "{g:?}");
+        assert!((mm(g.margins.right) - 5.0).abs() < 0.01, "{g:?}");
+        assert!((mm(g.margins.bottom) - 10.0).abs() < 0.01, "{g:?}");
+        assert!((mm(g.margins.left) - 5.0).abs() < 0.01, "{g:?}");
+        // Two rules in the document: the later one wins, per property.
+        let g = page_geometry(
+            "<style>@page { size: A5; margin-top: 1in } @page { size: letter landscape; \
+             margin-left: 36pt !important }</style>",
+            PdfStyle::Cv,
+        );
+        assert_eq!((g.width, g.height), (792.0, 612.0));
+        assert_eq!(g.margins.top, 72.0);
+        assert_eq!(g.margins.left, 36.0);
+        assert!((g.margins.right - 14.0 * PT_PER_MM).abs() < 0.001, "{g:?}");
+    }
+
+    #[test]
+    fn page_sizes_in_every_notation() {
+        let size = |v: &str| {
+            let g = page_geometry(
+                &format!("<style>@page {{ size: {v}; margin: 0 }}</style>"),
+                PdfStyle::Report,
+            );
+            (g.width, g.height)
+        };
+        assert_eq!(size("A4"), (595.0, 842.0));
+        assert_eq!(size("a4 landscape"), (842.0, 595.0));
+        assert_eq!(size("landscape A4"), (842.0, 595.0));
+        assert_eq!(size("A5"), (420.0, 595.0));
+        assert_eq!(size("letter"), (612.0, 792.0));
+        assert_eq!(size("legal portrait"), (612.0, 1008.0));
+        assert_eq!(size("13.333in 7.5in"), (13.333 * 72.0, 540.0));
+        assert_eq!(size("960px 540px"), (720.0, 405.0));
+        assert_eq!(size("200mm"), (200.0 * PT_PER_MM, 200.0 * PT_PER_MM));
+        // A lone orientation turns the style's paper.
+        assert_eq!(size("landscape"), (842.0, 595.0));
+        assert_eq!(size("portrait"), (595.0, 842.0));
+        // Not understood, or silly: the style's own paper stays.
+        for odd in [
+            "auto",
+            "banana",
+            "10em 10em",
+            "50% 50%",
+            "10pt 10pt",
+            "1in 1000in",
+        ] {
+            assert_eq!(size(odd), (595.0, 842.0), "{odd}");
+        }
+    }
+
+    #[test]
+    fn margins_in_every_notation_and_silly_ones_are_ignored() {
+        let m = |v: &str| {
+            page_geometry(
+                &format!("<style>@page {{ margin: {v} }}</style>"),
+                PdfStyle::Slides,
+            )
+            .margins
+        };
+        assert_eq!(m("0"), Margins::all(0.0));
+        assert_eq!(m("36pt"), Margins::all(36.0));
+        assert_eq!(
+            m("1in 2in"),
+            Margins {
+                top: 72.0,
+                right: 144.0,
+                bottom: 72.0,
+                left: 144.0
+            }
+        );
+        assert_eq!(
+            m("1in 2in 3in"),
+            Margins {
+                top: 72.0,
+                right: 144.0,
+                bottom: 216.0,
+                left: 144.0
+            }
+        );
+        assert_eq!(
+            m("10pt 20pt 30pt 40pt"),
+            Margins {
+                top: 10.0,
+                right: 20.0,
+                bottom: 30.0,
+                left: 40.0
+            }
+        );
+        // Units that cannot be turned into points here, negative margins, and margins that
+        // leave no room are skipped: the style's margins (none, for slides) stay.
+        for odd in [
+            "2em",
+            "5%",
+            "auto",
+            "-10pt",
+            "calc(1in + 2pt)",
+            "400pt",
+            "1in 2in 3in 4in 5in",
+        ] {
+            assert_eq!(m(odd), Margins::all(0.0), "{odd}");
+        }
+    }
+
+    #[test]
+    fn page_rules_are_found_only_where_css_puts_them() {
+        let size_of = |css: &str| {
+            let g = page_geometry(&format!("<style>{css}</style>"), PdfStyle::Cv);
+            (g.width, g.height)
+        };
+        // Inside @media, in a comment, a named or first-page rule, or in a string: not top level.
+        assert_eq!(
+            size_of("@media print { @page { size: A5 } }"),
+            (595.0, 842.0)
+        );
+        assert_eq!(
+            size_of("/* @page { size: A5 } */ p{color:red}"),
+            (595.0, 842.0)
+        );
+        assert_eq!(size_of("@page :first { size: A5 }"), (595.0, 842.0));
+        assert_eq!(size_of("@page wide { size: A5 }"), (595.0, 842.0));
+        assert_eq!(
+            size_of("p::after { content: \"@page { size: A5 }\" }"),
+            (595.0, 842.0)
+        );
+        // After other rules, and with a margin box inside, it is found.
+        assert_eq!(
+            size_of(
+                "p { color: red } @import 'x.css'; @PAGE { size: A5; @top-left { content: \"}\" } }"
+            ),
+            (420.0, 595.0)
+        );
+        // A rule that is never closed is not a rule.
+        assert_eq!(size_of("@page { size: A5"), (595.0, 842.0));
+        // `<styled>` is not a style element; a real one after it is read.
+        let g = page_geometry(
+            "<styled>@page { size: A3 }</styled><STYLE media=print>@page { size: A5 }</STYLE>",
+            PdfStyle::Cv,
+        );
+        assert_eq!((g.width, g.height), (420.0, 595.0));
+    }
+
+    #[test]
+    fn the_helper_gets_the_page_the_pdf_and_the_numbers() {
+        let g = PdfStyle::Slides.geometry();
+        let a = helper_args(Path::new("/t/page.html"), Path::new("/t/out.pdf"), &g);
+        assert_eq!(
+            a,
+            [
+                "/t/page.html",
+                "/t/out.pdf",
+                "960.000",
+                "540.000",
+                "0.000",
+                "0.000",
+                "0.000",
+                "0.000"
+            ]
+        );
+        let r = helper_args(
+            Path::new("/t/p.html"),
+            Path::new("/t/o.pdf"),
+            &PdfStyle::Report.geometry(),
+        );
+        assert_eq!(&r[2..4], ["595.000", "842.000"]);
+        assert_eq!(&r[4..], ["56.693", "56.693", "56.693", "56.693"]);
+    }
+
+    #[test]
+    fn the_helper_is_looked_for_in_a_fixed_order() {
+        let exe = Path::new("/Applications/Emily.app/Contents/MacOS/emily");
+        assert_eq!(
+            helper_candidates(Some("/opt/h"), Some(exe)),
+            [
+                PathBuf::from("/opt/h"),
+                PathBuf::from("/Applications/Emily.app/Contents/MacOS/emily-pdf-helper"),
+            ]
+        );
+        // No (or an empty) variable: just the sibling.
+        for env in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                helper_candidates(env, Some(exe)),
+                [PathBuf::from(
+                    "/Applications/Emily.app/Contents/MacOS/emily-pdf-helper"
+                )]
+            );
+        }
+        // A cargo test runs from below target/<profile> (deps, or build/<pkg>/<hash>/out):
+        // the profile folder is searched too.
+        for test_exe in [
+            "/w/target/debug/deps/emily_agent-1a2b",
+            "/w/target/debug/build/emily-agent/ab12/out/emily_agent-1a2b",
+        ] {
+            let test_exe = Path::new(test_exe);
+            let c = helper_candidates(Some("/opt/h"), Some(test_exe));
+            assert_eq!(c.len(), 3, "{c:?}");
+            assert_eq!(c[0], Path::new("/opt/h"));
+            assert_eq!(c[1], test_exe.parent().unwrap().join("emily-pdf-helper"));
+            assert_eq!(c[2], Path::new("/w/target/debug/emily-pdf-helper"));
+        }
+        // A release app bundle does not look further up than its own folder.
+        assert_eq!(helper_candidates(None, Some(exe)).len(), 1);
+        assert!(helper_candidates(None, None).is_empty());
+        // The first one that exists wins.
+        let c = helper_candidates(
+            Some("/opt/h"),
+            Some(Path::new("/w/target/release/deps/emily_agent-1a2b")),
+        );
+        let second = c[1].clone();
+        assert_eq!(pick_browser(&c, |p| p == second || p == c[2]), Some(second));
+    }
+
+    #[test]
+    fn chromium_on_the_mac_only_when_asked() {
+        assert!(wants_chromium(Some("chromium")));
+        assert!(wants_chromium(Some(" Chromium ")));
+        assert!(!wants_chromium(Some("webkit")));
+        assert!(!wants_chromium(Some("")));
+        assert!(!wants_chromium(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_helpers_exit_codes_are_explained() {
+        use std::os::unix::process::ExitStatusExt;
+        let why = |code: i32| helper_exit_reason(std::process::ExitStatus::from_raw(code << 8));
+        assert!(why(2).contains("loaded"));
+        assert!(why(3).contains("printing"));
+        assert!(why(4).contains("too long"));
+        assert!(why(9).contains("exit status 9"));
+        // Killed by a signal.
+        assert!(helper_exit_reason(std::process::ExitStatus::from_raw(9)).contains("unexpectedly"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pdf_that_is_not_one_is_reported_with_the_engines_last_words() {
+        use std::os::unix::process::ExitStatusExt;
+        let ok = std::process::ExitStatus::from_raw(0);
+        let failed = std::process::ExitStatus::from_raw(3 << 8);
+        let tmp = TempDir::new("readpdfcheck");
+        let pdf = tmp.path().join("out.pdf");
+        let log = tmp.path().join("log");
+        std::fs::write(&log, "a\nb\nc\nd\n").unwrap();
+        let e = read_pdf(&pdf, &log, "the PDF helper", "printing failed", failed)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "the PDF helper did not produce a PDF (printing failed): b | c | d"
+        );
+        std::fs::write(&pdf, "<html>").unwrap();
+        assert!(read_pdf(&pdf, &log, "x", "y", ok).is_err());
+        // Starts like a PDF but was cut off (no %%EOF): not accepted.
+        std::fs::write(&pdf, b"%PDF-1.4 ok").unwrap();
+        assert!(read_pdf(&pdf, &log, "x", "y", ok).is_err());
+        // %%EOF only far from the end does not count either.
+        let mut far = b"%PDF-1.4\n%%EOF\n".to_vec();
+        far.extend(vec![b' '; 2000]);
+        std::fs::write(&pdf, &far).unwrap();
+        assert!(read_pdf(&pdf, &log, "x", "y", ok).is_err());
+        // A whole one is.
+        std::fs::write(&pdf, b"%PDF-1.4 ok\n%%EOF\n").unwrap();
+        assert_eq!(
+            read_pdf(&pdf, &log, "x", "y", ok).unwrap(),
+            b"%PDF-1.4 ok\n%%EOF\n"
+        );
+        // A whole-looking file left by an engine that then failed is removed and not used.
+        let e = read_pdf(&pdf, &log, "the PDF helper", "it crashed", failed)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("did not produce a PDF (it crashed)"), "{e}");
+        assert!(!pdf.exists());
+    }
+
+    /// Makes real PDFs with the WebKit helper (built with the workspace: `cargo test
+    /// --workspace`, or `cargo build -p emily-pdf-helper` first) and reads them back with PDFKit.
+    /// Opens no window.
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    #[ignore = "needs an installed Chromium browser"]
-    async fn pdf_round_trip_through_chrome_and_pdfkit() {
+    async fn pdf_round_trip_through_webkit_and_pdfkit() {
+        assert!(
+            find_helper().is_some(),
+            "the PDF helper is not built: run `cargo build -p emily-pdf-helper`"
+        );
+        assert!(matches!(find_engine(), Ok(Engine::WebKit(_))));
         let tmp = TempDir::new("pdfround");
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let ctx = test_ctx(&ws);
         let html = "<!doctype html><html><head><meta charset=utf-8><style>@page { size: A4; margin: 14mm } \
                     body { font-family: sans-serif }</style></head><body><h1>Jane Example</h1>\
-                    <p>Rust engineer. Café résumé.</p><div style=\"page-break-before: always\">\
+                    <p>Rust engineer. Caf\u{e9} r\u{e9}sum\u{e9}.</p><div style=\"page-break-before: always\">\
                     <p>Second page: skills</p></div><script>document.body.innerHTML='SCRIPT RAN'</script>\
                     <img src=\"http://example.invalid/x.png\"></body></html>";
         let out = MakePdf(None)
@@ -1067,6 +2007,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Second page: skills"), "{text}");
+        assert!(text.contains("Caf\u{e9}"), "{text}");
         // The script did not run.
         assert!(!text.contains("SCRIPT RAN"), "{text}");
         // A second make without overwrite is refused; with it the file is replaced.
@@ -1089,6 +2030,24 @@ mod tests {
             .await
             .unwrap();
         assert!(text.contains("New") && !text.contains("Jane"), "{text}");
+        // Slides: three sections, three pages.
+        let slides = MakePdf(None)
+            .call(
+                json!({"path": "s.pdf", "style": "slides",
+                       "html": "<section><h1>One</h1></section><section><h1>Two</h1></section><section><h1>Three</h1></section>"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(slides.starts_with("Made s.pdf"), "{slides}");
+        let text = ReadDoc(None)
+            .call(json!({"path": "s.pdf"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            text.contains("--- page 3 ---") && !text.contains("--- page 4 ---"),
+            "{text}"
+        );
         // No leftovers of the private temp folder.
         let leftovers = std::fs::read_dir(std::env::temp_dir())
             .unwrap()
@@ -1100,5 +2059,28 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    /// The Chromium engine, for the comparison (`EMILY_PDF_ENGINE=chromium`): needs Google Chrome
+    /// (or Edge, Brave, Chromium). Run with `cargo test -p emily-agent chromium_round_trip --
+    /// --ignored`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "needs an installed Chromium browser"]
+    async fn chromium_round_trip_prints_two_pages() {
+        let browser = find_browser().unwrap();
+        let html = with_theme(
+            "<p>Rust engineer.</p><div style=\"page-break-before: always\"><p>Second page</p></div>",
+            PdfStyle::Report,
+        );
+        let bytes = render_pdf(
+            &Engine::Chromium(browser),
+            &html,
+            PdfStyle::Report,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(bytes.starts_with(b"%PDF"));
     }
 }

@@ -8,7 +8,8 @@
 #
 # Honors CARGO_TARGET_DIR. The binary links whisper.cpp and sherpa-onnx statically, so there
 # are no dylibs to copy. Started with no arguments the bundle's binary behaves like `emily run`,
-# so double-clicking Emily.app just works.
+# so double-clicking Emily.app just works. Next to it, in Contents/MacOS, goes emily-pdf-helper
+# (prints PDFs with the WebKit of macOS for make_pdf), signed like emily, but with no entitlements.
 #
 # The app icon is assets/Emily.icns (made by scripts/make-icons.sh from the icon drawn in code);
 # without it, the binary draws it (`emily icon-set`) and iconutil packs it.
@@ -50,17 +51,22 @@ done
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 target_dir="${CARGO_TARGET_DIR:-$root/target}"
 binary="$target_dir/release/emily"
+helper="$target_dir/release/emily-pdf-helper"
 dist="${out_dir:-$root/dist}"
 app="$dist/$APP_NAME.app"
 
 if [[ "$skip_build" -eq 0 ]]; then
-    echo "==> cargo build --release -p emily"
+    echo "==> cargo build --release -p emily -p emily-pdf-helper"
     mkdir -p "$target_dir/release/deps" # the sherpa-rs build script expects it to exist
-    (cd "$root" && cargo build --release -p emily)
+    (cd "$root" && cargo build --release -p emily -p emily-pdf-helper)
 fi
 
 if [[ ! -x "$binary" ]]; then
     echo "error: $binary not found; run without --skip-build" >&2
+    exit 1
+fi
+if [[ ! -x "$helper" ]]; then
+    echo "error: $helper not found; run without --skip-build" >&2
     exit 1
 fi
 
@@ -77,6 +83,8 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/emily"
 chmod 755 "$app/Contents/MacOS/emily"
+cp "$helper" "$app/Contents/MacOS/emily-pdf-helper"
+chmod 755 "$app/Contents/MacOS/emily-pdf-helper"
 
 echo "==> drawing the app icon"
 icon_key=""
@@ -138,26 +146,31 @@ if [[ -z "$id" ]]; then
     id="$(security find-identity -v -p codesigning 2> /dev/null \
         | awk '/Apple Development/ { print $2; exit }')"
 fi
+# `sign` is the common part; `entitle` is added for emily and the bundle only (the helper gets
+# the hardened runtime but no entitlements: it loads no outside libraries).
+entitle=()
 if [[ -n "$id" && "$id" != "-" ]]; then
     echo "==> signing with identity $id"
     if [[ "$id" == "Developer ID"* ]]; then
         # Ready for notarization (see make-dmg.sh): hardened runtime and a secure timestamp.
         # The entitlement lets the hardened runtime dlopen VOICEVOX's libraries, which are
         # downloaded later and signed by someone else (see scripts/entitlements.plist).
-        sign=(codesign --force --sign "$id" --identifier "$BUNDLE_ID" --options runtime --timestamp
-            --entitlements "$root/scripts/entitlements.plist")
+        sign=(codesign --force --sign "$id" --options runtime --timestamp)
+        entitle=(--entitlements "$root/scripts/entitlements.plist")
     else
-        sign=(codesign --force --sign "$id" --identifier "$BUNDLE_ID" --timestamp=none)
+        sign=(codesign --force --sign "$id" --timestamp=none)
     fi
     signed="a stable identity"
 else
     echo "==> signing ad-hoc (set EMILY_SIGN_ID, or install an Apple Development certificate,"
     echo "    to avoid permission prompts after every rebuild)"
-    sign=(codesign --force --sign - --identifier "$BUNDLE_ID")
+    sign=(codesign --force --sign -)
     signed="an ad-hoc signature"
 fi
-"${sign[@]}" "$app/Contents/MacOS/emily"
-"${sign[@]}" "$app"
+# Every executable inside the bundle first (same identity), then the bundle.
+"${sign[@]}" ${entitle[@]+"${entitle[@]}"} --identifier "$BUNDLE_ID" "$app/Contents/MacOS/emily"
+"${sign[@]}" --identifier "$BUNDLE_ID.pdf-helper" "$app/Contents/MacOS/emily-pdf-helper"
+"${sign[@]}" ${entitle[@]+"${entitle[@]}"} --identifier "$BUNDLE_ID" "$app"
 codesign --verify --strict --verbose=1 "$app"
 
 cat << DONE

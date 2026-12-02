@@ -36,7 +36,75 @@ pub enum PdfStyle {
     Slides,
 }
 
+/// Page margins in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Margins {
+    /// Top margin.
+    pub top: f64,
+    /// Right margin.
+    pub right: f64,
+    /// Bottom margin.
+    pub bottom: f64,
+    /// Left margin.
+    pub left: f64,
+}
+
+impl Margins {
+    /// The same margin on all four sides.
+    pub const fn all(v: f64) -> Self {
+        Self {
+            top: v,
+            right: v,
+            bottom: v,
+            left: v,
+        }
+    }
+}
+
+/// Paper size and margins of a PDF page, in points (1/72 inch).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageGeometry {
+    /// Paper width.
+    pub width: f64,
+    /// Paper height.
+    pub height: f64,
+    /// Margins.
+    pub margins: Margins,
+}
+
+/// Points in a millimetre.
+pub const PT_PER_MM: f64 = 72.0 / 25.4;
+/// A4 in whole points (595.28 x 841.89 rounded, as PDF viewers show it).
+pub const A4_PT: (f64, f64) = (595.0, 842.0);
+/// A 16:9 slide (13.333 x 7.5 inches).
+pub const SLIDE_PT: (f64, f64) = (960.0, 540.0);
+
 impl PdfStyle {
+    /// The paper and margins this style's stylesheet asks for: what the PDF engine is told to
+    /// print on. A test keeps it equal to the `@page` rule of [`PdfStyle::css`].
+    pub fn geometry(self) -> PageGeometry {
+        let (width, height, margins) = match self {
+            Self::Report => (A4_PT.0, A4_PT.1, Margins::all(20.0 * PT_PER_MM)),
+            Self::Cv => (A4_PT.0, A4_PT.1, Margins::all(14.0 * PT_PER_MM)),
+            Self::Letter => (
+                A4_PT.0,
+                A4_PT.1,
+                Margins {
+                    top: 25.0 * PT_PER_MM,
+                    right: 25.0 * PT_PER_MM,
+                    bottom: 20.0 * PT_PER_MM,
+                    left: 25.0 * PT_PER_MM,
+                },
+            ),
+            Self::Slides => (SLIDE_PT.0, SLIDE_PT.1, Margins::all(0.0)),
+        };
+        PageGeometry {
+            width,
+            height,
+            margins,
+        }
+    }
+
     /// The style named in a tool call (`None` when the name is not one of the four).
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name.trim().to_ascii_lowercase().as_str() {
@@ -60,6 +128,7 @@ impl PdfStyle {
 }
 
 const REPORT_CSS: &str = "@page { size: A4; margin: 20mm } \
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; orphans: 2; widows: 2 } \
 body { font-family: -apple-system, 'Helvetica Neue', Arial, sans-serif; font-size: 11pt; line-height: 1.45; color: #222 } \
 h1 { font-size: 22pt; color: #1F4E79; margin: 0 0 6mm; border-bottom: 2px solid #1F4E79; padding-bottom: 2mm } \
 h2 { font-size: 15pt; color: #1F4E79; margin: 8mm 0 3mm } \
@@ -74,6 +143,7 @@ code { font-family: Menlo, Consolas, monospace; font-size: 9.5pt; background: #F
 img { max-width: 100% } h1, h2, h3 { page-break-after: avoid } tr, img { page-break-inside: avoid }";
 
 const CV_CSS: &str = "@page { size: A4; margin: 14mm } \
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; orphans: 2; widows: 2 } \
 body { font-family: -apple-system, 'Helvetica Neue', Arial, sans-serif; font-size: 10pt; line-height: 1.35; color: #222 } \
 h1 { font-size: 24pt; color: #1F4E79; margin: 0 0 1mm } \
 h2 { font-size: 12pt; text-transform: uppercase; letter-spacing: 0.06em; color: #1F4E79; \
@@ -84,13 +154,16 @@ table { border-collapse: collapse; width: 100% } td, th { padding: 0.5mm 2mm 0.5
 a { color: #1F4E79; text-decoration: none } h2, h3 { page-break-after: avoid } li, tr { page-break-inside: avoid }";
 
 const LETTER_CSS: &str = "@page { size: A4; margin: 25mm 25mm 20mm } \
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; orphans: 2; widows: 2 } \
 body { font-family: Georgia, 'Times New Roman', serif; font-size: 11pt; line-height: 1.5; color: #222 } \
 h1, h2, h3 { font-family: -apple-system, 'Helvetica Neue', Arial, sans-serif; font-size: 12pt; margin: 0 0 3mm } \
 p { margin: 0 0 4mm } ul, ol { margin: 0 0 4mm; padding-left: 7mm } \
 .sender, .date, .address { margin: 0 0 4mm } .sender, .date { text-align: right }";
 
-/// One page per `<section>`, 16:9 (13.333 x 7.5 inches), a title bar, big readable text.
-const SLIDES_CSS: &str = "@page { size: 13.333in 7.5in; margin: 0 } \
+/// One page per `<section>`, 16:9 (960 x 540 points, 13.333 x 7.5 inches), a title bar, big
+/// readable text.
+const SLIDES_CSS: &str = "@page { size: 960pt 540pt; margin: 0 } \
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; orphans: 2; widows: 2 } \
 html, body { margin: 0; padding: 0 } \
 body { font-family: -apple-system, 'Helvetica Neue', Arial, sans-serif; color: #222 } \
 section { box-sizing: border-box; width: 13.333in; height: 7.49in; padding: 0.7in 0.9in; \
@@ -172,7 +245,7 @@ mod tests {
         assert!(b.starts_with("<!DOCTYPE html><style>"));
         assert!(b.ends_with("<p>hi</p>"));
         let c = with_theme("<section><h1>A</h1></section>", PdfStyle::Slides);
-        assert!(c.starts_with("<style>@page { size: 13.333in 7.5in"));
+        assert!(c.starts_with("<style>@page { size: 960pt 540pt"));
         assert!(c.contains("section"));
     }
 
@@ -197,5 +270,35 @@ mod tests {
         ] {
             assert!(s.css().starts_with("@page { size:"), "{s:?}");
         }
+    }
+
+    #[test]
+    fn every_style_prints_its_colours() {
+        for s in [
+            PdfStyle::Report,
+            PdfStyle::Cv,
+            PdfStyle::Letter,
+            PdfStyle::Slides,
+        ] {
+            let css = s.css();
+            assert!(css.contains("-webkit-print-color-adjust: exact"), "{s:?}");
+            assert!(css.contains("; print-color-adjust: exact"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn geometry_of_each_style() {
+        let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+        let r = PdfStyle::Report.geometry();
+        assert_eq!((r.width, r.height), (595.0, 842.0));
+        assert!(near(r.margins.top, 56.693) && near(r.margins.left, 56.693));
+        let c = PdfStyle::Cv.geometry();
+        assert!(near(c.margins.right, 39.685) && near(c.margins.bottom, 39.685));
+        let l = PdfStyle::Letter.geometry();
+        assert!(near(l.margins.top, 70.866) && near(l.margins.left, 70.866));
+        assert!(near(l.margins.bottom, 56.693));
+        let s = PdfStyle::Slides.geometry();
+        assert_eq!((s.width, s.height), (960.0, 540.0));
+        assert_eq!(s.margins, Margins::all(0.0));
     }
 }
