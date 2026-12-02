@@ -277,6 +277,9 @@ the result before you report (read the file back), then name the exact files.\n"
         if has(tools, "delete_file") {
             p.push_str(TRASH_LINE);
         }
+        if has(tools, "cleanup") {
+            p.push_str(CARE_LINE);
+        }
         if has(tools, "edit_file") && has(tools, "search_files") {
             p.push_str(&code_work_section(tools));
         }
@@ -467,6 +470,12 @@ const EXCHANGE_LINE: &str =
 const TRASH_LINE: &str =
     "- delete_file moves to the Trash, and always asks the user first, with the size.\n";
 
+/// The `computer` pack guidance (shared by the prompt and the pack).
+const CARE_LINE: &str = "- For \"how much space\", call `disk_usage` and say its first sentence. Scan with `cleanup` only when\n  \
+asked to free space; clean only what the user agreed to. `cleanup`, `download` and `uninstall_app`\n  \
+always ask the user themselves: never ask first, never repeat the call. Install apps with\n  \
+`brew install --cask` in run_command.\n";
+
 /// How to act on the user's Mac and its apps, for the tools that are offered.
 fn mac_apps_section(tools: &[ToolSpec]) -> String {
     let mut p = format!(
@@ -533,7 +542,7 @@ text has no line breaks (press Return with a key action).\n",
 /// guidance the system prompt carries for these tools when the pack is always on. The system
 /// prompt itself never changes when a pack loads.
 pub(crate) fn pack_guidance(pack: &str, tools: &[ToolSpec]) -> String {
-    use crate::packs::{APPS, CONTROL, FILES_ADMIN, FINANCE};
+    use crate::packs::{APPS, COMPUTER, CONTROL, FILES_ADMIN, FINANCE};
     let mut p = String::new();
     match pack {
         CONTROL => {
@@ -546,6 +555,7 @@ pub(crate) fn pack_guidance(pack: &str, tools: &[ToolSpec]) -> String {
         }
         FINANCE if has(tools, "exchange_rate") => p.push_str(EXCHANGE_LINE),
         FILES_ADMIN if has(tools, "delete_file") => p.push_str(TRASH_LINE),
+        COMPUTER if has(tools, "cleanup") => p.push_str(CARE_LINE),
         _ => {}
     }
     p
@@ -691,8 +701,8 @@ mod tests {
     const TOOLS_CHAR_BUDGET: usize = 15_000;
 
     /// What the default setup offers from the start: the core tools plus the always-on packs
-    /// (none by default).
-    const OFFERED_CHAR_BUDGET: usize = 15_000;
+    /// (by default only `computer`, at most 2,400 characters).
+    const OFFERED_CHAR_BUDGET: usize = 17_500;
 
     /// One on-demand pack's tool list, sent only after `load_tools` added it.
     const PACK_CHAR_BUDGET: usize = 9_000;
@@ -1010,7 +1020,8 @@ mod tests {
             .collect();
         let core_chars = spec_chars(&core);
         assert!(core_chars <= TOOLS_CHAR_BUDGET, "core tools: {core_chars}");
-        // The default setup has no always-on pack, so the offered list is the core.
+        // The default setup's one always-on pack is `computer`, so the offered list is the core
+        // plus its tools.
         let offered_chars = spec_chars(&specs);
         assert!(
             offered_chars <= OFFERED_CHAR_BUDGET,
@@ -1048,6 +1059,32 @@ mod tests {
             let chars = spec_chars(&specs);
             assert!(chars < PACK_CHAR_BUDGET, "{pack}: {chars}");
         }
+    }
+
+    /// The four computer care tools together stay small: they are offered by default.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_computer_pack_stays_within_2400_characters() {
+        let mut cfg = Config::default();
+        cfg.tools.packs.computer = emily_core::config::PackMode::OnDemand;
+        let reg = full_registry(&cfg);
+        let specs = reg.pack_specs("computer");
+        let names: Vec<&str> = specs.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["disk_usage", "cleanup", "download", "uninstall_app"]
+        );
+        let chars = spec_chars(&specs);
+        assert!(chars <= 2_400, "computer pack: {chars}");
+        let guidance = pack_guidance("computer", &specs);
+        assert!(guidance.contains("disk_usage") && guidance.contains("brew install --cask"));
+        // Always on (the default): the tools are offered from the start and the guidance is in
+        // the prompt.
+        let always = Config::default();
+        let reg = full_registry(&always);
+        assert!(reg.get("cleanup").is_some());
+        let prompt = build(&always, &reg.core_specs(), Some(""));
+        assert!(prompt.contains("`disk_usage`"), "{prompt}");
     }
 
     #[test]

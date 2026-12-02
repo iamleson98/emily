@@ -396,7 +396,7 @@ impl FileOps {
     /// Replace the Trash (tests must never trash anything real).
     #[cfg(test)]
     #[cfg_attr(not(all(test, unix)), allow(dead_code))]
-    fn with_trash(mut self, trash: TrashFn) -> Self {
+    pub(crate) fn with_trash(mut self, trash: TrashFn) -> Self {
         self.trash = trash;
         self
     }
@@ -580,10 +580,15 @@ pub fn conversation_tools_with(
     let Some(env) = env else {
         return Vec::new();
     };
+    conversation_tools_for(&FileOps::with_project(env, project))
+}
+
+/// The conversation's file tools, all sharing `ops` (one Trash, one undo journal).
+pub(crate) fn conversation_tools_for(ops: &FileOps) -> Vec<Arc<dyn Tool>> {
     use super::files::{ListFiles, ReadFile, WriteFile};
     use super::project::SetProject;
     use super::search::{FindFiles, SearchFiles};
-    let ops = FileOps::with_project(env, project);
+    let ops = ops.clone();
     vec![
         Arc::new(ReadFile(Some(ops.clone()))),
         Arc::new(WriteFile(Some(ops.clone()))),

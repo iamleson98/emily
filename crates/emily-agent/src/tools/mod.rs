@@ -18,6 +18,9 @@ use timers::TimerRegistry;
 
 pub mod ask_expert;
 pub mod calculate;
+/// Computer care (disk use, clean-up, downloads, uninstalling apps): macOS only for now.
+#[cfg(target_os = "macos")]
+pub mod care;
 pub mod coding_agent;
 pub mod command_policy;
 pub mod command_policy_ps;
@@ -710,15 +713,26 @@ impl ToolRegistry {
             // The conversation's versions of the file tools reach the home folder (asking before
             // any change) and add edit_file, delete_file and move_file; `deep_work`'s sub-agent
             // keeps the workspace-only ones above. Same-name tools replace the ones registered.
-            for tool in file_ops::conversation_tools_with(
-                file_ops::FileEnv::from_env(),
-                reg.project.clone(),
-            ) {
+            let ops = file_ops::FileEnv::from_env()
+                .map(|env| file_ops::FileOps::with_project(env, reg.project.clone()));
+            for tool in ops
+                .as_ref()
+                .map(file_ops::conversation_tools_for)
+                .unwrap_or_default()
+            {
                 if deep.is_some() && tool.spec().name == "write_file" {
                     continue;
                 }
                 pack_tools.register(&mut reg, tool);
             }
+            // Computer care shares the Trash and the undo journal of the file tools.
+            #[cfg(target_os = "macos")]
+            if let Some(ops) = &ops {
+                for tool in care::care_tools(ops, jobs.clone()) {
+                    pack_tools.register(&mut reg, tool);
+                }
+            }
+            // TODO(windows): the computer care tools (disk use, clean-up, downloads, uninstall).
             if let Some(profile) = deep {
                 let mut profile = profile.clone();
                 profile.reasoning_effort = cfg.deep_work_effort();
@@ -1086,6 +1100,9 @@ mod tests {
             "run_command",
             "load_tools",
         ];
+        // The computer pack is always on: computer care is offered on the Mac.
+        #[cfg(target_os = "macos")]
+        expected.extend(["disk_usage", "cleanup", "download", "uninstall_app"]);
         // Without the on-demand packs (control, apps, finance) in the list.
         for left_out in [
             "stock_quote",
@@ -1249,6 +1266,10 @@ mod tests {
         assert!(reg.get("stock_quote").is_some() && reg.get("exchange_rate").is_some());
         assert!(matches!(reg.packs().load("Finance"), Loaded::Already(_)));
         assert!(matches!(reg.packs().load("files_admin"), Loaded::Now(s) if s.len() == 5));
+        // Computer care is always on (macOS) or has no tools yet (elsewhere).
+        #[cfg(target_os = "macos")]
+        assert!(matches!(reg.packs().load("computer"), Loaded::Always));
+        #[cfg(not(target_os = "macos"))]
         assert!(matches!(reg.packs().load("computer"), Loaded::Unavailable));
         assert!(matches!(reg.packs().load("bogus"), Loaded::Unknown));
         reg.reset_session();
@@ -1327,6 +1348,10 @@ mod tests {
         if cfg!(any(target_os = "macos", windows)) {
             expected.push("open_url");
         }
+        // A download reaches the network too.
+        if cfg!(target_os = "macos") {
+            expected.push("download");
+        }
         expected.sort();
         assert_eq!(egress, expected);
         #[cfg(target_os = "macos")]
@@ -1362,8 +1387,9 @@ mod tests {
         reg.packs().load("apps");
         reg.packs().load("control");
         reg.packs().load("finance");
-        // Windows has no iMessage and no Shortcuts tools (4 fewer); one more is load_tools.
-        assert_eq!(reg.len(), if cfg!(windows) { 53 } else { 57 });
+        // Windows has no iMessage and no Shortcuts tools (4 fewer); one more is load_tools. The
+        // four computer care tools are macOS only for now.
+        assert_eq!(reg.len(), if cfg!(windows) { 53 } else { 61 });
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(

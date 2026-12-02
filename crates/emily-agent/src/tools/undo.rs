@@ -40,6 +40,9 @@ const MAX_SNAPSHOT_FILE: usize = 2 * 1024 * 1024;
 /// Changes undone by one call.
 const MAX_COUNT: usize = 5;
 
+/// The `what` of journal entries made by `uninstall_app`.
+const UNINSTALL: &str = "uninstall";
+
 fn err(msg: impl Into<String>) -> AgentError {
     AgentError::tool(msg.into())
 }
@@ -243,6 +246,20 @@ impl UndoJournal {
         });
     }
 
+    /// Like [`UndoJournal::record_trash`], for the app and leftovers `uninstall_app` moved to the
+    /// Trash. Their places (`/Applications`, `~/Library`) are off limits to the file tools, so
+    /// the undo of such an entry is checked by [`UndoRun::check`] in its own way.
+    pub(crate) fn record_care_trash(&self, path: &Path, trashed: Option<PathBuf>, label: &str) {
+        self.push(UndoEntry {
+            id: 0,
+            kind: UndoKind::Trashed { trashed },
+            path: path.to_path_buf(),
+            label: label.to_owned(),
+            what: UNINSTALL,
+            snapshot_bytes: 0,
+        });
+    }
+
     pub(crate) fn record_folders(&self, created: Vec<PathBuf>, label: &str) {
         let Some(deepest) = created.last().cloned() else {
             return;
@@ -335,6 +352,16 @@ impl UndoRun {
     /// Check every path again under the file rules; returns whether they are all in the
     /// workspace.
     fn check(&self) -> Result<bool, AgentError> {
+        // Put back from the Trash into the place `uninstall_app` took it from: only that, and
+        // only when nothing is there now.
+        if self.entry.what == UNINSTALL {
+            if self.entry.path.symlink_metadata().is_ok() {
+                return Err(err(
+                    "something exists at the old place now, so I did not put it back",
+                ));
+            }
+            return Ok(false);
+        }
         let mut inside = true;
         for (path, mode) in self.entry.plan() {
             let r = resolve_user_path(
