@@ -325,19 +325,18 @@ async fn overlay_step(cx: &mut AsyncApp, out: &Out, inputs: crate::orchestrator:
     });
     pause(cx, SETTLE).await;
     let facts = cx.update(|cx| {
-        overlay.with_window(cx, |window| {
-            let shown = native::window_facts(window);
-            // Catch the mouse, then let it through again, reading the style each time.
-            let catching = native::set_passthrough(window, false)
-                && native::window_facts(window)
-                    .and_then(|f| f.ex_style)
-                    .is_some_and(|s| native::overlay_style_ok(s, false));
-            let through = native::set_passthrough(window, true)
-                && native::window_facts(window)
-                    .and_then(|f| f.ex_style)
-                    .is_some_and(|s| native::overlay_style_ok(s, true));
-            (shown, catching && through)
-        })
+        let window = overlay.native_window(cx)?;
+        let shown = native::window_facts(&window);
+        // Catch the mouse, then let it through again, reading the style each time.
+        let catching = native::set_passthrough(&window, false)
+            && native::window_facts(&window)
+                .and_then(|f| f.ex_style)
+                .is_some_and(|s| native::overlay_style_ok(s, false));
+        let through = native::set_passthrough(&window, true)
+            && native::window_facts(&window)
+                .and_then(|f| f.ex_style)
+                .is_some_and(|s| native::overlay_style_ok(s, true));
+        Some((shown, catching && through))
     });
     let broken = overlay.is_broken();
     out.update(|r| {

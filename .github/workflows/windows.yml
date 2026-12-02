@@ -98,7 +98,8 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          cache=$(ls /c/emily-target/release/build/whisper-rs-sys-*/out/build/CMakeCache.txt | head -1)
+          cache=$(ls -t $(find /c/emily-target/release/build -path "*whisper-rs-sys*" -name CMakeCache.txt) | head -1)
+          echo "CMake cache: $cache"
           grep -E "^GGML_(NATIVE|AVX|AVX2|AVX512|FMA|F16C|BMI2):" "$cache" | tee /c/ci-log/flags.txt
           echo "::notice title=whisper.cpp flags::$(tr '\n' ' ' < /c/ci-log/flags.txt)"
           grep -q "^GGML_NATIVE:[A-Z]*=OFF" "$cache"

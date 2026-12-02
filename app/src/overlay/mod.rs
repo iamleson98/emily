@@ -216,10 +216,8 @@ impl Overlay {
         // last one.
         self.draw(now, cx);
         if let Some(live) = &self.live {
-            let shown = live
-                .handle
-                .update(cx, |_, window, _| native::set_visible(window, true));
-            if !matches!(shown, Ok(true)) {
+            let shown = raw(&live.handle, cx).is_some_and(|w| native::set_visible(&w, true));
+            if !shown {
                 tracing::warn!("could not show the overlay window");
             }
         }
@@ -240,10 +238,10 @@ impl Overlay {
         self.next_draw = None;
         if let Some(live) = &mut self.live {
             live.over = false;
-            let _ = live.handle.update(cx, |_, window, _| {
-                native::set_passthrough(window, true);
-                native::set_visible(window, false);
-            });
+            if let Some(w) = raw(&live.handle, cx) {
+                native::set_passthrough(&w, true);
+                native::set_visible(&w, false);
+            }
         }
         // The pointer is no longer over the orb; the next conversation starts from rest.
         self.anim.set_hover(false, Instant::now());
@@ -307,10 +305,8 @@ impl Overlay {
         if over == live.over {
             return;
         }
-        let changed = live
-            .handle
-            .update(cx, |_, window, _| native::set_passthrough(window, !over));
-        if matches!(changed, Ok(true)) {
+        let changed = raw(&live.handle, cx).is_some_and(|w| native::set_passthrough(&w, !over));
+        if changed {
             live.over = over;
             self.anim.set_hover(over, now);
             self.schedule_draw(now);
@@ -349,11 +345,12 @@ impl Overlay {
                 cx.new(|cx| OverlayView::new(frame, look, inputs, name, window, cx))
             })
             .context("could not create the overlay window")?;
-        let (prepared, scale) = handle
+        let (window, scale) = handle
             .update(cx, |_, window, _| {
-                (native::prepare(window), f64::from(window.scale_factor()))
+                (native::Raw::of(window), f64::from(window.scale_factor()))
             })
             .context("could not set up the overlay window")?;
+        let prepared = window.is_some_and(|w| native::prepare(&w));
         if !prepared {
             // A window the mouse cannot pass through would block the apps underneath.
             let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -370,20 +367,25 @@ impl Overlay {
 }
 
 impl Overlay {
-    /// Run `f` on the overlay window, if there is one (the smoke test reads its styles).
-    pub fn with_window<R>(
-        &self,
-        cx: &mut App,
-        f: impl FnOnce(&mut gpui_kit::Window) -> R,
-    ) -> Option<R> {
-        let live = self.live.as_ref()?;
-        live.handle.update(cx, |_, window, _| f(window)).ok()
+    /// The overlay window's raw handle, if there is a window (the smoke test reads its
+    /// styles). Use it at once (see [`native::Raw`]).
+    pub fn native_window(&self, cx: &mut App) -> Option<native::Raw> {
+        raw(&self.live.as_ref()?.handle, cx)
     }
 
     /// Creating the window failed; the overlay stays off.
     pub fn is_broken(&self) -> bool {
         self.broken
     }
+}
+
+/// The raw handle of the overlay window, for the system calls in [`native`], which must run
+/// outside gpui's `update`.
+fn raw(handle: &WindowHandle<OverlayView>, cx: &mut App) -> Option<native::Raw> {
+    handle
+        .update(cx, |_, window, _| native::Raw::of(window))
+        .ok()
+        .flatten()
 }
 
 /// When to redraw, if something changed at `now` and the last redraw was at `last`.

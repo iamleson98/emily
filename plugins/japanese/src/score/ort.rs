@@ -76,19 +76,17 @@ fn api_base() -> Result<*const ApiBase> {
 #[cfg(windows)]
 const RUNTIME_DLL: &str = "onnxruntime.dll";
 
-/// Where to look for [`RUNTIME_DLL`]: next to the program, then one folder up (a test program
-/// in `target\debug\deps` has the speech DLLs in both). Never the system's folders: Windows
-/// may carry an older ONNX Runtime of its own there.
+/// Where to look for [`RUNTIME_DLL`]: next to the program, then a few folders up (a test
+/// program in `target\debug\build\<crate>\<hash>\out` finds the speech DLLs that the build
+/// put in `target\debug`). Never the system's folders: Windows may carry an older ONNX Runtime
+/// of its own there.
 #[cfg(windows)]
 fn runtime_candidates(exe: &Path) -> Vec<std::path::PathBuf> {
-    let Some(dir) = exe.parent() else {
-        return Vec::new();
-    };
-    let mut out = vec![dir.join(RUNTIME_DLL)];
-    if let Some(up) = dir.parent() {
-        out.push(up.join(RUNTIME_DLL));
-    }
-    out
+    exe.ancestors()
+        .skip(1)
+        .take(5)
+        .map(|dir| dir.join(RUNTIME_DLL))
+        .collect()
 }
 
 /// The runtime's `ApiBase`, from `onnxruntime.dll` next to the program. The library is loaded
@@ -472,12 +470,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_runtime_is_looked_for_next_to_the_program_only() {
-        let c = runtime_candidates(Path::new(r"C:\t\debug\deps\x.exe"));
+        let c = runtime_candidates(Path::new(r"C:\t\debug\build\j\h\out\x.exe"));
+        assert_eq!(c[0], Path::new(r"C:\t\debug\build\j\h\out\onnxruntime.dll"));
+        assert_eq!(c[4], Path::new(r"C:\t\debug\onnxruntime.dll"));
+        assert_eq!(c.len(), 5);
         assert_eq!(
-            c,
+            runtime_candidates(Path::new(r"C:\Emily\emily.exe")),
             [
-                Path::new(r"C:\t\debug\deps\onnxruntime.dll"),
-                Path::new(r"C:\t\debug\onnxruntime.dll")
+                Path::new(r"C:\Emily\onnxruntime.dll"),
+                Path::new(r"C:\onnxruntime.dll")
             ]
         );
     }

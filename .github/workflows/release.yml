@@ -125,7 +125,8 @@ jobs:
       - name: Check the whisper.cpp CPU flags
         shell: bash
         run: |
-          cache=$(ls /c/emily-target/release/build/whisper-rs-sys-*/out/build/CMakeCache.txt | head -1)
+          cache=$(ls -t $(find /c/emily-target/release/build -path "*whisper-rs-sys*" -name CMakeCache.txt) | head -1)
+          echo "CMake cache: $cache"
           grep -E "^GGML_(NATIVE|AVX2|AVX512):" "$cache"
           grep -q "^GGML_NATIVE:[A-Z]*=OFF" "$cache"
           grep -q "^GGML_AVX512:[A-Z]*=OFF" "$cache"

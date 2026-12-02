@@ -17,7 +17,31 @@
 
 #![allow(unsafe_code)]
 
-use raw_window_handle::HasWindowHandle;
+use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
+
+/// A window's raw handle, taken out of gpui's `update` so that the system calls here run while
+/// gpui is not busy: Windows answers a style change or a move at once with messages (hit tests)
+/// that gpui handles by borrowing the app, which it cannot do inside `update`.
+///
+/// Use it at once, in the same piece of code that took it from the live window: the event loop
+/// does not run in between, so the window cannot be gone.
+#[derive(Clone, Copy)]
+pub struct Raw(RawWindowHandle);
+
+impl Raw {
+    /// The raw handle of `window`.
+    pub fn of(window: &impl HasWindowHandle) -> Option<Self> {
+        Some(Self(window.window_handle().ok()?.as_raw()))
+    }
+}
+
+impl HasWindowHandle for Raw {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        // SAFETY: the handle was taken from a live gpui window just before (see the type's
+        // note), so it still names that window.
+        Ok(unsafe { WindowHandle::borrow_raw(self.0) })
+    }
+}
 
 /// Can the overlay window be made click-through here? If not, the overlay must not open one:
 /// a transparent window that catches every click would block what is underneath.
