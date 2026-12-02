@@ -132,3 +132,251 @@ fn free_space_drops_a_repeated_unit() {
         "900 megabytes free of 460 gigabytes"
     );
 }
+
+fn limited(fx: &Fx, limit: Duration, big: u64, dup: u64) -> DiskUsage {
+    DiskUsage::with_limits(Arc::clone(&fx.care), limit, big, dup)
+}
+
+#[tokio::test]
+async fn a_walk_that_ran_out_of_time_says_so_and_is_not_remembered() {
+    let fx = fixture(&[]);
+    file(&fx.home.join("Movies/a.mov"), 100_000);
+    let t = limited(&fx, Duration::ZERO, BIG_FILE, DUPLICATE_MIN);
+    let first = t.call(json!({}), &ctx(&fx, 0)).await.unwrap();
+    assert!(
+        first.contains("I stopped measuring after 0 seconds"),
+        "{first}"
+    );
+    assert!(first.contains("Movies not measured"), "{first}");
+    // Not cached: a second call, with time, measures properly.
+    let fast = DiskUsage::new(Arc::clone(&fx.care));
+    let again = fast.call(json!({}), &ctx(&fx, 0)).await.unwrap();
+    assert!(!again.contains("stopped measuring"), "{again}");
+    assert!(again.contains("1. Movies: 1"), "{again}");
+    // A complete answer is remembered.
+    file(&fx.home.join("Zebra/x"), 100_000);
+    assert_eq!(fast.call(json!({}), &ctx(&fx, 0)).await.unwrap(), again);
+}
+
+#[test]
+fn partly_measured_sizes_say_at_least() {
+    let m = Measured {
+        bytes: 5_000_000,
+        partial: true,
+        ..Measured::default()
+    };
+    assert_eq!(size_words(&m), "at least 5 megabytes");
+    let none = Measured {
+        partial: true,
+        ..Measured::default()
+    };
+    assert_eq!(size_words(&none), "not measured");
+    assert_eq!(size_words(&Measured::default()), "0 bytes");
+}
+
+#[tokio::test]
+async fn loose_files_and_report_only_items_are_part_of_the_overview_of_home() {
+    let fx = fixture(&["tmutil", "plutil"]);
+    file(&fx.home.join("notes.txt"), 200_000);
+    file(&fx.home.join("big.zip"), 300_000);
+    file(&fx.home.join("Movies/a.mov"), 100_000);
+    file(&fx.home.join(".cache/huggingface/m.bin"), 400_000);
+    fx.runner.reply(
+        "tmutil listlocalsnapshots /",
+        true,
+        "Snapshots for disk /:\ncom.apple.TimeMachine.2026-12-01-101010.local\n",
+    );
+    let t = DiskUsage::new(Arc::clone(&fx.care));
+    let out = t.call(json!({}), &ctx(&fx, 0)).await.unwrap();
+    assert!(out.contains("Loose files in ~: "), "{out}");
+    assert!(out.contains("(2 files)"), "{out}");
+    assert!(
+        out.contains("Hugging Face models in ~/.cache/huggingface"),
+        "{out}"
+    );
+    assert!(
+        out.contains("1 Time Machine local snapshot (macOS frees these itself"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Free space is what is free right now; macOS may free more by itself."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Copies that share space (clones) may be counted twice."),
+        "{out}"
+    );
+    // The report-only items are for the whole home folder, not a subfolder.
+    let sub = t
+        .call(json!({"path": "~/Movies"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(
+        !sub.contains("Hugging Face") && !sub.contains("Time Machine"),
+        "{sub}"
+    );
+    // Report only: nothing was offered or staged.
+    assert!(fx.reg.question().is_none());
+}
+
+#[tokio::test]
+async fn the_permission_note_comes_once() {
+    let fx = fixture(&[]);
+    file(&fx.home.join("Movies/a.mov"), 100);
+    let t = DiskUsage::new(Arc::clone(&fx.care));
+    let first = t.call(json!({}), &ctx(&fx, 0)).await.unwrap();
+    assert!(
+        first.contains("macOS may ask permission to look in some folders"),
+        "{first}"
+    );
+    fx.care.forget();
+    let second = t.call(json!({}), &ctx(&fx, 0)).await.unwrap();
+    assert!(!second.contains("macOS may ask permission"), "{second}");
+}
+
+#[tokio::test]
+async fn the_overview_leaves_out_optional_lines_before_it_cuts_anything_important() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture(&["osascript"]);
+    for i in 0..40 {
+        file(
+            &fx.home
+                .join(format!("Folder number {i} with a rather long name/f")),
+            1000,
+        );
+    }
+    // A folder macOS would not let me read must still be named.
+    let dir = fx.home.join("Photos");
+    file(&dir.join("x"), 10);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = DiskUsage::new(Arc::clone(&fx.care))
+        .call(json!({}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(out.chars().count() <= MAX_CHARS, "{}", out.chars().count());
+    assert!(
+        out.contains("1 folder macOS would not let me read, not counted: ~/Photos"),
+        "{out}"
+    );
+    assert!(
+        out.starts_with("You have 100 gigabytes free of 460."),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn the_largest_files_are_listed_with_their_last_use() {
+    let fx = fixture(&["mdls"]);
+    file(&fx.home.join("Movies/a.mov"), 3_000_000);
+    file(&fx.home.join("Documents/b.bin"), 2_000_000);
+    file(&fx.home.join("Documents/small.bin"), 10_000);
+    file(&fx.home.join("Library/Caches/huge.bin"), 5_000_000);
+    file(&fx.home.join(".hidden/huge.bin"), 5_000_000);
+    fx.runner
+        .reply("mdls", true, "2025-03-04 10:00:00 +0000\0(null)\0");
+    let t = limited(&fx, LIMIT, 1_000_000, DUPLICATE_MIN);
+    let out = t
+        .call(json!({"action": "largest_files"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("The biggest file is ~/Movies/a.mov, 3"),
+        "{out}"
+    );
+    assert!(out.contains("1. ~/Movies/a.mov: 3"), "{out}");
+    assert!(out.contains("last used 2025-03-04"), "{out}");
+    assert!(out.contains("2. ~/Documents/b.bin: 2"), "{out}");
+    assert!(
+        out.contains("last opened ") && out.contains(" by the file times"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("small.bin") && !out.contains("huge.bin"),
+        "{out}"
+    );
+    assert!(out.contains("use delete_file"), "{out}");
+    assert!(out.chars().count() <= MAX_CHARS);
+    // Nothing is removed or staged by looking.
+    assert!(fx.reg.question().is_none() && fx.trashed.lock().unwrap().is_empty());
+    // Nothing found.
+    let none = limited(&fx, LIMIT, 50_000_000, DUPLICATE_MIN)
+        .call(
+            json!({"action": "largest_files", "path": "~/Documents"}),
+            &ctx(&fx, 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        none.starts_with("I found no files of 50 megabytes or more under ~/Documents"),
+        "{none}"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_files_are_reported_never_removed() {
+    let fx = fixture(&[]);
+    let body = vec![9u8; 3_000_000];
+    for p in [
+        "Downloads/a.iso",
+        "Documents/old/a copy.iso",
+        "Desktop/other.dmg",
+    ] {
+        let path = fx.home.join(p);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &body).unwrap();
+    }
+    file(&fx.home.join("Documents/unique.bin"), 3_000_000);
+    let t = limited(&fx, LIMIT, BIG_FILE, 2_000_000);
+    let out = t
+        .call(json!({"action": "duplicates"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(
+        out.starts_with(
+            "I found 1 group of identical files; removing the extra copies would free about 6"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("1. 3 copies of 3 megabytes each: "), "{out}");
+    assert!(
+        out.contains("~/Downloads/a.iso") && out.contains("~/Documents/old/a copy.iso"),
+        "{out}"
+    );
+    assert!(!out.contains("unique.bin"), "{out}");
+    assert!(out.contains("I only report"), "{out}");
+    for p in [
+        "Downloads/a.iso",
+        "Documents/old/a copy.iso",
+        "Desktop/other.dmg",
+    ] {
+        assert!(fx.home.join(p).exists());
+    }
+    assert!(fx.trashed.lock().unwrap().is_empty());
+    fx.care.forget();
+    let none = limited(&fx, LIMIT, BIG_FILE, 100_000_000)
+        .call(json!({"action": "duplicates"}), &ctx(&fx, 1))
+        .await
+        .unwrap();
+    assert!(
+        none.starts_with(
+            "I found no identical files of 100 megabytes or more in ~/Downloads, ~/Documents, ~/Desktop"
+        ),
+        "{none}"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_action_is_refused() {
+    let fx = fixture(&[]);
+    let e = DiskUsage::new(Arc::clone(&fx.care))
+        .call(json!({"action": "wipe"}), &ctx(&fx, 0))
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("action must be usage, largest_files or duplicates"),
+        "{e}"
+    );
+}

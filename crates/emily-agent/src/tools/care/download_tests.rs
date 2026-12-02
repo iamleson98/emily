@@ -8,6 +8,7 @@ use super::super::testkit::{Fx, ctx, fixture, question, say, staged, sub_agent_c
 use super::*;
 use crate::confirm::Resolution;
 use crate::jobs::JobOutcome;
+use sha2::Sha256;
 
 /// What the test server answers.
 #[derive(Clone, Default)]
@@ -162,7 +163,7 @@ async fn it_asks_with_name_size_and_source_then_downloads_in_the_background() {
     assert!(staged(&out), "{out}");
     assert_eq!(
         question(&fx).split(". Say yes").next().unwrap(),
-        "Emily needs your OK: Download ubuntu.iso, 3 kilobytes, from 127.0.0.1, into Downloads"
+        "Emily needs your OK: From 127.0.0.1: download ubuntu.iso, 3 kilobytes, into Downloads"
     );
     // Nothing is written before the yes, and no job runs.
     assert!(downloads(&fx).is_empty());
@@ -186,10 +187,18 @@ async fn it_asks_with_name_size_and_source_then_downloads_in_the_background() {
     );
     // Marked as downloaded from the internet; never opened or run.
     let calls = fx.runner.calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(
         calls[0].starts_with("xattr -w com.apple.quarantine 0083;")
             && calls[0].ends_with("Downloads/ubuntu.iso"),
+        "{calls:?}"
+    );
+    // Where it came from, without the query.
+    assert!(
+        calls[1].starts_with("xattr -w com.apple.metadata:kMDItemWhereFroms <?xml")
+            && calls[1].contains("<string>http://127.0.0.1:")
+            && calls[1].contains("/files/ubuntu.iso</string>")
+            && calls[1].ends_with("Downloads/ubuntu.iso"),
         "{calls:?}"
     );
 }
@@ -245,7 +254,7 @@ async fn the_name_comes_from_the_header_and_is_cleaned() {
             .await
             .unwrap();
         assert!(
-            question(&fx).contains(&format!("Download {expect},")),
+            question(&fx).contains(&format!("download {expect},")),
             "{}",
             question(&fx)
         );
@@ -294,7 +303,7 @@ async fn redirects_are_followed_by_hand_and_at_most_five() {
         .await
         .unwrap();
     assert!(
-        question(&fx).contains("Download file.bin, 2 kilobytes"),
+        question(&fx).contains("download file.bin, 2 kilobytes"),
         "{}",
         question(&fx)
     );
@@ -332,7 +341,7 @@ async fn a_server_without_head_is_asked_for_its_first_byte() {
         .await
         .unwrap();
     assert!(
-        question(&fx).contains("Download f.bin, 5 kilobytes"),
+        question(&fx).contains("download f.bin, 5 kilobytes"),
         "{}",
         question(&fx)
     );
@@ -378,7 +387,7 @@ async fn an_unknown_size_is_said_and_the_stream_is_capped() {
         .await
         .unwrap();
     assert!(
-        question(&fx).contains("size not given by the server"),
+        question(&fx).contains("size unknown; I will stop at 5 kilobytes"),
         "{}",
         question(&fx)
     );
@@ -558,4 +567,330 @@ async fn a_sub_agent_cannot_download_and_the_call_reaches_the_network_so_it_is_e
         .egress_target(&json!({"url": "https://releases.ubuntu.com/x.iso"}))
         .unwrap();
     assert_eq!(target.shown, "contact releases.ubuntu.com/x.iso");
+}
+
+fn sha256_hex(body: &[u8]) -> String {
+    Sha256::digest(body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_the_size_the_user_was_told_is_refused() {
+    let fx = fixture(&["xattr"]);
+    fx.runner.reply("xattr", true, "");
+    // HEAD promises 3000; the download then says 4000.
+    let (addr, _) = serve(|method, _, _| {
+        if method == "HEAD" {
+            Resp {
+                status: 200,
+                length: true,
+                declared: Some(3000),
+                ..Resp::default()
+            }
+        } else {
+            Resp::ok(bytes(4000))
+        }
+    })
+    .await;
+    tool(&fx, MAX_DOWNLOAD_BYTES)
+        .call(json!({"url": url(addr, "/f.bin")}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    say(&fx, 1, "yes").await;
+    finish(&fx).await;
+    let job = fx.care.jobs.last_finished().unwrap();
+    assert_eq!(job.outcome, JobOutcome::Failed);
+    assert!(
+        job.summary.contains(
+            "the server now says the file is 4 kilobytes, not the 3 kilobytes I asked about"
+        ),
+        "{}",
+        job.summary
+    );
+    assert!(downloads(&fx).is_empty(), "{:?}", downloads(&fx));
+}
+
+#[tokio::test]
+async fn a_stream_that_outgrows_the_size_the_user_was_told_is_stopped() {
+    let fx = fixture(&["xattr"]);
+    fx.runner.reply("xattr", true, "");
+    // HEAD says 3000; the download has no length and goes on for 9000.
+    let (addr, _) = serve(|method, _, _| {
+        if method == "HEAD" {
+            Resp {
+                status: 200,
+                length: true,
+                declared: Some(3000),
+                ..Resp::default()
+            }
+        } else {
+            Resp {
+                status: 200,
+                body: bytes(9000),
+                ..Resp::default()
+            }
+        }
+    })
+    .await;
+    tool(&fx, MAX_DOWNLOAD_BYTES)
+        .call(json!({"url": url(addr, "/f.bin")}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    say(&fx, 1, "yes").await;
+    finish(&fx).await;
+    let job = fx.care.jobs.last_finished().unwrap();
+    assert_eq!(job.outcome, JobOutcome::Failed);
+    assert!(
+        job.summary
+            .contains("bigger than the 3 kilobytes I was told about"),
+        "{}",
+        job.summary
+    );
+    assert!(downloads(&fx).is_empty());
+}
+
+#[test]
+fn a_download_of_unknown_size_stops_at_two_gigabytes() {
+    assert_eq!(UNKNOWN_SIZE_MAX, 2_000_000_000);
+    let fx = fixture(&[]);
+    let t = Download::new(Arc::clone(&fx.care));
+    assert_eq!(t.unknown_cap, 2_000_000_000);
+    assert_eq!(t.max_bytes, 20_000_000_000);
+    // With the production limits the question says so.
+    let tool = Download::with_limits(Arc::clone(&fx.care), LOCAL, MAX_DOWNLOAD_BYTES, 0);
+    assert_eq!(tool.unknown_cap, UNKNOWN_SIZE_MAX);
+}
+
+#[tokio::test]
+async fn the_question_for_an_unknown_size_says_two_gigabytes() {
+    let fx = fixture(&[]);
+    let (addr, _) = serve(|_, _, _| Resp {
+        status: 200,
+        body: bytes(100),
+        ..Resp::default()
+    })
+    .await;
+    tool(&fx, MAX_DOWNLOAD_BYTES)
+        .call(json!({"url": url(addr, "/f.bin")}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(
+        question(&fx)
+            .contains("download f.bin, size unknown; I will stop at 2 gigabytes, into Downloads"),
+        "{}",
+        question(&fx)
+    );
+}
+
+#[tokio::test]
+async fn a_web_page_is_not_the_file() {
+    let fx = fixture(&["xattr"]);
+    fx.runner.reply("xattr", true, "");
+    let (addr, _) = serve(|method, path, _| match path {
+        // The server says "page" at once.
+        "/login" => Resp::ok(b"<html>sign in</html>".to_vec())
+            .header("Content-Type", "text/html; charset=utf-8"),
+        // The server only says it when the real request is made.
+        "/later.bin" if method != "HEAD" => {
+            Resp::ok(b"<html>oops</html>".to_vec()).header("Content-Type", "text/html")
+        }
+        "/page.html" => {
+            Resp::ok(b"<html>a page</html>".to_vec()).header("Content-Type", "text/html")
+        }
+        _ => Resp::ok(bytes(100)).header("Content-Type", "application/octet-stream"),
+    })
+    .await;
+    let t = tool(&fx, MAX_DOWNLOAD_BYTES);
+    let e = t
+        .call(json!({"url": url(addr, "/login")}), &ctx(&fx, 0))
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("the link gave a web page, not the file"),
+        "{e}"
+    );
+    assert!(fx.reg.question().is_none());
+    // A page that was asked for by name is fine.
+    t.call(json!({"url": url(addr, "/page.html")}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    fx.reg.clear();
+    // A server that only shows its page on the real request: the job fails, nothing is kept.
+    t.call(json!({"url": url(addr, "/later.bin")}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    say(&fx, 1, "yes").await;
+    finish(&fx).await;
+    let job = fx.care.jobs.last_finished().unwrap();
+    assert_eq!(job.outcome, JobOutcome::Failed);
+    assert!(
+        job.summary.contains("web page, not the file"),
+        "{}",
+        job.summary
+    );
+    assert!(downloads(&fx).is_empty());
+}
+
+#[tokio::test]
+async fn a_checksum_is_verified_and_a_wrong_file_is_removed() {
+    let fx = fixture(&["xattr"]);
+    fx.runner.reply("xattr", true, "");
+    let body = bytes(2000);
+    let served = body.clone();
+    let (addr, _) = serve(move |_, _, _| Resp::ok(served.clone())).await;
+    let t = tool(&fx, MAX_DOWNLOAD_BYTES);
+    // Right checksum (in capitals, as people paste them).
+    let good = sha256_hex(&body).to_uppercase();
+    t.call(
+        json!({"url": url(addr, "/f.bin"), "sha256": good}),
+        &ctx(&fx, 0),
+    )
+    .await
+    .unwrap();
+    assert!(
+        question(&fx).contains("and check it against the SHA-256 you gave"),
+        "{}",
+        question(&fx)
+    );
+    say(&fx, 1, "yes").await;
+    finish(&fx).await;
+    assert_eq!(
+        fx.care.jobs.last_finished().unwrap().outcome,
+        JobOutcome::Done
+    );
+    assert_eq!(downloads(&fx), ["f.bin"]);
+    std::fs::remove_file(fx.home.join("Downloads/f.bin")).unwrap();
+    // Wrong checksum: the job fails and nothing stays.
+    t.call(
+        json!({"url": url(addr, "/f.bin"), "sha256": sha256_hex(b"other")}),
+        &ctx(&fx, 2),
+    )
+    .await
+    .unwrap();
+    say(&fx, 3, "yes").await;
+    finish(&fx).await;
+    let job = fx.care.jobs.last_finished().unwrap();
+    assert_eq!(job.outcome, JobOutcome::Failed);
+    assert!(
+        job.summary
+            .contains("does not match the SHA-256 checksum you gave, so I removed it"),
+        "{}",
+        job.summary
+    );
+    assert!(downloads(&fx).is_empty(), "{:?}", downloads(&fx));
+    // Not a checksum.
+    let e = t
+        .call(
+            json!({"url": url(addr, "/f.bin"), "sha256": "abc"}),
+            &ctx(&fx, 4),
+        )
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("64 hexadecimal digits"), "{e}");
+}
+
+#[tokio::test]
+async fn where_the_file_came_from_is_noted_without_the_query() {
+    let fx = fixture(&["xattr"]);
+    fx.runner.reply("xattr", true, "");
+    let (addr, _) = serve(|_, _, _| Resp::ok(bytes(100))).await;
+    tool(&fx, MAX_DOWNLOAD_BYTES)
+        .call(
+            json!({"url": url(addr, "/f.bin?token=SECRET&x=1#frag")}),
+            &ctx(&fx, 0),
+        )
+        .await
+        .unwrap();
+    say(&fx, 1, "yes").await;
+    finish(&fx).await;
+    let calls = fx.runner.calls.lock().unwrap().join("\n");
+    assert!(calls.contains("kMDItemWhereFroms"), "{calls}");
+    assert!(calls.contains("/f.bin</string>"), "{calls}");
+    assert!(
+        !calls.contains("SECRET") && !calls.contains("frag"),
+        "{calls}"
+    );
+}
+
+#[tokio::test]
+async fn old_part_files_are_swept_when_a_download_starts_and_nothing_else() {
+    let fx = fixture(&["xattr"]);
+    fx.runner.reply("xattr", true, "");
+    let dl = fx.home.join("Downloads");
+    for name in ["old.part", "fresh.part", "keep.txt", "old.iso"] {
+        std::fs::write(dl.join(name), "x").unwrap();
+    }
+    let two_days = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+    for name in ["old.part", "keep.txt", "old.iso"] {
+        std::fs::File::open(dl.join(name))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(two_days))
+            .unwrap();
+    }
+    let (addr, _) = serve(|_, _, _| Resp::ok(bytes(100))).await;
+    tool(&fx, MAX_DOWNLOAD_BYTES)
+        .call(json!({"url": url(addr, "/f.bin")}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    // Nothing is touched before the yes.
+    assert!(dl.join("old.part").exists());
+    say(&fx, 1, "yes").await;
+    finish(&fx).await;
+    assert_eq!(
+        downloads(&fx),
+        ["f.bin", "fresh.part", "keep.txt", "old.iso"],
+        "{:?}",
+        downloads(&fx)
+    );
+}
+
+#[tokio::test]
+async fn a_long_name_is_spoken_short_but_saved_whole() {
+    let fx = fixture(&["xattr"]);
+    fx.runner.reply("xattr", true, "");
+    let long = format!("{}.bin", "a".repeat(100));
+    let name = long.clone();
+    let (addr, _) = serve(move |_, _, _| {
+        Resp::ok(bytes(10)).header(
+            "Content-Disposition",
+            &format!("attachment; filename=\"{name}\""),
+        )
+    })
+    .await;
+    tool(&fx, MAX_DOWNLOAD_BYTES)
+        .call(json!({"url": url(addr, "/x")}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    let q = question(&fx);
+    assert!(
+        q.contains(&format!("download {}...", "a".repeat(57))),
+        "{q}"
+    );
+    assert!(!q.contains(&"a".repeat(58)), "{q}");
+    say(&fx, 1, "yes").await;
+    finish(&fx).await;
+    assert_eq!(downloads(&fx), [long]);
+}
+
+#[tokio::test]
+async fn a_downloads_folder_that_leads_outside_home_is_explained() {
+    let fx = fixture(&[]);
+    let outside = fx.root.join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::remove_dir_all(fx.home.join("Downloads")).unwrap();
+    std::os::unix::fs::symlink(&outside, fx.home.join("Downloads")).unwrap();
+    let (addr, hits) = serve(|_, _, _| Resp::ok(bytes(10))).await;
+    let e = tool(&fx, MAX_DOWNLOAD_BYTES)
+        .call(json!({"url": url(addr, "/f.bin")}), &ctx(&fx, 0))
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("your Downloads folder leads to"),
+        "{e}"
+    );
+    assert!(e.to_string().contains("outside your home folder"), "{e}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
 }

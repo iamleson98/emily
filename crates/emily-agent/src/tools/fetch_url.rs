@@ -164,6 +164,8 @@ pub(crate) fn hop_client(
 ) -> Result<reqwest::Client, AgentError> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        // Straight to the checked address: a proxy would connect to whatever it likes.
+        .no_proxy()
         .connect_timeout(Duration::from_secs(8));
     if let Some((host, addrs)) = pinned {
         builder = builder.resolve_to_addrs(&host, &addrs);

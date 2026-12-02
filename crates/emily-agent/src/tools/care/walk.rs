@@ -2,6 +2,7 @@
 //! allocated), not the sum of file lengths. Links are never followed, and a walk can stay on
 //! one volume. A folder macOS refuses to open is named, never guessed.
 
+use std::collections::HashSet;
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -67,6 +68,8 @@ pub fn measure(path: &Path, volume: Option<u64>, limit: &Limit) -> Measured {
     if !meta.is_dir() {
         return out;
     }
+    // A file with several hard links takes its space once.
+    let mut linked: HashSet<(u64, u64)> = HashSet::new();
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
@@ -86,6 +89,9 @@ pub fn measure(path: &Path, volume: Option<u64>, limit: &Limit) -> Measured {
                 continue;
             };
             if volume.is_some_and(|v| meta.dev() != v) {
+                continue;
+            }
+            if meta.nlink() > 1 && !meta.is_dir() && !linked.insert((meta.dev(), meta.ino())) {
                 continue;
             }
             out.bytes += allocated(&meta);
@@ -155,6 +161,20 @@ mod tests {
         // Two files of about 300 kilobytes; the linked 5 megabytes are not counted.
         assert!(got.bytes >= 600_000, "{}", got.bytes);
         assert!(got.bytes < 1_000_000, "{}", got.bytes);
+    }
+
+    #[test]
+    fn a_file_with_two_names_takes_its_space_once() {
+        let tmp = TempDir::new("care-walk-links");
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("d");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![1u8; 500_000]).unwrap();
+        let single = measure(&dir, None, &limit()).bytes;
+        std::fs::hard_link(dir.join("a.bin"), dir.join("b.bin")).unwrap();
+        std::fs::hard_link(dir.join("a.bin"), dir.join("c.bin")).unwrap();
+        // Two more names, no more space.
+        assert_eq!(measure(&dir, None, &limit()).bytes, single);
     }
 
     #[test]

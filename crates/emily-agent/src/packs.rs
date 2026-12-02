@@ -59,7 +59,7 @@ pub fn blurb(pack: &str) -> &'static str {
         FILES_ADMIN => "delete_file, move_file, make_folder, undo_change, make_pdf",
         FINANCE => "stocks, exchange rates",
         APPS => "reminders, calendar, notes, contacts, mail, messages",
-        COMPUTER => "disk space, clean-up, downloads, uninstalling apps",
+        COMPUTER => "disk_usage, cleanup, download, uninstall_app",
         _ => "",
     }
 }

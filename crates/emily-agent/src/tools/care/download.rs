@@ -16,6 +16,7 @@ use emily_llm::ToolSpec;
 use reqwest::Method;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -30,6 +31,12 @@ use crate::tools::{Tool, ToolContext, http_error, opt_str_field, or_cancelled, s
 
 /// The most one download may be.
 pub const MAX_DOWNLOAD_BYTES: u64 = 20_000_000_000;
+/// The most a download may be when the server does not say how big it is.
+const UNKNOWN_SIZE_MAX: u64 = 2_000_000_000;
+/// Part files older than this are removed when a download starts.
+const STALE_PART: Duration = Duration::from_secs(24 * 3600);
+/// Longest file name spoken in the question, in characters.
+const SPOKEN_NAME: usize = 60;
 /// Free space that must remain after the download.
 const SPACE_MARGIN: u64 = 1_000_000_000;
 const MAX_REDIRECTS: usize = 5;
@@ -138,6 +145,19 @@ struct Probe {
     host: String,
     name: String,
     size: Option<u64>,
+    /// The server says the answer is a web page.
+    html: bool,
+}
+
+/// Whether a `Content-Type` is a web page.
+fn is_html(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|t| t.to_ascii_lowercase().contains("text/html"))
+}
+
+/// Whether a file name says it is a web page.
+fn is_html_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".html") || lower.ends_with(".htm")
 }
 
 fn header_text(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<&str> {
@@ -169,11 +189,14 @@ async fn probe(url: &reqwest::Url, policy: Policy) -> Result<Probe, AgentError> 
     let mut disposition =
         header_text(head.headers(), reqwest::header::CONTENT_DISPOSITION).map(str::to_owned);
     let mut final_url = final_url;
+    let mut html = head.status().is_success()
+        && is_html(header_text(head.headers(), reqwest::header::CONTENT_TYPE));
     if !head.status().is_success() || size.is_none() {
         // Some servers refuse HEAD or leave the size out of it: ask for the first byte.
         match request(url.clone(), policy, Method::GET, true).await {
             Ok((resp, fin)) if resp.status().is_success() => {
                 size = promised_size(&resp);
+                html |= is_html(header_text(resp.headers(), reqwest::header::CONTENT_TYPE));
                 if disposition.is_none() {
                     disposition = header_text(resp.headers(), reqwest::header::CONTENT_DISPOSITION)
                         .map(str::to_owned);
@@ -199,6 +222,7 @@ async fn probe(url: &reqwest::Url, policy: Policy) -> Result<Probe, AgentError> 
         host: final_url.host_str().unwrap_or("").to_owned(),
         name: clean_file_name(&raw_name),
         size,
+        html,
     })
 }
 
@@ -287,6 +311,46 @@ impl Drop for PartFile {
     }
 }
 
+/// Remove part files in `dir` that are more than a day old: what an earlier download left when
+/// the app was closed.
+fn sweep_stale_parts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let stale = path
+            .symlink_metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_PART);
+        if stale
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("part"))
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// A file name as it is spoken: at most [`SPOKEN_NAME`] characters.
+fn spoken_name(name: &str) -> String {
+    if name.chars().count() <= SPOKEN_NAME {
+        return name.to_owned();
+    }
+    let cut: String = name.chars().take(SPOKEN_NAME - 3).collect();
+    format!("{cut}...")
+}
+
+/// A SHA-256 as 64 hex digits, lower-cased; `None` when it is not one.
+fn parse_sha256(text: &str) -> Option<String> {
+    let t = text.trim().to_ascii_lowercase();
+    (t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit())).then_some(t)
+}
+
 /// Everything the background transfer needs, fixed when the user said yes.
 struct Transfer {
     care: Arc<Care>,
@@ -296,11 +360,24 @@ struct Transfer {
     url: reqwest::Url,
     host: String,
     name: String,
+    /// The size the user was told, when the server gave one.
+    size: Option<u64>,
+    /// The most an unsized download may be.
+    unknown_cap: u64,
+    /// The SHA-256 (lower-case hex) the user gave, when they did.
+    sha256: Option<String>,
     dir: PathBuf,
     place: String,
 }
 
 impl Transfer {
+    /// The most bytes this download may have: what the user was told, or the cap for an
+    /// unknown size.
+    fn cap(&self) -> u64 {
+        self.size
+            .unwrap_or_else(|| self.unknown_cap.min(self.max_bytes))
+    }
+
     async fn run(self, handle: JobHandle) {
         let cancel = handle.cancel_token();
         let reporter = handle.reporter();
@@ -339,6 +416,7 @@ impl Transfer {
         cancel: &CancellationToken,
         reporter: &crate::jobs::JobReporter,
     ) -> Result<(PathBuf, u64, bool), AgentError> {
+        sweep_stale_parts(&self.dir);
         // The part file: a name nobody uses yet.
         let mut guard = None;
         let mut file = None;
@@ -379,14 +457,32 @@ impl Transfer {
                 resp.status().as_u16()
             )));
         }
-        let expected = resp.content_length();
-        if expected.is_some_and(|e| e > self.max_bytes) {
-            return Err(AgentError::tool(format!(
-                "the file is bigger than the {} limit",
-                human_size(self.max_bytes)
-            )));
+        // A web page where a file was expected: a login or an error page.
+        if is_html(header_text(resp.headers(), reqwest::header::CONTENT_TYPE))
+            && !is_html_name(&self.name)
+        {
+            return Err(AgentError::tool("the link gave a web page, not the file"));
         }
-        self.check_space(expected.unwrap_or(0))?;
+        let expected = resp.content_length();
+        match (self.size, expected) {
+            (Some(told), Some(now)) if told != now => {
+                return Err(AgentError::tool(format!(
+                    "the server now says the file is {}, not the {} I asked about",
+                    human_size(now),
+                    human_size(told)
+                )));
+            }
+            (None, Some(now)) if now > self.cap() => {
+                return Err(AgentError::tool(format!(
+                    "the file is {}, which is over the {} limit for a download whose size I did not know",
+                    human_size(now),
+                    human_size(self.cap())
+                )));
+            }
+            _ => {}
+        }
+        self.check_space(expected.or(self.size).unwrap_or(0))?;
+        let mut hasher = self.sha256.as_ref().map(|_| Sha256::new());
 
         let mut total: u64 = 0;
         let mut next_report = PROGRESS_EVERY;
@@ -401,11 +497,17 @@ impl Transfer {
             };
             let Some(chunk) = chunk else { break };
             total += chunk.len() as u64;
-            if total > self.max_bytes {
-                return Err(AgentError::tool(format!(
-                    "stopped at the {} limit",
-                    human_size(self.max_bytes)
-                )));
+            if total > self.cap() {
+                return Err(AgentError::tool(match self.size {
+                    Some(told) => format!(
+                        "the file is bigger than the {} I was told about, so I stopped",
+                        human_size(told)
+                    ),
+                    None => format!("stopped at the {} limit", human_size(self.cap())),
+                }));
+            }
+            if let Some(h) = hasher.as_mut() {
+                h.update(&chunk);
             }
             file.write_all(&chunk)
                 .await
@@ -413,7 +515,7 @@ impl Transfer {
             if total >= next_report {
                 next_report += PROGRESS_EVERY;
                 reporter.progress(None, Some(format!("{} downloaded", human_size(total))));
-                if expected.is_none() {
+                if self.size.is_none() {
                     self.check_space(0)?;
                 }
             }
@@ -423,7 +525,7 @@ impl Transfer {
             .map_err(|e| AgentError::tool(format!("could not write the file: {e}")))?;
         file.sync_all().await.ok();
         drop(file);
-        if let Some(e) = expected
+        if let Some(e) = self.size.or(expected)
             && e != total
         {
             return Err(AgentError::tool(format!(
@@ -431,6 +533,18 @@ impl Transfer {
                 human_size(total),
                 human_size(e)
             )));
+        }
+        if let (Some(hasher), Some(want)) = (hasher, &self.sha256) {
+            let got: String = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if &got != want {
+                return Err(AgentError::tool(
+                    "the downloaded file does not match the SHA-256 checksum you gave, so I removed it",
+                ));
+            }
         }
 
         // Never over an existing file: a hard link fails when the name is taken.
@@ -453,6 +567,7 @@ impl Transfer {
         std::fs::remove_file(&guard.path).ok();
         guard.armed = false;
         let marked = self.quarantine(&final_path).await;
+        self.note_origin(&final_path, &final_url).await;
         Ok((final_path, total, marked))
     }
 
@@ -467,6 +582,32 @@ impl Transfer {
             )));
         }
         Ok(())
+    }
+
+    /// Record where the file came from (`kMDItemWhereFroms`, shown in Finder's Get Info). The
+    /// address is kept without its query and fragment, which may hold a secret.
+    async fn note_origin(&self, path: &Path, from: &reqwest::Url) {
+        let mut shown = from.clone();
+        shown.set_query(None);
+        shown.set_fragment(None);
+        let escaped = shown
+            .as_str()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><array><string>{escaped}</string></array></plist>"
+        );
+        let path = path.to_string_lossy();
+        // Nothing depends on it: a failure is not worth stopping for.
+        let _ = self
+            .care
+            .exec(
+                "xattr",
+                &["-w", "com.apple.metadata:kMDItemWhereFroms", &plist, &path],
+                Duration::from_secs(10),
+            )
+            .await;
     }
 
     /// Set `com.apple.quarantine`, so Gatekeeper checks the file before it first runs.
@@ -495,6 +636,7 @@ pub struct Download {
     policy: Policy,
     max_bytes: u64,
     margin: u64,
+    unknown_cap: u64,
 }
 
 impl Download {
@@ -505,6 +647,7 @@ impl Download {
             policy: Policy::STRICT,
             max_bytes: MAX_DOWNLOAD_BYTES,
             margin: SPACE_MARGIN,
+            unknown_cap: UNKNOWN_SIZE_MAX,
         }
     }
 
@@ -521,6 +664,7 @@ impl Download {
             policy,
             max_bytes,
             margin,
+            unknown_cap: max_bytes.min(UNKNOWN_SIZE_MAX),
         }
     }
 
@@ -552,6 +696,12 @@ impl Download {
             Err(_) => return Err(AgentError::tool("that folder does not exist")),
         };
         let Ok(rel) = full.strip_prefix(home) else {
+            if folder.is_none() {
+                return Err(AgentError::tool(format!(
+                    "your Downloads folder leads to {}, which is outside your home folder, so I will not download there; name another folder under your home folder",
+                    full.display()
+                )));
+            }
             return Err(AgentError::tool(
                 "downloads can only go to a folder under your home folder",
             ));
@@ -580,12 +730,17 @@ impl Tool for Download {
             name: "download".into(),
             description: "Download a file from an https link into ~/Downloads (or folder, under \
                           ~). Always asks the user first with the name, size and source, then \
-                          runs in the background; never opens or runs the file. Installing an \
-                          app: use brew install --cask with run_command instead."
+                          runs in the background; never opens or runs the file. sha256: a \
+                          checksum the user gave, checked after. Installing an app: use brew \
+                          install --cask with run_command instead."
                 .into(),
             input_schema: json!({
                 "type": "object",
-                "properties": {"url": {"type": "string"}, "folder": {"type": "string"}},
+                "properties": {
+                    "url": {"type": "string"},
+                    "folder": {"type": "string"},
+                    "sha256": {"type": "string"}
+                },
                 "required": ["url"],
                 "additionalProperties": false
             }),
@@ -625,7 +780,17 @@ impl Tool for Download {
             .map_err(|_| AgentError::tool(format!("\"{raw}\" is not a valid link")))?;
         check_url(&url, self.policy)?;
         let dir = self.destination(opt_str_field(&input, "folder"))?;
+        let sha256 = match opt_str_field(&input, "sha256") {
+            None => None,
+            Some(text) => Some(
+                parse_sha256(text)
+                    .ok_or_else(|| AgentError::tool("sha256 must be 64 hexadecimal digits"))?,
+            ),
+        };
         let found = or_cancelled(&ctx.cancel, probe(&url, self.policy)).await??;
+        if found.html && !is_html_name(&found.name) {
+            return Err(AgentError::tool("the link gave a web page, not the file"));
+        }
         if let Some(size) = found.size {
             if size > self.max_bytes {
                 return Err(AgentError::tool(format!(
@@ -644,13 +809,21 @@ impl Tool for Download {
                 )));
             }
         }
-        let size_text = found
-            .size
-            .map_or_else(|| "size not given by the server".to_owned(), human_size);
+        let cap = self.max_bytes.min(self.unknown_cap);
+        let size_text = found.size.map_or_else(
+            || format!("size unknown; I will stop at {}", human_size(cap)),
+            human_size,
+        );
         let place = self.place(&dir);
+        let check = if sha256.is_some() {
+            " and check it against the SHA-256 you gave"
+        } else {
+            ""
+        };
         let description = format!(
-            "Download {}, {size_text}, from {}, into {place}",
-            found.name, found.host
+            "From {}: download {}, {size_text}, into {place}{check}",
+            found.host,
+            spoken_name(&found.name)
         );
         let existed = dir.is_dir();
         let transfer = Transfer {
@@ -661,6 +834,9 @@ impl Tool for Download {
             url,
             host: found.host.clone(),
             name: found.name.clone(),
+            size: found.size,
+            unknown_cap: self.unknown_cap,
+            sha256,
             dir: dir.clone(),
             place,
         };

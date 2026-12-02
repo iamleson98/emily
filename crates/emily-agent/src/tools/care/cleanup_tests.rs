@@ -12,6 +12,13 @@ fn age(path: &Path, days_old: u64) {
         .unwrap();
 }
 
+/// A fixture where `osascript` runs and no app is running.
+fn plain() -> Fx {
+    let fx = fixture(&["osascript"]);
+    fx.runner.reply("osascript", true, "");
+    fx
+}
+
 fn tool(fx: &Fx) -> Cleanup {
     Cleanup::new(Arc::clone(&fx.care))
 }
@@ -25,6 +32,9 @@ fn limit() -> Limit {
 
 /// A home with something to clean in every place.
 fn busy(fx: &Fx) {
+    // Files cannot be given an old change time: the clock runs ahead instead, and what must
+    // look recent is touched relative to that clock.
+    fx.skew_days(200);
     let h = &fx.home;
     file(
         &h.join("Library/Developer/Xcode/DerivedData/App-abc/build.o"),
@@ -48,10 +58,12 @@ fn busy(fx: &Fx) {
     age(&h.join("Downloads/big.iso"), 120);
     age(&h.join("Downloads/half.iso.part"), 120);
     file(&h.join(".Trash/junk.bin"), 250_000);
+    fx.touched(&h.join("Library/Logs/new.log"), 1);
+    fx.touched(&h.join("Downloads/recent.zip"), 1);
     fx.runner
         .reply("osascript", true, "com.running.app\tRunning App\n");
     // Spotlight has nothing to say.
-    fx.runner.reply("mdls", true, "(null)\0");
+    fx.runner.reply("mdls", true, "(null)\0(null)\0");
 }
 
 #[tokio::test]
@@ -77,7 +89,7 @@ async fn a_scan_lists_each_place_with_its_size_and_leaves_the_rest() {
     for id in ["brew:", "docker:", "simulators:"] {
         assert!(!out.contains(id), "{out}");
     }
-    assert!(out.starts_with("I can clear about "), "{out}");
+    assert!(out.starts_with("I can free about "), "{out}");
     assert!(out.contains("Largest: big.iso"), "{out}");
     // The user's recent file and the unfinished download are not offered.
     assert!(
@@ -118,19 +130,94 @@ async fn app_caches_skip_apple_emily_running_apps_and_developer_caches() {
     assert!(none.is_err());
 }
 
+fn app(id: &str, name: &str) -> super::super::RunningApp {
+    super::super::RunningApp {
+        id: id.into(),
+        name: name.into(),
+    }
+}
+
 #[test]
-fn running_apps_protect_their_caches() {
-    let running = vec![super::super::RunningApp {
-        id: "com.google.Chrome".into(),
-        name: "Google Chrome".into(),
-    }];
-    assert!(cache_is_off_limits("com.google.Chrome", &running));
-    assert!(cache_is_off_limits("com.google.Chrome.helper", &running));
-    assert!(cache_is_off_limits("Google", &running));
-    assert!(cache_is_off_limits("COM.APPLE.Safari", &running));
-    assert!(!cache_is_off_limits("com.google.Chromecast", &running));
-    assert!(!cache_is_off_limits("Go", &running));
-    assert!(!cache_is_off_limits("org.mozilla.firefox", &running));
+fn only_surely_safe_caches_are_offered_and_running_apps_protect_theirs() {
+    let none: Vec<super::super::RunningApp> = vec![];
+    // Reverse-DNS names of other vendors' apps, and a short list of well-known caches.
+    for name in [
+        "com.google.Chrome",
+        "org.mozilla.firefox",
+        "io.sentry.thing",
+        "Google",
+        "Firefox",
+        "Homebrew",
+        "CocoaPods",
+        "typescript",
+        "node-gyp",
+        "electron",
+    ] {
+        assert!(cache_is_offered(name, &none), "{name}");
+    }
+    // Everything else stays: macOS services, other tools' data, Apple's, Emily's, and what
+    // another item looks after.
+    for name in [
+        "CloudKit",
+        "GeoServices",
+        "FamilyCircle",
+        "PassKit",
+        "ms-playwright",
+        "Cypress",
+        "pypoetry",
+        "lima",
+        "colima",
+        "JetBrains",
+        "Mozilla",
+        "com.apple.Safari",
+        "COM.APPLE.Safari",
+        "dev.emily.agent",
+        "pip",
+        "Yarn",
+        "go-build",
+        "Go",
+        "node",
+    ] {
+        assert!(!cache_is_offered(name, &none), "{name}");
+    }
+    let chrome = vec![app("com.google.Chrome", "Google Chrome")];
+    assert!(!cache_is_offered("com.google.Chrome", &chrome));
+    assert!(!cache_is_offered("com.google.Chrome.helper", &chrome));
+    // The folder "Google" belongs to a label of Chrome's bundle identifier.
+    assert!(!cache_is_offered("Google", &chrome));
+    assert!(cache_is_offered("com.google.Chromecast", &chrome));
+    assert!(cache_is_offered("org.mozilla.firefox", &chrome));
+    let firefox = vec![app("org.mozilla.firefox", "Firefox")];
+    assert!(!cache_is_offered("Firefox", &firefox));
+    assert!(cache_is_offered("Google", &firefox));
+}
+
+#[tokio::test]
+async fn macos_service_caches_are_never_cleared() {
+    let fx = plain();
+    for name in [
+        "CloudKit",
+        "GeoServices",
+        "FamilyCircle",
+        "PassKit",
+        "ms-playwright",
+    ] {
+        file(
+            &fx.home.join("Library/Caches").join(name).join("x"),
+            100_000,
+        );
+    }
+    file(&fx.home.join("Library/Caches/com.vendor.tool/x"), 100_000);
+    let item = discover(&fx.care, def_of("user_caches").unwrap(), &limit())
+        .await
+        .unwrap()
+        .unwrap();
+    let names: Vec<String> = item
+        .targets
+        .iter()
+        .map(|t| t.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["com.vendor.tool"]);
 }
 
 #[tokio::test]
@@ -215,7 +302,7 @@ async fn clean_needs_ids_from_the_list_and_a_way_to_ask() {
 
 #[tokio::test]
 async fn links_are_never_followed_out_of_a_place() {
-    let fx = fixture(&[]);
+    let fx = plain();
     let outside = fx.root.join("outside");
     file(&outside.join("precious.txt"), 1000);
     let derived = fx.home.join("Library/Developer/Xcode/DerivedData");
@@ -240,7 +327,7 @@ async fn links_are_never_followed_out_of_a_place() {
 
 #[tokio::test]
 async fn a_place_that_leads_outside_home_is_not_offered() {
-    let fx = fixture(&[]);
+    let fx = plain();
     let outside = fx.root.join("outside");
     file(&outside.join("a.bin"), 100_000);
     let parent = fx.home.join("Library/Developer/Xcode");
@@ -259,7 +346,7 @@ async fn a_place_that_leads_outside_home_is_not_offered() {
 
 #[tokio::test]
 async fn a_place_that_changed_since_the_question_is_refused() {
-    let fx = fixture(&[]);
+    let fx = plain();
     let derived = fx.home.join("Library/Developer/Xcode/DerivedData");
     file(&derived.join("proj/x.o"), 300_000);
     tool(&fx)
@@ -283,7 +370,7 @@ async fn a_place_that_changed_since_the_question_is_refused() {
 
 #[tokio::test]
 async fn new_files_that_appeared_after_the_question_are_not_deleted() {
-    let fx = fixture(&[]);
+    let fx = plain();
     let derived = fx.home.join("Library/Developer/Xcode/DerivedData");
     file(&derived.join("proj/x.o"), 300_000);
     tool(&fx)
@@ -325,6 +412,7 @@ async fn old_logs_and_dev_caches_are_deleted_for_good() {
 #[tokio::test]
 async fn old_downloads_go_to_the_trash_with_undo_and_spotlight_can_save_a_file() {
     let fx = fixture(&["mdls"]);
+    fx.skew_days(200);
     let h = &fx.home;
     file(&h.join("Downloads/old.iso"), 500_000);
     file(&h.join("Downloads/opened.pdf"), 400_000);
@@ -332,11 +420,15 @@ async fn old_downloads_go_to_the_trash_with_undo_and_spotlight_can_save_a_file()
         age(&h.join("Downloads").join(f), 200);
     }
     // Spotlight: the first was never opened, the second was opened a week ago.
-    let week_ago = (chrono::Utc::now() - chrono::Duration::days(7))
-        .format("%Y-%m-%d %H:%M:%S +0000")
-        .to_string();
-    fx.runner
-        .reply("mdls", true, &format!("(null)\0{week_ago}\0"));
+    let week_ago = (chrono::DateTime::<chrono::Utc>::from(fx.care.now())
+        - chrono::Duration::days(7))
+    .format("%Y-%m-%d %H:%M:%S +0000")
+    .to_string();
+    fx.runner.reply(
+        "mdls",
+        true,
+        &format!("(null)\0(null)\0{week_ago}\0(null)\0"),
+    );
     let out = tool(&fx)
         .call(
             json!({"action": "clean", "ids": ["old_downloads"]}),
@@ -398,7 +490,7 @@ fn brew_and_simulator_output_is_read() {
 
 #[tokio::test]
 async fn homebrew_is_only_offered_when_it_exists_and_says_what_it_freed() {
-    let fx = fixture(&[]);
+    let fx = plain();
     assert!(
         !tool(&fx)
             .call(json!({"action": "scan"}), &ctx(&fx, 0))
@@ -446,7 +538,7 @@ async fn homebrew_is_only_offered_when_it_exists_and_says_what_it_freed() {
 }
 
 #[tokio::test]
-async fn docker_needs_a_running_daemon_and_never_touches_volumes() {
+async fn docker_needs_a_running_daemon_and_only_prunes_dangling_images_and_build_cache() {
     let fx = fixture(&["docker"]);
     fx.runner.reply("docker info", false, "");
     let out = tool(&fx)
@@ -457,16 +549,26 @@ async fn docker_needs_a_running_daemon_and_never_touches_volumes() {
     let fx = fixture(&["docker"]);
     fx.runner.reply("docker info", true, "Server: ...");
     fx.runner.reply(
-        "docker system prune -f",
+        "docker system df",
         true,
-        "Total reclaimed space: 300MB\n",
+        "Images\t2.0GB (50%)\nContainers\t0B (0%)\nLocal Volumes\t9GB (10%)\nBuild Cache\t1.0GB\n",
+    );
+    fx.runner.reply(
+        "docker image prune -f",
+        true,
+        "Deleted Images:\nabc\n\nTotal reclaimed space: 200MB\n",
+    );
+    fx.runner.reply(
+        "docker builder prune -f",
+        true,
+        "Deleted build cache objects:\nxyz\nTotal:\t100MB\n",
     );
     let out = tool(&fx)
         .call(json!({"action": "scan"}), &ctx(&fx, 0))
         .await
         .unwrap();
     assert!(
-        out.contains("docker: unused Docker data (never volumes), size not known"),
+        out.contains("docker: dangling images and build cache (never volumes, containers or tagged images), up to 3 gigabytes"),
         "{out}"
     );
     tool(&fx)
@@ -475,16 +577,40 @@ async fn docker_needs_a_running_daemon_and_never_touches_volumes() {
         .unwrap();
     let q = question(&fx);
     assert!(
-        q.contains("never volumes") && q.contains("size not known"),
+        q.contains("never volumes") && q.contains("up to 3 gigabytes"),
         "{q}"
     );
+    assert!(q.contains("dangling images and build cache"), "{q}");
     let Resolution::Ran(said) = say(&fx, 1, "yes").await else {
         panic!("did not run");
     };
     assert!(said.contains("freed 300 megabytes"), "{said}");
     let calls = fx.runner.calls.lock().unwrap().join("|");
-    assert!(calls.contains("docker system prune -f"), "{calls}");
-    assert!(!calls.contains("volume"), "{calls}");
+    assert!(calls.contains("docker image prune -f"), "{calls}");
+    assert!(calls.contains("docker builder prune -f"), "{calls}");
+    assert!(
+        !calls.contains("system prune") && !calls.contains("volume prune"),
+        "{calls}"
+    );
+    assert!(!calls.contains("--volumes"), "{calls}");
+    // Without a size from Docker, the size is not known.
+    let fx = fixture(&["docker"]);
+    fx.runner.reply("docker info", true, "Server: ...");
+    let out = tool(&fx)
+        .call(json!({"action": "scan"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(out.contains("tagged images), size not known"), "{out}");
+}
+
+#[test]
+fn docker_sizes_are_read_from_system_df() {
+    assert_eq!(
+        docker_reclaimable("Images\t2.0GB (50%)\nBuild Cache\t500MB\n"),
+        Some(2_500_000_000)
+    );
+    assert_eq!(docker_reclaimable("Images\t2.0GB (50%)\n"), None);
+    assert_eq!(docker_reclaimable("garbage"), None);
 }
 
 #[tokio::test]
@@ -543,7 +669,7 @@ async fn unavailable_simulators_need_the_developer_tools() {
 #[tokio::test]
 async fn a_place_macos_will_not_open_is_named_and_not_touched() {
     use std::os::unix::fs::PermissionsExt;
-    let fx = fixture(&[]);
+    let fx = plain();
     let derived = fx.home.join("Library/Developer/Xcode/DerivedData");
     file(&derived.join("proj/x.o"), 1000);
     std::fs::set_permissions(&derived, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -570,4 +696,314 @@ async fn a_place_macos_will_not_open_is_named_and_not_touched() {
     let e = clean.unwrap_err();
     assert!(e.to_string().contains("nothing to clean"), "{e}");
     assert!(derived.join("proj").exists());
+}
+
+#[tokio::test]
+async fn build_folders_of_idle_projects_are_deleted_for_good_and_sources_stay() {
+    let fx = plain();
+    fx.skew_days(200);
+    let project = fx.home.join("Developer/web");
+    file(&project.join("package.json"), 10);
+    file(&project.join("src/index.js"), 10);
+    file(&project.join("node_modules/dep/index.js"), 300_000);
+    for p in [
+        project.join("package.json"),
+        project.join("src/index.js"),
+        project.join("src"),
+        project.join("node_modules/dep/index.js"),
+        project.join("node_modules/dep"),
+        project.join("node_modules"),
+        project.clone(),
+    ] {
+        age(&p, 100);
+    }
+    // A recent project next to it.
+    file(&fx.home.join("Developer/fresh/package.json"), 10);
+    file(&fx.home.join("Developer/fresh/node_modules/x.js"), 300_000);
+    fx.touched_tree(&fx.home.join("Developer/fresh"), 1);
+    let scan = tool(&fx)
+        .call(json!({"action": "scan"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(
+        scan.contains("project_builds: 1 build folder in 1 project not touched for 60 days"),
+        "{scan}"
+    );
+    assert!(scan.contains("Biggest: ~/Developer/web"), "{scan}");
+    tool(&fx)
+        .call(
+            json!({"action": "clean", "ids": ["project_builds"]}),
+            &ctx(&fx, 0),
+        )
+        .await
+        .unwrap();
+    let q = question(&fx);
+    assert!(q.contains("Delete 1 build folder (node_modules, target and the like) in 1 project you have not touched for 60 days"), "{q}");
+    assert!(q.contains("deleted permanently"), "{q}");
+    let Resolution::Ran(said) = say(&fx, 1, "yes").await else {
+        panic!("did not run");
+    };
+    assert!(
+        said.contains("cleared old project build folders, freed 3"),
+        "{said}"
+    );
+    assert!(!project.join("node_modules").exists());
+    assert!(project.join("src/index.js").exists() && project.join("package.json").exists());
+    assert!(fx.home.join("Developer/fresh/node_modules/x.js").exists());
+    assert!(fx.trashed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_project_that_was_touched_after_the_question_keeps_its_build_folder() {
+    let fx = plain();
+    fx.skew_days(200);
+    let project = fx.home.join("Developer/web");
+    file(&project.join("package.json"), 10);
+    file(&project.join("node_modules/dep/index.js"), 100_000);
+    for p in [
+        project.join("package.json"),
+        project.join("node_modules/dep/index.js"),
+        project.join("node_modules/dep"),
+        project.join("node_modules"),
+        project.clone(),
+    ] {
+        age(&p, 100);
+    }
+    tool(&fx)
+        .call(
+            json!({"action": "clean", "ids": ["project_builds"]}),
+            &ctx(&fx, 0),
+        )
+        .await
+        .unwrap();
+    // Someone starts working on it before the yes.
+    file(&project.join("src/new.js"), 10);
+    fx.touched(&project.join("src/new.js"), 1);
+    let Resolution::Ran(said) = say(&fx, 1, "yes").await else {
+        panic!("did not run");
+    };
+    assert!(
+        said.contains("removed nothing from old project build folders"),
+        "{said}"
+    );
+    assert!(
+        said.contains("1 item left alone because they changed since I asked"),
+        "{said}"
+    );
+    assert!(project.join("node_modules/dep/index.js").exists());
+}
+
+#[tokio::test]
+async fn xcode_archives_go_to_the_trash_and_can_be_undone_as_one() {
+    let fx = plain();
+    file(
+        &fx.home
+            .join("Library/Developer/Xcode/Archives/2025-01-01/A.xcarchive/x"),
+        300_000,
+    );
+    file(
+        &fx.home
+            .join("Library/Developer/Xcode/Archives/2025-02-01/B.xcarchive/x"),
+        300_000,
+    );
+    let scan = tool(&fx)
+        .call(json!({"action": "scan"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(
+        scan.contains("xcode_archives: 2 archive folders in Xcode Archives"),
+        "{scan}"
+    );
+    // Space only comes back when the Trash is emptied: it is not in the total.
+    assert!(scan.starts_with("Nothing rebuildable to clear. Items that go to the Trash free their space only after the Trash is emptied."), "{scan}");
+    tool(&fx)
+        .call(
+            json!({"action": "clean", "ids": ["xcode_archives"]}),
+            &ctx(&fx, 0),
+        )
+        .await
+        .unwrap();
+    let q = question(&fx);
+    assert!(
+        q.contains("Move 2 archive folders from Xcode Archives")
+            && q.ends_with("Say yes to go ahead, or no.")
+            || q.contains("to the Trash"),
+        "{q}"
+    );
+    assert!(!q.contains("deleted permanently"), "{q}");
+    let Resolution::Ran(said) = say(&fx, 1, "yes").await else {
+        panic!("did not run");
+    };
+    assert!(said.contains("moved 2 Xcode archive folders"), "{said}");
+    assert_eq!(fx.trashed.lock().unwrap().len(), 2);
+    assert_eq!(fx.care.journal().len(), 2);
+    // One undo brings both back.
+    assert_eq!(fx.care.journal().latest(None, 1).len(), 2);
+}
+
+#[tokio::test]
+async fn xcode_build_data_is_left_alone_while_xcode_runs() {
+    let fx = fixture(&["osascript"]);
+    fx.runner
+        .reply("osascript", true, "com.apple.dt.Xcode\tXcode\n");
+    file(
+        &fx.home.join("Library/Developer/Xcode/DerivedData/p/x.o"),
+        100_000,
+    );
+    let scan = tool(&fx)
+        .call(json!({"action": "scan"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(!scan.contains("xcode_derived: Xcode build data"), "{scan}");
+    assert!(
+        scan.contains("Not checked: xcode_derived: Xcode is running"),
+        "{scan}"
+    );
+    let e = tool(&fx)
+        .call(
+            json!({"action": "clean", "ids": ["xcode_derived"]}),
+            &ctx(&fx, 0),
+        )
+        .await;
+    let e = e.unwrap_err().to_string();
+    assert!(
+        e.contains("nothing to clean: xcode_derived (Xcode is running"),
+        "{e}"
+    );
+    assert!(fx.reg.question().is_none());
+    assert!(
+        fx.home
+            .join("Library/Developer/Xcode/DerivedData/p/x.o")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn developer_caches_cover_the_wider_list_and_pnpm_is_a_command() {
+    let fx = fixture(&["osascript", "pnpm"]);
+    fx.runner.reply("osascript", true, "");
+    fx.runner
+        .reply("pnpm store prune", true, "Removed 12 packages\n");
+    for rel in [
+        "Library/Caches/Yarn/v6/x",
+        ".gradle/caches/modules/x",
+        ".cache/uv/x",
+        "Library/Caches/go-build/aa/x",
+        ".cargo/registry/src/idx/x",
+        ".cargo/registry/cache/idx/x",
+        "Library/Developer/CoreSimulator/Caches/x",
+    ] {
+        file(&fx.home.join(rel), 100_000);
+    }
+    let scan = tool(&fx)
+        .call(json!({"action": "scan"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(
+        scan.contains("dev_caches: npm, pip, Yarn, uv, Go, Gradle and Cargo caches"),
+        "{scan}"
+    );
+    assert!(
+        scan.contains("pnpm_store: pnpm store, size not known"),
+        "{scan}"
+    );
+    tool(&fx)
+        .call(
+            json!({"action": "clean", "ids": ["dev_caches", "pnpm_store"]}),
+            &ctx(&fx, 0),
+        )
+        .await
+        .unwrap();
+    let Resolution::Ran(said) = say(&fx, 1, "yes").await else {
+        panic!("did not run");
+    };
+    assert!(said.contains("cleared developer caches, freed"), "{said}");
+    assert!(
+        said.contains("cleared the pnpm store, freed an amount I could not measure"),
+        "{said}"
+    );
+    for rel in [
+        "Library/Caches/Yarn",
+        ".gradle/caches",
+        ".cache/uv",
+        "Library/Caches/go-build",
+        ".cargo/registry/src",
+        ".cargo/registry/cache",
+        "Library/Developer/CoreSimulator/Caches",
+    ] {
+        assert!(!fx.home.join(rel).exists(), "{rel}");
+    }
+    assert!(fx.runner.called("pnpm store prune"));
+}
+
+#[test]
+fn the_report_of_a_clean_up_says_what_stopped_or_changed() {
+    let def = def_of("old_logs").unwrap();
+    let item = Item::new(def);
+    let done = Done {
+        freed: Some(2_000_000),
+        removed: 5,
+        changed: 2,
+        failed: 1,
+        stopped: true,
+        ..Done::default()
+    };
+    let text = describe_done(&item, &done);
+    assert!(
+        text.starts_with("partly cleared old log files, freed 2 megabytes, then stopped as asked"),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 items left alone because they changed since I asked"),
+        "{text}"
+    );
+    assert!(text.contains("1 item could not be removed"), "{text}");
+    let done = Done {
+        freed: Some(0),
+        removed: 1,
+        ..Done::default()
+    };
+    assert_eq!(
+        describe_done(&item, &done),
+        "cleared old log files, freed 0 bytes"
+    );
+    // Nothing removed is never called cleared.
+    let none = Done {
+        freed: Some(0),
+        changed: 3,
+        ..Done::default()
+    };
+    assert_eq!(
+        describe_done(&item, &none),
+        "removed nothing from old log files (3 items left alone because they changed since I asked)"
+    );
+}
+
+#[tokio::test]
+async fn the_total_leaves_out_what_only_goes_to_the_trash() {
+    let fx = fixture(&["osascript", "mdls"]);
+    busy(&fx);
+    let scan = tool(&fx)
+        .call(json!({"action": "scan"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(
+        scan.contains(
+            "Items that go to the Trash free their space only after the Trash is emptied."
+        ),
+        "{scan}"
+    );
+    let total: u64 = {
+        let fx2 = fixture(&["osascript", "mdls"]);
+        busy(&fx2);
+        let s = scan_all(&fx2.care, &limit()).await;
+        s.total()
+    };
+    let with_downloads: u64 = {
+        let fx2 = fixture(&["osascript", "mdls"]);
+        busy(&fx2);
+        let s = scan_all(&fx2.care, &limit()).await;
+        s.items.iter().filter_map(|i| i.bytes).sum()
+    };
+    assert!(with_downloads > total);
 }

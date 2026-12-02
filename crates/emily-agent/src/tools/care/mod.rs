@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use super::Tool;
 use super::ToolContext;
 use super::file_ops::{FileOps, TrashFn};
+use super::project::ProjectState;
 use super::undo::UndoJournal;
 use crate::error::AgentError;
 use crate::jobs::JobRegistry;
@@ -29,6 +30,9 @@ use crate::jobs::JobRegistry;
 pub mod cleanup;
 pub mod disk_usage;
 pub mod download;
+pub mod files;
+pub mod projects;
+pub mod report;
 pub mod runner;
 pub mod uninstall;
 pub mod walk;
@@ -66,7 +70,11 @@ pub struct Care {
     pub(crate) caskrooms: Vec<PathBuf>,
     space: SpaceFn,
     pub(crate) jobs: JobRegistry,
-    usage: Mutex<HashMap<PathBuf, (Instant, String)>>,
+    usage: Mutex<HashMap<String, (Instant, String)>>,
+    /// The project folder chosen with `set_project`, searched for old build folders.
+    project: ProjectState,
+    /// The time now (a test moves it forward to make files look old).
+    clock: Arc<dyn Fn() -> std::time::SystemTime + Send + Sync>,
 }
 
 impl Care {
@@ -86,6 +94,8 @@ impl Care {
             space: Arc::new(real_space),
             jobs,
             usage: Mutex::new(HashMap::new()),
+            project: ops.project().clone(),
+            clock: Arc::new(std::time::SystemTime::now),
         })
     }
 
@@ -102,6 +112,11 @@ impl Care {
             .ok_or_else(|| AgentError::tool(format!("{program} is not installed")))?;
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
         self.runner.run(&path, &args, timeout).await
+    }
+
+    /// The time now.
+    pub(crate) fn now(&self) -> std::time::SystemTime {
+        (self.clock)()
     }
 
     /// Whether a program is installed.
@@ -133,7 +148,7 @@ impl Care {
     }
 
     /// The answer cached for `key`, when it is younger than [`USAGE_CACHE`].
-    pub(crate) fn cached_usage(&self, key: &Path) -> Option<String> {
+    pub(crate) fn cached_usage(&self, key: &str) -> Option<String> {
         let cache = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         cache
             .get(key)
@@ -141,7 +156,7 @@ impl Care {
             .map(|(_, text)| text.clone())
     }
 
-    pub(crate) fn cache_usage(&self, key: PathBuf, text: String) {
+    pub(crate) fn cache_usage(&self, key: String, text: String) {
         let mut cache = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         cache.insert(key, (Instant::now(), text));
     }
@@ -172,6 +187,57 @@ impl Care {
         }
         Ok(parse_running(&out.stdout))
     }
+}
+
+impl Care {
+    /// What Spotlight knows: for each path, the dates of each attribute in `attrs`
+    /// (`kMDItemLastUsedDate`, `kMDItemDateAdded`). `None` where Spotlight has no value or could
+    /// not be asked.
+    pub(crate) async fn spotlight_dates(
+        &self,
+        paths: &[PathBuf],
+        attrs: &[&str],
+    ) -> Vec<Vec<Option<chrono::DateTime<chrono::Utc>>>> {
+        let mut all = Vec::with_capacity(paths.len());
+        for chunk in paths.chunks(40) {
+            let names: Vec<String> = chunk
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let mut args: Vec<&str> = Vec::new();
+            for attr in attrs {
+                args.extend(["-name", attr]);
+            }
+            args.push("-raw");
+            args.extend(names.iter().map(String::as_str));
+            let values = match self.exec("mdls", &args, Duration::from_secs(20)).await {
+                Ok(out) if out.ok => {
+                    let mut parts: Vec<&str> = out.stdout.split('\0').collect();
+                    // A closing NUL leaves one empty piece at the end.
+                    if parts.last().is_some_and(|l| l.trim().is_empty()) {
+                        parts.pop();
+                    }
+                    (parts.len() == chunk.len() * attrs.len())
+                        .then(|| parts.into_iter().map(parse_mdls_date).collect::<Vec<_>>())
+                }
+                _ => None,
+            };
+            for i in 0..chunk.len() {
+                all.push(match &values {
+                    Some(v) => v[i * attrs.len()..(i + 1) * attrs.len()].to_vec(),
+                    None => vec![None; attrs.len()],
+                });
+            }
+        }
+        all
+    }
+}
+
+/// `2025-03-04 10:00:00 +0000`, or `(null)`.
+fn parse_mdls_date(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M:%S %z")
+        .ok()
+        .map(|d| d.with_timezone(&chrono::Utc))
 }
 
 /// The lines of the running-apps script: `bundle id`, a tab, `name`.
@@ -285,10 +351,14 @@ pub(super) mod testkit {
     use crate::confirm::{ConfirmRegistry, Resolution};
     use crate::testutil::{TempDir, test_ctx};
 
+    /// What a fake program does to the disk when a command line starts with the text.
+    type Effect = (String, Box<dyn Fn() + Send + Sync>);
+
     /// Programs that are "installed", and what they print.
     pub(crate) struct FakeRunner {
         installed: Vec<&'static str>,
         replies: Mutex<Vec<(String, Output)>>,
+        effects: Mutex<Vec<Effect>>,
         pub calls: Mutex<Vec<String>>,
     }
 
@@ -297,6 +367,7 @@ pub(super) mod testkit {
             Arc::new(Self {
                 installed: installed.to_vec(),
                 replies: Mutex::new(Vec::new()),
+                effects: Mutex::new(Vec::new()),
                 calls: Mutex::new(Vec::new()),
             })
         }
@@ -311,6 +382,15 @@ pub(super) mod testkit {
                     stderr: String::new(),
                 },
             ));
+        }
+
+        /// Do something (a program changing the disk) whenever a command line starts with
+        /// `prefix`.
+        pub(crate) fn effect(&self, prefix: &str, what: impl Fn() + Send + Sync + 'static) {
+            self.effects
+                .lock()
+                .unwrap()
+                .push((prefix.to_owned(), Box::new(what)));
         }
 
         /// Forget every reply, to change what the programs say.
@@ -344,6 +424,11 @@ pub(super) mod testkit {
             let name = program.file_name().unwrap().to_string_lossy().into_owned();
             let line = format!("{name} {}", args.join(" "));
             self.calls.lock().unwrap().push(line.clone());
+            for (prefix, what) in self.effects.lock().unwrap().iter() {
+                if line.starts_with(prefix.as_str()) {
+                    what();
+                }
+            }
             let replies = self.replies.lock().unwrap();
             replies
                 .iter()
@@ -364,6 +449,39 @@ pub(super) mod testkit {
         pub trashed: Arc<Mutex<Vec<PathBuf>>>,
         pub reg: Arc<ConfirmRegistry>,
         pub free: Arc<AtomicU64>,
+        /// Paths the fake Trash refuses (as macOS refuses what needs a password).
+        pub refuse_trash: Arc<Mutex<Vec<PathBuf>>>,
+        /// Seconds the clock of `care` runs ahead of the real time.
+        pub skew: Arc<AtomicU64>,
+    }
+
+    impl Fx {
+        /// Make every file look `days` older: the clock of `care` runs ahead. (A file's change
+        /// time cannot be set, so tests cannot age files by editing their times alone.)
+        pub(crate) fn skew_days(&self, days: u64) {
+            self.skew.store(days * 24 * 3600, Ordering::Relaxed);
+        }
+
+        /// Set a file's modified and accessed times to `days` before the clock of `care`.
+        pub(crate) fn touched(&self, path: &Path, days: u64) {
+            let t = self.care.now() - Duration::from_secs(days * 24 * 3600);
+            std::fs::File::open(path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(t).set_accessed(t))
+                .unwrap();
+        }
+
+        /// [`Fx::touched`] for a folder and everything in it.
+        pub(crate) fn touched_tree(&self, dir: &Path, days: u64) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                if entry.path().is_dir() {
+                    self.touched_tree(&entry.path(), days);
+                } else {
+                    self.touched(&entry.path(), days);
+                }
+            }
+            self.touched(dir, days);
+        }
     }
 
     /// A fake home with the folders computer care looks at, the programs `installed`, and a fake
@@ -388,10 +506,16 @@ pub(super) mod testkit {
         std::fs::create_dir_all(&bin).unwrap();
         let trashed = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&trashed);
+        let refuse_trash: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let refuse = Arc::clone(&refuse_trash);
         let trash: TrashFn = Arc::new(move |p: PathBuf| {
             let log = Arc::clone(&log);
             let bin = bin.clone();
+            let refuse = Arc::clone(&refuse);
             Box::pin(async move {
+                if refuse.lock().unwrap().contains(&p) {
+                    return Err(AgentError::tool("you do not have permission"));
+                }
                 let n = log.lock().unwrap().len();
                 log.lock().unwrap().push(p.clone());
                 let to = bin.join(format!("{n}-{}", p.file_name().unwrap().to_string_lossy()));
@@ -402,6 +526,8 @@ pub(super) mod testkit {
         let runner = FakeRunner::new(installed);
         let free = Arc::new(AtomicU64::new(100_000_000_000));
         let free2 = Arc::clone(&free);
+        let skew = Arc::new(AtomicU64::new(0));
+        let skew2 = Arc::clone(&skew);
         let care = Arc::new(Care {
             home: home.clone(),
             runner: Arc::clone(&runner) as Arc<dyn Runner>,
@@ -412,6 +538,10 @@ pub(super) mod testkit {
             space: Arc::new(move |_| Some((free2.load(Ordering::Relaxed), 460_000_000_000))),
             jobs: JobRegistry::new(),
             usage: Mutex::new(HashMap::new()),
+            project: ProjectState::default(),
+            clock: Arc::new(move || {
+                std::time::SystemTime::now() + Duration::from_secs(skew2.load(Ordering::Relaxed))
+            }),
         });
         Fx {
             _tmp: tmp,
@@ -422,6 +552,8 @@ pub(super) mod testkit {
             trashed,
             reg: Arc::new(ConfirmRegistry::new()),
             free,
+            refuse_trash,
+            skew,
         }
     }
 

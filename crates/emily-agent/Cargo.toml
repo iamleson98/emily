@@ -28,6 +28,7 @@ ignore.workspace = true
 globset.workspace = true
 sysinfo.workspace = true
 rusqlite.workspace = true
+sha2.workspace = true
 
 # Windows: real paths without the verbatim prefix, and the Recycle Bin.
 [target.'cfg(windows)'.dependencies]

@@ -29,6 +29,8 @@ use crate::tools::{Tool, ToolContext, or_cancelled, str_field, summary_excerpt};
 const LIMIT: Duration = Duration::from_secs(20);
 /// Leftovers named in a scan.
 const NAMED: usize = 12;
+/// Apps named by `list`.
+const LIST_ROWS: usize = 25;
 /// Similar apps named when the name matched none.
 const SIMILAR: usize = 8;
 /// Words that may follow a bundle identifier in a launch agent's file name.
@@ -291,9 +293,12 @@ impl UninstallApp {
     /// Whether the app is running now.
     async fn is_running(&self, app: &App) -> Result<bool, AgentError> {
         let running = self.care.running_apps().await?;
-        Ok(running
-            .iter()
-            .any(|r| same(&r.id, &app.id) || same(&r.name, &app.name)))
+        let helper_prefix = format!("{}.", app.id.to_ascii_lowercase());
+        Ok(running.iter().any(|r| {
+            same(&r.id, &app.id)
+                || r.id.to_ascii_lowercase().starts_with(&helper_prefix)
+                || same(&r.name, &app.name)
+        }))
     }
 
     /// The exact-match leftovers, measured.
@@ -317,12 +322,42 @@ impl UninstallApp {
             .filter(|o| o.ok)?;
         let slug = cask_slug(&app.name);
         let token = out.stdout.lines().map(str::trim).find(|t| *t == slug)?;
-        self.care
+        if !self
+            .care
             .caskrooms
             .iter()
             .any(|room| room.join(token).is_dir())
-            .then(|| token.to_owned())
+        {
+            return None;
+        }
+        // Homebrew itself says the cask installs this app.
+        let info = self
+            .care
+            .exec(
+                "brew",
+                &["info", "--cask", "--json=v2", token],
+                Duration::from_secs(30),
+            )
+            .await
+            .ok()
+            .filter(|o| o.ok)?;
+        cask_installs(&info.stdout, &format!("{}.app", app.name)).then(|| token.to_owned())
     }
+}
+
+/// Whether the `brew info --cask --json=v2` output lists `app_file` among the cask's apps.
+fn cask_installs(json: &str, app_file: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(json) else {
+        return false;
+    };
+    value["casks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|c| c["artifacts"].as_array().into_iter().flatten())
+        .flat_map(|a| a["app"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .any(|name| name.eq_ignore_ascii_case(app_file))
 }
 
 /// The leftovers of `app` below `<home>/Library`.
@@ -397,29 +432,36 @@ impl Tool for UninstallApp {
         ToolSpec {
             name: "uninstall_app".into(),
             description: "Uninstall a Mac app: the app and its leftovers in ~/Library go to the \
-                          Trash (undoable); Homebrew casks use brew. action scan: what would go, \
-                          with sizes. action remove: asks the user first. Refuses Apple apps, \
-                          Emily and running apps (offer to quit it first)."
+                          Trash (undoable as one); Homebrew casks use brew. action list: apps by \
+                          size and last use. scan: what would go, with sizes. remove: asks the \
+                          user first. Refuses Apple apps, Emily and running apps (offer to quit \
+                          it first)."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "action": {"type": "string", "enum": ["scan", "remove"]}
+                    "action": {"type": "string", "enum": ["list", "scan", "remove"]}
                 },
-                "required": ["name", "action"],
+                "required": ["action"],
                 "additionalProperties": false
             }),
         }
     }
 
     fn spoken_hint(&self, input: &Value) -> Option<String> {
-        (input.get("action").and_then(Value::as_str) == Some("scan"))
-            .then(|| "Looking for that app.".into())
+        match input.get("action").and_then(Value::as_str) {
+            Some("scan") => Some("Looking for that app.".into()),
+            Some("list") => Some("Looking at your apps.".into()),
+            _ => None,
+        }
     }
 
     fn cached_hints(&self) -> Vec<String> {
-        vec!["Looking for that app.".into()]
+        vec![
+            "Looking for that app.".into(),
+            "Looking at your apps.".into(),
+        ]
     }
 
     /// Names of files in the user's `~/Library`.
@@ -428,7 +470,10 @@ impl Tool for UninstallApp {
     }
 
     fn untrusted_for(&self, input: &Value) -> bool {
-        input.get("action").and_then(Value::as_str) == Some("scan")
+        matches!(
+            input.get("action").and_then(Value::as_str),
+            Some("scan" | "list")
+        )
     }
 
     fn sensitive(&self) -> bool {
@@ -446,11 +491,12 @@ impl Tool for UninstallApp {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let remove = match str_field(&input, "action")? {
+            "list" => return self.list(ctx).await,
             "scan" => false,
             "remove" => true,
             other => {
                 return Err(AgentError::tool(format!(
-                    "action must be scan or remove, not \"{other}\""
+                    "action must be list, scan or remove, not \"{other}\""
                 )));
             }
         };
@@ -525,30 +571,36 @@ impl Tool for UninstallApp {
         }
 
         // Staged: one question that names the app, its size and the leftovers.
-        let app_part = match &cask {
-            Some(token) => format!(
-                "remove the app with Homebrew (brew uninstall --cask {token}), {}, which cannot be undone",
-                human_size(size)
-            ),
-            None => format!("move the app, {}", human_size(size)),
-        };
-        let description = if left.is_empty() {
-            format!(
-                "Uninstall {}: {app_part}{}",
-                app.name,
-                if cask.is_some() { "" } else { ", to the Trash" }
-            )
+        let data = if left.is_empty() {
+            String::new()
         } else {
             format!(
-                "Uninstall {}: {app_part}, and {}, {}, to the Trash",
-                app.name,
-                if cask.is_some() {
-                    format!("move {}", leftover_words(&left))
-                } else {
-                    leftover_words(&left)
-                },
+                "its settings and data in your Library ({}, {})",
+                count_of(left.len(), "item", "items"),
                 human_size(left_bytes)
             )
+        };
+        let description = match (&cask, data.is_empty()) {
+            (Some(token), true) => format!(
+                "Uninstall {}: remove the app with Homebrew (brew uninstall --cask {token}), {}, which cannot be undone",
+                app.name,
+                human_size(size)
+            ),
+            (Some(token), false) => format!(
+                "Uninstall {}: remove the app with Homebrew (brew uninstall --cask {token}), {}, which cannot be undone, and move {data} to the Trash",
+                app.name,
+                human_size(size)
+            ),
+            (None, true) => format!(
+                "Uninstall {}: move the app, {}, to the Trash",
+                app.name,
+                human_size(size)
+            ),
+            (None, false) => format!(
+                "Uninstall {}: move the app, {}, and {data}, to the Trash",
+                app.name,
+                human_size(size)
+            ),
         };
         let care = Arc::clone(&self.care);
         let this = UninstallApp::new(Arc::clone(&self.care));
@@ -577,6 +629,7 @@ impl Tool for UninstallApp {
             let fresh = this.leftovers(&app, &limit).await?;
 
             // The app first: if it cannot go, nothing else is touched.
+            let group = care.journal().new_group();
             let mut said = Vec::new();
             match &cask {
                 Some(token) => {
@@ -601,14 +654,36 @@ impl Tool for UninstallApp {
                             summary_excerpt(why, 120)
                         )));
                     }
+                    // Homebrew can finish without removing the app (a cask that leaves it
+                    // where it is): say "removed" only when it is gone.
+                    if app.path.symlink_metadata().is_ok() {
+                        return Err(AgentError::tool(format!(
+                            "Homebrew finished, but {} is still at {}, so I touched nothing else",
+                            app.name,
+                            care.show(&app.path)
+                        )));
+                    }
                     said.push(format!("removed {} with Homebrew", app.name));
                 }
-                None => {
-                    let place = care.trash(&app.path).await?;
-                    care.journal()
-                        .record_care_trash(&app.path, place, &app.name);
-                    said.push(format!("moved {} to the Trash", app.name));
-                }
+                None => match care.trash(&app.path).await {
+                    Ok(place) => {
+                        care.journal().record_care_trash(
+                            &app.path,
+                            place,
+                            &app.name,
+                            group,
+                            "uninstall",
+                        );
+                        said.push(format!("moved {} to the Trash", app.name));
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not move the app to the Trash");
+                        return Err(AgentError::tool(format!(
+                            "macOS did not let me move {}; it may need your password. Drag it to the Trash in Finder, or allow Emily under Privacy & Security, App Management. Nothing else was touched.",
+                            summary_excerpt(&app.name, 24)
+                        )));
+                    }
+                },
             }
             let (mut moved, mut failed, mut bytes) = (0usize, 0usize, 0u64);
             for item in &left {
@@ -631,10 +706,25 @@ impl Tool for UninstallApp {
                     failed += 1;
                     continue;
                 }
+                // A launch agent that is loaded keeps running from its file: stop it first
+                // (it is fine when it is not loaded).
+                if let Some(label) = item
+                    .shown
+                    .strip_prefix("LaunchAgents/")
+                    .and_then(|f| f.strip_suffix(".plist"))
+                {
+                    unload_launch_agent(&care, label).await;
+                }
                 match care.trash(&item.path).await {
                     Ok(place) => {
                         let label = format!("{} leftover {}", app.name, item.shown);
-                        care.journal().record_care_trash(&item.path, place, &label);
+                        care.journal().record_care_trash(
+                            &item.path,
+                            place,
+                            &label,
+                            group,
+                            "uninstall",
+                        );
                         moved += 1;
                         bytes += item.bytes;
                     }
@@ -660,6 +750,107 @@ impl Tool for UninstallApp {
         });
         ctx.stage_always(action)
     }
+}
+
+/// Stop a launch agent of the user's session; not being loaded is fine.
+async fn unload_launch_agent(care: &Care, label: &str) {
+    let Ok(uid) = care.exec("id", &["-u"], Duration::from_secs(5)).await else {
+        return;
+    };
+    let uid = uid.stdout.trim();
+    if uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) {
+        return;
+    }
+    let target = format!("gui/{uid}/{label}");
+    // The answer does not matter: "not loaded" is an error too.
+    let _ = care
+        .exec("launchctl", &["bootout", &target], Duration::from_secs(10))
+        .await;
+}
+
+impl UninstallApp {
+    /// The apps in `/Applications` and `~/Applications` (and one level of folders in them),
+    /// largest first, with when each was last used.
+    async fn list(&self, ctx: &ToolContext) -> Result<String, AgentError> {
+        let mut apps: Vec<PathBuf> = Vec::new();
+        for dir in &self.care.app_dirs {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = path.symlink_metadata() else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                if is_app(&path) {
+                    apps.push(path);
+                } else if let Ok(inner) = std::fs::read_dir(&path) {
+                    // One level of folders (Utilities, a vendor's folder).
+                    apps.extend(inner.flatten().map(|e| e.path()).filter(|p| {
+                        is_app(p)
+                            && p.symlink_metadata()
+                                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                    }));
+                }
+            }
+        }
+        if apps.is_empty() {
+            return Ok("I found no apps in the Applications folders.".into());
+        }
+        let limit = Limit {
+            deadline: Instant::now() + LIMIT,
+            cancel: ctx.cancel.clone(),
+        };
+        let paths = apps.clone();
+        let lim = limit.clone();
+        let sizes = or_cancelled(
+            &ctx.cancel,
+            tokio::task::spawn_blocking(move || measure_many(&paths, None, &lim)),
+        )
+        .await?
+        .map_err(|e| AgentError::tool(format!("the measuring failed: {e}")))?;
+        let mut rows: Vec<(PathBuf, u64)> = apps
+            .into_iter()
+            .zip(sizes.iter().map(|m| m.bytes))
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rows.truncate(LIST_ROWS);
+        let top: Vec<PathBuf> = rows.iter().map(|(p, _)| p.clone()).collect();
+        let dates = self
+            .care
+            .spotlight_dates(&top, &["kMDItemLastUsedDate"])
+            .await;
+        let mut out = format!(
+            "The {} biggest apps, with when each was last used (Spotlight):",
+            rows.len()
+        );
+        for ((path, bytes), when) in rows.iter().zip(dates) {
+            let name = path
+                .file_stem()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let used = when.first().copied().flatten().map_or_else(
+                || "no date".to_owned(),
+                |d| d.format("%Y-%m-%d").to_string(),
+            );
+            out.push_str(&format!(
+                "\n- {}: {}, last used {used}",
+                summary_excerpt(&name, 40),
+                human_size(*bytes)
+            ));
+        }
+        if sizes.iter().any(|m| m.partial) || limit.hit() {
+            out.push_str("\nI stopped measuring after 20 seconds, so some sizes are too small.");
+        }
+        Ok(out)
+    }
+}
+
+fn is_app(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
 }
 
 #[cfg(test)]

@@ -1100,9 +1100,6 @@ mod tests {
             "run_command",
             "load_tools",
         ];
-        // The computer pack is always on: computer care is offered on the Mac.
-        #[cfg(target_os = "macos")]
-        expected.extend(["disk_usage", "cleanup", "download", "uninstall_app"]);
         // Without the on-demand packs (control, apps, finance) in the list.
         for left_out in [
             "stock_quote",
@@ -1122,6 +1119,7 @@ mod tests {
         all.tools.packs.control = PackMode::Always;
         all.tools.packs.apps = PackMode::Always;
         all.tools.packs.finance = PackMode::Always;
+        all.tools.packs.computer = PackMode::Always;
         let names = builtin_names(&all);
         assert!(
             !names.contains(&"load_tools".to_string()),
@@ -1141,7 +1139,15 @@ mod tests {
             assert!(names.contains(&app.to_string()), "{app}");
         }
         #[cfg(target_os = "macos")]
-        for mac_only in ["send_message", "messages_read", "shortcuts_run"] {
+        for mac_only in [
+            "send_message",
+            "messages_read",
+            "shortcuts_run",
+            "disk_usage",
+            "cleanup",
+            "download",
+            "uninstall_app",
+        ] {
             assert!(names.contains(&mac_only.to_string()), "{mac_only}");
         }
 
@@ -1266,9 +1272,9 @@ mod tests {
         assert!(reg.get("stock_quote").is_some() && reg.get("exchange_rate").is_some());
         assert!(matches!(reg.packs().load("Finance"), Loaded::Already(_)));
         assert!(matches!(reg.packs().load("files_admin"), Loaded::Now(s) if s.len() == 5));
-        // Computer care is always on (macOS) or has no tools yet (elsewhere).
+        // Computer care is on demand (macOS) or has no tools yet (elsewhere).
         #[cfg(target_os = "macos")]
-        assert!(matches!(reg.packs().load("computer"), Loaded::Always));
+        assert!(matches!(reg.packs().load("computer"), Loaded::Now(s) if s.len() == 4));
         #[cfg(not(target_os = "macos"))]
         assert!(matches!(reg.packs().load("computer"), Loaded::Unavailable));
         assert!(matches!(reg.packs().load("bogus"), Loaded::Unknown));
@@ -1306,6 +1312,7 @@ mod tests {
         cfg.tools.packs.control = PackMode::Off;
         cfg.tools.packs.apps = PackMode::Off;
         cfg.tools.packs.finance = PackMode::Off;
+        cfg.tools.packs.computer = PackMode::Off;
         cfg.tools.packs.files_admin = PackMode::Always;
         assert!(build(&cfg).get("load_tools").is_none());
     }
@@ -1387,6 +1394,7 @@ mod tests {
         reg.packs().load("apps");
         reg.packs().load("control");
         reg.packs().load("finance");
+        reg.packs().load("computer");
         // Windows has no iMessage and no Shortcuts tools (4 fewer); one more is load_tools. The
         // four computer care tools are macOS only for now.
         assert_eq!(reg.len(), if cfg!(windows) { 53 } else { 61 });

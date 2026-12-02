@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 use std::fs::Metadata;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -17,6 +18,7 @@ use async_trait::async_trait;
 use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 
+use super::projects;
 use super::walk::{Limit, Measured, measure_many};
 use super::{Care, count_of, fit_lines, parse_tool_size, require_confirmation};
 use crate::confirm::PendingAction;
@@ -41,6 +43,20 @@ const CLEAN_LIMIT: Duration = Duration::from_secs(10 * 60);
 const NAMED_DOWNLOADS: usize = 5;
 /// Time limit of a command run for the clean-up.
 const COMMAND_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// Cache folders (not named like `com.vendor.App`) that are known to be plain caches.
+const CACHE_ALLOW: [&str; 9] = [
+    "google",
+    "firefox",
+    "homebrew",
+    "yarn",
+    "go-build",
+    "cocoapods",
+    "typescript",
+    "node-gyp",
+    "electron",
+];
+/// Cache folders another item looks after.
+const CACHE_COVERED: [&str; 3] = ["pip", "yarn", "go-build"];
 
 /// How an item is cleaned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +80,7 @@ struct Def {
     kind: Kind,
 }
 
-const CATALOGUE: [Def; 10] = [
+const CATALOGUE: [Def; 13] = [
     Def {
         id: "xcode_derived",
         label: "Xcode build data",
@@ -83,6 +99,16 @@ const CATALOGUE: [Def; 10] = [
     Def {
         id: "dev_caches",
         label: "developer caches",
+        kind: Kind::Delete,
+    },
+    Def {
+        id: "pnpm_store",
+        label: "the pnpm store",
+        kind: Kind::Command,
+    },
+    Def {
+        id: "project_builds",
+        label: "old project build folders",
         kind: Kind::Delete,
     },
     Def {
@@ -108,6 +134,11 @@ const CATALOGUE: [Def; 10] = [
     Def {
         id: "old_downloads",
         label: "old downloads",
+        kind: Kind::Trash,
+    },
+    Def {
+        id: "xcode_archives",
+        label: "Xcode archives",
         kind: Kind::Trash,
     },
     Def {
@@ -149,6 +180,10 @@ pub(super) struct Item {
     unreadable: Vec<PathBuf>,
     /// The measuring stopped early.
     partial: bool,
+    /// `bytes` is the most it could be (the real amount may be less).
+    upper_bound: bool,
+    /// For `project_builds`: how many projects the folders belong to.
+    projects: usize,
 }
 
 impl Item {
@@ -162,6 +197,8 @@ impl Item {
             detail: String::new(),
             unreadable: Vec::new(),
             partial: false,
+            upper_bound: false,
+            projects: 0,
         }
     }
 
@@ -169,12 +206,19 @@ impl Item {
         self.def.id
     }
 
-    fn size_text(&self) -> String {
+    pub(super) fn size_text(&self) -> String {
         match self.bytes {
             Some(b) if self.partial => format!("at least {}", human_size(b)),
+            Some(b) if self.upper_bound => format!("up to {}", human_size(b)),
             Some(b) => human_size(b),
             None => "size not known".into(),
         }
+    }
+
+    /// Whether the clean-up only moves things to the Trash (the space is free once the Trash is
+    /// emptied).
+    pub(super) fn goes_to_trash(&self) -> bool {
+        self.def.kind == Kind::Trash
     }
 
     /// One line of a scan.
@@ -186,14 +230,31 @@ impl Item {
                 format!("iOS device support files, {size}; downloaded again when needed")
             }
             "user_caches" => format!("app caches, {size}; apps rebuild them"),
-            "dev_caches" => format!("npm, pip and Cargo caches, {size}; downloaded again"),
+            "dev_caches" => format!(
+                "npm, pip, Yarn, uv, Go, Gradle and Cargo caches and simulator caches, {size}; downloaded again"
+            ),
+            "pnpm_store" => {
+                format!("pnpm store, {size}; `pnpm store prune` removes unused packages")
+            }
+            "project_builds" => format!(
+                "{} in {} not touched for {} days, {size}; rebuilt when you build the project again",
+                count_of(self.count, "build folder", "build folders"),
+                count_of(self.projects, "project", "projects"),
+                projects::IDLE_DAYS
+            ),
             "old_logs" => format!("log files over {OLD_LOG_DAYS} days old, {size}"),
             "brew" => format!("Homebrew old versions and downloads, {size}"),
-            "docker" => format!("unused Docker data (never volumes), {size}"),
+            "docker" => format!(
+                "dangling images and build cache (never volumes, containers or tagged images), {size}"
+            ),
             "simulators" => format!("{} unavailable simulators, {size}", self.count),
             "old_downloads" => format!(
                 "{} in Downloads not opened for {OLD_DOWNLOAD_DAYS} days, {size}, to the Trash",
                 count_of(self.count, "item", "items")
+            ),
+            "xcode_archives" => format!(
+                "{} in Xcode Archives, {size}, to the Trash",
+                count_of(self.count, "archive folder", "archive folders")
             ),
             _ => format!("the Trash, {size}; emptying it cannot be undone"),
         };
@@ -217,19 +278,32 @@ impl Item {
             ),
             "user_caches" => format!("Clear app caches, {size}; apps rebuild them as needed"),
             "dev_caches" => format!(
-                "Clear developer caches for npm, pip and Cargo, {size}; they are downloaded again when needed"
+                "Clear developer caches for npm, pip, Yarn, uv, Go, Gradle, Cargo and the simulators, {size}; they are downloaded again when needed"
+            ),
+            "pnpm_store" => {
+                format!("Run pnpm store prune, {size}; it removes packages no project uses")
+            }
+            "project_builds" => format!(
+                "Delete {} (node_modules, target and the like) in {} you have not touched for {} days, {size}; they are rebuilt when you build the project again",
+                count_of(self.count, "build folder", "build folders"),
+                count_of(self.projects, "project", "projects"),
+                projects::IDLE_DAYS
             ),
             "old_logs" => format!("Delete log files older than {OLD_LOG_DAYS} days, {size}"),
             "brew" => {
                 format!("Run Homebrew cleanup, {size}; it removes old versions and downloads")
             }
             "docker" => format!(
-                "Run Docker prune, {size}; it removes stopped containers, unused images and build cache, never volumes"
+                "Run Docker image prune and builder prune, {size}; they remove dangling images and build cache, never volumes, containers or tagged images"
             ),
             "simulators" => format!("Delete {} unavailable simulators, {size}", self.count),
             "old_downloads" => format!(
                 "Move {} from Downloads that you have not opened for {OLD_DOWNLOAD_DAYS} days, {size}, to the Trash",
                 count_of(self.count, "item", "items")
+            ),
+            "xcode_archives" => format!(
+                "Move {} from Xcode Archives, {size}, to the Trash",
+                count_of(self.count, "archive folder", "archive folders")
             ),
             _ => format!("Empty the Trash, {size}, permanently; this cannot be undone"),
         }
@@ -246,9 +320,14 @@ pub(super) struct Scan {
 }
 
 impl Scan {
-    /// Total of the sizes that are known.
+    /// Total of the known sizes that are freed for good. What only goes to the Trash is not in
+    /// it: that space is free once the Trash is emptied.
     pub(super) fn total(&self) -> u64 {
-        self.items.iter().filter_map(|i| i.bytes).sum()
+        self.items
+            .iter()
+            .filter(|i| !i.goes_to_trash())
+            .filter_map(|i| i.bytes)
+            .sum()
     }
 }
 
@@ -375,6 +454,21 @@ async fn discover(
     let lim = limit.clone();
     match def.id {
         "xcode_derived" => {
+            // Nothing to look at when the folder is not there.
+            if safe_root(&home, "Library/Developer/Xcode/DerivedData").is_none() {
+                return Ok(None);
+            }
+            // Xcode writes there while it runs.
+            if care
+                .running_apps()
+                .await?
+                .iter()
+                .any(|a| a.id.eq_ignore_ascii_case("com.apple.dt.Xcode"))
+            {
+                return Err(AgentError::tool(
+                    "Xcode is running, so I left its build data alone; it has to be quit first",
+                ));
+            }
             blocking(move || {
                 children_item(
                     &home,
@@ -398,12 +492,37 @@ async fn discover(
             })
             .await
         }
+        "xcode_archives" => {
+            blocking(move || {
+                children_item(
+                    &home,
+                    def,
+                    "Library/Developer/Xcode/Archives",
+                    &lim,
+                    &|_, _| true,
+                )
+            })
+            .await
+        }
         "empty_trash" => {
             blocking(move || children_item(&home, def, ".Trash", &lim, &|_, _| true)).await
         }
         "user_caches" => user_caches(care, def, limit).await,
         "dev_caches" => blocking(move || dev_caches(&home, def, &lim)).await,
-        "old_logs" => blocking(move || old_logs(&home, def, &lim)).await,
+        "project_builds" => {
+            let project = care.project.get();
+            let now = care.now();
+            blocking(move || project_builds(&home, project.as_deref(), now, def, &lim)).await
+        }
+        "pnpm_store" => Ok(care.has("pnpm").then(|| {
+            let mut item = Item::new(def);
+            item.count = 1;
+            item
+        })),
+        "old_logs" => {
+            let now = care.now();
+            blocking(move || old_logs(&home, now, def, &lim)).await
+        }
         "old_downloads" => old_downloads(care, def, limit).await,
         "brew" => brew_item(care, def).await,
         "docker" => docker_item(care, def).await,
@@ -422,30 +541,51 @@ async fn user_caches(
     let lim = limit.clone();
     blocking(move || {
         children_item(&home, def, "Library/Caches", &lim, &|name, _| {
-            !cache_is_off_limits(name, &running)
+            cache_is_offered(name, &running)
         })
     })
     .await
 }
 
-/// Whether a child of `~/Library/Caches` is left alone: Apple's, Emily's own, one that
-/// `dev_caches` handles, or one that belongs to an app that is running.
-fn cache_is_off_limits(name: &str, running: &[super::RunningApp]) -> bool {
+/// Whether a name looks like `com.vendor.App`: at least three labels, the first a short
+/// lower-case top-level name.
+fn is_reverse_dns(name: &str) -> bool {
+    let labels: Vec<&str> = name.split('.').collect();
+    labels.len() >= 3
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        && (2..=4).contains(&labels[0].len())
+        && labels[0].chars().all(|c| c.is_ascii_lowercase())
+}
+
+/// Whether a child of `~/Library/Caches` is offered. Only caches that are surely caches: the
+/// folders of apps named like `com.vendor.App` (never Apple's or Emily's), and a short list of
+/// well-known ones. Everything else (macOS services such as CloudKit, tools that keep browsers
+/// or models there) is left alone, and so is the cache of an app that is running: a name counts
+/// as running when it is the app's name, its whole bundle identifier or any one label of it.
+fn cache_is_offered(name: &str, running: &[super::RunningApp]) -> bool {
     let lower = name.to_lowercase();
     if lower.starts_with("com.apple.")
         || lower == super::EMILY_BUNDLE_ID
         || lower.starts_with("dev.emily")
         || lower == "emily"
-        || lower == "pip"
+        || CACHE_COVERED.contains(&lower.as_str())
     {
-        return true;
+        return false;
     }
-    running.iter().any(|app| {
+    if !(is_reverse_dns(name) || CACHE_ALLOW.contains(&lower.as_str())) {
+        return false;
+    }
+    !running.iter().any(|app| {
         let id = app.id.to_lowercase();
-        let app_name = app.name.to_lowercase();
-        (!id.is_empty() && (lower == id || lower.starts_with(&format!("{id}."))))
-            || lower == app_name
-            || (lower.chars().count() >= 3 && app_name.starts_with(&lower))
+        (!id.is_empty()
+            && (lower == id
+                || lower.starts_with(&format!("{id}."))
+                || id.split('.').any(|label| label == lower)))
+            || lower == app.name.to_lowercase()
     })
 }
 
@@ -454,7 +594,13 @@ fn dev_caches(home: &Path, def: &'static Def, limit: &Limit) -> Option<Item> {
     for rel in [
         ".npm/_cacache",
         "Library/Caches/pip",
+        "Library/Caches/Yarn",
+        "Library/Caches/go-build",
+        ".cache/uv",
+        ".gradle/caches",
         ".cargo/registry/cache",
+        ".cargo/registry/src",
+        "Library/Developer/CoreSimulator/Caches",
     ] {
         if let Some(root) = safe_root(home, rel) {
             roots.push(root);
@@ -468,17 +614,86 @@ fn dev_caches(home: &Path, def: &'static Def, limit: &Limit) -> Option<Item> {
     Some(item)
 }
 
-fn age_of(time: SystemTime) -> Duration {
-    SystemTime::now()
-        .duration_since(time)
-        .unwrap_or(Duration::ZERO)
+/// Build folders of projects that have not been touched for a while.
+fn project_builds(
+    home: &Path,
+    project: Option<&Path>,
+    now: SystemTime,
+    def: &'static Def,
+    limit: &Limit,
+) -> Option<Item> {
+    let roots = projects::search_roots(home, project);
+    if roots.is_empty() {
+        return None;
+    }
+    let found = projects::find(
+        roots,
+        Duration::from_secs(projects::IDLE_DAYS * 24 * 3600),
+        now,
+        limit,
+    );
+    let mut item = Item::new(def);
+    item.roots = found.roots.clone();
+    item.targets = found
+        .builds
+        .iter()
+        .map(|b| Target {
+            path: b.path.clone(),
+            bytes: b.bytes,
+        })
+        .collect();
+    item.count = item.targets.len();
+    item.bytes = Some(item.targets.iter().map(|t| t.bytes).sum());
+    item.unreadable = found.unreadable;
+    item.partial = found.partial;
+    let mut per_project: std::collections::BTreeMap<&Path, u64> = std::collections::BTreeMap::new();
+    for b in &found.builds {
+        *per_project.entry(b.project.as_path()).or_default() += b.bytes;
+    }
+    item.projects = per_project.len();
+    let mut ranked: Vec<(&Path, u64)> = per_project.into_iter().collect();
+    ranked.sort_by_key(|(path, bytes)| (std::cmp::Reverse(*bytes), *path));
+    let named: Vec<String> = ranked
+        .iter()
+        .take(5)
+        .map(|(path, bytes)| {
+            let shown = path.strip_prefix(home).map_or_else(
+                |_| path.to_string_lossy().into_owned(),
+                |r| format!("~/{}", r.to_string_lossy()),
+            );
+            format!("{} {}", summary_excerpt(&shown, 50), human_size(*bytes))
+        })
+        .collect();
+    if !named.is_empty() {
+        item.detail = format!("Biggest: {}", named.join(", "));
+    }
+    if found.venvs_left > 0 {
+        let note = format!(
+            "{} left alone: nothing to rebuild them from",
+            count_of(
+                found.venvs_left,
+                "Python environment",
+                "Python environments"
+            )
+        );
+        item.detail = if item.detail.is_empty() {
+            note
+        } else {
+            format!("{}; {note}", item.detail)
+        };
+    }
+    Some(item)
+}
+
+fn age_of(now: SystemTime, time: SystemTime) -> Duration {
+    now.duration_since(time).unwrap_or(Duration::ZERO)
 }
 
 fn days(n: u64) -> Duration {
     Duration::from_secs(n * 24 * 3600)
 }
 
-fn old_logs(home: &Path, def: &'static Def, limit: &Limit) -> Option<Item> {
+fn old_logs(home: &Path, now: SystemTime, def: &'static Def, limit: &Limit) -> Option<Item> {
     let root = safe_root(home, "Library/Logs")?;
     let mut item = Item::new(def);
     item.roots = vec![root.clone()];
@@ -501,7 +716,7 @@ fn old_logs(home: &Path, def: &'static Def, limit: &Limit) -> Option<Item> {
             } else if meta.is_file()
                 && meta
                     .modified()
-                    .is_ok_and(|t| age_of(t) > days(OLD_LOG_DAYS))
+                    .is_ok_and(|t| age_of(now, t) > days(OLD_LOG_DAYS))
             {
                 item.targets.push(Target {
                     path: entry.path(),
@@ -532,9 +747,16 @@ fn last_touched(path: &Path, limit: &Limit) -> Option<SystemTime> {
     let mut stack = vec![path.to_path_buf()];
     while let Some(p) = stack.pop() {
         let meta = p.symlink_metadata().ok()?;
-        for t in [meta.modified().ok(), meta.accessed().ok()]
-            .into_iter()
-            .flatten()
+        let changed =
+            SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(meta.ctime()).unwrap_or(0));
+        for t in [
+            meta.modified().ok(),
+            meta.accessed().ok(),
+            meta.created().ok(),
+            Some(changed),
+        ]
+        .into_iter()
+        .flatten()
         {
             newest = newest.max(t);
         }
@@ -558,13 +780,13 @@ async fn old_downloads(
     let Some(root) = safe_root(&care.home, "Downloads") else {
         return Ok(None);
     };
-    let (r, lim) = (root.clone(), limit.clone());
+    let (r, lim, now) = (root.clone(), limit.clone(), care.now());
     // Step 1: nothing touched for 90 days, by the file system's own times.
     let candidates = blocking(move || {
         children(&r, &|name, _| !is_download_in_progress(name)).map(|list| {
             list.into_iter()
                 .filter(|p| {
-                    last_touched(p, &lim).is_some_and(|t| age_of(t) > days(OLD_DOWNLOAD_DAYS))
+                    last_touched(p, &lim).is_some_and(|t| age_of(now, t) > days(OLD_DOWNLOAD_DAYS))
                 })
                 .collect::<Vec<_>>()
         })
@@ -576,7 +798,7 @@ async fn old_downloads(
         return Ok(Some(item));
     };
     // Step 2: Spotlight knows when a file was last opened, which the file system does not.
-    let candidates = drop_recently_opened(care, candidates).await;
+    let candidates = drop_recently_opened(care, candidates, now).await;
     let lim = limit.clone();
     let mut item = blocking(move || item_from_paths(def, vec![root], candidates, &lim)).await?;
     item.targets.sort_by_key(|t| std::cmp::Reverse(t.bytes));
@@ -601,45 +823,25 @@ async fn old_downloads(
     Ok(Some(item))
 }
 
-/// Remove the files Spotlight says were opened within the last 90 days. When Spotlight cannot
-/// answer, the file system's times stand.
-async fn drop_recently_opened(care: &Care, paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut keep = Vec::new();
-    for chunk in paths.chunks(40) {
-        let mut args: Vec<&str> = vec!["-name", "kMDItemLastUsedDate", "-raw"];
-        let names: Vec<String> = chunk
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        args.extend(names.iter().map(String::as_str));
-        let answers = match care.exec("mdls", &args, Duration::from_secs(20)).await {
-            Ok(out) if out.ok => {
-                let mut parts: Vec<&str> = out.stdout.split('\0').collect();
-                // A closing NUL leaves one empty piece at the end.
-                if parts.last().is_some_and(|l| l.trim().is_empty()) {
-                    parts.pop();
-                }
-                (parts.len() == chunk.len())
-                    .then(|| parts.into_iter().map(str::to_owned).collect::<Vec<_>>())
-            }
-            _ => None,
-        };
-        for (i, path) in chunk.iter().enumerate() {
-            let opened = answers
-                .as_ref()
-                .and_then(|a| {
-                    chrono::DateTime::parse_from_str(a[i].trim(), "%Y-%m-%d %H:%M:%S %z").ok()
-                })
-                .is_some_and(|d| {
-                    let age = chrono::Utc::now().signed_duration_since(d);
-                    age.num_days() < OLD_DOWNLOAD_DAYS as i64
-                });
-            if !opened {
-                keep.push(path.clone());
-            }
-        }
-    }
-    keep
+/// Remove the files Spotlight says were opened or added within the last 90 days. When Spotlight
+/// cannot answer, the file system's times stand.
+async fn drop_recently_opened(care: &Care, paths: Vec<PathBuf>, now: SystemTime) -> Vec<PathBuf> {
+    let dates = care
+        .spotlight_dates(&paths, &["kMDItemLastUsedDate", "kMDItemDateAdded"])
+        .await;
+    paths
+        .into_iter()
+        .zip(dates)
+        .filter(|(_, dates)| {
+            let now = chrono::DateTime::<chrono::Utc>::from(now);
+            let recent = dates
+                .iter()
+                .flatten()
+                .any(|d| now.signed_duration_since(*d).num_days() < OLD_DOWNLOAD_DAYS as i64);
+            !recent
+        })
+        .map(|(path, _)| path)
+        .collect()
 }
 
 async fn brew_item(care: &Care, def: &'static Def) -> Result<Option<Item>, AgentError> {
@@ -679,7 +881,36 @@ async fn docker_item(care: &Care, def: &'static Def) -> Result<Option<Item>, Age
     }
     let mut item = Item::new(def);
     item.count = 1;
+    // What Docker says could be reclaimed from images and build cache. Its "images" figure
+    // counts every unused image, and only dangling ones are pruned: so it is an upper bound.
+    if let Ok(out) = care
+        .exec(
+            "docker",
+            &["system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"],
+            Duration::from_secs(20),
+        )
+        .await
+        && out.ok
+    {
+        item.bytes = docker_reclaimable(&out.stdout);
+        item.upper_bound = item.bytes.is_some();
+    }
     Ok(Some(item))
+}
+
+/// The reclaimable size of images plus build cache in `docker system df` output
+/// (`Images<TAB>1.2GB (45%)`).
+fn docker_reclaimable(text: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut seen = 0;
+    for line in text.lines() {
+        let (kind, rest) = line.split_once('\t')?;
+        if kind.trim() == "Images" || kind.trim() == "Build Cache" {
+            total += parse_tool_size(rest.split_whitespace().next()?)?;
+            seen += 1;
+        }
+    }
+    (seen == 2).then_some(total)
 }
 
 async fn simulators_item(
@@ -751,11 +982,19 @@ fn unavailable_simulators(text: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------------------------
 
 /// What one item's clean-up did.
+#[derive(Default)]
 struct Done {
     freed: Option<u64>,
+    /// Things that could not be removed.
     failed: usize,
+    /// Things left alone because they were not what the user was asked about any more.
+    changed: usize,
     /// For the Trash: how many things were moved.
     moved: usize,
+    /// Things removed (or moved); commands count as one.
+    removed: usize,
+    /// The user cancelled before it was finished.
+    stopped: bool,
 }
 
 /// Whether `target` may still be removed: it is there, is not a link, and sits where it did.
@@ -816,17 +1055,20 @@ async fn run_item(
             let fresh: HashSet<&Path> = now.targets.iter().map(|t| t.path.as_path()).collect();
             let mut done = Done {
                 freed: Some(0),
-                failed: 0,
-                moved: 0,
+                ..Done::default()
             };
+            // Archives are in `~/Library`, which the file tools cannot reach: their undo is
+            // checked in its own way. Downloads are ordinary files.
+            let group = care.journal().new_group();
             for target in &staged.targets {
                 if cancel.is_cancelled() {
-                    return Err(AgentError::Cancelled);
+                    done.stopped = true;
+                    break;
                 }
                 if !fresh.contains(target.path.as_path())
                     || !target_ok(&target.path, &staged.roots, &care.home)
                 {
-                    done.failed += 1;
+                    done.changed += 1;
                     continue;
                 }
                 match care.trash(&target.path).await {
@@ -835,9 +1077,20 @@ async fn run_item(
                             .path
                             .file_name()
                             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                        care.journal().record_trash(&target.path, place, &label);
+                        if def.id == "xcode_archives" {
+                            care.journal().record_care_trash(
+                                &target.path,
+                                place,
+                                &format!("Xcode archive {label}"),
+                                group,
+                                "clean-up",
+                            );
+                        } else {
+                            care.journal().record_trash(&target.path, place, &label);
+                        }
                         done.freed = done.freed.map(|f| f + target.bytes);
                         done.moved += 1;
+                        done.removed += 1;
                     }
                     Err(_) => done.failed += 1,
                 }
@@ -861,8 +1114,7 @@ async fn run_item(
             blocking(move || {
                 let mut done = Done {
                     freed: Some(0),
-                    failed: 0,
-                    moved: 0,
+                    ..Done::default()
                 };
                 let limit = Limit {
                     deadline: Instant::now() + CLEAN_LIMIT,
@@ -870,10 +1122,11 @@ async fn run_item(
                 };
                 for target in targets {
                     if cancel.is_cancelled() {
+                        done.stopped = true;
                         break;
                     }
                     if !fresh.contains(&target.path) || !target_ok(&target.path, &roots, &home) {
-                        done.failed += 1;
+                        done.changed += 1;
                         continue;
                     }
                     let before = super::walk::measure(&target.path, None, &limit).bytes;
@@ -885,6 +1138,8 @@ async fn run_item(
                     };
                     if removed.is_err() {
                         done.failed += 1;
+                    } else {
+                        done.removed += 1;
                     }
                     done.freed = done.freed.map(|f| f + before.saturating_sub(after));
                 }
@@ -892,6 +1147,23 @@ async fn run_item(
             })
             .await
         }
+    }
+}
+
+/// The programs an item runs, with the words that precede the size they print.
+fn commands_of(id: &str) -> Vec<(&'static str, &'static [&'static str], &'static str)> {
+    match id {
+        "brew" => vec![("brew", &["cleanup", "-s"], "freed approximately ")],
+        "docker" => vec![
+            (
+                "docker",
+                &["image", "prune", "-f"],
+                "Total reclaimed space: ",
+            ),
+            ("docker", &["builder", "prune", "-f"], "Total:"),
+        ],
+        "pnpm_store" => vec![("pnpm", &["store", "prune"], "")],
+        _ => vec![("xcrun", &["simctl", "delete", "unavailable"], "")],
     }
 }
 
@@ -905,85 +1177,144 @@ async fn run_command_item(
         deadline: Instant::now() + COMMAND_LIMIT,
         cancel: cancel.clone(),
     };
-    let (program, args, sizes_in): (&str, &[&str], &str) = match staged.def.id {
-        "brew" => ("brew", &["cleanup", "-s"], "freed approximately "),
-        "docker" => (
-            "docker",
-            &["system", "prune", "-f"],
-            "Total reclaimed space: ",
-        ),
-        _ => ("xcrun", &["simctl", "delete", "unavailable"], ""),
-    };
-    // Simulators: the size freed is what their folders took before.
-    let before: u64 = if staged.def.id == "simulators" {
-        let paths: Vec<PathBuf> = now.targets.iter().map(|t| t.path.clone()).collect();
+    let measure_targets = |paths: Vec<PathBuf>| {
         let lim = limit.clone();
         blocking(move || {
             measure_many(&paths, None, &lim)
                 .iter()
                 .map(|m| m.bytes)
-                .sum()
+                .sum::<u64>()
         })
-        .await?
+    };
+    // Simulators: the size freed is what their folders took before.
+    let simulators = staged.def.id == "simulators";
+    let paths: Vec<PathBuf> = now.targets.iter().map(|t| t.path.clone()).collect();
+    let before = if simulators {
+        measure_targets(paths.clone()).await?
     } else {
         0
     };
-    let out = crate::tools::or_cancelled(cancel, care.exec(program, args, COMMAND_LIMIT)).await??;
-    if !out.ok {
-        let why = out
-            .stderr
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("it failed");
-        return Err(AgentError::tool(format!(
-            "{program} failed: {}",
-            summary_excerpt(why, 120)
-        )));
+    let mut freed: Option<u64> = Some(0);
+    let mut measurable = false;
+    for (program, args, marker) in commands_of(staged.def.id) {
+        let out = match crate::tools::or_cancelled(cancel, care.exec(program, args, COMMAND_LIMIT))
+            .await
+        {
+            Ok(out) => out?,
+            Err(_) => {
+                return Ok(Done {
+                    freed: None,
+                    stopped: true,
+                    ..Done::default()
+                });
+            }
+        };
+        if !out.ok {
+            let why = out
+                .stderr
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("it failed");
+            return Err(AgentError::tool(format!(
+                "{program} failed: {}",
+                summary_excerpt(why, 120)
+            )));
+        }
+        if !marker.is_empty() {
+            measurable = true;
+            let size = out
+                .stdout
+                .split(marker)
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(parse_tool_size);
+            freed = freed.zip(size).map(|(a, b)| a + b);
+        }
     }
-    let freed = if staged.def.id == "simulators" {
-        let paths: Vec<PathBuf> = now.targets.iter().map(|t| t.path.clone()).collect();
-        let lim = limit.clone();
-        let after: u64 = blocking(move || {
-            measure_many(&paths, None, &lim)
-                .iter()
-                .map(|m| m.bytes)
-                .sum()
-        })
-        .await?;
+    let freed = if simulators {
+        let after = measure_targets(paths).await?;
         Some(before.saturating_sub(after))
+    } else if measurable {
+        freed
     } else {
-        out.stdout
-            .split(sizes_in)
-            .nth(1)
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(parse_tool_size)
+        None
     };
     Ok(Done {
         freed,
-        failed: 0,
-        moved: 0,
+        removed: 1,
+        ..Done::default()
     })
 }
 
 /// The deed in the past tense for one item.
 fn describe_done(item: &Item, done: &Done) -> String {
     let label = item.def.label;
-    let mut text = match (item.def.kind, done.freed) {
-        (Kind::Trash, Some(b)) => format!(
-            "moved {} ({}) to the Trash",
-            count_of(done.moved, "old download", "old downloads"),
-            human_size(b)
-        ),
-        (_, Some(b)) => format!("cleared {label}, freed {}", human_size(b)),
-        (_, None) => format!("cleared {label}, freed an amount I could not measure"),
-    };
+    let mut notes = Vec::new();
+    if done.changed > 0 {
+        notes.push(format!(
+            "{} left alone because they changed since I asked",
+            count_of(done.changed, "item", "items")
+        ));
+    }
     if done.failed > 0 {
-        text.push_str(&format!(
-            " ({} could not be removed)",
+        notes.push(format!(
+            "{} could not be removed",
             count_of(done.failed, "item", "items")
         ));
     }
+    // Nothing was removed: say so, never "cleared".
+    if done.removed == 0 && !done.stopped && !notes.is_empty() {
+        return format!("removed nothing from {label} ({})", notes.join("; "));
+    }
+    let partly = if done.stopped {
+        "partly cleared "
+    } else {
+        "cleared "
+    };
+    let mut text = match (item.def.kind, done.freed) {
+        (Kind::Trash, Some(b)) => format!(
+            "{} {} ({}) to the Trash{}",
+            if done.stopped { "moved only" } else { "moved" },
+            count_of(done.moved, label_one(item), label_many(item)),
+            human_size(b),
+            if done.stopped {
+                ", then stopped as asked"
+            } else {
+                ""
+            }
+        ),
+        (_, Some(b)) => format!(
+            "{partly}{label}, freed {}{}",
+            human_size(b),
+            if done.stopped {
+                ", then stopped as asked"
+            } else {
+                ""
+            }
+        ),
+        (_, None) if done.stopped => format!("stopped while clearing {label}"),
+        (_, None) => format!("cleared {label}, freed an amount I could not measure"),
+    };
+    if !notes.is_empty() {
+        text.push_str(&format!(" ({})", notes.join("; ")));
+    }
     text
+}
+
+fn label_one(item: &Item) -> &'static str {
+    if item.def.id == "xcode_archives" {
+        "Xcode archive folder"
+    } else {
+        "old download"
+    }
+}
+
+fn label_many(item: &Item) -> &'static str {
+    if item.def.id == "xcode_archives" {
+        "Xcode archive folders"
+    } else {
+        "old downloads"
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1014,15 +1345,24 @@ impl Cleanup {
         if ctx.cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
+        let for_good = scan.items.iter().filter(|i| !i.goes_to_trash()).count();
+        let to_trash = scan.items.iter().any(Item::goes_to_trash);
         let mut out = if scan.items.is_empty() {
             "There is nothing worth cleaning.".to_owned()
+        } else if for_good == 0 {
+            "Nothing rebuildable to clear.".to_owned()
         } else {
             format!(
-                "I can clear about {} in {}.",
+                "I can free about {} in {}.",
                 human_size(scan.total()),
-                count_of(scan.items.len(), "place", "places")
+                count_of(for_good, "place", "places")
             )
         };
+        if to_trash {
+            out.push_str(
+                " Items that go to the Trash free their space only after the Trash is emptied.",
+            );
+        }
         for item in &scan.items {
             out.push('\n');
             out.push_str(&item.scan_line());
@@ -1077,16 +1417,18 @@ impl Cleanup {
         let mut items = Vec::new();
         let mut skipped = Vec::new();
         for def in defs {
-            match crate::tools::or_cancelled(&ctx.cancel, discover(&self.care, def, &limit))
-                .await??
+            match crate::tools::or_cancelled(&ctx.cancel, discover(&self.care, def, &limit)).await?
             {
-                Some(item) if item.count > 0 => items.push(item),
-                Some(item) if !item.unreadable.is_empty() => skipped.push(format!(
+                Ok(Some(item)) if item.count > 0 => items.push(item),
+                Ok(Some(item)) if !item.unreadable.is_empty() => skipped.push(format!(
                     "{} (macOS would not let me open {})",
                     def.id,
                     self.care.show(&item.unreadable[0])
                 )),
-                _ => skipped.push(format!("{} (nothing to clean)", def.id)),
+                Ok(_) => skipped.push(format!("{} (nothing to clean)", def.id)),
+                // Cancelled, or something that makes this id wait (Xcode is running).
+                Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
+                Err(e) => skipped.push(format!("{} ({e})", def.id)),
             }
         }
         if items.is_empty() {
@@ -1104,18 +1446,36 @@ impl Cleanup {
         let action = PendingAction::new("cleanup", description, move |cancel| async move {
             let mut said = Vec::new();
             let mut failures = Vec::new();
+            let mut not_done = Vec::new();
             for item in &items {
+                if cancel.is_cancelled() {
+                    not_done.push(item.def.label);
+                    continue;
+                }
                 match run_item(&care, item, &cancel).await {
-                    Ok(done) => said.push(describe_done(item, &done)),
-                    Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
+                    Ok(done) => {
+                        if done.stopped {
+                            not_done.push("the rest");
+                        }
+                        said.push(describe_done(item, &done));
+                    }
+                    Err(AgentError::Cancelled) => not_done.push(item.def.label),
                     Err(e) => failures.push(format!("{}: {e}", item.def.label)),
                 }
             }
             care.forget();
-            if said.is_empty() {
+            if said.is_empty() && not_done.is_empty() {
                 return Err(AgentError::tool(failures.join("; ")));
             }
             let mut text = said.join("; ");
+            if !not_done.is_empty() {
+                let stopped = format!("stopped as asked; not done: {}", not_done.join(", "));
+                text = if text.is_empty() {
+                    stopped
+                } else {
+                    format!("{text}; {stopped}")
+                };
+            }
             if !failures.is_empty() {
                 text.push_str(&format!("; could not do: {}", failures.join("; ")));
             }
@@ -1136,11 +1496,12 @@ impl Tool for Cleanup {
             name: "cleanup".into(),
             description: format!(
                 "Free disk space from a fixed list. action scan: what can be cleaned, with sizes. \
-                 action clean with ids: asks the user first, then does it. Ids: xcode_derived, \
-                 ios_device_support, user_caches, dev_caches, old_logs, brew, docker, simulators \
-                 (rebuildable, deleted for good); old_downloads (unused {OLD_DOWNLOAD_DAYS} days, \
-                 to the Trash); empty_trash (cannot be undone). Scan first; clean only what the \
-                 user agreed to."
+                 action clean with ids: asks the user first, then does it. Ids, rebuildable and \
+                 deleted for good: xcode_derived, ios_device_support, user_caches, dev_caches, \
+                 pnpm_store, project_builds (idle {} days), old_logs, brew, docker, simulators. \
+                 To the Trash: old_downloads (unused {OLD_DOWNLOAD_DAYS} days), xcode_archives. \
+                 empty_trash cannot be undone. Scan first; clean only what the user agreed to.",
+                projects::IDLE_DAYS
             ),
             input_schema: json!({
                 "type": "object",

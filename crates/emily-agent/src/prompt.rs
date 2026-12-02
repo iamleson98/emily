@@ -701,8 +701,8 @@ mod tests {
     const TOOLS_CHAR_BUDGET: usize = 15_000;
 
     /// What the default setup offers from the start: the core tools plus the always-on packs
-    /// (by default only `computer`, at most 2,400 characters).
-    const OFFERED_CHAR_BUDGET: usize = 17_500;
+    /// (none by default).
+    const OFFERED_CHAR_BUDGET: usize = 15_000;
 
     /// One on-demand pack's tool list, sent only after `load_tools` added it.
     const PACK_CHAR_BUDGET: usize = 9_000;
@@ -1020,8 +1020,7 @@ mod tests {
             .collect();
         let core_chars = spec_chars(&core);
         assert!(core_chars <= TOOLS_CHAR_BUDGET, "core tools: {core_chars}");
-        // The default setup's one always-on pack is `computer`, so the offered list is the core
-        // plus its tools.
+        // The default setup has no always-on pack, so the offered list is the core.
         let offered_chars = spec_chars(&specs);
         assert!(
             offered_chars <= OFFERED_CHAR_BUDGET,
@@ -1061,13 +1060,15 @@ mod tests {
         }
     }
 
-    /// The four computer care tools together stay small: they are offered by default.
+    /// The four computer care tools stay small: the pack is paid for only in conversations that
+    /// load it.
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_computer_pack_stays_within_2400_characters() {
-        let mut cfg = Config::default();
-        cfg.tools.packs.computer = emily_core::config::PackMode::OnDemand;
+    fn the_computer_pack_stays_within_its_budget() {
+        let cfg = Config::default();
         let reg = full_registry(&cfg);
+        // On demand by default: not offered, but there.
+        assert!(reg.get("cleanup").is_none());
         let specs = reg.pack_specs("computer");
         let names: Vec<&str> = specs.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
@@ -1078,13 +1079,16 @@ mod tests {
         assert!(chars <= 2_400, "computer pack: {chars}");
         let guidance = pack_guidance("computer", &specs);
         assert!(guidance.contains("disk_usage") && guidance.contains("brew install --cask"));
-        // Always on (the default): the tools are offered from the start and the guidance is in
-        // the prompt.
-        let always = Config::default();
+        // The blurb names the tools, so the model can ask for the pack or call one directly.
+        assert!(crate::packs::blurb("computer").contains("uninstall_app"));
+        // Always on: the tools are offered from the start and the guidance is in the prompt.
+        let mut always = Config::default();
+        always.tools.packs.computer = emily_core::config::PackMode::Always;
         let reg = full_registry(&always);
         assert!(reg.get("cleanup").is_some());
         let prompt = build(&always, &reg.core_specs(), Some(""));
         assert!(prompt.contains("`disk_usage`"), "{prompt}");
+        assert!(prompt.len() < PROMPT_CHAR_BUDGET, "{}", prompt.len());
     }
 
     #[test]
@@ -1095,6 +1099,7 @@ mod tests {
         cfg.tools.packs.control = PackMode::Always;
         cfg.tools.packs.apps = PackMode::Always;
         cfg.tools.packs.finance = PackMode::Always;
+        cfg.tools.packs.computer = PackMode::Always;
         let specs = full_registry(&cfg).specs();
         let prompt = build(&cfg, &specs, Some(""));
         assert!(

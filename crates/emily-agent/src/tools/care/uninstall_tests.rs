@@ -8,6 +8,8 @@ use crate::confirm::Resolution;
 use crate::jobs::JobRegistry;
 
 const SLACK: &str = "com.tinyspeck.slackmacgap";
+const SLACK_CASK_INFO: &str =
+    r#"{"casks":[{"token":"slack","artifacts":[{"app":["Slack.app"]},{"zap":[]}]}]}"#;
 
 fn tool(fx: &Fx) -> UninstallApp {
     UninstallApp::new(Arc::clone(&fx.care))
@@ -282,7 +284,8 @@ async fn removing_asks_first_then_trashes_the_app_and_leftovers_with_undo() {
     assert!(staged(&out), "{out}");
     let q = question(&fx);
     assert!(
-        q.contains("Uninstall Slack: move the app, 3") && q.contains("and 13 leftover items, 1"),
+        q.contains("Uninstall Slack: move the app, 3")
+            && q.contains("and its settings and data in your Library (13 items, 1"),
         "{q}"
     );
     assert!(q.contains("to the Trash"), "{q}");
@@ -352,6 +355,8 @@ async fn an_uninstall_can_be_undone_with_undo_change() {
         space: Arc::clone(&fx.care.space),
         jobs: JobRegistry::new(),
         usage: Default::default(),
+        project: Default::default(),
+        clock: Arc::clone(&fx.care.clock),
     });
     UninstallApp::new(care)
         .call(json!({"name": "Slack", "action": "remove"}), &ctx(&fx, 0))
@@ -361,14 +366,14 @@ async fn an_uninstall_can_be_undone_with_undo_change() {
     assert!(!app.exists());
     assert!(!fx.home.join(format!("Library/Caches/{SLACK}")).exists());
     // Undo both: the app in /Applications and the folder in ~/Library come back (the user says yes).
-    UndoChange(ops)
-        .call(json!({"count": 2}), &ctx(&fx, 2))
-        .await
-        .unwrap();
+    // "Undo that": one change, and both parts come back (the app last).
+    UndoChange(ops).call(json!({}), &ctx(&fx, 2)).await.unwrap();
     let Resolution::Ran(said) = say(&fx, 3, "yes").await else {
         panic!("did not run");
     };
-    assert!(said.contains("put Slack back from the Trash"), "{said}");
+    let leftover = said.find("put Slack leftover Caches/").expect(&said);
+    let the_app = said.find("put Slack back from the Trash").expect(&said);
+    assert!(leftover < the_app, "the app comes back last: {said}");
     assert!(app.join("Contents/Info.plist").exists());
     assert!(fx.home.join(format!("Library/Caches/{SLACK}/c")).exists());
 }
@@ -456,12 +461,19 @@ async fn a_homebrew_cask_is_removed_with_brew_and_the_leftovers_go_to_the_trash(
     let fx = fixture(&["plutil", "osascript", "brew"]);
     fx.runner.reply("osascript", true, "");
     fx.runner.reply("brew list --cask", true, "iterm2\nslack\n");
+    fx.runner
+        .reply("brew info --cask --json=v2 slack", true, SLACK_CASK_INFO);
     fx.runner.reply(
         "brew uninstall --cask slack",
         true,
         "==> Uninstalling Cask slack\n",
     );
     let app = make_app(&fx, &fx.root.join("Applications"), "Slack", SLACK);
+    // Homebrew removes the app.
+    let gone = app.clone();
+    fx.runner.effect("brew uninstall", move || {
+        std::fs::remove_dir_all(&gone).unwrap()
+    });
     file(&fx.home.join(format!("Library/Caches/{SLACK}/c")), 100_000);
     // Without a Caskroom folder it is not a cask install.
     let out = tool(&fx)
@@ -488,7 +500,8 @@ async fn a_homebrew_cask_is_removed_with_brew_and_the_leftovers_go_to_the_trash(
         "{q}"
     );
     assert!(
-        q.contains("cannot be undone") && q.contains("move 1 leftover folder"),
+        q.contains("cannot be undone")
+            && q.contains("move its settings and data in your Library (1 item"),
         "{q}"
     );
     assert!(!fx.runner.called("brew uninstall"), "not before the yes");
@@ -497,12 +510,12 @@ async fn a_homebrew_cask_is_removed_with_brew_and_the_leftovers_go_to_the_trash(
     };
     assert!(said.contains("removed Slack with Homebrew"), "{said}");
     assert!(fx.runner.called("brew uninstall --cask slack"));
-    // Homebrew did the app (the fake did not delete it); the Trash only took the leftover.
+    // Homebrew did the app; the Trash only took the leftover.
     assert_eq!(
         *fx.trashed.lock().unwrap(),
         [fx.home.join(format!("Library/Caches/{SLACK}"))]
     );
-    assert!(app.exists());
+    assert!(!app.exists());
 }
 
 #[tokio::test]
@@ -510,6 +523,8 @@ async fn when_brew_fails_nothing_else_is_touched() {
     let fx = fixture(&["plutil", "osascript", "brew"]);
     fx.runner.reply("osascript", true, "");
     fx.runner.reply("brew list --cask", true, "slack\n");
+    fx.runner
+        .reply("brew info --cask --json=v2 slack", true, SLACK_CASK_INFO);
     fx.runner.reply("brew uninstall --cask slack", false, "");
     make_app(&fx, &fx.root.join("Applications"), "Slack", SLACK);
     std::fs::create_dir_all(fx.root.join("Caskroom/slack")).unwrap();
@@ -559,4 +574,188 @@ fn bundle_ids_are_checked() {
     assert!(!valid_bundle_id("nodots"));
     assert!(!valid_bundle_id("com.x/../y"));
     assert!(!valid_bundle_id("com.x*"));
+}
+
+#[test]
+fn a_cask_is_confirmed_by_what_homebrew_says_it_installs() {
+    assert!(cask_installs(SLACK_CASK_INFO, "Slack.app"));
+    assert!(cask_installs(SLACK_CASK_INFO, "slack.APP"));
+    assert!(!cask_installs(SLACK_CASK_INFO, "Other.app"));
+    assert!(!cask_installs("not json", "Slack.app"));
+    assert!(!cask_installs(
+        r#"{"casks":[{"artifacts":[{"pkg":["x.pkg"]}]}]}"#,
+        "Slack.app"
+    ));
+}
+
+#[tokio::test]
+async fn a_cask_name_that_homebrew_does_not_confirm_is_not_a_cask_install() {
+    let fx = fixture(&["plutil", "osascript", "brew"]);
+    fx.runner.reply("osascript", true, "");
+    fx.runner.reply("brew list --cask", true, "slack\n");
+    // The cask of that name installs something else.
+    fx.runner.reply(
+        "brew info --cask --json=v2 slack",
+        true,
+        r#"{"casks":[{"artifacts":[{"app":["Slack Lite.app"]}]}]}"#,
+    );
+    make_app(&fx, &fx.root.join("Applications"), "Slack", SLACK);
+    std::fs::create_dir_all(fx.root.join("Caskroom/slack")).unwrap();
+    let out = tool(&fx)
+        .call(json!({"name": "Slack", "action": "scan"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(!out.contains("Homebrew"), "{out}");
+}
+
+#[tokio::test]
+async fn brew_that_leaves_the_app_in_place_is_not_reported_as_removed() {
+    let fx = fixture(&["plutil", "osascript", "brew"]);
+    fx.runner.reply("osascript", true, "");
+    fx.runner.reply("brew list --cask", true, "slack\n");
+    fx.runner
+        .reply("brew info --cask --json=v2 slack", true, SLACK_CASK_INFO);
+    fx.runner
+        .reply("brew uninstall --cask slack", true, "==> done\n");
+    let app = make_app(&fx, &fx.root.join("Applications"), "Slack", SLACK);
+    std::fs::create_dir_all(fx.root.join("Caskroom/slack")).unwrap();
+    file(&fx.home.join(format!("Library/Caches/{SLACK}/c")), 1000);
+    tool(&fx)
+        .call(json!({"name": "Slack", "action": "remove"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    let Resolution::Ran(said) = say(&fx, 1, "yes").await else {
+        panic!("did not run");
+    };
+    assert!(said.contains("is still at"), "{said}");
+    assert!(!said.contains("removed Slack"), "{said}");
+    assert!(app.exists());
+    assert!(
+        fx.trashed.lock().unwrap().is_empty(),
+        "nothing else was touched"
+    );
+}
+
+#[tokio::test]
+async fn an_app_macos_will_not_move_is_explained_and_nothing_else_is_touched() {
+    let fx = fixture(&["plutil", "osascript"]);
+    fx.runner.reply("osascript", true, "");
+    let app = make_app(&fx, &fx.root.join("Applications"), "Slack", SLACK);
+    file(&fx.home.join(format!("Library/Caches/{SLACK}/c")), 1000);
+    fx.refuse_trash.lock().unwrap().push(app.clone());
+    tool(&fx)
+        .call(json!({"name": "Slack", "action": "remove"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    let Resolution::Ran(said) = say(&fx, 1, "yes").await else {
+        panic!("did not run");
+    };
+    assert!(said.contains("macOS did not let me move Slack;"), "{said}");
+    assert!(said.contains("it may need your password"), "{said}");
+    assert!(
+        said.contains("Drag it to the Trash in Finder, or allow Emily under Privacy & Security, App Management. Nothing else was touched."),
+        "{said}"
+    );
+    assert!(!said.contains('…'), "the whole message is said: {said}");
+    assert!(app.exists());
+    assert!(fx.home.join(format!("Library/Caches/{SLACK}/c")).exists());
+    assert_eq!(fx.care.journal().len(), 0);
+}
+
+#[tokio::test]
+async fn helpers_of_the_app_count_as_the_app_running() {
+    let fx = fixture(&["plutil", "osascript"]);
+    fx.runner.reply(
+        "osascript",
+        true,
+        &format!("{SLACK}.helper\tSlack Helper\n"),
+    );
+    make_app(&fx, &fx.root.join("Applications"), "Slack", SLACK);
+    let out = tool(&fx)
+        .call(json!({"name": "Slack", "action": "scan"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    assert!(out.contains("Slack is running"), "{out}");
+}
+
+#[tokio::test]
+async fn launch_agents_are_stopped_before_they_are_trashed() {
+    let fx = fixture(&["plutil", "osascript", "id", "launchctl"]);
+    fx.runner.reply("osascript", true, "");
+    fx.runner.reply("id -u", true, "501\n");
+    fx.runner
+        .reply("launchctl bootout", false, "Boot-out failed: not loaded");
+    make_app(&fx, &fx.root.join("Applications"), "Slack", SLACK);
+    file(
+        &fx.home.join(format!("Library/LaunchAgents/{SLACK}.plist")),
+        100,
+    );
+    file(
+        &fx.home
+            .join(format!("Library/LaunchAgents/{SLACK}.helper.plist")),
+        100,
+    );
+    tool(&fx)
+        .call(json!({"name": "Slack", "action": "remove"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    let Resolution::Ran(said) = say(&fx, 1, "yes").await else {
+        panic!("did not run");
+    };
+    // "Not loaded" is an error to launchctl, and does not matter.
+    assert!(said.contains("moved Slack to the Trash"), "{said}");
+    let calls = fx.runner.calls.lock().unwrap().clone();
+    assert!(
+        calls.contains(&format!("launchctl bootout gui/501/{SLACK}")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&format!("launchctl bootout gui/501/{SLACK}.helper")),
+        "{calls:?}"
+    );
+    assert_eq!(fx.trashed.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn the_list_shows_apps_by_size_with_their_last_use() {
+    let fx = fixture(&["plutil", "mdls"]);
+    let apps = fx.root.join("Applications");
+    make_app(&fx, &apps, "Small", "com.x.small");
+    file(&apps.join("Big.app/Contents/MacOS/bin"), 3_000_000);
+    file(
+        &apps.join("Utilities/Tool.app/Contents/MacOS/bin"),
+        1_000_000,
+    );
+    file(
+        &apps.join("Utilities/Deeper/Hidden.app/Contents/x"),
+        9_000_000,
+    );
+    file(&apps.join("Not an app.txt"), 10);
+    // Spotlight: Big was used, Tool was never, Small on a given day (in size order).
+    fx.runner.reply(
+        "mdls",
+        true,
+        "2025-03-04 10:00:00 +0000\0(null)\x002024-12-24 08:00:00 +0000\0",
+    );
+    let out = tool(&fx)
+        .call(json!({"action": "list"}), &ctx(&fx, 0))
+        .await
+        .unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("The 3 biggest apps"), "{out}");
+    assert!(
+        lines[1].starts_with("- Big: 3") && lines[1].ends_with("last used 2025-03-04"),
+        "{out}"
+    );
+    assert!(
+        lines[2].starts_with("- Tool: 1") && lines[2].ends_with("no date"),
+        "{out}"
+    );
+    assert!(
+        lines[3].starts_with("- Small: ") && lines[3].ends_with("last used 2024-12-24"),
+        "{out}"
+    );
+    assert!(!out.contains("Hidden"), "only one level of folders: {out}");
+    // Nothing was staged or run besides Spotlight.
+    assert!(fx.reg.question().is_none());
 }

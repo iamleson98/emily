@@ -504,8 +504,9 @@ fn question_for(actions: &[PendingAction]) -> String {
     }
 }
 
-/// Characters of an error kept in the spoken summary.
-const ERROR_CHARS: usize = 160;
+/// Characters of an error kept in the spoken summary. Enough for a message that says what to
+/// do next (a Trash that needs a password).
+const ERROR_CHARS: usize = 240;
 
 fn short(s: &str) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
