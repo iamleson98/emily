@@ -145,6 +145,8 @@ pub(crate) struct Hotkey {
     id: Arc<AtomicU32>,
     /// The system accepted the first registration.
     registered: bool,
+    /// The first registration was refused because another program has the key.
+    taken: bool,
 }
 
 impl Hotkey {
@@ -172,9 +174,11 @@ impl Hotkey {
             }
         };
         let mut notice = None;
+        let mut taken = false;
         if let Some(m) = &manager
             && let Err(e) = m.register(key)
         {
+            taken = matches!(e, global_hotkey::Error::AlreadyRegistered(_));
             tracing::error!("could not register the hotkey: {e}");
             notice = Some(format!(
                 "Could not register the hotkey ({e}); use the Talk menu item."
@@ -187,6 +191,7 @@ impl Hotkey {
                 current: key,
                 id,
                 registered,
+                taken,
             },
             notice,
         )
@@ -195,6 +200,11 @@ impl Hotkey {
     /// The system accepted the key when it was first registered.
     pub(crate) fn is_registered(&self) -> bool {
         self.registered
+    }
+
+    /// The first registration failed because another program already has the key.
+    pub(crate) fn is_taken(&self) -> bool {
+        self.taken
     }
 
     /// Switch to `spec` (the config changed). The old key stays if the new one is refused.
@@ -686,6 +696,8 @@ async fn pump(mut shell: Shell, mut rx: UnboundedReceiver<ShellMsg>, cx: &mut As
                 Either::Left((msg, _)) => msg,
                 Either::Right(_) => {
                     cx.update(|cx| shell.tick(Instant::now(), cx));
+                    // The overlay's system calls, outside the update.
+                    shell.overlay.flush(cx);
                     continue;
                 }
             },
@@ -704,6 +716,7 @@ async fn pump(mut shell: Shell, mut rx: UnboundedReceiver<ShellMsg>, cx: &mut As
         if flow == Flow::Quit {
             return;
         }
+        shell.overlay.flush(cx);
     }
 }
 

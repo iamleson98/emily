@@ -12,6 +12,9 @@
 //! * [`view`] draws a frame and a look; [`native`] does what gpui cannot (click-through).
 //! * This module owns the window and the clock.
 //!
+//! The system calls of [`native`] are queued while the shell's `update` runs and made by
+//! [`Overlay::flush`] after it returns (see [`native::Raw`] for why).
+//!
 //! Costs nothing while idle. No window exists until a conversation first needs one; a hidden
 //! window is off screen, so nothing draws it; and the window is destroyed after a minute of
 //! being hidden. There is no frame loop: the shell wakes this module at [`Overlay::next_wake`],
@@ -38,8 +41,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Pixels, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, point, px, size,
+    App, AppContext as _, AsyncApp, Bounds, Pixels, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
 
 use self::anim::{Animation, FRAME_INTERVAL};
@@ -84,6 +87,21 @@ pub struct Overlay {
     last_draw: Option<Instant>,
     /// Creating the window failed; do not try again.
     broken: bool,
+    /// System calls for the window, made by [`Overlay::flush`] outside gpui's `update`.
+    pending: Vec<NativeOp>,
+}
+
+/// A system call for the overlay window, waiting for [`Overlay::flush`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeOp {
+    /// Set up a new window (click-through); the overlay gives up if the system refuses.
+    Prepare,
+    /// Put it on screen without activating it.
+    Show,
+    /// Let the mouse through and take it off screen.
+    Hide,
+    /// Let the mouse through (`true`) or catch it.
+    Passthrough(bool),
 }
 
 impl Overlay {
@@ -101,6 +119,7 @@ impl Overlay {
             next_draw: None,
             last_draw: None,
             broken: false,
+            pending: Vec::new(),
         }
     }
 
@@ -145,7 +164,7 @@ impl Overlay {
         let cmds = self.model.tick(now);
         self.run(cmds, now, cx);
         if self.next_pointer.is_some_and(|at| now >= at) {
-            self.follow_pointer(now, cx);
+            self.follow_pointer(now);
         }
         if self.next_draw.is_some_and(|at| now >= at) {
             self.draw(now, cx);
@@ -181,7 +200,7 @@ impl Overlay {
                     self.anim.pulse(now);
                     self.schedule_draw(now);
                 }
-                Cmd::Hide => self.hide(cx),
+                Cmd::Hide => self.hide(),
                 Cmd::Destroy => {
                     tracing::debug!("destroying the overlay window");
                     self.destroy(cx);
@@ -202,7 +221,10 @@ impl Overlay {
         }
         if self.live.is_none() {
             match self.create(placement, now, cx) {
-                Ok(live) => self.live = Some(live),
+                Ok(live) => {
+                    self.live = Some(live);
+                    self.pending.push(NativeOp::Prepare);
+                }
                 Err(e) => {
                     tracing::error!("could not create the overlay: {e:#}");
                     self.broken = true;
@@ -215,11 +237,8 @@ impl Overlay {
         // Give the view the first picture before the window is shown, so it never flashes the
         // last one.
         self.draw(now, cx);
-        if let Some(live) = &self.live {
-            let shown = raw(&live.handle, cx).is_some_and(|w| native::set_visible(&w, true));
-            if !shown {
-                tracing::warn!("could not show the overlay window");
-            }
+        if self.live.is_some() {
+            self.pending.push(NativeOp::Show);
         }
         self.next_pointer = Some(now + POINTER_POLL);
     }
@@ -233,15 +252,12 @@ impl Overlay {
 
     /// Take the window off screen. A window that is not on screen is not drawn, and nothing
     /// here wakes up for it any more.
-    fn hide(&mut self, cx: &mut App) {
+    fn hide(&mut self) {
         self.next_pointer = None;
         self.next_draw = None;
         if let Some(live) = &mut self.live {
             live.over = false;
-            if let Some(w) = raw(&live.handle, cx) {
-                native::set_passthrough(&w, true);
-                native::set_visible(&w, false);
-            }
+            self.pending.push(NativeOp::Hide);
         }
         // The pointer is no longer over the orb; the next conversation starts from rest.
         self.anim.set_hover(false, Instant::now());
@@ -249,6 +265,8 @@ impl Overlay {
 
     /// Remove the window and everything that goes with it.
     fn destroy(&mut self, cx: &mut App) {
+        // Calls queued for this window would reach a window that is gone.
+        self.pending.clear();
         if let Some(live) = self.live.take() {
             let _ = live
                 .handle
@@ -297,7 +315,7 @@ impl Overlay {
     }
 
     /// Let the mouse through everywhere except over the orb.
-    fn follow_pointer(&mut self, now: Instant, cx: &mut App) {
+    fn follow_pointer(&mut self, now: Instant) {
         self.next_pointer = Some(now + POINTER_POLL);
         let Some(live) = &mut self.live else { return };
         let over = native::cursor_global(live.scale)
@@ -305,12 +323,10 @@ impl Overlay {
         if over == live.over {
             return;
         }
-        let changed = raw(&live.handle, cx).is_some_and(|w| native::set_passthrough(&w, !over));
-        if changed {
-            live.over = over;
-            self.anim.set_hover(over, now);
-            self.schedule_draw(now);
-        }
+        live.over = over;
+        self.pending.push(NativeOp::Passthrough(!over));
+        self.anim.set_hover(over, now);
+        self.schedule_draw(now);
     }
 
     fn create(&self, placement: Placement, now: Instant, cx: &mut App) -> Result<Live> {
@@ -345,17 +361,9 @@ impl Overlay {
                 cx.new(|cx| OverlayView::new(frame, look, inputs, name, window, cx))
             })
             .context("could not create the overlay window")?;
-        let (window, scale) = handle
-            .update(cx, |_, window, _| {
-                (native::Raw::of(window), f64::from(window.scale_factor()))
-            })
+        let scale = handle
+            .update(cx, |_, window, _| f64::from(window.scale_factor()))
             .context("could not set up the overlay window")?;
-        let prepared = window.is_some_and(|w| native::prepare(&w));
-        if !prepared {
-            // A window the mouse cannot pass through would block the apps underneath.
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-            anyhow::bail!("the system did not let the mouse through the overlay window");
-        }
         Ok(Live {
             handle,
             placement,
@@ -367,25 +375,75 @@ impl Overlay {
 }
 
 impl Overlay {
-    /// The overlay window's raw handle, if there is a window (the smoke test reads its
-    /// styles). Use it at once (see [`native::Raw`]).
-    pub fn native_window(&self, cx: &mut App) -> Option<native::Raw> {
-        raw(&self.live.as_ref()?.handle, cx)
+    /// Make the queued system calls. The owner calls this after every `update` that gave the
+    /// overlay something to do, outside any `update` (see [`native::Raw`]).
+    pub fn flush(&mut self, cx: &mut AsyncApp) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let ops = std::mem::take(&mut self.pending);
+        let Some(window) = cx.update(|cx| self.raw_window(cx)) else {
+            return;
+        };
+        // Outside the update now; nothing awaits before the handle is dropped.
+        let mut refused = false;
+        for op in ops {
+            match op {
+                NativeOp::Prepare => {
+                    if !native::prepare(&window) {
+                        refused = true;
+                        break;
+                    }
+                }
+                NativeOp::Show => {
+                    if !native::set_visible(&window, true) {
+                        tracing::warn!("could not show the overlay window");
+                    }
+                }
+                NativeOp::Hide => {
+                    native::set_passthrough(&window, true);
+                    native::set_visible(&window, false);
+                }
+                NativeOp::Passthrough(on) => {
+                    if !native::set_passthrough(&window, on) {
+                        tracing::warn!("could not change the overlay's mouse handling");
+                    }
+                }
+            }
+        }
+        // `window` is not used past this point; the update below may remove the window.
+        if refused {
+            // A window the mouse cannot pass through would block the apps underneath.
+            tracing::error!("the system did not let the mouse through the overlay window");
+            cx.update(|cx| {
+                self.broken = true;
+                self.destroy(cx);
+            });
+        }
+    }
+
+    /// The overlay window's raw handle, if there is a window. For the smoke test, which reads
+    /// the window's styles; use it at once, outside `update` (see [`native::Raw`]).
+    pub fn window(&self, cx: &mut AsyncApp) -> Option<native::Raw> {
+        cx.update(|cx| self.raw_window(cx))
+    }
+
+    /// The raw handle of the live window.
+    #[allow(unsafe_code)]
+    fn raw_window(&self, cx: &mut App) -> Option<native::Raw> {
+        let live = self.live.as_ref()?;
+        live.handle
+            // SAFETY: the only callers (`flush`, `window`) use the handle right after this
+            // update returns, with no `await` in between, so the window is still open.
+            .update(cx, |_, window, _| unsafe { native::Raw::of(window) })
+            .ok()
+            .flatten()
     }
 
     /// Creating the window failed; the overlay stays off.
     pub fn is_broken(&self) -> bool {
         self.broken
     }
-}
-
-/// The raw handle of the overlay window, for the system calls in [`native`], which must run
-/// outside gpui's `update`.
-fn raw(handle: &WindowHandle<OverlayView>, cx: &mut App) -> Option<native::Raw> {
-    handle
-        .update(cx, |_, window, _| native::Raw::of(window))
-        .ok()
-        .flatten()
 }
 
 /// When to redraw, if something changed at `now` and the last redraw was at `last`.

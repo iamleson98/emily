@@ -86,9 +86,11 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: C:\emily-target
-      # whisper.cpp for any x86-64 PC from about 2013 (AVX2, FMA, F16C, BMI2), not for this
-      # runner's processor: otherwise emily.exe can stop with "illegal instruction" on other
-      # PCs. whisper-rs-sys hands GGML_* variables to CMake.
+      # whisper.cpp for a fixed x86-64 level (AVX2, FMA, F16C, BMI2), not for this runner's
+      # processor. That excludes PCs without AVX2 (Intel before 2013, many Pentium/Celeron and
+      # Atom-class chips up to about 2021, AMD before about 2015): emily.exe checks at start
+      # (app/src/cpu.rs) and says so. whisper-rs-sys hands GGML_* variables to CMake and does
+      # not rebuild when they change: see the cache key.
       GGML_NATIVE: "OFF"
       GGML_SSE42: "ON"
       GGML_AVX: "ON"
@@ -130,6 +132,7 @@ jobs:
           grep -E "^GGML_(NATIVE|AVX2|AVX512):" "$cache"
           grep -q "^GGML_NATIVE:[A-Z]*=OFF" "$cache"
           grep -q "^GGML_AVX512:[A-Z]*=OFF" "$cache"
+          grep -q "^GGML_AVX2:[A-Z]*=ON" "$cache"
       - name: Stage the files (exe, speech DLLs, Visual C++ runtime)
         shell: pwsh
         run: |

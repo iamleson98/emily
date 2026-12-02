@@ -19,9 +19,11 @@ env:
   # Test folders outside %TEMP% (which is under ~\AppData, a place Emily's file tools refuse).
   EMILY_TEST_TMP: C:\emily-test-tmp
   RUST_BACKTRACE: "1"
-  # whisper.cpp for any x86-64 PC from about 2013 (AVX2, FMA, F16C, BMI2), not for this runner's
-  # processor: otherwise the exe can stop with "illegal instruction" elsewhere. whisper-rs-sys
-  # hands GGML_* variables to CMake (it does not rebuild when they change: see the cache key).
+  # whisper.cpp for a fixed x86-64 level (AVX2, FMA, F16C, BMI2), not for this runner's
+  # processor. That excludes PCs without AVX2 (Intel before 2013, many Pentium/Celeron and
+  # Atom-class chips up to about 2021, AMD before about 2015): emily.exe checks at start
+  # (app/src/cpu.rs) and says so. whisper-rs-sys hands GGML_* variables to CMake and does
+  # not rebuild when they change: see the cache key.
   GGML_NATIVE: "OFF"
   GGML_SSE42: "ON"
   GGML_AVX: "ON"
@@ -105,9 +107,10 @@ jobs:
           grep -q "^GGML_NATIVE:[A-Z]*=OFF" "$cache"
           grep -q "^GGML_AVX512:[A-Z]*=OFF" "$cache"
           grep -q "^GGML_AVX2:[A-Z]*=ON" "$cache"
-      # The shell for real: tray icon, hotkey, Settings opened and closed, the overlay and its
-      # window styles, leaving with status 0. No microphone, speaker, network or models; a
-      # scratch config and data folder.
+      # The shell for real: tray icon, hotkey, Settings opened and closed, the overlay shown,
+      # its window styles read back, hidden and shown again, leaving with status 0. No
+      # microphone, speaker, network or models; a scratch config and data folder. gpui logs
+      # "already borrowed" when a system call reaches it inside an update: that fails too.
       - name: Smoke run
         if: ${{ !cancelled() }}
         shell: bash
@@ -123,10 +126,40 @@ jobs:
           set -e
           echo "exit code $code" >> /c/ci-log/smoke.txt
           tail -n 40 /c/ci-log/smoke.txt
-          python scripts/ci-smoke-check.py 'C:\emily-smoke\report.json' "$code"
+          python scripts/ci-smoke-check.py 'C:\emily-smoke\report.json' "$code" /c/ci-log/smoke.txt
+      # The smoke check refuses to run on real settings, and its watchdog ends a run that takes
+      # too long with status 3.
+      - name: Smoke guards
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          export PATH="/c/emily-target/release:$PATH"
+          before=$(ls -d "$APPDATA/emily" "$LOCALAPPDATA/emily" 2>/dev/null | sort)
+          set +e
+          env -u EMILY_CONFIG -u EMILY_DATA_DIR /c/emily-target/release/emily.exe run --smoke 30 \
+            --smoke-report 'C:\emily-refuse\report.json' > /c/ci-log/refuse.txt 2>&1
+          code=$?
+          set -e
+          cat /c/ci-log/refuse.txt
+          after=$(ls -d "$APPDATA/emily" "$LOCALAPPDATA/emily" 2>/dev/null | sort)
+          test "$code" -ne 0 || { echo "::error title=smoke guard::ran without EMILY_CONFIG"; exit 1; }
+          grep -q "EMILY_CONFIG" /c/ci-log/refuse.txt || { echo "::error title=smoke guard::no reason given"; exit 1; }
+          test ! -e /c/emily-refuse || { echo "::error title=smoke guard::wrote a report"; exit 1; }
+          test "$before" = "$after" || { echo "::error title=smoke guard::created $after"; exit 1; }
+          mkdir -p /c/emily-watchdog/data
+          set +e
+          EMILY_CONFIG='C:\emily-watchdog\config.toml' EMILY_DATA_DIR='C:\emily-watchdog\data' \
+            timeout 60 /c/emily-target/release/emily.exe run --smoke 1 \
+            --smoke-report 'C:\emily-watchdog\report.json' > /c/ci-log/watchdog.txt 2>&1
+          code=$?
+          set -e
+          test "$code" -eq 3 || { echo "::error title=smoke watchdog::exit code $code, not 3"; exit 1; }
+          python -c "import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r['timed_out'] else 1)" \
+            'C:\emily-watchdog\report.json' || { echo "::error title=smoke watchdog::report not timed_out"; exit 1; }
+          echo "::notice title=smoke guards::refused without EMILY_CONFIG, wrote nothing; watchdog ended a 1 s run with status 3"
       # Job logs need a signed-in account to download; annotations are public. On failure,
       # copy the errors into annotations so they can be read without logging in.
       - name: Errors as annotations
         if: failure()
         shell: bash
-        run: python scripts/ci-annotate.py /c/ci-log/check.txt /c/ci-log/clippy.txt /c/ci-log/test.txt /c/ci-log/release.txt /c/ci-log/smoke.txt
+        run: python scripts/ci-annotate.py /c/ci-log/check.txt /c/ci-log/clippy.txt /c/ci-log/test.txt /c/ci-log/release.txt /c/ci-log/smoke.txt /c/ci-log/refuse.txt /c/ci-log/watchdog.txt

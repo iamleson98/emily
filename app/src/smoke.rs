@@ -39,6 +39,9 @@ pub struct Step {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Not checked, and why (not a failure).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
 }
 
 impl Step {
@@ -46,6 +49,7 @@ impl Step {
         Self {
             ok: true,
             error: None,
+            skipped: None,
         }
     }
 
@@ -53,6 +57,15 @@ impl Step {
         Self {
             ok: false,
             error: Some(why.into()),
+            skipped: None,
+        }
+    }
+
+    fn skipped(why: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: None,
+            skipped: Some(why.into()),
         }
     }
 
@@ -61,30 +74,57 @@ impl Step {
     }
 }
 
-/// What the overlay window looked like to the system.
-#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
-pub struct OverlayReport {
-    /// The overlay can be made click-through on this system.
-    pub supported: bool,
-    /// The window was created and shown.
-    pub shown: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+/// What the system said about the overlay window at one moment. Missing from the report
+/// when the system gives nothing to read (then it is unknown, not passed).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WindowCheck {
     /// The extended window style, as hex (Windows only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ex_style: Option<String>,
     /// The style has everything the overlay needs, with the mouse passing through.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style_ok: Option<bool>,
-    /// After catching the mouse and letting it through again, the style is right both times.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub passthrough_toggles: Option<bool>,
     pub visible: bool,
     /// The overlay took the keyboard (it must not).
     pub foreground: bool,
-    /// The system's hit test at its centre finds the overlay itself (informational: with the
-    /// mouse passing through, a real PC should find the window underneath).
+    /// The system's hit test at its centre finds the overlay itself (with the mouse passing
+    /// through it should find the window underneath).
     pub hit_at_centre: bool,
+}
+
+impl WindowCheck {
+    fn of(facts: &native::WindowFacts) -> Self {
+        Self {
+            ex_style: facts.ex_style.map(|s| format!("{s:#010x}")),
+            style_ok: facts.ex_style.map(|s| native::overlay_style_ok(s, true)),
+            visible: facts.visible,
+            foreground: facts.foreground,
+            hit_at_centre: facts.hit_at_centre,
+        }
+    }
+}
+
+/// The overlay: shown, its mouse handling switched, hidden, and shown again.
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct OverlayReport {
+    /// The overlay can be made click-through on this system.
+    pub supported: bool,
+    /// A window exists after the first show.
+    pub created: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// After the first show.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first: Option<WindowCheck>,
+    /// After catching the mouse and letting it through again, the style is right both times.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passthrough_toggles: Option<bool>,
+    /// After the conversation ended and the overlay faded out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<WindowCheck>,
+    /// After the next conversation showed it again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reshown: Option<WindowCheck>,
 }
 
 /// The JSON report.
@@ -167,8 +207,11 @@ fn required_env(name: &str) -> Result<PathBuf> {
 
 /// Run the smoke check. Returns only on a refusal; otherwise the process leaves by itself.
 pub fn run(rt: tokio::runtime::Runtime, ctx: &Ctx, seconds: u64, path: PathBuf) -> Result<()> {
-    required_env("EMILY_CONFIG")?;
+    let config = required_env("EMILY_CONFIG")?;
     let data_dir = required_env("EMILY_DATA_DIR")?;
+    if ctx.config_path != config {
+        bail!("--smoke reads only EMILY_CONFIG; leave out --config");
+    }
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("could not create {}", data_dir.display()))?;
     let cfg = ctx.load_config()?;
@@ -197,12 +240,9 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: &Ctx, seconds: u64, path: PathBuf) 
     let send: Arc<dyn Fn(GuiMsg) + Send + Sync> = Arc::new(move |msg| {
         let _ = gui_tx.unbounded_send(msg);
     });
-    let gui = Gui::new(Arc::new(Backend::new(
-        rt.handle().clone(),
-        ctx.config_path.clone(),
-        data_dir,
-        send,
-    )));
+    let gui = Gui::new(Arc::new(
+        Backend::new(rt.handle().clone(), ctx.config_path.clone(), data_dir, send).isolated(),
+    ));
     let main_out = out.clone();
     gpui_kit::application()
         .with_assets(crate::assets::Assets)
@@ -245,6 +285,10 @@ async fn steps(
     out.update(|r| {
         r.hotkey = if hotkey.is_registered() {
             Step::ok()
+        } else if hotkey.is_taken() {
+            let why = format!("{} is already taken by another program", cfg.hotkey.key);
+            r.skipped.push(format!("hotkey: {why}"));
+            Step::skipped(why)
         } else {
             Step::failed(notice.clone().unwrap_or_else(|| "no hotkey manager".into()))
         };
@@ -307,6 +351,52 @@ async fn steps(
     drop((tray, hotkey));
 }
 
+/// What the system says about the overlay window now, read outside any `update`.
+fn overlay_facts(overlay: &Overlay, cx: &mut AsyncApp) -> Option<native::WindowFacts> {
+    let window = overlay.window(cx)?;
+    native::window_facts(&window)
+}
+
+/// Let the overlay run its timers (as the shell does) for up to `limit`, until `done` says so.
+async fn drive(
+    overlay: &mut Overlay,
+    cx: &mut AsyncApp,
+    limit: Duration,
+    mut done: impl FnMut(&Overlay, &mut AsyncApp) -> bool,
+) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if done(&*overlay, cx) {
+            return true;
+        }
+        let next = overlay
+            .next_wake()
+            .map_or(Duration::from_millis(100), |at| {
+                at.saturating_duration_since(Instant::now())
+            })
+            .min(Duration::from_millis(200));
+        pause(cx, next).await;
+        cx.update(|cx| overlay.poll(Instant::now(), cx));
+        overlay.flush(cx);
+    }
+    done(&*overlay, cx)
+}
+
+/// Record what the system says now as `slot`; unknown is noted as skipped.
+fn record(
+    out: &Out,
+    facts: Option<native::WindowFacts>,
+    what: &str,
+    slot: impl FnOnce(&mut OverlayReport) -> &mut Option<WindowCheck>,
+) {
+    out.update(|r| match &facts {
+        Some(f) => *slot(&mut r.overlay) = Some(WindowCheck::of(f)),
+        None => r.skipped.push(format!(
+            "overlay {what}: the system gives no window facts to read here"
+        )),
+    });
+}
+
 async fn overlay_step(cx: &mut AsyncApp, out: &Out, inputs: crate::orchestrator::InputSender) {
     if !native::SUPPORTED {
         out.update(|r| {
@@ -315,58 +405,67 @@ async fn overlay_step(cx: &mut AsyncApp, out: &Out, inputs: crate::orchestrator:
         });
         return;
     }
+    out.update(|r| r.overlay.supported = true);
     let mut overlay = Overlay::new(true, inputs, "Emily".into());
-    cx.update(|cx| {
-        overlay.handle(
-            &UiEvent::State(AssistantState::Listening),
-            Instant::now(),
-            cx,
-        );
+    let listening = UiEvent::State(AssistantState::Listening);
+    cx.update(|cx| overlay.handle(&listening, Instant::now(), cx));
+    overlay.flush(cx);
+    drive(&mut overlay, cx, SETTLE, |_, _| false).await;
+    if overlay.window(cx).is_none() {
+        let broken = overlay.is_broken();
+        out.update(|r| {
+            r.overlay.error = Some(if broken {
+                "the overlay window could not be created or made click-through".into()
+            } else {
+                "no overlay window".into()
+            });
+        });
+        return;
+    }
+    out.update(|r| r.overlay.created = true);
+    record(out, overlay_facts(&overlay, cx), "first show", |o| {
+        &mut o.first
     });
-    pause(cx, SETTLE).await;
-    let facts = cx.update(|cx| {
-        let window = overlay.native_window(cx)?;
-        let shown = native::window_facts(&window);
-        // Catch the mouse, then let it through again, reading the style each time.
-        let catching = native::set_passthrough(&window, false)
-            && native::window_facts(&window)
+
+    // Catch the mouse, then let it through again, reading the style each time.
+    let toggles = overlay.window(cx).map(|window| {
+        let style_is = |through: bool| {
+            native::window_facts(&window)
                 .and_then(|f| f.ex_style)
-                .is_some_and(|s| native::overlay_style_ok(s, false));
-        let through = native::set_passthrough(&window, true)
-            && native::window_facts(&window)
-                .and_then(|f| f.ex_style)
-                .is_some_and(|s| native::overlay_style_ok(s, true));
-        Some((shown, catching && through))
-    });
-    let broken = overlay.is_broken();
-    out.update(|r| {
-        let o = &mut r.overlay;
-        o.supported = true;
-        match facts {
-            None => {
-                o.error = Some(if broken {
-                    "the overlay window could not be created (see the log)".into()
-                } else {
-                    "no overlay window".into()
-                });
-            }
-            Some((facts, toggles)) => {
-                o.shown = true;
-                if let Some(f) = facts {
-                    o.ex_style = f.ex_style.map(|s| format!("{s:#010x}"));
-                    o.style_ok = f.ex_style.map(|s| native::overlay_style_ok(s, true));
-                    o.passthrough_toggles = f.ex_style.map(|_| toggles);
-                    o.visible = f.visible;
-                    o.foreground = f.foreground;
-                    o.hit_at_centre = f.hit_at_centre;
-                } else {
-                    r.skipped.push(
-                        "overlay styles: the system gives no window styles to read here".into(),
-                    );
-                }
-            }
+                .map(|s| native::overlay_style_ok(s, through))
+        };
+        let catching = native::set_passthrough(&window, false).then(|| style_is(false));
+        let through = native::set_passthrough(&window, true).then(|| style_is(true));
+        match (catching.flatten(), through.flatten()) {
+            (Some(a), Some(b)) => Some(a && b),
+            _ => None,
         }
     });
+    out.update(|r| r.overlay.passthrough_toggles = toggles.flatten());
+
+    // The conversation ends: the overlay fades out and goes off screen.
+    let idle = UiEvent::State(AssistantState::Idle);
+    cx.update(|cx| overlay.handle(&idle, Instant::now(), cx));
+    overlay.flush(cx);
+    let fade = crate::overlay::model::FADE_DELAY + crate::overlay::model::FADE_ANIMATION;
+    drive(&mut overlay, cx, fade + SETTLE, |o, cx| {
+        overlay_facts(o, cx).is_some_and(|f| !f.visible)
+    })
+    .await;
+    record(out, overlay_facts(&overlay, cx), "after hiding", |o| {
+        &mut o.hidden
+    });
+
+    // The next conversation shows the same window again.
+    cx.update(|cx| overlay.handle(&listening, Instant::now(), cx));
+    overlay.flush(cx);
+    drive(&mut overlay, cx, SETTLE, |_, _| false).await;
+    record(
+        out,
+        overlay_facts(&overlay, cx),
+        "after showing again",
+        |o| &mut o.reshown,
+    );
 }
 
 #[cfg(test)]
@@ -382,8 +481,12 @@ mod tests {
         }
         let json: serde_json::Value = serde_json::to_value(&r).expect("the report is plain JSON");
         assert_eq!(json["tray"]["error"], "not run");
-        assert_eq!(json["overlay"]["shown"], false);
-        assert!(json["overlay"].get("ex_style").is_none());
+        assert_eq!(json["overlay"]["created"], false);
+        assert!(
+            json["overlay"].get("first").is_none(),
+            "unknown is left out"
+        );
+        assert!(json["tray"].get("skipped").is_none());
     }
 
     #[test]

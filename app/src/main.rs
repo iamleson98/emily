@@ -9,6 +9,7 @@ mod app_icon;
 mod assets;
 mod calibrate;
 mod cli;
+mod cpu;
 mod errors;
 mod eval;
 mod gui;
@@ -198,6 +199,26 @@ fn upgrade_from_old_name(command: &Command) -> Result<Option<Vec<emily_core::leg
     }
 }
 
+/// Commands that may run the speech engine (whisper.cpp), which needs a newer processor. The
+/// others (keys, settings, the login item, ...) work on any PC, so Emily can still be set up
+/// and removed there.
+fn needs_speech_engine(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Keys { .. }
+            | Command::Account { .. }
+            | Command::Models { .. }
+            | Command::Config { .. }
+            | Command::Memory { .. }
+            | Command::Usage { .. }
+            | Command::Plugins
+            | Command::Install(_)
+            | Command::IconSet { .. }
+            | Command::InstallLoginItem
+            | Command::UninstallLoginItem
+    )
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse_from(launch_args());
     let command = cli.resolved_command();
@@ -219,6 +240,14 @@ fn main() -> ExitCode {
         }
     };
     let _log = logging::init(cli.verbose, sinks_for(&command));
+    // Before any speech code (only the log is open): a processor the speech engine cannot run
+    // on would stop Emily with "illegal instruction" and no explanation (Windows; see cpu.rs).
+    if needs_speech_engine(&command)
+        && let Some(text) = cpu::message(&cpu::missing_here())
+    {
+        cpu::explain(&text);
+        return ExitCode::FAILURE;
+    }
     emily_core::usage::init_default();
     for outcome in &migrated {
         if let Some(msg) = outcome.message() {
@@ -246,6 +275,20 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_commands_that_may_listen_or_speak_need_the_newer_processor() {
+        let cmd = |args: &[&str]| {
+            let mut full = vec!["emily"];
+            full.extend_from_slice(args);
+            Cli::try_parse_from(full).expect("parse").resolved_command()
+        };
+        assert!(needs_speech_engine(&cmd(&[])));
+        assert!(needs_speech_engine(&cmd(&["run"])));
+        assert!(needs_speech_engine(&cmd(&["listen"])));
+        assert!(!needs_speech_engine(&cmd(&["keys", "list"])));
+        assert!(!needs_speech_engine(&cmd(&["uninstall-login-item"])));
+    }
 
     #[test]
     fn commands_map_to_sensible_log_sinks() {

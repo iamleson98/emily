@@ -300,6 +300,8 @@ pub struct Backend {
     downloading: Arc<AtomicBool>,
     /// The step the next Setup window should open at (from "Teach Emily my voice again").
     start_at: Mutex<Option<String>>,
+    /// The smoke check: the start-at-login state is neither read nor changed.
+    isolated: bool,
 }
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -324,7 +326,21 @@ impl Backend {
             microsoft_url: Arc::new(Mutex::new(None)),
             downloading: Arc::new(AtomicBool::new(false)),
             start_at: Mutex::new(None),
+            isolated: false,
         }
+    }
+
+    /// For the smoke check (`emily run --smoke`): leave the real start-at-login state alone
+    /// (it reads as off and cannot be changed).
+    #[must_use]
+    pub fn isolated(mut self) -> Self {
+        self.isolated = true;
+        self
+    }
+
+    /// Emily starts at login (always off for an isolated backend).
+    fn login_on(&self) -> bool {
+        !self.isolated && login_item::is_enabled()
     }
 
     /// At start-up: when Emily cannot work yet (no key, or models missing) and the user has
@@ -517,7 +533,7 @@ impl Backend {
         let progress = self.progress();
         let facts = Facts {
             has_voice: Self::voice_saved(),
-            login_on: login_item::is_enabled(),
+            login_on: self.login_on(),
             signed_in: cfg!(windows)
                 && emily_agent::tools::msgraph::auth::saved_refresh_token()
                     .ok()
@@ -602,7 +618,7 @@ impl Backend {
             providers,
             search_keys,
             wake_phrase: crate::tray::title_case(&cfg.assistant.wake_phrase),
-            login_on: login_item::is_enabled(),
+            login_on: self.login_on(),
             has_voice: Self::voice_saved(),
             config_path: self.config_path.display().to_string(),
             windows: cfg!(windows),
@@ -856,6 +872,13 @@ impl Backend {
     // ----- login item, settings -----
 
     fn set_login(&self, emit: Emitter, on: bool) {
+        if self.isolated {
+            emit.send(GuiEvent::LoginResult {
+                outcome: Outcome::failure("Not changed in this check run."),
+                on: false,
+            });
+            return;
+        }
         self.rt.spawn_blocking(move || {
             let outcome = match login_item::set_enabled(on) {
                 Ok(()) => Outcome::done(),

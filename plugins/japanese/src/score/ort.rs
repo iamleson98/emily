@@ -76,15 +76,20 @@ fn api_base() -> Result<*const ApiBase> {
 #[cfg(windows)]
 const RUNTIME_DLL: &str = "onnxruntime.dll";
 
-/// Where to look for [`RUNTIME_DLL`]: next to the program, then a few folders up (a test
-/// program in `target\debug\build\<crate>\<hash>\out` finds the speech DLLs that the build
-/// put in `target\debug`). Never the system's folders: Windows may carry an older ONNX Runtime
-/// of its own there.
+/// How many folders are searched for [`RUNTIME_DLL`], starting with the program's own. A
+/// shipped `emily.exe` has it right beside it, so only that folder is searched. A test
+/// program in `target\debug\build\<crate>\<hash>\out` finds the DLL the build put in
+/// `target\debug`, four folders up. Never the system's folders: Windows may carry an older ONNX
+/// Runtime of its own there.
 #[cfg(windows)]
-fn runtime_candidates(exe: &Path) -> Vec<std::path::PathBuf> {
+const SEARCHED_FOLDERS: usize = if cfg!(test) { 5 } else { 1 };
+
+/// Where to look for [`RUNTIME_DLL`]: the program's folder and `folders - 1` above it.
+#[cfg(windows)]
+fn runtime_candidates(exe: &Path, folders: usize) -> Vec<std::path::PathBuf> {
     exe.ancestors()
         .skip(1)
-        .take(5)
+        .take(folders)
         .map(|dir| dir.join(RUNTIME_DLL))
         .collect()
 }
@@ -98,7 +103,7 @@ fn api_base() -> Result<*const ApiBase> {
     let library = RUNTIME
         .get_or_init(|| {
             let exe = std::env::current_exe().map_err(|e| format!("no program path: {e}"))?;
-            let path = runtime_candidates(&exe)
+            let path = runtime_candidates(&exe, SEARCHED_FOLDERS)
                 .into_iter()
                 .find(|p| p.is_file())
                 .ok_or_else(|| format!("{RUNTIME_DLL} is not next to {}", exe.display()))?;
@@ -469,17 +474,15 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn the_runtime_is_looked_for_next_to_the_program_only() {
-        let c = runtime_candidates(Path::new(r"C:\t\debug\build\j\h\out\x.exe"));
+    fn the_shipped_program_looks_for_the_runtime_beside_itself_only() {
+        // emily.exe: only its own folder.
+        assert_eq!(
+            runtime_candidates(Path::new(r"C:\Emily\emily.exe"), 1),
+            [Path::new(r"C:\Emily\onnxruntime.dll")]
+        );
+        // A test program also looks a few folders up, where the build put the DLL.
+        let c = runtime_candidates(Path::new(r"C:\t\debug\build\j\h\out\x.exe"), 5);
         assert_eq!(c[0], Path::new(r"C:\t\debug\build\j\h\out\onnxruntime.dll"));
         assert_eq!(c[4], Path::new(r"C:\t\debug\onnxruntime.dll"));
-        assert_eq!(c.len(), 5);
-        assert_eq!(
-            runtime_candidates(Path::new(r"C:\Emily\emily.exe")),
-            [
-                Path::new(r"C:\Emily\onnxruntime.dll"),
-                Path::new(r"C:\onnxruntime.dll")
-            ]
-        );
     }
 }

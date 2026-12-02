@@ -4,6 +4,8 @@
 //! them. Runs in the process (no PowerShell), with safe calls of the `windows` crate.
 
 use std::io::Cursor;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Media::SpeechSynthesis::{SpeechSynthesizer, VoiceInformation};
 use windows::Storage::Streams::DataReader;
@@ -18,8 +20,31 @@ fn failed(what: &str, e: &windows::core::Error) -> TtsError {
     TtsError::Synthesis(format!("the Windows voice failed ({what}): {e}"))
 }
 
+/// A OneCore voice and how it is listed.
+type Voice = (VoiceInformation, InstalledVoice);
+
+/// How long the voice list is kept before Windows is asked again (a voice installed meanwhile
+/// shows up after this).
+const LIST_TTL: Duration = Duration::from_secs(300);
+
+/// The voice list, kept so that a sentence does not list every voice again.
+static CACHE: Mutex<Option<(Instant, Vec<Voice>)>> = Mutex::new(None);
+
+/// Every OneCore voice, from the cache while it is fresh.
+fn all() -> Result<Vec<Voice>, TtsError> {
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, voices)) = cache.as_ref()
+        && at.elapsed() < LIST_TTL
+    {
+        return Ok(voices.clone());
+    }
+    let voices = list()?;
+    *cache = Some((Instant::now(), voices.clone()));
+    Ok(voices)
+}
+
 /// Every OneCore voice, with its display name and its language (`ja-JP` as `ja_JP`).
-fn all() -> Result<Vec<(VoiceInformation, InstalledVoice)>, TtsError> {
+fn list() -> Result<Vec<Voice>, TtsError> {
     let voices = SpeechSynthesizer::AllVoices().map_err(|e| failed("listing", &e))?;
     let count = voices.Size().map_err(|e| failed("listing", &e))?;
     let mut out = Vec::new();

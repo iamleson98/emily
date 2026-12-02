@@ -222,7 +222,7 @@ impl SystemTts {
             Ok(Some(speech)) => return Ok(speech),
             // Not a OneCore voice: SAPI may have it.
             Ok(None) => {}
-            Err(e) => tracing::debug!("OneCore voice failed, trying SAPI: {e}"),
+            Err(e) => tracing::warn!("the Windows OneCore voice failed, trying SAPI: {e}"),
         }
         self.say_sapi(text)
     }

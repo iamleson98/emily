@@ -63,14 +63,44 @@ pub fn open_and_check(path: &Path, as_text: bool) -> Result<()> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub fn hide_own_console() {
-    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
-    let mut ids = [0u32; 2];
-    // SAFETY: `ids` is a valid buffer of the length passed; FreeConsole takes no arguments.
-    unsafe {
-        let attached = GetConsoleProcessList(ids.as_mut_ptr(), 2);
-        if attached == 1 {
-            FreeConsole();
+    if has_own_console() {
+        // SAFETY: FreeConsole takes no arguments.
+        unsafe {
+            windows_sys::Win32::System::Console::FreeConsole();
         }
+    }
+}
+
+/// Windows only: the console window is Emily's own (started from the Start menu, a double
+/// click or at login), not a terminal someone typed into, so nobody reads what is printed.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn has_own_console() -> bool {
+    use windows_sys::Win32::System::Console::GetConsoleProcessList;
+    let mut ids = [0u32; 2];
+    // SAFETY: `ids` is a valid buffer of the length passed.
+    unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 2) == 1 }
+}
+
+/// Windows only: show `text` in a message box with an OK button and wait for it.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn message_box(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let (title, text) = (wide(title), wide(text));
+    // SAFETY: both strings are zero-terminated UTF-16 that outlive the call; no owner window.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 

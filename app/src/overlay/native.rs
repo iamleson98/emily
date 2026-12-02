@@ -19,26 +19,33 @@
 
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
 
-/// A window's raw handle, taken out of gpui's `update` so that the system calls here run while
-/// gpui is not busy: Windows answers a style change or a move at once with messages (hit tests)
-/// that gpui handles by borrowing the app, which it cannot do inside `update`.
+/// A window's raw handle, for making the system calls below outside gpui's `update`.
 ///
-/// Use it at once, in the same piece of code that took it from the live window: the event loop
-/// does not run in between, so the window cannot be gone.
-#[derive(Clone, Copy)]
+/// They must not run inside it: `AsyncApp::update` keeps the app borrowed for its whole
+/// closure, and Windows answers these calls at once with messages for the window (showing it
+/// asks gpui to draw, a hit test asks where the mouse is), which gpui then cannot handle: it
+/// logs "already borrowed" and skips them. So the overlay reads the handle inside a short
+/// `update` and makes the calls after that returns, on the same thread.
+///
+/// The handle does not keep the window alive, so it can only be made with [`Raw::of`], whose
+/// caller promises to use it at once.
 pub struct Raw(RawWindowHandle);
 
 impl Raw {
     /// The raw handle of `window`.
-    pub fn of(window: &impl HasWindowHandle) -> Option<Self> {
+    ///
+    /// # Safety
+    /// The window must still be open whenever the handle is used: use it right away, before
+    /// the event loop runs again (no `await` in between), and never keep it.
+    #[must_use]
+    pub unsafe fn of(window: &impl HasWindowHandle) -> Option<Self> {
         Some(Self(window.window_handle().ok()?.as_raw()))
     }
 }
 
 impl HasWindowHandle for Raw {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        // SAFETY: the handle was taken from a live gpui window just before (see the type's
-        // note), so it still names that window.
+        // SAFETY: `Raw::of`'s caller promised the window is still open while this is used.
         Ok(unsafe { WindowHandle::borrow_raw(self.0) })
     }
 }
