@@ -681,6 +681,12 @@ pub struct ProfileConfig {
     /// tool results are shortened early.
     #[serde(default = "default_context_tokens")]
     pub context_tokens: u32,
+    /// Output cap for a round in which a whole document is written in one tool call (the
+    /// `office` tools are on offer); the larger of this and `max_tokens` is used. `None` = 12000.
+    /// Lower it when the provider refuses a bigger cap (Emily also falls back to `max_tokens`
+    /// by herself once the provider says so).
+    #[serde(default)]
+    pub document_max_tokens: Option<u32>,
 }
 
 /// Accepted values of `reasoning_effort`.
@@ -734,6 +740,7 @@ impl Default for LlmConfig {
                 reasoning_effort: Some("none".into()),
                 tools: true,
                 context_tokens: DEFAULT_CONTEXT_TOKENS,
+                document_max_tokens: None,
             },
         );
         profiles.insert(
@@ -748,6 +755,7 @@ impl Default for LlmConfig {
                 reasoning_effort: Some("high".into()),
                 tools: true,
                 context_tokens: DEFAULT_CONTEXT_TOKENS,
+                document_max_tokens: None,
             },
         );
         Self {
@@ -1021,8 +1029,10 @@ pub enum PackMode {
 pub struct PacksConfig {
     /// The Mac control tools: music, volume, apps, clipboard, Shortcuts, screen, UI actions.
     pub control: PackMode,
-    /// File administration: delete, move, new folders, undo, PDF making.
+    /// File administration: delete, move, new folders, undo.
     pub files_admin: PackMode,
+    /// Office documents made in one call: Word, Excel and PDF.
+    pub office: PackMode,
     /// Stock quotes and exchange rates.
     pub finance: PackMode,
     /// Notes, reminders, mail drafts, messages, contacts and calendar.
@@ -1036,6 +1046,7 @@ impl Default for PacksConfig {
         Self {
             control: PackMode::OnDemand,
             files_admin: PackMode::OnDemand,
+            office: PackMode::OnDemand,
             finance: PackMode::OnDemand,
             apps: PackMode::OnDemand,
             computer: PackMode::OnDemand,
@@ -1049,6 +1060,7 @@ impl PacksConfig {
         Some(match name {
             "control" => self.control,
             "files_admin" => self.files_admin,
+            "office" => self.office,
             "finance" => self.finance,
             "apps" => self.apps,
             "computer" => self.computer,
@@ -1273,7 +1285,14 @@ mod tests {
     #[test]
     fn tool_packs_default_and_parse() {
         let d = Config::default().tools.packs;
-        for on_demand in ["control", "files_admin", "finance", "apps", "computer"] {
+        for on_demand in [
+            "control",
+            "files_admin",
+            "office",
+            "finance",
+            "apps",
+            "computer",
+        ] {
             assert_eq!(d.mode(on_demand), Some(PackMode::OnDemand), "{on_demand}");
         }
         assert_eq!(d.mode("nope"), None);

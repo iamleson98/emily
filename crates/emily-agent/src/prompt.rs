@@ -225,13 +225,25 @@ into speech.\n",
 write files, so give a one or two sentence summary and say so if they want more.\n",
         );
     }
+    // The document makers are a tool pack: listed in the `load_tools` description (the entry
+    // for the pack, as `load_tools` writes it) or among the tools when the pack is always on.
+    let office_entry = crate::packs::list_entry(crate::packs::OFFICE);
+    let office = has(tools, "make_docx")
+        || tools
+            .iter()
+            .any(|t| t.name == "load_tools" && t.description.contains(&office_entry));
     if deep_work {
-        p.push_str(
-            "- Use `deep_work` for code, documents, analysis or multi-step reasoning. Give it a `title`\n  \
+        let kinds = if office {
+            "code, researched or long documents, analysis"
+        } else {
+            "code, documents, analysis"
+        };
+        p.push_str(&format!(
+            "- Use `deep_work` for {kinds} or multi-step reasoning. Give it a `title`\n  \
 of two to five words in the user's language, then say in one short sentence that you have started\n  \
 and that they can keep talking meanwhile. Never describe files or results yet: nothing exists\n  \
-until it finishes, and the app announces the result aloud by itself.\n",
-        );
+until it finishes, and the app announces the result aloud by itself.\n"
+        ));
         if has(tools, "task_status") {
             p.push_str(
                 "- Use `task_status` when the user asks how the background task is going, what it made,\n  \
@@ -239,7 +251,12 @@ or says \"it\" about a task you announced as finished. Use `cancel_task` when th
 Answer in a sentence or two.\n",
             );
         }
-        if !has(tools, "write_file") {
+        if office {
+            p.push_str(
+                "- A CV, letter, short report, table or slides: load `office`, make it yourself in one call.\n  \
+Code always goes through `deep_work`.\n",
+            );
+        } else if !has(tools, "write_file") {
             p.push_str(
                 "- You cannot write files yourself: ALL writing of code or documents goes through\n  \
 `deep_work`, however short. Never put file contents in a tool call of your own.\n",
@@ -256,7 +273,7 @@ Answer in a sentence or two.\n",
             "- How to work: understand the goal and limits first. Do small jobs yourself{big}.\n  \
 Never say something was started, done, saved or sent unless a tool result in this turn confirmed\n  \
 it; if a tool failed, say what failed and what you do next, then retry if it makes sense. Check\n  \
-the result before you report (read the file back), then name the exact files.\n"
+the result before you report (read it back unless Checked), then name the exact files.\n"
         ));
     }
     if files {
@@ -279,6 +296,10 @@ the result before you report (read the file back), then name the exact files.\n"
         }
         if has(tools, "cleanup") {
             p.push_str(CARE_LINE);
+        }
+        // Always-on office pack: its guidance is in the prompt (on demand, the pack brings it).
+        if has(tools, "make_docx") {
+            p.push_str(OFFICE_LINE);
         }
         if has(tools, "edit_file") && has(tools, "search_files") {
             p.push_str(&code_work_section(tools));
@@ -375,15 +396,17 @@ How to work:\n\
 1. Plan first. Call list_files once to see what exists, then write a short plan in plain text\n\
 (at most eight lines: the files, the steps, the exact output names) and start. Do not deliberate\n\
 at length.\n\
-2. Work in small steps, one section or one file per tool call. Your output per turn is limited,\n\
-and a tool call that gets cut off is lost entirely, so never write a whole program or document\n\
-in one call. Keep each piece under about 150 lines. Start a long file with write_file and\n\
-continue it with append_file, in order, one call at a time.\n\
+2. Code: work in small steps, one section or one file per tool call. Your output per turn is\n\
+limited, and a tool call that gets cut off is lost entirely, so never write a whole program in\n\
+one call. Keep each piece under about 150 lines. Start a long file with write_file and continue\n\
+it with append_file, in order, one call at a time. A document (CV, letter, report, table, PDF) is\n\
+the exception, see 4.\n\
 3. Write what others depend on first; the entry point and README last. Keep names consistent.\n\
-4. Long PDF (a CV, a report): write the HTML in pieces (write_file, then append_file) and render\n\
-it with make_pdf using html_path, never with a huge inline html argument. Spreadsheets and Word\n\
-files: make_xlsx and make_docx; make_pdf takes a style (report, cv, letter, slides). Give content\n\
-and structure, never styling: code applies the look.\n\
+4. Documents: Word is make_docx, Excel make_xlsx, PDF make_pdf (it takes a style: report, cv,\n\
+letter, slides). Write each document in ONE call with its whole content (inline markdown, rows or\n\
+html), never in pieces with write_file and append_file. Use markdown_path, rows_path or html_path\n\
+only for a source file that already exists or a document of ten pages or more. Give content and\n\
+structure, never styling: code applies the look.\n\
 5. If a call comes back cut off or failed, write a smaller piece. Never repeat the same large call.\n\
 6. Older tool results (page contents, search output) get shortened to save tokens as the work\n\
 grows, and your earlier write calls are shown with their text replaced by its size (the file\n\
@@ -391,10 +414,11 @@ holds it), so write key facts with their sources into your output files as you g
 7. Check that a tool or library exists before relying on it (list_files, or a quick test), and\n\
 prefer the tools you have (read_doc, make_pdf, make_xlsx, make_docx, write_file) over installing packages or writing\n\
 scripts that need them.\n\
-8. Verify before you finish: read the files back (read_file); for a PDF, Word or Excel file, read_doc the output\n\
-and check that the content is complete (for a PDF also the page count, the \"--- page N ---\" lines).\n\
-Fix what is wrong, but make at most ONE fix-up pass after checking a PDF or other visual output.\n\
-Never claim a file exists that you did not see written or read back.\n\
+8. Verify before you finish: read other files back (read_file). make_docx, make_xlsx and make_pdf open\n\
+the saved file themselves and say \"Checked: ...\" (a PDF with its page count): do not read_doc or\n\
+re-read such a file, unless the check failed or the page count is wrong. Fix what is wrong, but\n\
+make at most ONE fix-up pass after checking a PDF or other visual output.\n\
+Never claim a file exists that you did not see written, checked or read back.\n\
 9. Stop when done: once the output passes your check (content right, page count right), reply\n\
 with the report at once. Never rebuild or rewrite the same file again for polish.\n\
 10. Code: when you wrote or changed code, run the project's real build or tests with run_check\n\
@@ -485,6 +509,16 @@ asked to free space; clean only what the user agreed to. `cleanup`, `download` a
 always ask the user themselves: never ask first, never repeat the call. Install apps with\n  \
 `brew install --cask` in run_command.\n";
 
+/// The document makers of the `office` pack.
+const DOCUMENT_MAKERS: &[&str] = &["make_docx", "make_xlsx", "make_pdf"];
+
+/// The `office` pack guidance (shared by the prompt and the pack).
+const OFFICE_LINE: &str = "- A CV, letter, short report, budget or table, or slides: call make_docx (Word), make_xlsx (Excel)\n  \
+or make_pdf at once with the WHOLE content in ONE call, never in pieces. A bare file name saves in the\n  \
+workspace folder. The result says where it is and that the tool checked the file: say that, no read-back.\n  \
+Use `deep_work` instead only for a document that needs web research or many files, or runs past about\n  \
+three pages.\n";
+
 /// How to act on the user's Mac and its apps, for the tools that are offered.
 fn mac_apps_section(tools: &[ToolSpec]) -> String {
     let mut p = format!(
@@ -551,7 +585,7 @@ text has no line breaks (press Return with a key action).\n",
 /// guidance the system prompt carries for these tools when the pack is always on. The system
 /// prompt itself never changes when a pack loads.
 pub(crate) fn pack_guidance(pack: &str, tools: &[ToolSpec]) -> String {
-    use crate::packs::{APPS, COMPUTER, CONTROL, FILES_ADMIN, FINANCE};
+    use crate::packs::{APPS, COMPUTER, CONTROL, FILES_ADMIN, FINANCE, OFFICE};
     let mut p = String::new();
     match pack {
         CONTROL => {
@@ -565,6 +599,13 @@ pub(crate) fn pack_guidance(pack: &str, tools: &[ToolSpec]) -> String {
         FINANCE if has(tools, "exchange_rate") => p.push_str(EXCHANGE_LINE),
         FILES_ADMIN if has(tools, "delete_file") => p.push_str(TRASH_LINE),
         COMPUTER if has(tools, "cleanup") => p.push_str(CARE_LINE),
+        OFFICE
+            if tools
+                .iter()
+                .any(|t| DOCUMENT_MAKERS.contains(&t.name.as_str())) =>
+        {
+            p.push_str(OFFICE_LINE)
+        }
         _ => {}
     }
     p
@@ -1065,7 +1106,7 @@ mod tests {
         cfg.tools.packs.files_admin = emily_core::config::PackMode::OnDemand;
         let reg = full_registry(&cfg);
         let on_demand = reg.packs().on_demand_names();
-        for pack in ["files_admin", "finance"] {
+        for pack in ["files_admin", "office", "finance"] {
             assert!(on_demand.contains(&pack), "{pack} in {on_demand:?}");
         }
         for pack in on_demand {
@@ -1181,5 +1222,70 @@ mod tests {
         let prompt = build(&always, &full_registry(&always).core_specs(), Some(""));
         assert!(prompt.contains("delete_file moves to the Trash"));
         assert_eq!(pack_guidance("computer", &[]), "");
+    }
+
+    /// The document makers are one on-demand pack: the model learns of them from the
+    /// `load_tools` blurb, the system prompt only says documents can be made directly, and the
+    /// pack brings the how-to when it loads.
+    #[test]
+    fn the_office_pack_tells_the_model_to_make_a_document_in_one_call() {
+        let mut cfg = Config::default();
+        cfg.agent.trust = true;
+        let reg = full_registry(&cfg);
+        let names: Vec<String> = reg
+            .pack_specs("office")
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["make_pdf", "make_docx", "make_xlsx"]);
+        let core = reg.core_specs();
+        assert!(!core.iter().any(|t| t.name.starts_with("make_")));
+        let blurb = crate::packs::blurb("office");
+        assert!(blurb.contains("make_docx") && blurb.contains("one call"));
+        let load = core.iter().find(|t| t.name == "load_tools").unwrap();
+        assert!(
+            load.description.contains("office (make_docx"),
+            "{}",
+            load.description
+        );
+        // The system prompt: a short line, and `deep_work` is for the bigger documents.
+        let prompt = build(&cfg, &core, Some(""));
+        assert!(
+            prompt.contains("load `office`, make it yourself in one call"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("researched or long documents"), "{prompt}");
+        assert!(!prompt.contains("make_docx") && !prompt.contains("make_pdf"));
+        assert!(!prompt.contains("however short"), "{prompt}");
+        assert!(prompt.len() < PROMPT_CHAR_BUDGET, "{}", prompt.len());
+        // Without the pack there is no such line, and the old rule stands.
+        cfg.tools.packs.office = emily_core::config::PackMode::Off;
+        let off = full_registry(&cfg);
+        let prompt = build(&cfg, &off.core_specs(), Some(""));
+        assert!(!prompt.contains("load `office`"), "{prompt}");
+        assert!(prompt.contains("however short"), "{prompt}");
+        // The pack's own guidance: one call, where it saves, no read-back, when to use deep_work.
+        let guidance = pack_guidance("office", &reg.pack_specs("office"));
+        for want in [
+            "make_docx",
+            "make_xlsx",
+            "make_pdf",
+            "ONE call",
+            "workspace folder",
+            "no read-back",
+            "`deep_work`",
+        ] {
+            assert!(guidance.contains(want), "{want}: {guidance}");
+        }
+        assert!(guidance.len() < 900, "{}", guidance.len());
+        assert_eq!(pack_guidance("office", &[]), "");
+        // Always on: the guidance is in the prompt from the start.
+        let mut always = Config::default();
+        always.tools.packs.office = emily_core::config::PackMode::Always;
+        let reg = full_registry(&always);
+        assert!(reg.get("make_docx").is_some());
+        let prompt = build(&always, &reg.core_specs(), Some(""));
+        assert!(prompt.contains("ONE call"), "{prompt}");
+        assert!(prompt.len() < PROMPT_CHAR_BUDGET, "{}", prompt.len());
     }
 }

@@ -189,6 +189,70 @@ pub(crate) struct LoopConfig<'a> {
     /// [`CONTEXT_PRESSURE_PERCENT`] of it has the older tool results shortened before the next
     /// request, whatever [`compact_chars`](Self::compact_chars) says. 0 = no guard.
     pub context_tokens: u32,
+    /// A larger output limit for rounds in which a document maker is on offer. `None` = the
+    /// limit is always `max_tokens`.
+    pub documents: Option<DocumentTokens<'a>>,
+}
+
+/// What a round may write when the document makers (`make_docx`, `make_xlsx`, `make_pdf`) are
+/// on offer: a whole CV or report is one tool call, and the fast profile's 4096 would cut it
+/// off (a cut-off call is lost). Only a ceiling, so a round that writes less costs no more; a
+/// profile with a higher limit keeps it. The profile can set it (`document_max_tokens`).
+pub(crate) const DOCUMENT_MAX_TOKENS: u32 = 12_000;
+
+/// The tools that take a whole document in one call.
+const DOCUMENT_TOOLS: &[&str] = &["make_docx", "make_xlsx", "make_pdf"];
+
+/// The larger output limit for document rounds, and what the provider has said about it.
+pub(crate) struct DocumentTokens<'a> {
+    /// What the profile asks for ([`DOCUMENT_MAX_TOKENS`] when it does not say).
+    pub wanted: u32,
+    /// The limit the session fell back to after the provider refused `wanted` (0 = it did
+    /// not). Shared by every turn of the session.
+    pub learned: &'a std::sync::atomic::AtomicU32,
+}
+
+/// The output limit of one round: the configured one, raised for a document round (a document
+/// maker is among the tools offered) to what the profile wants, or to what the provider is
+/// known to accept. Reasoning effort is left as the profile has it.
+fn round_max_tokens(
+    configured: u32,
+    offered: &[emily_llm::ToolSpec],
+    documents: Option<&DocumentTokens<'_>>,
+) -> u32 {
+    let Some(docs) = documents else {
+        return configured;
+    };
+    if !offered
+        .iter()
+        .any(|t| DOCUMENT_TOOLS.contains(&t.name.as_str()))
+    {
+        return configured;
+    }
+    let learned = docs.learned.load(std::sync::atomic::Ordering::Relaxed);
+    configured.max(if learned > 0 { learned } else { docs.wanted })
+}
+
+/// Whether the provider refused a request because the output limit was too large (a 400 or 422
+/// that names the limit).
+fn is_output_limit_error(e: &AgentError) -> bool {
+    let AgentError::Llm(LlmError::Api {
+        status, message, ..
+    }) = e
+    else {
+        return false;
+    };
+    let m = message.to_lowercase();
+    matches!(status, 400 | 422)
+        && [
+            "max_tokens",
+            "max_output",
+            "output limit",
+            "output token",
+            "maximum output",
+        ]
+        .iter()
+        .any(|w| m.contains(w))
 }
 
 /// Percent of the context window above which old tool results are shortened at once.
@@ -545,11 +609,35 @@ async fn run_loop_counting(
             messages: with_context(cfg.context, history),
             core_tools: cfg.registry.core_len(),
             tools: specs.clone(),
-            max_tokens: cfg.max_tokens,
+            max_tokens: round_max_tokens(cfg.max_tokens, &specs, cfg.documents.as_ref()),
             temperature: cfg.temperature,
             reasoning_effort: cfg.reasoning_effort.clone(),
         };
-        let round = match stream_round(cfg, request, &ctx.cancel).await? {
+        // A copy only for a request that asks for more than the profile's own limit: if the
+        // provider refuses that, the same request is made again with the profile's limit.
+        let asked = request.max_tokens;
+        let spare = (asked > cfg.max_tokens).then(|| request.clone());
+        let first = stream_round(cfg, request, &ctx.cancel).await;
+        let ended = match (first, spare) {
+            (Err(e), Some(spare)) if is_output_limit_error(&e) => {
+                tracing::warn!(
+                    asked,
+                    fallback = cfg.max_tokens,
+                    "the provider refused the document output limit ({e}); using the profile's max_tokens"
+                );
+                if let Some(docs) = &cfg.documents {
+                    docs.learned
+                        .store(cfg.max_tokens, std::sync::atomic::Ordering::Relaxed);
+                }
+                let again = ChatRequest {
+                    max_tokens: cfg.max_tokens,
+                    ..spare
+                };
+                stream_round(cfg, again, &ctx.cancel).await?
+            }
+            (other, _) => other?,
+        };
+        let round = match ended {
             RoundEnd::Cancelled { partial_text } => {
                 history.push(Message::assistant_text(interrupted_text(&partial_text)));
                 return Ok(LoopEnd::Cancelled { partial_text });
@@ -1274,6 +1362,9 @@ pub struct Agent {
     session: Option<Arc<SessionPrompt>>,
     session_id: String,
     last_activity: Option<Instant>,
+    /// The output limit the provider accepted for document rounds after refusing the larger
+    /// one (0 = not refused). Kept across resets: it is about the provider, not the session.
+    document_cap: std::sync::atomic::AtomicU32,
     progress: Option<UnboundedSender<ToolProgress>>,
     /// User turns so far (never reset: a confirmation must come from the very next turn).
     user_turns: u64,
@@ -1348,6 +1439,7 @@ impl Agent {
             session: None,
             session_id: new_session_id(),
             last_activity: None,
+            document_cap: std::sync::atomic::AtomicU32::new(0),
             progress: None,
             user_turns: 0,
             confirm: Arc::new(ConfirmRegistry::new()),
@@ -1743,6 +1835,10 @@ impl Agent {
             compact_chars: CONVERSATION_COMPACT_CHARS,
             claim_guard: true,
             context_tokens: profile.context_tokens,
+            documents: Some(DocumentTokens {
+                wanted: profile.document_max_tokens.unwrap_or(DOCUMENT_MAX_TOKENS),
+                learned: &self.document_cap,
+            }),
         };
         let result = run_loop(&loop_cfg, &mut self.history, &ctx).await;
         self.last_activity = Some(Instant::now());
@@ -4592,6 +4688,215 @@ mod tests {
         assert_eq!(tool_names(&provider.requests()[3]), ["echo", "load_tools"]);
     }
 
+    /// A document maker standing in for `make_docx`, so the pack is the office one.
+    struct FakeDocx;
+    #[async_trait]
+    impl Tool for FakeDocx {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "make_docx".into(),
+                description: "make a document".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        async fn call(&self, _: Value, _: &ToolContext) -> Result<String, AgentError> {
+            Ok("Created cv.docx: 3 words.".into())
+        }
+    }
+
+    #[test]
+    fn the_output_limit_rises_only_when_a_document_maker_is_on_offer() {
+        let spec = |name: &str| ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            input_schema: json!({"type": "object"}),
+        };
+        let learned = std::sync::atomic::AtomicU32::new(0);
+        let docs = DocumentTokens {
+            wanted: DOCUMENT_MAX_TOKENS,
+            learned: &learned,
+        };
+        let limit =
+            |configured, offered: &[ToolSpec]| round_max_tokens(configured, offered, Some(&docs));
+        assert_eq!(limit(4096, &[]), 4096);
+        assert_eq!(limit(4096, &[spec("echo"), spec("load_tools")]), 4096);
+        for maker in ["make_docx", "make_xlsx", "make_pdf"] {
+            assert_eq!(
+                limit(4096, &[spec("echo"), spec(maker)]),
+                DOCUMENT_MAX_TOKENS
+            );
+        }
+        // A profile with a bigger limit keeps it; so does a loop without document limits.
+        assert_eq!(limit(64_000, &[spec("make_docx")]), 64_000);
+        assert_eq!(round_max_tokens(4096, &[spec("make_docx")], None), 4096);
+        // What the profile asks for, and what the provider has been found to accept, win.
+        let own = DocumentTokens {
+            wanted: 8_000,
+            learned: &learned,
+        };
+        assert_eq!(
+            round_max_tokens(4096, &[spec("make_pdf")], Some(&own)),
+            8_000
+        );
+        learned.store(4096, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            round_max_tokens(4096, &[spec("make_pdf")], Some(&own)),
+            4096
+        );
+    }
+
+    #[test]
+    fn only_a_refusal_naming_the_output_limit_counts() {
+        let api = |status, message: &str| {
+            AgentError::Llm(LlmError::Api {
+                provider: "p".into(),
+                status,
+                message: message.into(),
+            })
+        };
+        assert!(is_output_limit_error(&api(
+            400,
+            "max_tokens must be <= 8192"
+        )));
+        assert!(is_output_limit_error(&api(
+            400,
+            "Invalid value: The output limit for this model is 8192"
+        )));
+        assert!(is_output_limit_error(&api(
+            422,
+            "max_output_tokens too large"
+        )));
+        assert!(!is_output_limit_error(&api(400, "messages: invalid role")));
+        assert!(!is_output_limit_error(&api(500, "max_tokens exploded")));
+        assert!(!is_output_limit_error(&AgentError::tool("max_tokens")));
+    }
+
+    fn refused(message: &str) -> Reply {
+        Reply {
+            events: vec![Err(LlmError::Api {
+                provider: "p".into(),
+                status: 400,
+                message: message.into(),
+            })],
+            hang: false,
+        }
+    }
+
+    fn office_agent(cfg: Config, script: Vec<Reply>) -> (Agent, Arc<ScriptedProvider>) {
+        let provider = ScriptedProvider::sequence(script);
+        let tools = ToolRegistry::with_test_pack(
+            vec![Arc::new(Echo { barrier: None })],
+            "office",
+            vec![Arc::new(FakeDocx)],
+            "apps",
+        );
+        (agent_with(cfg, provider.clone(), tools), provider)
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_refuses_the_document_limit_gets_the_profiles_own_for_good() {
+        let normal = Config::default().llm.profile("fast").unwrap().max_tokens;
+        let (mut agent, provider) = office_agent(
+            Config::default(),
+            vec![
+                tool_turn_reply(vec![call("a", "load_tools", json!({"pack": "office"}))]),
+                // The round that would write the document is refused ...
+                refused("max_tokens must be less than or equal to 8192"),
+                // ... and made again with the profile's limit.
+                tool_turn_reply(vec![call("b", "make_docx", json!({"path": "cv.docx"}))]),
+                answer("Done."),
+                answer("Second turn."),
+            ],
+        );
+        run(&mut agent, "make my cv").await.0.unwrap();
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[1].max_tokens, DOCUMENT_MAX_TOKENS);
+        assert_eq!(reqs[2].max_tokens, normal);
+        assert_eq!(reqs[2].messages, reqs[1].messages, "the same request again");
+        assert_eq!(reqs[3].max_tokens, normal);
+        // Remembered: the next turn does not ask for the larger limit again.
+        run(&mut agent, "another").await.0.unwrap();
+        assert_eq!(provider.requests()[4].max_tokens, normal);
+    }
+
+    #[tokio::test]
+    async fn other_errors_are_not_retried_and_the_profile_can_set_its_own_document_limit() {
+        // A different refusal of the larger request is an ordinary failure: no second request.
+        let (mut agent, provider) = office_agent(
+            Config::default(),
+            vec![
+                tool_turn_reply(vec![call("a", "load_tools", json!({"pack": "office"}))]),
+                refused("messages: roles must alternate"),
+            ],
+        );
+        assert!(run(&mut agent, "make my cv").await.0.is_err());
+        assert_eq!(provider.requests().len(), 2);
+        // The profile's own document limit is what is asked for.
+        let mut cfg = Config::default();
+        cfg.llm
+            .profiles
+            .get_mut("fast")
+            .unwrap()
+            .document_max_tokens = Some(7_000);
+        let (mut agent, provider) = office_agent(
+            cfg,
+            vec![
+                tool_turn_reply(vec![call("a", "load_tools", json!({"pack": "office"}))]),
+                answer("Ok."),
+            ],
+        );
+        run(&mut agent, "make my cv").await.0.unwrap();
+        assert_eq!(provider.requests()[1].max_tokens, 7_000);
+        // A refusal when no larger limit was asked for (the profile's own) is not retried either.
+        let mut cfg = Config::default();
+        cfg.llm
+            .profiles
+            .get_mut("fast")
+            .unwrap()
+            .document_max_tokens = Some(10);
+        let (mut agent, provider) = office_agent(
+            cfg,
+            vec![
+                tool_turn_reply(vec![call("a", "load_tools", json!({"pack": "office"}))]),
+                refused("max_tokens too large"),
+            ],
+        );
+        assert!(run(&mut agent, "make my cv").await.0.is_err());
+        assert_eq!(provider.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_round_after_the_office_pack_loads_may_write_a_whole_document() {
+        let provider = ScriptedProvider::sequence(vec![
+            tool_turn_reply(vec![call("a", "load_tools", json!({"pack": "office"}))]),
+            tool_turn_reply(vec![call("b", "make_docx", json!({"path": "cv.docx"}))]),
+            answer("Done."),
+            answer("Fresh."),
+        ]);
+        let tools = ToolRegistry::with_test_pack(
+            vec![Arc::new(Echo { barrier: None })],
+            "office",
+            vec![Arc::new(FakeDocx)],
+            "apps",
+        );
+        let mut agent = agent_with(Config::default(), provider.clone(), tools);
+        run(&mut agent, "make my cv").await.0.unwrap();
+        let reqs = provider.requests();
+        let normal = Config::default().llm.profile("fast").unwrap().max_tokens;
+        // Before the pack is loaded the limit is the profile's; after, room for a document.
+        assert_eq!(reqs[0].max_tokens, normal);
+        assert_eq!(reqs[1].max_tokens, DOCUMENT_MAX_TOKENS);
+        assert_eq!(reqs[2].max_tokens, DOCUMENT_MAX_TOKENS);
+        assert!(normal < DOCUMENT_MAX_TOKENS);
+        // Reasoning stays as the profile has it.
+        assert_eq!(reqs[1].reasoning_effort, reqs[0].reasoning_effort);
+        // A session reset takes the pack, and the larger limit, away.
+        agent.reset();
+        run(&mut agent, "hello").await.0.unwrap();
+        assert_eq!(provider.requests()[3].max_tokens, normal);
+    }
+
     // ---- the egress guard ------------------------------------------------------------------
 
     /// Reaches the network (like `fetch_url`); counts the calls that really ran.
@@ -5252,6 +5557,7 @@ mod tests {
             compact_chars: 0,
             claim_guard: false,
             context_tokens: 0,
+            documents: None,
         };
         let ctx = crate::testutil::test_ctx(std::path::Path::new("/tmp"));
         let mut history = vec![Message::user_text("go")];
@@ -5890,6 +6196,7 @@ mod tests {
             compact_chars: 0,
             claim_guard: false,
             context_tokens,
+            documents: None,
         };
         let ctx = crate::testutil::test_ctx(std::path::Path::new("/tmp"));
         let mut history = vec![Message::user_text("go")];

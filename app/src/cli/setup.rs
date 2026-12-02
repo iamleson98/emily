@@ -77,6 +77,7 @@ fn set_profile(cfg: &mut Config, name: &str, provider: &str, model: &str) {
         reasoning_effort: None,
         tools: true,
         context_tokens: emily_core::config::DEFAULT_CONTEXT_TOKENS,
+        document_max_tokens: None,
     };
     let profile = cfg.llm.profiles.entry(name.to_owned()).or_insert(fallback);
     if profile.provider != provider {

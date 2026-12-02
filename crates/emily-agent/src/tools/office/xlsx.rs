@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use super::calc::{self, Pos};
 use super::theme::ACCENT;
-use super::{Output, err, has_ext, read_input};
+use super::{Check, Output, err, has_ext, read_input};
 use crate::error::AgentError;
 use crate::tools::file_ops::FileOps;
 use crate::tools::trust::Source;
@@ -1365,10 +1365,28 @@ fn add_chart(
 }
 
 /// The workbook as bytes, how it should be described, and the notes for the model.
+/// What a saved workbook must hold: each sheet's name and the fewest rows (header included) its
+/// used range may have.
+type Expected = Vec<(String, usize)>;
+
+/// The fewest rows a sheet's used range has once saved: the header and every row up to the last
+/// one with a typed value (formulas may store no value, so they do not count).
+fn min_height(sheet: &Sheet) -> usize {
+    let last = sheet
+        .cells
+        .iter()
+        .rposition(|row| {
+            row.iter()
+                .any(|c| matches!(c, Cell::Text(_) | Cell::Number(_) | Cell::Date(..)))
+        })
+        .map_or(0, |i| i + 1);
+    1 + last
+}
+
 fn build_workbook(
     sheets: &[Sheet],
     found: &Found,
-) -> Result<(Vec<u8>, String, Vec<String>), AgentError> {
+) -> Result<(Vec<u8>, String, Vec<String>, Expected), AgentError> {
     let mut book = Workbook::new();
     let mut results = Vec::new();
     for (i, sheet) in sheets.iter().enumerate() {
@@ -1428,7 +1446,46 @@ fn build_workbook(
             if unevaluated == 1 { "" } else { "s" },
         ));
     }
-    Ok((bytes, summary, notes))
+    let expected = sheets
+        .iter()
+        .map(|s| (s.name.clone(), min_height(s)))
+        .collect();
+    Ok((bytes, summary, notes, expected))
+}
+
+/// Open the saved workbook again and compare it with what was written: the same sheets, in
+/// order, each with at least its rows. The row count it reports is what was read from the file
+/// (every row below the header, a totals row included), not what was meant to be written.
+pub(super) fn check_saved(full: &std::path::Path, expected: &Expected) -> Check {
+    use calamine::Reader;
+    let mut book: calamine::Xlsx<_> =
+        calamine::open_workbook(full).map_err(|e| format!("it does not open: {e}"))?;
+    let names = book.sheet_names();
+    let want: Vec<&str> = expected.iter().map(|(n, _)| n.as_str()).collect();
+    if names.iter().map(String::as_str).ne(want.iter().copied()) {
+        return Err(format!(
+            "it opens, but its sheets are {names:?} where {want:?} were written"
+        ));
+    }
+    let mut rows = 0;
+    for (name, min) in expected {
+        let range = book
+            .worksheet_range(name)
+            .map_err(|e| format!("sheet {name} does not read: {e}"))?;
+        if range.height() < *min {
+            return Err(format!(
+                "it opens, but sheet {name} has {} rows where at least {min} were written",
+                range.height()
+            ));
+        }
+        rows += range.height().saturating_sub(1);
+    }
+    Ok(format!(
+        "opens, {} sheet{}, {rows} row{}",
+        expected.len(),
+        if expected.len() == 1 { "" } else { "s" },
+        if rows == 1 { "" } else { "s" }
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1478,7 +1535,9 @@ impl Tool for MakeXlsx {
                  headers]}] are placed beside the table. Max 20 sheets, 200,000 cells. Never \
                  replaces a file unless `overwrite` is true. To change an existing workbook, \
                  read_doc it and rebuild it under a new name: its original formatting, charts \
-                 and formulas are not kept except what you pass again. Then read_doc to check."
+                 and formulas are not kept except what you pass again. Give all rows in this one \
+                 call. A bare name like budget.xlsx saves in the workspace folder. The tool \
+                 opens the saved file again and says what it found: no need to read it back."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -1536,7 +1595,7 @@ impl Tool for MakeXlsx {
         let (path, overwrite) = (parsed.path.clone(), parsed.overwrite);
         let (sheets, found) = build_sheets(parsed, self.0.as_ref(), ctx)?;
         // Building a big workbook is work: keep it off the async threads.
-        let (bytes, summary, notes) =
+        let (bytes, summary, notes, expected) =
             tokio::task::spawn_blocking(move || build_workbook(&sheets, &found))
                 .await
                 .map_err(|e| err(format!("building the workbook failed: {e}")))??;
@@ -1551,6 +1610,7 @@ impl Tool for MakeXlsx {
                 bytes,
                 summary,
                 notes,
+                verify: Box::new(move |full| check_saved(full, &expected)),
             },
         )
         .await
@@ -1817,6 +1877,31 @@ mod tests {
         let dir = tmp.path().join("budget.xlsx");
         assert!(entry(&dir, "xl/charts/chart1.xml").contains("Cost by item"));
         assert!(entry(&dir, "xl/charts/chart2.xml").contains("Qty by Item"));
+    }
+
+    /// Its own check must not cry wolf: odd sheets pass it.
+    #[tokio::test]
+    async fn the_workbooks_own_check_passes_for_odd_sheets() {
+        let tmp = TempDir::new("xlsx-check");
+        let ctx = test_ctx(tmp.path());
+        std::fs::write(tmp.path().join("in.csv"), "a,b\n1,2\n3,\n,\n").unwrap();
+        let cols = json!([{"header": "A"}, {"header": "N", "type": "number", "total": "sum"}]);
+        let cases = [
+            json!([{"name": "Blank last", "columns": cols, "rows": [["x", 1], [null, null], ["", ""]]}]),
+            json!([{"name": "Formulas last", "columns": cols, "rows": [["x", 1], ["=A1", "=B2*2"], ["=SUM(B2:B3)", "=UNKNOWN(1)"]], "totals": true}]),
+            json!([{"name": "Only formulas", "columns": cols, "rows": [["=1+1", "=2+2"]], "totals": true}]),
+            json!([{"name": "Wide, odd & 日本 sheet", "columns": cols, "rows": [["é", 1.5]]}, {"name": "Two", "rows_path": "in.csv"}]),
+            json!([{"name": "Dates", "columns": [{"header": "D", "type": "date"}], "rows": [["2026-01-31"], ["31/01/2026"], ["nope"]], "totals": true}]),
+        ];
+        for (i, sheets) in cases.into_iter().enumerate() {
+            let v = json!({"path": format!("w{i}.xlsx"), "sheets": sheets});
+            let out = MakeXlsx(None).call(v.clone(), &ctx).await;
+            let out = out.unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert!(
+                out.contains("\nChecked: opens, ") && !out.contains("Check failed"),
+                "{v}: {out}"
+            );
+        }
     }
 
     #[tokio::test]

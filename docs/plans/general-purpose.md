@@ -23,7 +23,7 @@ Email comes later, through Gmail or Outlook. Chat apps are dropped.
 3. **Tool packs.**
    - Each pack is `always`, `on_demand` or `off`.
    - `load_tools{pack}` adds a pack's specs at the end for the rest of the session, so the system prompt stays the same and stays cached.
-   - Packs: `control`, `files_admin`, `finance`, `apps`, `computer`.
+   - Packs: `control`, `files_admin`, `office`, `finance`, `apps`, `computer`.
    - Usage per tool is logged; `emily usage --tools` shows it.
    - Target: at most 15,000 characters of core tool specs (half today's).
 4. **Egress guard.** After Emily reads private text (files outside the workspace, clipboard, screen), any call that reaches the network asks first and names the host. A URL the user said themself does not ask.
@@ -43,7 +43,10 @@ Crates, all pure Rust: `rust_xlsxwriter`, `docx-rs`, `calamine`, `pulldown-cmark
 - **`make_pdf`:** gains styles: report, CV, letter and slides (16:9).
 - **PPTX:** not built now. Slides come out as a PDF.
 - **`read_doc`:** replaces `read_pdf` and also reads DOCX, XLSX and CSV.
-- The write tools are given only to the `deep_work` sub-agent, so normal conversation pays no tokens for them.
+- The write tools are given to the `deep_work` sub-agent and, as the on-demand `office` pack (`make_docx`, `make_xlsx`, `make_pdf`), to the conversation: a CV, letter, short report, table or slides is made in ONE call, saved in the workspace folder (`~/Documents/Emily` by default), with the usual rules (a path outside it asks first, no overwrite without `overwrite`, undo journal). `deep_work` is for documents that need research or many files, or run past about three pages.
+- `make_pdf` moved from the `files_admin` pack to `office`. A config with `files_admin = "always"` should also set `office = "always"` to keep `make_pdf` always on (`[tools.packs]`).
+- While the `office` tools are on offer, a round may write up to 12,000 tokens (the fast profile's 4,096 would cut a document off); reasoning effort is unchanged. A profile can set `document_max_tokens` instead. If the provider refuses the larger limit (HTTP 400 naming `max_tokens` or the output limit), the request is made again once with the profile's `max_tokens`, and that limit is kept for the rest of the run.
+- Each tool opens the saved file again and says so on a `Checked:` line (Word: headings, tables, paragraphs and words, exactly as built; Excel: sheets and the rows read back; PDF: page count from PDFKit, and some text when the page had text). If the PDF reader does not answer the line says "Could not check" and the file is kept.. A `deep_work` job counts such a file as read back; plain `write_file` and `append_file` output still needs a read-back.
 - A job is not reported as done until the file has been read back.
 - The first line of each result is built by code and can be spoken as is.
 

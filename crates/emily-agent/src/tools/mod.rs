@@ -732,6 +732,12 @@ impl ToolRegistry {
                 }
                 pack_tools.register(&mut reg, tool);
             }
+            // The document makers (the `office` pack) are the conversation's too, so a whole
+            // document is made in one call. Without a home folder they stay workspace-only.
+            if ops.is_none() {
+                pack_tools.register(&mut reg, Arc::new(office::docx::MakeDocx(None)));
+                pack_tools.register(&mut reg, Arc::new(office::xlsx::MakeXlsx(None)));
+            }
             // Computer care shares the Trash and the undo journal of the file tools.
             #[cfg(target_os = "macos")]
             if let Some(ops) = &ops {
@@ -1130,6 +1136,7 @@ mod tests {
         // With every pack always on, the tools of this system are all there.
         let mut all = Config::default();
         all.tools.packs.files_admin = PackMode::Always;
+        all.tools.packs.office = PackMode::Always;
         all.tools.packs.control = PackMode::Always;
         all.tools.packs.apps = PackMode::Always;
         all.tools.packs.finance = PackMode::Always;
@@ -1292,7 +1299,15 @@ mod tests {
         assert!(matches!(reg.packs().load("finance"), Loaded::Now(s) if s.len() == 2));
         assert!(reg.get("stock_quote").is_some() && reg.get("exchange_rate").is_some());
         assert!(matches!(reg.packs().load("Finance"), Loaded::Already(_)));
-        assert!(matches!(reg.packs().load("files_admin"), Loaded::Now(s) if s.len() == 5));
+        assert!(matches!(reg.packs().load("files_admin"), Loaded::Now(s) if s.len() == 4));
+        // The document makers are a pack of their own, on demand, with the PDF maker in it.
+        assert!(reg.get("make_docx").is_none() && reg.get("make_pdf").is_none());
+        assert!(matches!(
+            reg.packs().load("office"),
+            Loaded::Now(s) if s.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()
+                == ["make_pdf", "make_docx", "make_xlsx"]
+        ));
+        assert!(reg.get("make_docx").is_some() && reg.get("make_xlsx").is_some());
         // Computer care is on demand (macOS) or has no tools yet (elsewhere).
         #[cfg(target_os = "macos")]
         assert!(matches!(reg.packs().load("computer"), Loaded::Now(s) if s.len() == 4));
@@ -1335,7 +1350,53 @@ mod tests {
         cfg.tools.packs.finance = PackMode::Off;
         cfg.tools.packs.computer = PackMode::Off;
         cfg.tools.packs.files_admin = PackMode::Always;
+        cfg.tools.packs.office = PackMode::Always;
         assert!(build(&cfg).get("load_tools").is_none());
+    }
+
+    /// The office pack: not offered at first, loaded by a direct call, and while its tools run
+    /// the user hears the short phrase every slow tool has.
+    #[test]
+    fn the_office_pack_loads_on_a_direct_call_and_its_tools_speak_a_hint() {
+        let provider = crate::testutil::ScriptedProvider::new(|_, _| unreachable!());
+        let reg = ToolRegistry::with_builtins(&Config::default(), provider, None, None);
+        assert!(reg.packs().on_demand_names().contains(&"office"));
+        for name in ["make_docx", "make_xlsx", "make_pdf"] {
+            assert!(reg.get(name).is_none(), "{name} is not offered at first");
+        }
+        // The phrases are known up front (the app makes them ahead of time), loaded or not.
+        let hints: Vec<String> = reg
+            .every_tool()
+            .iter()
+            .flat_map(|t| t.cached_hints())
+            .collect();
+        for hint in [
+            "Making the document.",
+            "Making the spreadsheet.",
+            "Making the PDF.",
+        ] {
+            assert!(hints.iter().any(|h| h == hint), "{hint}: {hints:?}");
+        }
+        // A direct call loads the pack (and with it all three), like any other pack.
+        assert!(reg.get_or_load("make_xlsx").is_some());
+        assert_eq!(reg.packs().loaded_names(), ["office"]);
+        for (name, hint) in [
+            ("make_docx", "Making the document."),
+            ("make_xlsx", "Making the spreadsheet."),
+            ("make_pdf", "Making the PDF."),
+        ] {
+            let tool = reg.get(name).unwrap_or_else(|| panic!("{name} loaded"));
+            // Said as soon as the model names the tool, and again for the call.
+            assert_eq!(tool.early_hint().as_deref(), Some(hint));
+            assert_eq!(
+                tool.spoken_hint(&serde_json::json!({})).as_deref(),
+                Some(hint)
+            );
+            assert!(tool.sensitive(), "{name} writes files");
+        }
+        // The pack is forgotten with the session.
+        reg.reset_session();
+        assert!(reg.get("make_docx").is_none());
     }
 
     #[test]
@@ -1412,13 +1473,14 @@ mod tests {
         // Everything on offer: core and always-on tools, then (once loaded) the on-demand packs.
         assert!(reg.len() >= 20, "{} tools", reg.len());
         reg.packs().load("files_admin");
+        reg.packs().load("office");
         reg.packs().load("apps");
         reg.packs().load("control");
         reg.packs().load("finance");
         reg.packs().load("computer");
         // Windows has no iMessage and no Shortcuts tools (4 fewer); one more is load_tools. The
         // four computer care tools are macOS only for now.
-        assert_eq!(reg.len(), if cfg!(windows) { 53 } else { 61 });
+        assert_eq!(reg.len(), if cfg!(windows) { 55 } else { 63 });
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(

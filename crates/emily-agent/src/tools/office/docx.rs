@@ -25,11 +25,12 @@ use emily_llm::ToolSpec;
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde_json::{Value, json};
 
+use super::read::DocxShape;
 use super::theme::{
     ACCENT, ACCENT_SOFT, BODY_FONT, CODE_FONT, EAST_ASIA_FONT, MUTED, TABLE_BORDER,
     TABLE_HEADER_FILL,
 };
-use super::{MAX_INPUT_BYTES, Output, err, has_ext, read_input};
+use super::{Check, MAX_INPUT_BYTES, Output, err, has_ext, read_input};
 use crate::error::AgentError;
 use crate::tools::file_ops::FileOps;
 use crate::tools::trust::Source;
@@ -1151,19 +1152,52 @@ fn plural(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
-/// "480 words, 5 headings, 2 tables, 1 picture" (nothing is said about what there is none of).
-fn describe(b: &Built) -> String {
-    let mut parts = vec![plural(b.words, "word")];
-    if b.headings > 0 {
-        parts.push(plural(b.headings, "heading"));
+/// "480 words, 5 headings, 2 tables" (nothing is said about what there is none of).
+fn describe_counts(words: usize, headings: usize, tables: usize) -> String {
+    let mut parts = vec![plural(words, "word")];
+    if headings > 0 {
+        parts.push(plural(headings, "heading"));
     }
-    if b.tables > 0 {
-        parts.push(plural(b.tables, "table"));
-    }
-    if b.pictures > 0 {
-        parts.push(plural(b.pictures, "picture"));
+    if tables > 0 {
+        parts.push(plural(tables, "table"));
     }
     parts.join(", ")
+}
+
+/// "480 words, 5 headings, 2 tables, 1 picture".
+fn describe(b: &Built) -> String {
+    let mut text = describe_counts(b.words, b.headings, b.tables);
+    if b.pictures > 0 {
+        text.push_str(&format!(", {}", plural(b.pictures, "picture")));
+    }
+    text
+}
+
+/// Open the saved file again and compare what is in it with what was written: the headings and
+/// tables the Markdown had, and exactly the paragraphs and words of the document that was built
+/// (counted the same way, from the same XML, before it was saved).
+pub(super) fn check_saved(
+    full: &std::path::Path,
+    (headings, tables): (usize, usize),
+    written: &DocxShape,
+) -> Check {
+    let found = super::read::docx_shape(full).map_err(|e| format!("it does not open: {e}"))?;
+    if found.headings != headings || found.tables != tables {
+        return Err(format!(
+            "it opens, but holds {} headings and {} tables where {headings} and {tables} were written",
+            found.headings, found.tables
+        ));
+    }
+    if found != *written {
+        return Err(format!(
+            "it opens, but holds {} paragraphs and {} words where {} and {} were written",
+            found.paragraphs, found.words, written.paragraphs, written.words
+        ));
+    }
+    Ok(format!(
+        "opens, {}",
+        describe_counts(found.words, found.headings, found.tables)
+    ))
 }
 
 /// Makes a Word document in the workspace (or, with [`FileOps`], under the home folder).
@@ -1205,9 +1239,11 @@ impl Tool for MakeDocx {
                  levels), tables, > quotes, --- for a page break, ![](picture.png) for a PNG or \
                  JPEG in the workspace. `style`: report (default; `title` adds a title block), \
                  letter (date line, no title), cv (`title` is the name, `subtitle` or the first \
-                 paragraph is the contact line). Also `landscape`, `header` text. Long text: \
-                 write a .md file in pieces, pass `markdown_path`. Never replaces a file unless \
-                 `overwrite` is true. Then read_doc it to check."
+                 paragraph is the contact line). Also `landscape`, `header` text. Write the whole \
+                 document in this one call; `markdown_path` (a .md file) only for a very long \
+                 one. A bare name like cv.docx saves in the workspace folder. Never replaces a \
+                 file unless `overwrite` is true. The tool opens the saved file again and says \
+                 what it found: no need to read it back."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -1301,6 +1337,9 @@ impl Tool for MakeDocx {
         })
         .await
         .map_err(|e| err(format!("building the document failed: {e}")))??;
+        let expected = (built.headings, built.tables);
+        let written = super::read::docx_shape_of_bytes(&built.bytes)
+            .map_err(|e| err(format!("the document came out damaged: {e}")))?;
         super::save(
             self.0.as_ref(),
             ctx,
@@ -1312,6 +1351,7 @@ impl Tool for MakeDocx {
                 summary: describe(&built),
                 notes: built.notes,
                 bytes: built.bytes,
+                verify: Box::new(move |full| check_saved(full, expected, &written)),
             },
         )
         .await
@@ -1693,6 +1733,42 @@ mod tests {
         );
     }
 
+    /// Its own check must not cry wolf: every kind of content passes it, in every style.
+    #[tokio::test]
+    async fn the_documents_own_check_passes_for_every_kind_of_content() {
+        let tmp = TempDir::new("docx-check");
+        let ctx = test_ctx(tmp.path());
+        let rich = format!(
+            "{DOC}\n\n```\nlet x = 1;\n```\n\nLine one<br>line two and <u>under</u> and <span>raw</span>.\n\n\
+             - [a link](https://example.com)\n\n#### Four\n\n##### Five\n\n| A | B |\n|---|---|\n| 1 | - a<br>b |\n\n\
+             Text with é, ß and 日本語 words.\n"
+        );
+        let mut n = 0;
+        for style in ["report", "letter", "cv"] {
+            for (markdown, title) in [
+                (rich.as_str(), Some("A title")),
+                ("one", None),
+                ("# Only a heading\n", None),
+                ("---\n\ntext\n", Some("T")),
+            ] {
+                for landscape in [false, true] {
+                    n += 1;
+                    let mut v = json!({"path": format!("d{n}.docx"), "markdown": markdown,
+                        "style": style, "landscape": landscape, "header": "Acme"});
+                    if let Some(t) = title {
+                        v["title"] = json!(t);
+                        v["subtitle"] = json!("sub");
+                    }
+                    let out = MakeDocx(None).call(v.clone(), &ctx).await.unwrap();
+                    assert!(
+                        out.contains("\nChecked: opens, ") && !out.contains("Check failed"),
+                        "{v}: {out}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn pictures_are_scaled_and_bad_ones_are_noted() {
         let tmp = TempDir::new("docx-pic");
@@ -1784,6 +1860,8 @@ mod tests {
             .await
             .unwrap();
         assert!(out.starts_with("Replaced a.docx"), "{out}");
+        // No undo journal behind a tool without home reach: it does not promise an undo.
+        assert!(!out.contains("undo_change"), "{out}");
         let text = ReadDoc(None)
             .call(json!({"path": "a.docx"}), &ctx)
             .await
