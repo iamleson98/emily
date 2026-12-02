@@ -429,7 +429,8 @@ mod tests {
                 "read_file" | "list_files" | "read_doc" | "search_files" | "find_files" => {
                     assert_eq!(tool.source(), Source::UserFiles, "{name}")
                 }
-                "write_file" | "edit_file" | "make_folder" | "make_pdf" => {
+                "write_file" | "edit_file" | "make_folder" | "make_pdf" | "make_docx"
+                | "make_xlsx" => {
                     assert!(tool.stays_in_workspace(&inside), "{name}");
                     assert!(!tool.stays_in_workspace(&outside), "{name}");
                 }

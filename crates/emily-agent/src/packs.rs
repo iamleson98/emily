@@ -24,8 +24,10 @@ use crate::tools::Tool;
 
 /// The Mac control tools: music, volume, apps, clipboard, Shortcuts, screen, UI actions.
 pub const CONTROL: &str = "control";
-/// File administration: delete, move, new folders, undo, PDF making.
+/// File administration: delete, move, new folders, undo.
 pub const FILES_ADMIN: &str = "files_admin";
+/// Office documents made in one call: Word, Excel and PDF.
+pub const OFFICE: &str = "office";
 /// Stock quotes and exchange rates.
 pub const FINANCE: &str = "finance";
 /// Notes, reminders, mail drafts, messages, contacts and calendar.
@@ -34,7 +36,7 @@ pub const APPS: &str = "apps";
 pub const COMPUTER: &str = "computer";
 
 /// Every pack, in the order their tools are added to the tool list.
-pub const PACK_NAMES: [&str; 5] = [COMPUTER, FILES_ADMIN, CONTROL, APPS, FINANCE];
+pub const PACK_NAMES: [&str; 6] = [COMPUTER, FILES_ADMIN, OFFICE, CONTROL, APPS, FINANCE];
 
 /// The pack a tool belongs to; `None` for a core tool.
 pub fn pack_of_tool(name: &str) -> Option<&'static str> {
@@ -43,7 +45,8 @@ pub fn pack_of_tool(name: &str) -> Option<&'static str> {
         | "shortcuts_list" | "shortcuts_run" | "screen_context" | "screen_read" | "open_url"
         | "screen_power" | "ui_look" | "ui_act" => CONTROL,
         "disk_usage" | "cleanup" | "download" | "uninstall_app" => COMPUTER,
-        "delete_file" | "move_file" | "make_folder" | "undo_change" | "make_pdf" => FILES_ADMIN,
+        "delete_file" | "move_file" | "make_folder" | "undo_change" => FILES_ADMIN,
+        "make_docx" | "make_xlsx" | "make_pdf" => OFFICE,
         "stock_quote" | "exchange_rate" => FINANCE,
         "reminders_list" | "reminders" | "calendar_events" | "calendar_add" | "notes_search"
         | "notes_read" | "notes_create" | "contacts_find" | "mail_draft" | "send_message"
@@ -56,12 +59,19 @@ pub fn pack_of_tool(name: &str) -> Option<&'static str> {
 pub fn blurb(pack: &str) -> &'static str {
     match pack {
         CONTROL => "music, volume, apps, clipboard, screen, clicks",
-        FILES_ADMIN => "delete_file, move_file, make_folder, undo_change, make_pdf",
+        FILES_ADMIN => "delete_file, move_file, make_folder, undo_change",
+        OFFICE => "make_docx, make_xlsx, make_pdf: whole document, one call",
         FINANCE => "stocks, exchange rates",
         APPS => "reminders, calendar, notes, contacts, mail, messages",
         COMPUTER => "disk_usage, cleanup, download, uninstall_app",
         _ => "",
     }
+}
+
+/// How a pack is listed in the `load_tools` description: "office (make_docx, ...)". The one
+/// place that writes it, so whoever looks for a pack in that text finds exactly this.
+pub fn list_entry(pack: &str) -> String {
+    format!("{pack} ({})", blurb(pack))
 }
 
 /// One on-demand pack and its tools.

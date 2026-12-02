@@ -578,8 +578,9 @@ pub fn conversation_tools(env: Option<Arc<FileEnv>>) -> Vec<Arc<dyn Tool>> {
 }
 
 /// [`conversation_tools`] sharing the registry's project folder state (see `set_project`).
-/// Besides the tools above: `search_files`, `find_files`, `make_folder`, `undo_change` and
-/// `set_project`.
+/// Besides the tools above: `search_files`, `find_files`, `make_folder`, `undo_change`,
+/// `set_project` and the document makers `make_pdf`, `make_docx` and `make_xlsx` (the `office`
+/// pack, see [`crate::packs`]).
 pub fn conversation_tools_with(
     env: Option<Arc<FileEnv>>,
     project: ProjectState,
@@ -602,6 +603,8 @@ pub(crate) fn conversation_tools_for(ops: &FileOps) -> Vec<Arc<dyn Tool>> {
         Arc::new(ListFiles(Some(ops.clone()))),
         Arc::new(super::office::read::ReadDoc(Some(ops.clone()))),
         Arc::new(super::pdf::MakePdf(Some(ops.clone()))),
+        Arc::new(super::office::docx::MakeDocx(Some(ops.clone()))),
+        Arc::new(super::office::xlsx::MakeXlsx(Some(ops.clone()))),
         Arc::new(SearchFiles(ops.clone())),
         Arc::new(FindFiles(ops.clone())),
         Arc::new(EditFile(ops.clone())),

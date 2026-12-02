@@ -1022,11 +1022,12 @@ impl Tool for MakePdf {
                  slides) adds the page, fonts, colours and table look, so write only body \
                  HTML: h1-h3, p, ul, table; for slides one <section> per 16:9 page. No scripts, \
                  web fonts or internet images (it is printed offline; pictures only as data: \
-                 URLs); your own <style> wins over the theme. Short document: pass it as \
-                 `html`. Long document: a long call is cut off, so write the HTML to a file in \
-                 pieces (write_file, then append_file) and pass its path as `html_path` \
-                 (exactly one of the two). It never replaces an existing file unless \
-                 `overwrite` is true. To change a PDF: read_doc it, rewrite the whole document \
+                 URLs); your own <style> wins over the theme. Pass the whole document as `html` \
+                 in this one call; `html_path` (an .html file you wrote) only for a very long \
+                 one (exactly one of the two). A bare name like cv.pdf saves in the workspace \
+                 folder. The tool opens the saved PDF again and says its page count: no need \
+                 to read it back. It never replaces an existing file unless `overwrite` is \
+                 true. To change a PDF: read_doc it, rewrite the whole document \
                  keeping unchanged text word for word, and save it under a new name next to the \
                  original (\"<name> (updated).pdf\"); then say where it is and offer to open \
                  it (open_file).{where_}"
@@ -1035,8 +1036,8 @@ impl Tool for MakePdf {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": path_help},
-                    "html": {"type": "string", "description": "The HTML (short documents). Not with html_path."},
-                    "html_path": {"type": "string", "description": "Path of an .html file holding the HTML (long documents). Not with html."},
+                    "html": {"type": "string", "description": "The whole document as HTML. Not with html_path."},
+                    "html_path": {"type": "string", "description": "Path of an .html file holding the HTML (only for a very long document). Not with html."},
                     "style": {"type": "string", "enum": ["report", "cv", "letter", "slides"]},
                     "overwrite": {"type": "boolean", "description": "Replace an existing file (default false); undo_change can restore it."}
                 },
@@ -1089,6 +1090,8 @@ impl Tool for MakePdf {
             return Err(err(ALREADY_EXISTS));
         }
         let html_size = size_text(html.len());
+        // Before the theme goes in: only the model's own text counts.
+        let expects_text = html_has_visible_text(&html);
         // The theme goes in last: it is not the model's text, so it does not count against it.
         let html = with_doctype(&strip_resource_hints(&with_theme(&html, style)));
         // Fail before anybody is asked when nothing can render it.
@@ -1117,6 +1120,7 @@ impl Tool for MakePdf {
                 Replace::Refuse(ALREADY_EXISTS)
             },
             direct,
+            expects_text,
         };
         if direct {
             return job.run(&ctx.cancel).await;
@@ -1185,6 +1189,8 @@ struct PdfJob {
     shown: String,
     replace: Replace,
     direct: bool,
+    /// The document had visible text (so a PDF without any is blank by mistake).
+    expects_text: bool,
 }
 
 impl PdfJob {
@@ -1202,16 +1208,132 @@ impl PdfJob {
             self.direct,
         )
         .await?;
+        let check = check_saved(&self.full, self.expects_text).await;
         Ok(format!(
-            "{} {shown} ({}){}",
+            "{} {shown} ({}){}\n{}",
             if written.existed { "Replaced" } else { "Made" },
             size_text(len),
             if written.existed && written.journaled {
                 "; undo_change can put the old file back"
             } else {
                 ""
-            }
+            },
+            super::office::check_line(&check)
         ))
+    }
+}
+
+/// Constant JXA script: argv[0] is the absolute path of the PDF. Answers `<pages> <words>`: the
+/// page count PDFKit reports and the words in the text of all pages.
+#[cfg(target_os = "macos")]
+const COUNT_SCRIPT: &str = r#"function run(argv) {
+  ObjC.import('PDFKit');
+  var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[0]));
+  if (doc.isNil()) { throw new Error('PDFKit could not open this file as a PDF'); }
+  if (doc.isLocked) { throw new Error('the PDF is password protected'); }
+  var n = doc.pageCount, words = 0;
+  for (var i = 0; i < n; i++) {
+    var s = doc.pageAtIndex(i).string;
+    if (!s.isNil()) {
+      var t = ObjC.unwrap(s).trim();
+      if (t.length > 0) { words += t.split(/\s+/).length; }
+    }
+  }
+  return n + ' ' + words;
+}"#;
+
+/// Whether the HTML shows any text: something with a letter or digit outside tags, `<style>`
+/// and `<script>`. A rough reading, only used to tell a blank PDF from a PDF of a blank page.
+fn html_has_visible_text(html: &str) -> bool {
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        text.push_str(&rest[..open]);
+        let tail = &rest[open..];
+        let lower: String = tail
+            .chars()
+            .take(8)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let skip_to = ["style", "script", "head"]
+            .iter()
+            .find(|t| lower.starts_with(&format!("<{t}")))
+            .map(|t| format!("</{t}"));
+        rest = match skip_to {
+            Some(close) => {
+                let low = tail.to_ascii_lowercase();
+                match low
+                    .find(&close)
+                    .and_then(|c| low[c..].find('>').map(|g| c + g + 1))
+                {
+                    Some(end) => &tail[end..],
+                    None => "",
+                }
+            }
+            None => match tail.find('>') {
+                Some(end) => &tail[end + 1..],
+                None => "",
+            },
+        };
+    }
+    text.push_str(rest);
+    text.chars().any(char::is_alphanumeric)
+}
+
+/// Open the PDF that was saved at `full` again: a whole PDF (starts with `%PDF-`, `%%EOF` in its
+/// last kilobyte) that the system's PDF reader opens, with the page count it reports and, when
+/// the document had text (`expects_text`), some text in it. When the reader does not answer the
+/// result is "could not check", which says nothing against the file. Without a PDF reader (not
+/// the Mac) only the first two are checked.
+async fn check_saved(full: &Path, expects_text: bool) -> super::office::Check {
+    let bytes = tokio::fs::read(full)
+        .await
+        .map_err(|e| format!("it cannot be read back: {e}"))?;
+    let tail = &bytes[bytes.len().saturating_sub(1024)..];
+    if !bytes.starts_with(b"%PDF-") || !tail.windows(5).any(|w| w == b"%%EOF") {
+        return Err("it is not a whole PDF (no %PDF- start or %%EOF end)".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use super::mac::osa;
+        let unchecked = |e: &dyn std::fmt::Display| format!("{}{e}", super::office::UNCHECKED);
+        let arg = full.to_string_lossy();
+        let answer = osa::run(
+            osa::Lang::JavaScript,
+            COUNT_SCRIPT,
+            &[&arg],
+            Duration::from_secs(25),
+        )
+        .await
+        .map_err(|e| match e {
+            // The reader answered: it does not take the file.
+            AgentError::Tool(m) if m.contains("PDFKit could not open") => {
+                format!("it does not open: {m}")
+            }
+            other => unchecked(&other),
+        })?;
+        let mut numbers = answer.split_whitespace().map(|n| n.parse::<usize>().ok());
+        let (Some(Some(pages)), Some(Some(words))) = (numbers.next(), numbers.next()) else {
+            return Err(unchecked(&format!("the PDF reader said \"{answer}\"")));
+        };
+        if pages == 0 {
+            return Err("it opens but has no pages".into());
+        }
+        if expects_text && words == 0 {
+            return Err(format!(
+                "it opens with {pages} page{} but they hold no text, though the document had some",
+                if pages == 1 { "" } else { "s" }
+            ));
+        }
+        Ok(format!(
+            "opens, {pages} page{}",
+            if pages == 1 { "" } else { "s" }
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = expects_text;
+        Ok("complete PDF".into())
     }
 }
 
@@ -1461,6 +1583,58 @@ mod tests {
         assert!(tool.spoken_hint(&json!({})).unwrap().contains("document"));
         // Only a file from outside the workspace is untrusted, and only with home reach.
         assert!(!tool.untrusted_for(&json!({"path": "~/Downloads/a.pdf"})));
+    }
+
+    #[tokio::test]
+    async fn the_saved_pdf_is_checked_for_a_start_an_end_and_pages() {
+        let tmp = TempDir::new("pdfcheck");
+        let at = |name: &str, bytes: &[u8]| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let e = check_saved(&at("none.pdf", b""), true).await.unwrap_err();
+        assert!(e.contains("not a whole PDF"), "{e}");
+        let e = check_saved(&at("html.pdf", b"<html>"), true)
+            .await
+            .unwrap_err();
+        assert!(e.contains("not a whole PDF"), "{e}");
+        // Cut off: it starts like a PDF but never ends.
+        let e = check_saved(&at("cut.pdf", b"%PDF-1.4\n1 0 obj\n"), true)
+            .await
+            .unwrap_err();
+        assert!(e.contains("not a whole PDF"), "{e}");
+        let e = check_saved(&tmp.path().join("missing.pdf"), true)
+            .await
+            .unwrap_err();
+        assert!(e.contains("cannot be read back"), "{e}");
+        // The ends are right but the reader cannot open it (only where there is a reader).
+        #[cfg(target_os = "macos")]
+        {
+            let e = check_saved(&at("fake.pdf", b"%PDF-1.4\nnothing\n%%EOF\n"), true)
+                .await
+                .unwrap_err();
+            assert!(
+                e.contains("does not open")
+                    || e.contains("no pages")
+                    || e.starts_with(super::super::office::UNCHECKED),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_text_is_told_from_markup_styles_and_scripts() {
+        assert!(html_has_visible_text("<h1>Jane</h1>"));
+        assert!(html_has_visible_text("plain words"));
+        assert!(html_has_visible_text("<p>1</p>"));
+        assert!(!html_has_visible_text(""));
+        assert!(!html_has_visible_text("<div><br></div>"));
+        assert!(!html_has_visible_text(
+            "<head><title>t</title><style>p {color: red}</style></head><body><script>var a = 1;</script><div class=\"x\"></div></body>"
+        ));
+        assert!(!html_has_visible_text("<STYLE>a{}</STYLE><p> </p>"));
+        assert!(html_has_visible_text("<style>a{}</style><p>Hi</p>"));
     }
 
     #[tokio::test]
@@ -1997,6 +2171,8 @@ mod tests {
             .await
             .unwrap();
         assert!(out.starts_with("Made out/cv.pdf"), "{out}");
+        // The tool opened the saved file again itself and counted its pages.
+        assert!(out.ends_with("\nChecked: opens, 2 pages."), "{out}");
         let bytes = std::fs::read(ws.join("out/cv.pdf")).unwrap();
         assert!(bytes.starts_with(b"%PDF"));
         let text = ReadDoc(None)
@@ -2028,6 +2204,7 @@ mod tests {
             .await
             .unwrap();
         assert!(again.starts_with("Replaced out/cv.pdf"), "{again}");
+        assert!(again.ends_with("\nChecked: opens, 1 page."), "{again}");
         let text = ReadDoc(None)
             .call(json!({"path": "out/cv.pdf"}), &ctx)
             .await
@@ -2043,6 +2220,7 @@ mod tests {
             .await
             .unwrap();
         assert!(slides.starts_with("Made s.pdf"), "{slides}");
+        assert!(slides.ends_with("\nChecked: opens, 3 pages."), "{slides}");
         let text = ReadDoc(None)
             .call(json!({"path": "s.pdf"}), &ctx)
             .await
@@ -2051,6 +2229,16 @@ mod tests {
             text.contains("--- page 3 ---") && !text.contains("--- page 4 ---"),
             "{text}"
         );
+        // A blank page is a PDF (one page, no words): fine when nothing was meant to show, and
+        // a failed check when the document had text.
+        MakePdf(None)
+            .call(json!({"path": "blank.pdf", "html": "<div></div>"}), &ctx)
+            .await
+            .unwrap();
+        let blank = ws.join("blank.pdf");
+        assert_eq!(check_saved(&blank, false).await.unwrap(), "opens, 1 page");
+        let e = check_saved(&blank, true).await.unwrap_err();
+        assert!(e.contains("hold no text"), "{e}");
         // No leftovers of the private temp folder.
         let leftovers = std::fs::read_dir(std::env::temp_dir())
             .unwrap()

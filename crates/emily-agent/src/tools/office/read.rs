@@ -325,6 +325,101 @@ fn docx_text(path: &Path) -> Result<String, AgentError> {
     Ok(text)
 }
 
+/// What a Word file holds, counted from its own XML: the check `make_docx` runs on what it
+/// saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocxShape {
+    /// Paragraphs with text in them (table cells included).
+    pub paragraphs: usize,
+    /// Paragraphs in a heading style (`Heading1` ...; the title block is not one).
+    pub headings: usize,
+    /// Tables (a table inside a table is part of its outer table).
+    pub tables: usize,
+    /// Words in all paragraphs.
+    pub words: usize,
+}
+
+/// Open the `.docx` at `path` and count what is in it.
+pub(crate) fn docx_shape(path: &Path) -> Result<DocxShape, AgentError> {
+    let mut zip = open_zip(path, "Word document")?;
+    let xml = zip_text(&mut zip, "word/document.xml")
+        .ok_or_else(|| err("there is no word/document.xml in it"))?;
+    shape_of_xml(&xml)
+}
+
+/// [`docx_shape`] of a `.docx` still in memory (what is about to be written).
+pub(crate) fn docx_shape_of_bytes(bytes: &[u8]) -> Result<DocxShape, AgentError> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| err(format!("the document is not a zip file: {e}")))?;
+    let mut xml = String::new();
+    zip.by_name("word/document.xml")
+        .map_err(|_| err("there is no word/document.xml in it"))?
+        .take(MAX_XML_BYTES)
+        .read_to_string(&mut xml)?;
+    shape_of_xml(&xml)
+}
+
+fn shape_of_xml(xml: &str) -> Result<DocxShape, AgentError> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut shape = DocxShape {
+        paragraphs: 0,
+        headings: 0,
+        tables: 0,
+        words: 0,
+    };
+    let (mut para, mut style, mut in_text, mut depth) =
+        (String::new(), None::<String>, false, 0usize);
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| err(format!("the document XML is damaged: {e}")))?;
+        let empty = matches!(&event, Event::Empty(_));
+        match event {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                b"p" => {
+                    para.clear();
+                    style = None;
+                }
+                b"pStyle" => style = val_attr(&e),
+                b"t" => in_text = !empty,
+                b"tbl" => {
+                    if depth == 0 {
+                        shape.tables += 1;
+                    }
+                    depth += 1;
+                }
+                _ => {}
+            },
+            Event::End(e) => match e.local_name().as_ref() {
+                b"t" => in_text = false,
+                b"p" => {
+                    let words = para.split_whitespace().count();
+                    if words > 0 {
+                        shape.paragraphs += 1;
+                        shape.words += words;
+                    }
+                    let is_heading = style.as_deref().is_some_and(|s| {
+                        heading_level(s).is_some() && !s.eq_ignore_ascii_case("title")
+                    });
+                    if is_heading {
+                        shape.headings += 1;
+                    }
+                    para.clear();
+                }
+                b"tbl" => depth = depth.saturating_sub(1),
+                _ => {}
+            },
+            Event::Text(t) if in_text => {
+                para.push_str(&t.decode().map_err(|e| err(format!("bad text: {e}")))?);
+            }
+            Event::GeneralRef(r) if in_text => para.push_str(&entity(&r)),
+            _ => {}
+        }
+    }
+    Ok(shape)
+}
+
 /// The text of a WordprocessingML `document.xml`.
 fn document_text(xml: &str) -> Result<String, AgentError> {
     let mut reader = XmlReader::from_str(xml);

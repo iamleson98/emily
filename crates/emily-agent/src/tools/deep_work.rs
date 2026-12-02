@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::dev_tools::{CheckLogTool, EditFile, GitDiff, GitLog, GitStatus, SearchFiles};
 use super::files::{file_tools, resolve_existing};
-use super::office::{docx::MakeDocx, xlsx::MakeXlsx};
+use super::office::{docx::MakeDocx, own_check_passed, xlsx::MakeXlsx};
 use super::run_check::{CheckLog, CheckRunner, CheckState, RunCheck, SandboxRunner, seal_summary};
 use super::{Tool, ToolContext, ToolProgress, ToolRegistry, str_field};
 use crate::agent::{DEEP_WORK_COMPACT_CHARS, LoopConfig, LoopEnd, RoundReport, run_loop};
@@ -379,7 +379,9 @@ fn source_paths(input: &Value) -> Vec<String> {
 
 /// Whether every file the run wrote was read back, after its last change, by `read_file` or
 /// `read_doc` (which opens PDF, Word and Excel files) with the same path: a read of some other
-/// file proves nothing about it.
+/// file proves nothing about it. A `make_docx`, `make_xlsx` or `make_pdf` call whose result
+/// carries the tool's own `Checked:` line counts as read back: the tool opened the saved file
+/// again itself. `write_file` and `append_file` have no such check.
 fn output_verified(history: &[Message]) -> bool {
     let failed: HashSet<&str> = history
         .iter()
@@ -390,6 +392,20 @@ fn output_verified(history: &[Message]) -> bool {
                 is_error: true,
                 ..
             } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    // The calls whose result says the tool opened the saved file again and it matched what was
+    // written (`make_docx`, `make_xlsx` and `make_pdf` do): that is a read-back.
+    let self_checked: HashSet<&str> = history
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|p| match p {
+            ContentPart::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+            } if own_check_passed(content) => Some(tool_use_id.as_str()),
             _ => None,
         })
         .collect();
@@ -406,7 +422,9 @@ fn output_verified(history: &[Message]) -> bool {
             "write_file" | "append_file" | "edit_file" | "make_pdf" | "make_xlsx" | "make_docx"
                 if ok =>
             {
-                files.insert(path_key(input), false);
+                let checked = matches!(name.as_str(), "make_pdf" | "make_xlsx" | "make_docx")
+                    && self_checked.contains(id.as_str());
+                files.insert(path_key(input), checked);
                 // A file a make_* tool was built from has been read by that tool.
                 for source in source_paths(input) {
                     if let Some(read) = files.get_mut(&source) {
@@ -502,6 +520,7 @@ impl Worker {
             compact_chars: DEEP_WORK_COMPACT_CHARS,
             claim_guard: false,
             context_tokens: self.context_tokens,
+            documents: None,
         };
         // The sub-agent works on its own history and does not see the conversation.
         let mut history = vec![Message::user_text(task)];
@@ -699,8 +718,8 @@ impl Tool for DeepWork {
             name: "deep_work".into(),
             description: format!(
                 "Hand a substantial task to a stronger model that works in the user's \
-                 workspace folder and writes files: code, scripts, documents, reports, plans, \
-                 research write-ups, multi-step analysis. It runs in the BACKGROUND: this call \
+                 workspace folder and writes files: code, scripts, long or researched documents, \
+                 plans, research write-ups, multi-step analysis. It runs in the BACKGROUND: this call \
                  returns at once and Emily announces the result minutes later; up to three \
                  background tasks run at a time (10 minutes by default each). It cannot hear the \
                  conversation, so the task text must be self-contained yet compact: goal, \
@@ -1798,9 +1817,98 @@ mod tests {
     }
 
     #[test]
+    fn a_document_maker_that_checked_its_own_file_needs_no_read_back() {
+        use emily_llm::Role;
+        let history = |name: &str, path: &str, result: &str, is_error: bool| {
+            vec![
+                Message::user_text("task"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentPart::ToolUse {
+                        id: "a".into(),
+                        name: name.into(),
+                        input: json!({"path": path}),
+                    }],
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentPart::ToolResult {
+                        tool_use_id: "a".into(),
+                        content: result.into(),
+                        is_error,
+                    }],
+                },
+            ]
+        };
+        let checked =
+            "Created cv.docx: 300 words.\nSaved at cv.docx (9 KB).\nChecked: opens, 300 words.";
+        let pdf = "Made cv.pdf (9 KB)\nChecked: opens, 2 pages.";
+        for (name, result) in [
+            ("make_docx", checked),
+            ("make_xlsx", checked),
+            ("make_pdf", pdf),
+        ] {
+            assert!(
+                output_verified(&history(name, "x", result, false)),
+                "{name}"
+            );
+            // No check line, a failed check, one that could not be made, or an error: not verified.
+            for bad in [
+                "Created x.",
+                "Created x.\nSaved at x (1 KB).\nCheck failed: it does not open.",
+                "Created x.\nSaved at x (1 KB).\nCould not check the file (no answer).",
+            ] {
+                assert!(!output_verified(&history(name, "x", bad, false)), "{bad}");
+            }
+            assert!(!output_verified(&history(name, "x", result, true)));
+            // The same words further down (a note, or text from the file) are not the check.
+            let faked = "Created x.\nSaved at x (1 KB).\nA note.\nChecked: opens, 9 words.";
+            assert!(
+                !output_verified(&history(name, "x", faked, false)),
+                "{name}"
+            );
+        }
+        // A plain write is not checked by anyone, whatever its result says.
+        assert!(!output_verified(&history(
+            "write_file",
+            "x",
+            checked,
+            false
+        )));
+        // A later plain write of the same file undoes the check.
+        let mut h = history("make_docx", "x.docx", checked, false);
+        h.extend(
+            history("write_file", "x.docx", "ok", false)
+                .split_off(1)
+                .into_iter()
+                .map(|mut m| {
+                    for part in &mut m.content {
+                        match part {
+                            ContentPart::ToolUse { id, .. }
+                            | ContentPart::ToolResult {
+                                tool_use_id: id, ..
+                            } => *id = "b".into(),
+                            _ => {}
+                        }
+                    }
+                    m
+                }),
+        );
+        assert!(!output_verified(&h));
+    }
+
+    #[test]
     fn the_sub_agent_is_told_to_stop_when_done() {
         let p = prompt::deep_work_prompt(Path::new("/tmp/ws"), &[]);
         assert!(p.contains("at most ONE fix-up pass") && p.contains("Stop when done"));
+    }
+
+    #[test]
+    fn the_sub_agent_writes_a_document_in_one_call_and_does_not_reread_it() {
+        let p = prompt::deep_work_prompt(Path::new("/tmp/ws"), &[]);
+        assert!(p.contains("in ONE call with its whole content"), "{p}");
+        assert!(p.contains("never in pieces"), "{p}");
+        assert!(p.contains("do not read_doc or\nre-read such a file"), "{p}");
     }
 
     #[test]

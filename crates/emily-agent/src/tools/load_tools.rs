@@ -28,7 +28,7 @@ fn pack_list(packs: &PackSet) -> String {
     packs
         .on_demand_names()
         .into_iter()
-        .map(|n| format!("{n} ({})", packs::blurb(n)))
+        .map(packs::list_entry)
         .collect::<Vec<_>>()
         .join("; ")
 }
