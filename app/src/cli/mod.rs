@@ -91,7 +91,11 @@ pub enum Command {
         cmd: ConfigCmd,
     },
     /// Show token usage (and estimated cost, once prices are set) for today, 7 and 30 days.
-    Usage,
+    Usage {
+        /// Show how many times each tool (and tool pack) was called instead of tokens.
+        #[arg(long)]
+        tools: bool,
+    },
     /// List the plugins compiled into this build, whether they are enabled, and their tools.
     Plugins,
     /// Inspect and edit long-term memory.

@@ -39,6 +39,27 @@ const MIN_SAMPLES: usize = SAMPLE_RATE + SAMPLE_RATE / 10;
 const MAX_AUTO_THREADS: usize = 8;
 /// Confidence ceiling for a transcript that needed repetition-loop collapsing.
 const LOOP_CONFIDENCE_CAP: f32 = 0.5;
+/// Encoder positions whisper uses for 30 s of audio (1500), i.e. 50 per second.
+const AUDIO_CTX_FULL: usize = 1500;
+/// Encoder positions per second of audio.
+const AUDIO_CTX_PER_SEC: usize = 50;
+/// Extra positions on top of the clip length, so the tail of the clip is never clipped.
+const AUDIO_CTX_MARGIN: usize = 100;
+/// Smallest encoder context ever used (about 15 s worth). A short clip run with a tiny context
+/// makes whisper hallucinate, so the floor is deliberately conservative: it still halves the
+/// encoder cost of a typical voice command.
+const AUDIO_CTX_FLOOR: usize = 768;
+
+/// The encoder context (`audio_ctx`) to use for a clip of `samples` 16 kHz samples: sized to the
+/// clip instead of the full 30 s window, which cuts the encoder pass for short commands.
+/// Clamped between [`AUDIO_CTX_FLOOR`] and the full 1500.
+pub(crate) fn audio_ctx_for(samples: usize) -> i32 {
+    let ctx = (samples * AUDIO_CTX_PER_SEC)
+        .div_ceil(SAMPLE_RATE)
+        .saturating_add(AUDIO_CTX_MARGIN)
+        .clamp(AUDIO_CTX_FLOOR, AUDIO_CTX_FULL);
+    i32::try_from(ctx).unwrap_or(AUDIO_CTX_FULL as i32)
+}
 
 /// Per-call transcription settings.
 #[derive(Debug, Clone, Default)]
@@ -48,6 +69,10 @@ pub struct TranscribeOptions {
     /// fit) detect the language among these and, if it differs, re-decode with it and keep the
     /// more confident result.
     pub languages: Vec<String>,
+    /// A language to try first instead of the first of `languages`, e.g. the language Emily's
+    /// last reply was in. Used only when it is one of `languages` (ignored otherwise, and when
+    /// `languages` has fewer than two entries); the fallback logic is unchanged.
+    pub prefer: Option<String>,
     /// Glossary terms (config vocabulary + names from memory), deduped; prompt capped ~200 chars.
     pub vocabulary: Vec<String>,
     /// The user's previous utterance, appended to the initial prompt for continuity.
@@ -66,6 +91,7 @@ pub struct TranscribeOptions {
 impl PartialEq for TranscribeOptions {
     fn eq(&self, other: &Self) -> bool {
         self.languages == other.languages
+            && self.prefer == other.prefer
             && self.vocabulary == other.vocabulary
             && self.previous_text == other.previous_text
             && self.beam_size == other.beam_size
@@ -211,6 +237,7 @@ impl WhisperStt {
         params.set_n_threads(threads);
         params.set_language(language);
         params.set_translate(false);
+        params.set_audio_ctx(audio_ctx_for(audio.len()));
         // The state is reused across utterances; without this whisper conditions on the
         // previous utterance's text (observed: a new question transcribed as the last one).
         // Continuity is provided deliberately via `previous_text` in the initial prompt.
@@ -312,7 +339,7 @@ impl SpeechToText for WhisperStt {
             return Err(SttError::Cancelled);
         }
         let allowed = support::normalize_languages(&opts.languages);
-        let primary = allowed.first().cloned();
+        let primary = support::primary_language(&allowed, opts.prefer.as_deref());
         let mut forced = match allowed.as_slice() {
             [one] => Some(one.clone()),
             _ => None,
@@ -375,7 +402,7 @@ impl SpeechToText for WhisperStt {
                 return Err(SttError::Cancelled);
             }
             let alt = decode(&mut state, forced.as_deref(), true)?;
-            if alt.confidence > best.confidence {
+            if support::keep_alt(&best, &alt) {
                 best = alt;
             }
         }
@@ -390,15 +417,16 @@ impl SpeechToText for WhisperStt {
             }
             let pick = self.detect_among(&state, &allowed);
             // Re-decode in the detected language; when detection agrees with the primary
-            // language, a wider beam is the remaining way to improve the text.
+            // language, a wider beam is the remaining way to improve the text, but only when
+            // the first result was really doubtful (not merely under the language-check bar).
             let same = pick.is_none() || pick.as_deref() == best.language.as_deref();
-            if !same || beam {
+            if support::redecode_after_detection(same, beam, &best) {
                 if cancelled() {
                     return Err(SttError::Cancelled);
                 }
                 let lang = pick.or_else(|| best.language.clone());
                 let alt = decode(&mut state, lang.as_deref(), true)?;
-                if alt.confidence > best.confidence {
+                if support::keep_alt(&best, &alt) {
                     best = alt;
                 }
             }
@@ -433,6 +461,43 @@ impl SpeechToText for WhisperStt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_ctx_follows_the_clip_between_the_floor_and_the_full_window() {
+        let secs = |s: f32| (s * SAMPLE_RATE as f32) as usize;
+        assert_eq!(audio_ctx_for(0), AUDIO_CTX_FLOOR as i32);
+        assert_eq!(
+            audio_ctx_for(secs(1.1)),
+            AUDIO_CTX_FLOOR as i32,
+            "short: floor"
+        );
+        assert_eq!(
+            audio_ctx_for(secs(10.0)),
+            768,
+            "500 + margin is below the floor"
+        );
+        assert_eq!(audio_ctx_for(secs(15.0)), 850, "15 s: 750 + margin");
+        assert_eq!(audio_ctx_for(secs(20.0)), 1100);
+        assert_eq!(audio_ctx_for(secs(29.0)), 1500, "capped at the full window");
+        assert_eq!(audio_ctx_for(secs(90.0)), 1500);
+        assert_eq!(audio_ctx_for(usize::MAX / 100), 1500, "no overflow");
+        let all: Vec<i32> = (0..40).map(|s| audio_ctx_for(secs(s as f32))).collect();
+        assert!(
+            all.windows(2).all(|w| w[0] <= w[1]),
+            "never shrinks as the clip grows"
+        );
+    }
+
+    #[test]
+    fn options_equality_includes_the_preferred_language() {
+        let a = TranscribeOptions::default();
+        let b = TranscribeOptions {
+            prefer: Some("ja".into()),
+            ..TranscribeOptions::default()
+        };
+        assert_ne!(a, b);
+        assert_eq!(b, b.clone());
+    }
 
     #[test]
     fn thread_selection() {

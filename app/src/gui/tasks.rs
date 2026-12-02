@@ -430,6 +430,8 @@ impl Backend {
                 (self.send)(GuiMsg::ConfigSaved);
             }
             Request::ListMics => self.list_mics(emit),
+            Request::ListSpeakers => self.list_speakers(emit),
+            Request::LoadUsage => self.load_usage(emit),
             Request::MicStart { device } => self.start_meter(emit, device),
             Request::SetInputDevice { device } => {
                 let path = self.config_path.clone();
@@ -709,6 +711,30 @@ impl Backend {
         self.rt.spawn_blocking(move || {
             let devices = emily_audio::list_input_devices().unwrap_or_default();
             emit.send(GuiEvent::Mics(devices));
+        });
+    }
+
+    fn list_speakers(&self, emit: Emitter) {
+        let path = self.config_path.clone();
+        self.rt.spawn_blocking(move || {
+            let devices = emily_audio::list_output_devices().unwrap_or_default();
+            emit.send(GuiEvent::Speakers(devices));
+            if let Ok(cfg) = emily_core::Config::load_from(&path) {
+                emit.send(GuiEvent::AudioRule {
+                    audio: Box::new(cfg.audio),
+                    default_output: emily_audio::default_output_name(),
+                });
+            }
+        });
+    }
+
+    /// Sum the usage log for the Usage page.
+    fn load_usage(&self, emit: Emitter) {
+        self.rt.spawn_blocking(move || {
+            let summary = emily_core::usage::default_path()
+                .map(|path| crate::usage_view::load(&path, chrono::Local::now()))
+                .unwrap_or_default();
+            emit.send(GuiEvent::Usage(summary));
         });
     }
 

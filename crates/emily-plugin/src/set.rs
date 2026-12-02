@@ -46,6 +46,9 @@ impl PluginSet {
             merged.languages = merged.languages.or(policy.languages);
             merged.min_end_silence_ms = merged.min_end_silence_ms.or(policy.min_end_silence_ms);
             merged.audio_graded = merged.audio_graded.or(policy.audio_graded);
+            merged.min_follow_up_secs = merged.min_follow_up_secs.or(policy.min_follow_up_secs);
+            merged.keep_doubtful = merged.keep_doubtful.or(policy.keep_doubtful);
+            merged.nudge = merged.nudge.or(policy.nudge);
         }
         merged
     }
@@ -56,6 +59,13 @@ impl PluginSet {
             .iter()
             .filter_map(|p| Some((p.id().to_owned(), p.note()?)))
             .collect()
+    }
+
+    /// Let every plugin look at a voice turn nobody claimed, before the model answers it.
+    pub fn hear(&self, turn: &TurnInput) {
+        for plugin in &self.plugins {
+            plugin.hear(turn);
+        }
     }
 
     /// Tell every plugin the conversation ended.
@@ -179,12 +189,18 @@ mod tests {
             languages: Some(vec!["ja".into()]),
             min_end_silence_ms: None,
             audio_graded: Some(true),
+            min_follow_up_secs: None,
+            keep_doubtful: None,
+            nudge: None,
         });
         let mut b = Fake::new("b", "x");
         b.policy = Some(ListenPolicy {
             languages: Some(vec!["en".into()]),
             min_end_silence_ms: Some(1200),
             audio_graded: Some(false),
+            min_follow_up_secs: Some(30),
+            keep_doubtful: Some(true),
+            nudge: Some("Take your time.".into()),
         });
         let set = PluginSet::new(vec![
             Arc::new(a),
@@ -197,6 +213,9 @@ mod tests {
                 languages: Some(vec!["ja".into()]),
                 min_end_silence_ms: Some(1200),
                 audio_graded: Some(true),
+                min_follow_up_secs: Some(30),
+                keep_doubtful: Some(true),
+                nudge: Some("Take your time.".into()),
             }
         );
     }

@@ -37,7 +37,7 @@ use super::status::{ModelRow, Status, StepId, StepInfo};
 
 /// The window size and the number of pages in the sidebar.
 const WINDOW: (f32, f32) = (900.0, 660.0);
-const PAGES: usize = 7;
+const PAGES: usize = 8;
 /// The Setup window's size.
 const SETUP_WINDOW: (f32, f32) = super::setup_view::WINDOW;
 

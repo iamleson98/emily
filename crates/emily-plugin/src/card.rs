@@ -14,6 +14,23 @@ pub struct Card {
     pub rows: Vec<Vec<Segment>>,
     /// Small dim line at the bottom (a credit such as "VOICEVOX:No.7").
     pub footer: Option<String>,
+    /// Big glyphs drawn above the rows (about 56 pt), side by side; empty for a plain card.
+    pub hero: Vec<Glyph>,
+    /// Draw an arrow between the hero glyphs (か → が) instead of just a gap.
+    pub hero_arrow: bool,
+    /// Progress dots in the footer, one per item: `Good` right, `Bad` missed, `Dim` not yet.
+    pub dots: Vec<Tone>,
+}
+
+/// One big character of a card's hero line, with an optional small caption under it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Glyph {
+    /// The character (or a short word).
+    pub text: String,
+    /// Small line under it (its romaji).
+    pub caption: Option<String>,
+    /// Its colour.
+    pub tone: Tone,
 }
 
 /// A piece of text in a card row.
@@ -71,5 +88,27 @@ impl CardSink {
 impl fmt::Debug for CardSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("CardSink")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_card_has_no_hero_and_no_dots() {
+        let card = Card::default();
+        assert!(card.hero.is_empty() && card.dots.is_empty() && !card.hero_arrow);
+        let hero = Card {
+            hero: vec![Glyph {
+                text: "か".into(),
+                caption: Some("ka".into()),
+                tone: Tone::Accent,
+            }],
+            dots: vec![Tone::Good, Tone::Dim],
+            ..Card::default()
+        };
+        assert_eq!(hero.clone(), hero);
+        assert_ne!(hero, card);
     }
 }

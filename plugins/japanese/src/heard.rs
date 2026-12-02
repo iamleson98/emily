@@ -3,7 +3,8 @@
 //!
 //! The recogniser often writes short Japanese as English ("E." for い, "Sir." for し), so the
 //! transcript is only used to recognise commands and questions; the attempt itself is graded
-//! from the audio.
+//! from the audio. A short reply written as plain English ("Okay.", "Thank you.") may really be
+//! a kana too: it is [`Heard::Unsure`], and the scorer decides.
 
 use crate::drill::{Command, DrillItem};
 use crate::score::ctc;
@@ -15,9 +16,48 @@ pub enum Heard {
     Attempt,
     /// A drill command.
     Command(Command),
+    /// A short reply the recogniser wrote as English, like "Okay." or "Thank you.", which may
+    /// really be the kana; the scorer decides.
+    Unsure,
+    /// A one-word command that is also a sound the learner may have said ("What." for ふ, "Next."
+    /// for ね): the scorer decides. If the audio sounds right for the item it was an attempt,
+    /// otherwise the command is run.
+    CommandOrAttempt(Command),
     /// Anything else: a question or a request for the model.
     Other,
 }
+
+/// One-word commands that Whisper also writes for a short kana, and the command each one is.
+const AMBIGUOUS: [(&str, Command); 4] = [
+    ("what", Command::Again),
+    ("sorry", Command::Again),
+    ("next", Command::Skip),
+    ("pass", Command::Skip),
+];
+
+/// Words Whisper writes for a short kana that are not commands ("Who." for ふ): the scorer
+/// decides, and a wrong one goes down the normal miss ladder.
+const AMBIGUOUS_SOUNDS: [&str; 3] = ["who", "here", "he"];
+
+/// A command word this short (in seconds of speech) may really be a kana: longer is a command.
+const AMBIGUOUS_SECS: f32 = 1.2;
+
+/// What a learner says after a finished set to ask for another one.
+const MORE: [&str; 13] = [
+    "more",
+    "more please",
+    "continue",
+    "next",
+    "next set",
+    "next one",
+    "yes",
+    "yeah",
+    "yep",
+    "ok",
+    "okay",
+    "go on",
+    "keep going",
+];
 
 const AGAIN: [&str; 12] = [
     "again",
@@ -169,8 +209,71 @@ const NOT_ATTEMPT: &[&str] = &[
     "letters",
 ];
 
+/// Words that mean the learner is really talking to Emily, even in a reply of one or two words.
+const SENTENCE_WORDS: &[&str] = &[
+    "emily",
+    "let",
+    "lets",
+    "can",
+    "could",
+    "would",
+    "should",
+    "why",
+    "how",
+    "when",
+    "where",
+    "which",
+    "who",
+    "mean",
+    "means",
+    "meaning",
+    "explain",
+    "tell",
+    "want",
+    "wanna",
+    "stop",
+    "wait",
+    "hold",
+    "moment",
+    "help",
+    "practice",
+    "practise",
+    "japanese",
+    "english",
+    "word",
+    "sound",
+    "shape",
+    "character",
+    "characters",
+    "letter",
+    "letters",
+    "understand",
+    "remember",
+    "forget",
+    "forgot",
+    "difficult",
+    "confused",
+    "sorry",
+    "again",
+];
+
 /// Leading fillers dropped before matching a command.
 const FILLERS: [&str; 7] = ["hey", "emily", "okay", "ok", "um", "uh", "so"];
+
+/// The words of `text` after the leading fillers and before a final "please". If everything is
+/// a filler ("Okay."), the last word stays: it is the answer.
+fn core_words(text: &str) -> String {
+    let all = words(text);
+    let start = all
+        .iter()
+        .position(|w| !FILLERS.contains(&w.as_str()))
+        .unwrap_or_else(|| all.len().saturating_sub(1));
+    let mut core: Vec<&str> = all[start..].iter().map(String::as_str).collect();
+    if core.last() == Some(&"please") && core.len() > 1 {
+        core.pop();
+    }
+    core.join(" ")
+}
 
 /// Lowercase words of `text` (letters, digits and apostrophes).
 fn words(text: &str) -> Vec<String> {
@@ -235,13 +338,71 @@ fn starts_with_dont_know(core: &[&str], text: &str) -> bool {
 /// The longest an attempt at `item` lasts, in seconds (generous: learners are slow, and may
 /// say it twice).
 fn max_seconds(item: &DrillItem) -> f32 {
-    let moras = ctc::moras(&ctc::to_hiragana(&item.kana)).len() as f32;
+    max_seconds_for(&item.kana)
+}
+
+/// The same for a target given as kana.
+pub fn max_seconds_for(kana: &str) -> f32 {
+    let moras = ctc::moras(&ctc::to_hiragana(kana)).len() as f32;
     2.0 + 0.6 * moras
 }
 
 /// Below this transcript confidence the words are not trusted: a short sound that was heard as
 /// something else (Whisper's "Thank you.") is an attempt, not a question for the model.
 const MIN_CONFIDENCE: f32 = 0.5;
+
+/// Does this short turn ask for another set after one ended ("more", "continue", "yes",
+/// "okay", "again")? Fillers are dropped like in [`classify`].
+pub fn wants_more(text: &str) -> bool {
+    more_kind(text).is_some()
+}
+
+/// What a learner asks for after a set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum More {
+    /// Go on to the next set.
+    Next,
+    /// Practise the same set once more, as review.
+    Again,
+}
+
+/// What they said "again" with.
+const AGAIN_SET: [&str; 6] = [
+    "again",
+    "more practice",
+    "practice again",
+    "practice more",
+    "same again",
+    "one more time",
+];
+
+/// Whether `text` asks for the next set or for the same one again; `None` for anything else.
+pub fn more_kind(text: &str) -> Option<More> {
+    let phrase = core_words(text);
+    if AGAIN_SET.contains(&phrase.as_str()) {
+        Some(More::Again)
+    } else {
+        MORE.contains(&phrase.as_str()).then_some(More::Next)
+    }
+}
+
+/// Does the learner's short turn at a rule step look like an answer ("okay", "I understand")
+/// and not a question for the model? Four words or fewer, no question mark, no question word.
+pub fn is_acknowledgement(text: &str) -> bool {
+    const QUESTION: [&str; 12] = [
+        "what", "why", "how", "who", "when", "where", "which", "explain", "tell", "can", "could",
+        "does",
+    ];
+    let all = words(text);
+    // "Stop", "wait", "no", "I don't understand" are for the model; "I understand" is an answer.
+    let talking = |w: &String| {
+        QUESTION.contains(&w.as_str())
+            || w.contains('\'')
+            || matches!(w.as_str(), "no" | "not")
+            || (w != "understand" && SENTENCE_WORDS.contains(&w.as_str()))
+    };
+    all.len() <= 4 && !text.contains('?') && !all.iter().any(talking)
+}
 
 /// Classify a turn: `text` as recognised (with its `confidence`, if known), `seconds` of speech,
 /// during a drill on `item`.
@@ -256,6 +417,14 @@ pub fn classify(text: &str, confidence: Option<f32>, seconds: f32, item: &DrillI
         core.pop();
     }
     let phrase = core.join(" ");
+    if seconds < AMBIGUOUS_SECS
+        && let Some((_, command)) = AMBIGUOUS.iter().find(|(word, _)| *word == phrase)
+    {
+        return Heard::CommandOrAttempt(*command);
+    }
+    if seconds < AMBIGUOUS_SECS && AMBIGUOUS_SOUNDS.contains(&phrase.as_str()) {
+        return Heard::Unsure;
+    }
     for (list, command) in [
         (&AGAIN[..], Command::Again),
         (&SLOWER[..], Command::Slower),
@@ -291,6 +460,18 @@ pub fn classify(text: &str, confidence: Option<f32>, seconds: f32, item: &DrillI
     let english = |w: &String| w.contains('\'') || NOT_ATTEMPT.contains(&w.as_str());
     if all.len() <= limit && !all.iter().any(english) {
         return Heard::Attempt;
+    }
+    // One or two distinct plain words, nothing that sounds like talking to Emily: the
+    // recogniser may have written the kana as English ("Okay." for け), so the scorer decides.
+    let mut distinct: Vec<&String> = all.iter().collect();
+    distinct.sort();
+    distinct.dedup();
+    if distinct.len() <= 2
+        && !all
+            .iter()
+            .any(|w| w.contains('\'') || SENTENCE_WORDS.contains(&w.as_str()))
+    {
+        return Heard::Unsure;
     }
     Heard::Other
 }
@@ -335,14 +516,41 @@ mod tests {
     }
 
     #[test]
+    fn a_short_english_reply_is_unsure_and_a_request_is_not() {
+        let target = item("け", "ke");
+        for text in ["Okay.", "Okay. Okay.", "That?", "Thank you."] {
+            assert_eq!(
+                classify(text, Some(0.9), 0.8, &target),
+                Heard::Unsure,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            classify("Sir.", Some(0.9), 0.8, &item("し", "shi")),
+            Heard::Attempt
+        );
+        for text in ["Is that K?", "Wait.", "Why?", "Stop."] {
+            assert_eq!(
+                classify(text, Some(0.9), 0.8, &target),
+                Heard::Other,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            classify("What?", Some(0.9), 0.8, &target),
+            Heard::CommandOrAttempt(Command::Again)
+        );
+        // Long audio is never a kana, whatever it was written as.
+        assert_eq!(classify("Okay.", Some(0.9), 9.0, &target), Heard::Other);
+    }
+
+    #[test]
     fn questions_and_requests_go_to_the_model() {
         let target = item("し", "shi");
         for text in [
             "Hey wait Emily, what is those sounds?",
             "Can you show me the shape?",
             "Let's stop.",
-            "Yes.",
-            "Okay.",
             "What does it mean?",
             "Huh, why is it different from English and the other letters I know",
             "I forgot the shape.",
@@ -360,6 +568,117 @@ mod tests {
             classify("sa shi su se so", Some(0.2), 6.0, &target),
             Heard::Other
         );
+    }
+
+    #[test]
+    fn a_short_command_word_may_really_be_a_kana() {
+        let target = item("ふ", "fu");
+        for (text, command) in [
+            ("What?", Command::Again),
+            ("Sorry.", Command::Again),
+            ("Next.", Command::Skip),
+            ("Pass.", Command::Skip),
+            ("Emily, next", Command::Skip),
+        ] {
+            assert_eq!(
+                classify(text, Some(0.9), 0.9, &target),
+                Heard::CommandOrAttempt(command),
+                "{text}"
+            );
+        }
+        // Sounds that are not commands: the scorer decides and the miss ladder applies.
+        for text in ["Who.", "Here.", "He."] {
+            assert_eq!(
+                classify(text, Some(0.9), 0.9, &target),
+                Heard::Unsure,
+                "{text}"
+            );
+        }
+        // A longer one is a command (or, for "who", a question), as before.
+        assert_eq!(
+            classify("Next.", Some(0.9), 1.5, &target),
+            Heard::Command(Command::Skip)
+        );
+        assert_eq!(
+            classify("What.", Some(0.9), 1.5, &target),
+            Heard::Command(Command::Again)
+        );
+        assert_eq!(classify("Who.", Some(0.9), 1.5, &target), Heard::Other);
+        // More than the one word is not ambiguous.
+        assert_eq!(
+            classify("What is this?", Some(0.9), 0.9, &target),
+            Heard::Other
+        );
+    }
+
+    #[test]
+    fn a_short_yes_after_a_set_asks_for_more() {
+        for text in [
+            "More.",
+            "More please",
+            "Continue",
+            "Next set.",
+            "Yes.",
+            "Yeah",
+            "OK",
+            "Okay.",
+            "Okay, yes please",
+            "Hey Emily, go on",
+            "Keep going.",
+            "Again!",
+            "Um, next",
+            "More practice",
+        ] {
+            assert!(wants_more(text), "{text}");
+        }
+        assert_eq!(more_kind("Next."), Some(More::Next));
+        assert_eq!(more_kind("More"), Some(More::Next));
+        assert_eq!(more_kind("Continue"), Some(More::Next));
+        assert_eq!(more_kind("Again."), Some(More::Again));
+        assert_eq!(more_kind("More practice, please"), Some(More::Again));
+        assert_eq!(more_kind("Why?"), None);
+        for text in [
+            "",
+            "No.",
+            "Stop.",
+            "Why?",
+            "I want more words",
+            "Emily",
+            "Hey",
+        ] {
+            assert!(!wants_more(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_short_statement_at_a_rule_is_an_answer_and_a_question_is_not() {
+        for text in [
+            "I understand",
+            "Okay, got it",
+            "Okay got it",
+            "Okay.",
+            "Yes",
+            "",
+            "Mm-hmm",
+        ] {
+            assert!(is_acknowledgement(text), "{text}");
+        }
+        for text in [
+            "Why does it change?",
+            "What is the circle called",
+            "Wait?",
+            "Stop",
+            "Wait",
+            "Hold on",
+            "I don't understand",
+            "I do not understand",
+            "No",
+            "Help",
+            "Can you explain that again please",
+            "that makes sense and I would like to go on now",
+        ] {
+            assert!(!is_acknowledgement(text), "{text}");
+        }
     }
 
     #[test]
@@ -436,7 +755,7 @@ mod tests {
         );
         assert_eq!(
             classify("Thank you.", Some(0.9), 0.6, &target),
-            Heard::Other
+            Heard::Unsure
         );
         assert_eq!(
             classify("Again.", Some(0.3), 0.6, &target),

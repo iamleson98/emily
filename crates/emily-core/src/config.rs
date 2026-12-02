@@ -421,6 +421,11 @@ pub struct AudioConfig {
     /// Talk over Emily to interrupt her, without saying "stop" or "Hey Emily". Needs
     /// `echo_cancel`.
     pub barge_in: bool,
+    /// With a named input device that is a headset (its name contains "headset" or "headphone",
+    /// or the input and output device are the same one), the echo canceller cannot be used, but
+    /// a headset has no speaker echo either: let `barge_in` work on the plain microphone, with a
+    /// stricter loudness and length threshold. `false` = no talking over Emily on a named device.
+    pub headset_barge_in: bool,
     /// Hands-free listening: answer as soon as the words are recognised and you have been quiet
     /// for about half a second, instead of waiting for `end_silence_ms`. If you start talking
     /// again a moment later (a pause to think), what you said is joined to the new words and
@@ -446,6 +451,39 @@ impl AudioConfig {
         self.barge_in && self.use_echo_cancel()
     }
 
+    /// Should the user be able to interrupt by talking on a headset, without the echo
+    /// canceller? `Ok` when `barge_in`, `echo_cancel` and `headset_barge_in` are on, the echo
+    /// canceller cannot be used because a device is named, and the devices look like a
+    /// headset. `default_output` is the system default output's name, used when
+    /// `output_device` is unset. On `Err` the reason is something to log.
+    pub fn headset_barge_in_mode(&self, default_output: Option<&str>) -> Result<(), &'static str> {
+        if !self.barge_in || !self.echo_cancel || !self.headset_barge_in {
+            return Err("barge-in on a headset is turned off in the config");
+        }
+        if self.use_echo_cancel() {
+            return Err("the echo canceller is used instead");
+        }
+        let input = self.input_device.trim().to_lowercase();
+        if input.is_empty() {
+            return Err("only an input device that is named can be a headset");
+        }
+        let named = |n: &str| n.contains("headset") || n.contains("headphone");
+        let output = match self.output_device.trim() {
+            "" => default_output.unwrap_or("").trim().to_lowercase(),
+            o => o.to_lowercase(),
+        };
+        if output.is_empty() {
+            return Err("the output device is unknown, so the speakers may be close to the mic");
+        }
+        if output == input || (named(&input) && named(&output)) {
+            Ok(())
+        } else if named(&input) {
+            Err("the output device is not the headset: the microphone would hear the speakers")
+        } else {
+            Err("the input device does not look like a headset")
+        }
+    }
+
     /// Should a hands-free recording end as soon as the transcript is ready?
     pub fn use_fast_end(&self) -> bool {
         self.fast_end
@@ -463,6 +501,7 @@ impl Default for AudioConfig {
             earcons: true,
             echo_cancel: true,
             barge_in: true,
+            headset_barge_in: true,
             fast_end: true,
             only_my_voice: true,
         }
@@ -638,6 +677,10 @@ pub struct ProfileConfig {
     /// reject `tools`; the agent then runs as plain chat (memory is still injected).
     #[serde(default = "default_true")]
     pub tools: bool,
+    /// Size of the model's context window in tokens. When a request comes close to it, older
+    /// tool results are shortened early.
+    #[serde(default = "default_context_tokens")]
+    pub context_tokens: u32,
 }
 
 /// Accepted values of `reasoning_effort`.
@@ -649,6 +692,13 @@ pub const DEEP_WORK_DEFAULT_EFFORT: &str = "medium";
 
 fn default_max_tokens() -> u32 {
     4096
+}
+
+/// Context window assumed for a profile that does not say.
+pub const DEFAULT_CONTEXT_TOKENS: u32 = 100_000;
+
+fn default_context_tokens() -> u32 {
+    DEFAULT_CONTEXT_TOKENS
 }
 
 /// LLM configuration.
@@ -683,6 +733,7 @@ impl Default for LlmConfig {
                 // Spoken replies are latency critical: no thinking phase before the first token.
                 reasoning_effort: Some("none".into()),
                 tools: true,
+                context_tokens: DEFAULT_CONTEXT_TOKENS,
             },
         );
         profiles.insert(
@@ -696,6 +747,7 @@ impl Default for LlmConfig {
                 temperature: None,
                 reasoning_effort: Some("high".into()),
                 tools: true,
+                context_tokens: DEFAULT_CONTEXT_TOKENS,
             },
         );
         Self {
@@ -846,6 +898,9 @@ pub struct AgentConfig {
     pub extra_instructions: String,
     /// Keep at most this many messages of history.
     pub max_history_messages: usize,
+    /// Keep at most this many characters of history (text, tool results and tool arguments), so
+    /// a few bulky tool results cannot fill the model's context.
+    pub max_history_chars: usize,
     /// Reset the conversation after this many idle minutes.
     pub session_timeout_mins: u64,
     /// Max model↔tool round trips per user turn.
@@ -879,7 +934,8 @@ impl Default for AgentConfig {
             workspace: DEFAULT_WORKSPACE.into(),
             home_location: String::new(),
             extra_instructions: String::new(),
-            max_history_messages: 40,
+            max_history_messages: 80,
+            max_history_chars: 60_000,
             session_timeout_mins: 10,
             max_tool_rounds: 8,
             coding_agent_command: Vec::new(),
@@ -939,6 +995,66 @@ pub struct ToolsConfig {
     /// `low` to `high`; only `none` (thinking off) really saves tokens there, at the price of
     /// weaker planning on hard tasks. `ask_expert` always uses the smart profile's effort.
     pub deep_work_effort: Option<String>,
+    /// How each tool pack is offered; see [`PacksConfig`].
+    pub packs: PacksConfig,
+}
+
+/// How a tool pack is offered to the model.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PackMode {
+    /// Always in the tool list (costs its description tokens every request).
+    Always,
+    /// Left out until the model asks for it with `load_tools`; then added for the rest of the
+    /// session.
+    #[default]
+    OnDemand,
+    /// Never offered.
+    Off,
+}
+
+/// The tool packs, by name. A pack groups tools the model rarely needs, so most conversations
+/// do not pay for their descriptions (see `load_tools`). A whole-group switch in
+/// [`ToolsConfig`] that is off keeps its tools out whatever the pack says.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PacksConfig {
+    /// The Mac control tools: music, volume, apps, clipboard, Shortcuts, screen, UI actions.
+    pub control: PackMode,
+    /// File administration: delete, move, new folders, undo, PDF making.
+    pub files_admin: PackMode,
+    /// Stock quotes and exchange rates.
+    pub finance: PackMode,
+    /// Notes, reminders, mail drafts, messages, contacts and calendar.
+    pub apps: PackMode,
+    /// Computer care (disk use, clean-up, downloads); empty for now.
+    pub computer: PackMode,
+}
+
+impl Default for PacksConfig {
+    fn default() -> Self {
+        Self {
+            control: PackMode::OnDemand,
+            files_admin: PackMode::Always,
+            finance: PackMode::OnDemand,
+            apps: PackMode::OnDemand,
+            computer: PackMode::Always,
+        }
+    }
+}
+
+impl PacksConfig {
+    /// The mode of the pack called `name`; `None` for a name that is not a pack.
+    pub fn mode(&self, name: &str) -> Option<PackMode> {
+        Some(match name {
+            "control" => self.control,
+            "files_admin" => self.files_admin,
+            "finance" => self.finance,
+            "apps" => self.apps,
+            "computer" => self.computer,
+            _ => return None,
+        })
+    }
 }
 
 /// How the `run_command` tool treats commands outside its read-only allowlist.
@@ -969,6 +1085,7 @@ impl Default for ToolsConfig {
             calculator: true,
             exchange_rates: true,
             deep_work_effort: None,
+            packs: PacksConfig::default(),
         }
     }
 }
@@ -1154,6 +1271,30 @@ mod tests {
     }
 
     #[test]
+    fn tool_packs_default_and_parse() {
+        let d = Config::default().tools.packs;
+        assert_eq!(d.mode("computer"), Some(PackMode::Always));
+        assert_eq!(d.mode("files_admin"), Some(PackMode::Always));
+        for on_demand in ["control", "finance", "apps"] {
+            assert_eq!(d.mode(on_demand), Some(PackMode::OnDemand), "{on_demand}");
+        }
+        assert_eq!(d.mode("nope"), None);
+        // A partial table keeps the other defaults.
+        let cfg = Config::from_toml(
+            "[tools.packs]
+finance = \"off\"\ncontrol = \"always\"",
+        )
+        .expect("config");
+        assert_eq!(cfg.tools.packs.finance, PackMode::Off);
+        assert_eq!(cfg.tools.packs.control, PackMode::Always);
+        assert_eq!(cfg.tools.packs.apps, PackMode::OnDemand);
+        assert!(Config::from_toml("[tools.packs]\nfinance = \"sometimes\"").is_err());
+        assert!(Config::from_toml("[tools.packs]\nmystery = \"off\"").is_err());
+        let again = Config::from_toml(&cfg.to_toml().expect("toml")).expect("round trip");
+        assert_eq!(again, cfg);
+    }
+
+    #[test]
     fn plugin_tables_keep_their_own_keys_and_round_trip() {
         let text = "[plugins.japanese]\nenabled = true\nvoice = \"x\"\n[plugins.other]\n";
         let cfg = Config::from_toml(text).expect("config");
@@ -1253,6 +1394,22 @@ mod tests {
     }
 
     #[test]
+    fn history_and_context_limits_have_defaults_and_can_be_left_out_of_the_file() {
+        let cfg = Config::default();
+        assert_eq!(cfg.agent.max_history_messages, 80);
+        assert_eq!(cfg.agent.max_history_chars, 60_000);
+        let old: Config = toml::from_str("[agent]\nmax_history_messages = 40\n").unwrap();
+        assert_eq!(old.agent.max_history_chars, 60_000);
+        let profile: ProfileConfig =
+            toml::from_str("provider = \"deepseek\"\nmodel = \"m\"\n").unwrap();
+        assert_eq!(profile.context_tokens, DEFAULT_CONTEXT_TOKENS);
+        assert_eq!(DEFAULT_CONTEXT_TOKENS, 100_000);
+        let big: ProfileConfig =
+            toml::from_str("provider = \"p\"\nmodel = \"m\"\ncontext_tokens = 200000\n").unwrap();
+        assert_eq!(big.context_tokens, 200_000);
+    }
+
+    #[test]
     fn defaults_are_english_only() {
         let cfg = Config::default();
         assert_eq!(cfg.stt.languages, ["en"]);
@@ -1328,6 +1485,58 @@ mod tests {
         assert!(a.use_echo_cancel(), "blank means the default");
         a.output_device = "Speakers".into();
         assert!(!a.use_echo_cancel() && !a.use_barge_in());
+    }
+
+    #[test]
+    fn a_named_headset_gets_barge_in_without_the_echo_canceller() {
+        let mut a = Config::default().audio;
+        assert!(a.headset_barge_in, "on by default");
+        let mode = |a: &AudioConfig, out: Option<&str>| a.headset_barge_in_mode(out);
+        assert!(
+            mode(&a, None).is_err(),
+            "the default devices use the echo unit"
+        );
+        a.input_device = "Logitech USB Headset".into();
+        assert!(!a.use_echo_cancel() && !a.use_barge_in());
+        // Output unset: the system default output decides.
+        assert!(mode(&a, Some("Logitech USB Headset")).is_ok());
+        assert!(
+            mode(&a, Some("MacBook Pro Speakers")).is_err(),
+            "speakers by default"
+        );
+        assert!(mode(&a, None).is_err(), "unknown default output");
+        // Output named.
+        a.output_device = "MacBook Pro Speakers".into();
+        assert!(mode(&a, Some("Logitech USB Headset")).is_err());
+        a.output_device = "Logitech USB Headset".into();
+        assert!(mode(&a, None).is_ok());
+        // Any case, and "headphone" works too.
+        a.input_device = "Jabra HEADPHONES".into();
+        a.output_device = String::new();
+        assert!(mode(&a, Some("Jabra Headphones")).is_ok());
+        // An unknown USB device is only a headset when it is also the output.
+        a.input_device = "USB Audio".into();
+        assert!(mode(&a, Some("Speakers")).is_err());
+        a.output_device = "USB Audio".into();
+        assert!(mode(&a, None).is_ok());
+    }
+
+    #[test]
+    fn headset_barge_in_can_be_turned_off_and_respects_barge_in() {
+        let mut a = Config::default().audio;
+        a.input_device = "Logitech USB Headset".into();
+        let out = Some("Logitech USB Headset");
+        assert!(a.headset_barge_in_mode(out).is_ok());
+        a.headset_barge_in = false;
+        assert!(a.headset_barge_in_mode(out).is_err());
+        a.headset_barge_in = true;
+        a.barge_in = false;
+        assert!(a.headset_barge_in_mode(out).is_err());
+        a.barge_in = true;
+        a.echo_cancel = false;
+        assert!(a.headset_barge_in_mode(out).is_err());
+        let cfg = Config::from_toml("[audio]\nheadset_barge_in = false\n").unwrap();
+        assert!(!cfg.audio.headset_barge_in);
     }
 
     #[test]

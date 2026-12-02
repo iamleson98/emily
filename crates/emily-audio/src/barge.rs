@@ -1,7 +1,9 @@
 //! Barge-in: noticing that the user started talking while Emily is speaking.
 //!
-//! This only works on the echo-cancelled microphone (see [`crate::echo`]): on the plain one the
-//! detector would hear Emily's own voice from the speakers. [`BargeInWatcher`] subscribes to the
+//! This works on the echo-cancelled microphone (see [`crate::echo`]): on the plain one the
+//! detector would hear Emily's own voice from the speakers. The one exception is a headset
+//! ([`BargeInWatcher::start_headset`]): its microphone sits next to the mouth and hears
+//! almost nothing of the earphones, so the plain stream is used with a stricter threshold. [`BargeInWatcher`] subscribes to the
 //! hub and runs a [`BargeInDetector`] over its chunks; the detector is a pure state machine
 //! driven by the chunk timestamps, so it is tested with synthetic frames.
 
@@ -39,6 +41,14 @@ pub(crate) const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// How far back the playback level looks (acoustic delay, the room's tail, the canceller's
 /// lag): the loudest the speakers were over this long is what an echo can still be made of.
 pub const PLAYBACK_WINDOW: Duration = Duration::from_millis(300);
+/// Headset mode: the mic must be louder than this (RMS, about -34 dBFS) to count. A headset
+/// microphone is close to the mouth, so a real voice is far above it, while the faint leak of
+/// the earphones and room noise stay below. Four times the echo-unit floor, because there is
+/// no echo canceller to lean on.
+pub const HEADSET_FLOOR: f32 = 0.02;
+/// Headset mode: smoothed speech needed before it counts. Longer than with the echo unit, so a
+/// cough or a click on the cable does not cut Emily off.
+pub const HEADSET_SPEECH_MS: u32 = 500;
 /// The mic must be quieter than this to never count as the user, whatever the playback does
 /// (RMS, full scale 1.0; about -46 dBFS). Speech quieter than this is not worth interrupting for.
 const ABS_FLOOR: f32 = 0.005;
@@ -135,6 +145,11 @@ pub(crate) struct BargeInDetector<C: SpeechClassifier> {
     user_frames: u32,
     /// The latest playback level seen (for the logs).
     last_playback: f32,
+    /// The level below which nothing counts as the user ([`ABS_FLOOR`], or the stricter
+    /// [`HEADSET_FLOOR`]).
+    floor: f32,
+    /// Smoothed speech needed to fire ([`BARGE_IN_SPEECH_MS`], or [`HEADSET_SPEECH_MS`]).
+    min_speech_ms: u32,
 }
 
 impl<C: SpeechClassifier> BargeInDetector<C> {
@@ -146,7 +161,7 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
     pub(crate) fn with_voice(classifier: C, voice: Option<VoiceGate>) -> Self {
         Self {
             classifier,
-            endpoint: Self::endpointer(),
+            endpoint: Self::endpointer(BARGE_IN_SPEECH_MS),
             pending: Vec::with_capacity(FRAME_SAMPLES + CHUNK_SAMPLES),
             speaking_since: None,
             last_speaking: None,
@@ -170,7 +185,20 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
             user_sum: 0.0,
             user_frames: 0,
             last_playback: 0.0,
+            floor: ABS_FLOOR,
+            min_speech_ms: BARGE_IN_SPEECH_MS,
         }
+    }
+
+    /// For a headset on the plain stream (no echo canceller): a higher level floor and more
+    /// speech needed than with the echo unit.
+    pub(crate) fn headset(mut self) -> Self {
+        self.floor = HEADSET_FLOOR;
+        self.min_speech_ms = HEADSET_SPEECH_MS;
+        // No echo canceller is adapting, so there is nothing to wait out.
+        self.warmup = Duration::ZERO;
+        self.endpoint = Self::endpointer(self.min_speech_ms);
+        self
     }
 
     /// For listening while nothing plays (see [`crate::resume`]): there is no echo to adapt to,
@@ -180,17 +208,17 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
         self
     }
 
-    fn endpointer() -> Endpointer {
+    fn endpointer(min_speech_ms: u32) -> Endpointer {
         Endpointer::new(EndpointConfig {
             // Never ends: the detector is dropped back to idle by the playback stopping.
             end_silence_ms: u32::MAX / 2,
-            min_speech_ms: BARGE_IN_SPEECH_MS,
+            min_speech_ms,
             hangover_ms: HANGOVER_MS,
         })
     }
 
     fn reset(&mut self) {
-        self.endpoint = Self::endpointer();
+        self.endpoint = Self::endpointer(self.min_speech_ms);
         self.pending.clear();
         self.hist.clear();
         self.hist_raw.clear();
@@ -208,9 +236,9 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
     /// echo Emily's playback can have made, with a margin. Without playback, only the floor.
     fn threshold(&self, playback_rms: f32) -> f32 {
         if playback_rms < MIN_PLAYBACK_RMS {
-            ABS_FLOOR
+            self.floor
         } else {
-            ABS_FLOOR.max(MARGIN * self.coupling * playback_rms)
+            self.floor.max(MARGIN * self.coupling * playback_rms)
         }
     }
 
@@ -256,7 +284,7 @@ impl<C: SpeechClassifier> BargeInDetector<C> {
     }
 
     fn log_echo_rejected(&mut self) {
-        if self.echo_logged || self.echo_ms < BARGE_IN_SPEECH_MS {
+        if self.echo_logged || self.echo_ms < self.min_speech_ms {
             return;
         }
         self.echo_logged = true;
@@ -509,6 +537,21 @@ impl BargeInWatcher {
         Self::start_with(sub, link, EarshotClassifier::new(), voice, on_barge_in)
     }
 
+    /// Like [`start`](Self::start), for a headset on the plain stream (no echo canceller):
+    /// `is_speaking` says whether Emily's voice is playing (there is no echo link to ask), and
+    /// the detector is stricter ([`HEADSET_FLOOR`], [`HEADSET_SPEECH_MS`]) because nothing
+    /// removes what the earphones leak into the microphone.
+    pub fn start_headset(
+        hub: &MicHub,
+        is_speaking: impl Fn() -> bool + Send + 'static,
+        voice: Option<VoiceGate>,
+        on_barge_in: impl Fn(BargeIn) + Send + 'static,
+    ) -> Result<BargeInWatcher, AudioError> {
+        let sub = hub.subscribe()?;
+        let detector = BargeInDetector::with_voice(EarshotClassifier::new(), voice).headset();
+        Self::spawn(sub, detector, move || (is_speaking(), 0.0), on_barge_in)
+    }
+
     fn start_with<C: SpeechClassifier + Send + 'static>(
         sub: MicSubscription,
         link: EchoLink,
@@ -516,8 +559,30 @@ impl BargeInWatcher {
         voice: Option<VoiceGate>,
         on_barge_in: impl Fn(BargeIn) + Send + 'static,
     ) -> Result<BargeInWatcher, AudioError> {
+        let detector = BargeInDetector::with_voice(classifier, voice);
+        // Detection only happens while the unit is running and speech plays through it.
+        let probe = move || {
+            let speaking = link.is_active() && link.is_playing();
+            let playback = if speaking {
+                link.recent_playback_rms(PLAYBACK_WINDOW)
+            } else {
+                0.0
+            };
+            (speaking, playback)
+        };
+        Self::spawn(sub, detector, probe, on_barge_in)
+    }
+
+    /// Run `detector` over the subscription on its own thread. `probe` returns whether Emily
+    /// is speaking and how loud her playback was lately.
+    fn spawn<C: SpeechClassifier + Send + 'static>(
+        sub: MicSubscription,
+        detector: BargeInDetector<C>,
+        probe: impl Fn() -> (bool, f32) + Send + 'static,
+        on_barge_in: impl Fn(BargeIn) + Send + 'static,
+    ) -> Result<BargeInWatcher, AudioError> {
         let thread = WatcherThread::spawn("emily-barge-in", move |stop| {
-            watch(sub, link, classifier, voice, stop, on_barge_in);
+            watch(sub, detector, probe, stop, on_barge_in);
         })?;
         Ok(BargeInWatcher { _thread: thread })
     }
@@ -525,13 +590,11 @@ impl BargeInWatcher {
 
 fn watch<C: SpeechClassifier>(
     sub: MicSubscription,
-    link: EchoLink,
-    classifier: C,
-    voice: Option<VoiceGate>,
+    mut detector: BargeInDetector<C>,
+    probe: impl Fn() -> (bool, f32),
     stop: Arc<AtomicBool>,
     on_barge_in: impl Fn(BargeIn),
 ) {
-    let mut detector = BargeInDetector::with_voice(classifier, voice);
     while !stop.load(Ordering::Acquire) {
         let Some(MicChunk { samples, end }) = sub.recv_timeout(POLL) else {
             if sub.is_closed() {
@@ -539,12 +602,7 @@ fn watch<C: SpeechClassifier>(
             }
             continue;
         };
-        let speaking = link.is_active() && link.is_playing();
-        let playback = if speaking {
-            link.recent_playback_rms(PLAYBACK_WINDOW)
-        } else {
-            0.0
-        };
+        let (speaking, playback) = probe();
         if let Some(found) = detector.feed(&samples, end, speaking, playback) {
             on_barge_in(found);
         }
@@ -900,6 +958,52 @@ mod tests {
         );
         // And the user is heard at once over the next reply, after its warm-up.
         assert!(room.run(&mut d, 1500, 0.3, 0.6).is_some());
+    }
+
+    #[test]
+    fn headset_mode_needs_a_louder_and_longer_voice() {
+        // 350 ms of a normal voice fires with the echo unit but not in headset mode.
+        let mut d = BargeInDetector::new(Marker).headset();
+        let mut room = Room::new(0.15);
+        room.run(&mut d, 500, 0.0005, 0.0);
+        assert!(
+            room.run(&mut d, 400, 0.0005, 0.05).is_none(),
+            "400 ms is short of 500"
+        );
+        let mut d = BargeInDetector::new(Marker).headset();
+        let mut room = Room::new(0.15);
+        room.run(&mut d, 500, 0.0005, 0.0);
+        assert!(
+            room.run(&mut d, 700, 0.0005, 0.05).is_some(),
+            "a clear voice fires"
+        );
+    }
+
+    #[test]
+    fn headset_mode_has_no_warm_up() {
+        // Speech from the very first moment of playback counts (no canceller to wait for).
+        let mut d = BargeInDetector::new(Marker).headset();
+        let mut room = Room::new(0.15);
+        assert!(room.run(&mut d, 600, 0.0005, 0.05).is_some());
+        let mut d = BargeInDetector::new(Marker);
+        let mut room = Room::new(0.15);
+        assert!(
+            room.run(&mut d, 600, 0.0005, 0.05).is_none(),
+            "the echo unit still waits"
+        );
+    }
+
+    #[test]
+    fn headset_mode_ignores_a_faint_leak_that_the_echo_unit_floor_would_accept() {
+        // RMS 0.014: above ABS_FLOOR (0.005), below HEADSET_FLOOR (0.02).
+        let mut plain = BargeInDetector::new(Marker);
+        let mut room = Room::new(0.15);
+        room.run(&mut plain, 500, 0.0005, 0.0);
+        assert!(room.run(&mut plain, 800, 0.0005, 0.02).is_some());
+        let mut headset = BargeInDetector::new(Marker).headset();
+        let mut room = Room::new(0.15);
+        room.run(&mut headset, 500, 0.0005, 0.0);
+        assert!(room.run(&mut headset, 2000, 0.0005, 0.02).is_none());
     }
 
     #[test]

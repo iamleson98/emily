@@ -15,6 +15,7 @@ mod look;
 pub mod preview;
 pub mod protocol;
 pub mod settings;
+mod settings_choices;
 pub mod settings_model;
 mod settings_pages;
 mod settings_rows;

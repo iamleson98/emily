@@ -140,13 +140,23 @@ pub struct Consolidator {
     log_retention_days: u32,
     provider: Arc<dyn LlmProvider>,
     model: String,
+    /// The extract profile's reasoning effort (see `emily_memory::extraction_effort`).
+    reasoning_effort: Option<String>,
 }
 
 impl Consolidator {
     /// Run consolidation over a finished conversation. Errors are logged, never returned.
     pub async fn run(&self, history: Vec<Message>) {
         let started = Instant::now();
-        match emily_memory::consolidate(&self.store, &*self.provider, &self.model, &history).await {
+        match emily_memory::consolidate_with(
+            &self.store,
+            &*self.provider,
+            &self.model,
+            self.reasoning_effort.as_deref(),
+            &history,
+        )
+        .await
+        {
             Ok(report) => tracing::info!(
                 added = report.added.len(),
                 updated = report.updated.len(),
@@ -160,6 +170,7 @@ impl Consolidator {
         let step = emily_memory::tidy::LlmStep {
             provider: &*self.provider,
             model: &self.model,
+            reasoning_effort: self.reasoning_effort.as_deref(),
         };
         match emily_memory::tidy::run_if_due(
             &self.store,
@@ -917,6 +928,7 @@ impl Runtime {
                 languages: self.cfg.stt.languages.clone(),
                 vocabulary: Vec::new(),
                 previous_text: None,
+                prefer: None,
                 beam_size: self.cfg.stt.beam_size,
                 cancel: None,
             };
@@ -972,7 +984,9 @@ fn microphone_hub(cfg: &Config, previous: Option<MicHub>) -> MicHub {
     let device = Some(cfg.audio.input_device.clone()).filter(|d| !d.trim().is_empty());
     match previous {
         Some(hub) => {
-            hub.set_device(device);
+            // Off the caller: reopening the microphone can block for seconds (see `hub_worker`).
+            let h = hub.clone();
+            drop(crate::hub_worker::submit(move || h.set_device(device)));
             hub
         }
         None => MicHub::new(device),
@@ -1064,10 +1078,10 @@ pub async fn open_player(cfg: &Config) -> Result<Player> {
 /// Every phrase a registered tool may speak while it runs, in registration order, for the
 /// phrase cache.
 fn tool_hints(tools: &ToolRegistry) -> Vec<String> {
+    // Also the tools of packs that are not loaded yet: their phrases must be ready when loaded.
     tools
-        .specs()
+        .every_tool()
         .iter()
-        .filter_map(|spec| tools.get(&spec.name))
         .flat_map(|tool| tool.cached_hints())
         .collect()
 }
@@ -1212,6 +1226,10 @@ async fn build_agent(
                         log_retention_days: cfg.memory.log_retention_days,
                         provider,
                         model: profile.model.clone(),
+                        reasoning_effort: emily_memory::extraction_effort(
+                            &profile.provider,
+                            profile.reasoning_effort.as_deref(),
+                        ),
                     }),
                     Err(e) => {
                         tracing::warn!("memory extraction disabled: {e}");

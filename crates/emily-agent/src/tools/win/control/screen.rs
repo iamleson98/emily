@@ -144,6 +144,12 @@ impl Tool for ScreenContext {
         true
     }
 
+    /// The user's own private text: what it says may not leave the machine unasked (see
+    /// [`Tool::egress`]).
+    fn source(&self) -> crate::tools::trust::Source {
+        crate::tools::trust::Source::Private
+    }
+
     async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
         let raw = ps::run(SCRIPT, &[], ps::DEFAULT_TIMEOUT).await?;
         format_context(&raw)

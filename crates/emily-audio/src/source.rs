@@ -95,11 +95,60 @@ pub(crate) trait InputSource: Send + Sync + 'static {
     fn open(&self, selection: &DeviceSelection) -> Result<InputStream, AudioError>;
 }
 
+/// Lets only one opener thread exist at a time.
+///
+/// When CoreAudio stops answering, an opener thread blocks inside `build_stream` for good.
+/// Without this gate every retry added another stuck thread (840 of them overnight). The
+/// ticket lives inside the opener thread, so the gate stays shut for as long as that thread
+/// does, even after `open` gave up waiting for it.
+#[derive(Debug)]
+pub(crate) struct OpenerGate {
+    busy: AtomicBool,
+}
+
+/// Proof that the holder is the one opener thread; dropping it opens the gate again.
+pub(crate) struct OpenerTicket {
+    gate: &'static OpenerGate,
+}
+
+impl OpenerGate {
+    /// A new, open gate.
+    pub(crate) const fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+        }
+    }
+
+    /// Take the gate, or `None` when an earlier opener thread is still alive.
+    pub(crate) fn try_enter(&'static self) -> Option<OpenerTicket> {
+        self.busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| OpenerTicket { gate: self })
+    }
+}
+
+impl Drop for OpenerTicket {
+    fn drop(&mut self) {
+        self.gate.busy.store(false, Ordering::Release);
+    }
+}
+
+/// The one gate for real microphone openers.
+static OPENER: OpenerGate = OpenerGate::new();
+
 /// The real microphone via cpal.
 pub(crate) struct CpalSource;
 
 impl InputSource for CpalSource {
     fn open(&self, selection: &DeviceSelection) -> Result<InputStream, AudioError> {
+        let Some(ticket) = OPENER.try_enter() else {
+            return Err(AudioError::Device(format!(
+                "an earlier attempt to open the microphone is still stuck; {} (check \
+                     System Settings → Sound → Input, or restart coreaudiod)",
+                crate::error::UNRESPONSIVE
+            )));
+        };
         let (data_tx, data_rx) = mpsc::sync_channel::<RawChunk>(POOL);
         let (free_tx, free_rx) = mpsc::sync_channel::<Vec<f32>>(POOL);
         let overruns = Arc::new(AtomicU64::new(0));
@@ -114,14 +163,18 @@ impl InputSource for CpalSource {
         let thread = thread::Builder::new()
             .name("emily-mic-stream".into())
             .spawn(move || {
-                match build_stream(
+                // Held while `build_stream` runs, however long it blocks, and released as
+                // soon as it returns: a running stream must not stop other streams opening.
+                let built = build_stream(
                     &selection,
                     data_tx,
                     free_rx,
                     &pool_tx,
                     stream_overruns,
                     stream_failure,
-                ) {
+                );
+                drop(ticket);
+                match built {
                     Ok((stream, info)) => {
                         let _ = ready_tx.send(Ok(info));
                         // Park until `stop_tx` is dropped or signalled, then drop the stream
@@ -186,9 +239,10 @@ pub(crate) fn wait_ready<T>(
     match rx.recv_timeout(timeout) {
         Ok(r) => r,
         Err(RecvTimeoutError::Timeout) => Err(AudioError::Device(format!(
-            "timed out after {}s opening the microphone; the audio system is not responding \
-             (check System Settings → Sound → Input, or restart coreaudiod)",
-            timeout.as_secs_f32()
+            "timed out after {}s opening the microphone; {} (check System Settings → Sound → \
+             Input, or restart coreaudiod)",
+            timeout.as_secs_f32(),
+            crate::error::UNRESPONSIVE
         ))),
         Err(RecvTimeoutError::Disconnected) => Err(AudioError::Thread(
             "microphone stream thread exited early".into(),
@@ -408,6 +462,62 @@ fn build_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_opener_at_a_time_until_its_ticket_is_dropped() {
+        static GATE: OpenerGate = OpenerGate::new();
+        let first = GATE.try_enter().expect("the gate starts open");
+        assert!(GATE.try_enter().is_none(), "a second opener is refused");
+        assert!(GATE.try_enter().is_none(), "and again");
+        drop(first);
+        assert!(GATE.try_enter().is_some(), "the gate reopens afterwards");
+    }
+
+    #[test]
+    fn a_ticket_released_after_the_build_lets_a_second_stream_open_while_the_first_runs() {
+        static GATE: OpenerGate = OpenerGate::new();
+        // Each "stream" holds the ticket while building, drops it, then stays open.
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let stop_rx = Arc::new(Mutex::new(stop_rx));
+        let mut opened = Vec::new();
+        for _ in 0..2 {
+            let ticket = GATE.try_enter().expect("the gate is free between builds");
+            let (up_tx, up_rx) = mpsc::channel::<()>();
+            let stop_rx = Arc::clone(&stop_rx);
+            opened.push((
+                thread::spawn(move || {
+                    drop(ticket); // build_stream returned
+                    let _ = up_tx.send(());
+                    let _ = lock(&stop_rx).recv_timeout(Duration::from_secs(5));
+                }),
+                up_rx,
+            ));
+            // Wait until it is "open" (running) before the next one starts.
+            opened[opened.len() - 1]
+                .1
+                .recv_timeout(Duration::from_secs(2))
+                .expect("stream is up");
+        }
+        drop(stop_tx);
+        for (h, _) in opened {
+            h.join().expect("thread ends");
+        }
+    }
+
+    #[test]
+    fn a_stuck_opener_thread_keeps_the_gate_shut_until_it_ends() {
+        static GATE: OpenerGate = OpenerGate::new();
+        let ticket = GATE.try_enter().expect("open");
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let h = thread::spawn(move || {
+            let _ticket = ticket;
+            let _ = release_rx.recv();
+        });
+        assert!(GATE.try_enter().is_none());
+        drop(release_tx);
+        h.join().expect("thread ends");
+        assert!(GATE.try_enter().is_some());
+    }
 
     #[test]
     fn wait_ready_times_out_with_clear_error() {

@@ -29,6 +29,8 @@ pub const SUPERSEDED_KEEP_DAYS: i64 = 180;
 /// At most this many clusters are sent to the model in one run.
 pub const MAX_LLM_CLUSTERS: usize = 8;
 /// Largest cluster handed to a merge.
+/// How many times the model is asked when its reply is not a JSON object.
+const PARSE_ATTEMPTS: usize = 2;
 const MAX_CLUSTER: usize = 6;
 
 /// What to do and when.
@@ -61,6 +63,8 @@ pub struct LlmStep<'a> {
     pub provider: &'a dyn LlmProvider,
     /// Model name.
     pub model: &'a str,
+    /// The `reasoning_effort` to send (see [`crate::extraction_effort`]); `None` sends none.
+    pub reasoning_effort: Option<&'a str>,
 }
 
 /// One duplicate cluster and what was (or would be) done with it.
@@ -375,16 +379,27 @@ async fn llm_merge(
         system: MERGE_PROMPT.to_string(),
         messages: vec![Message::user_text(prompt)],
         tools: Vec::new(),
-        max_tokens: 600,
+        max_tokens: 1500,
         temperature: Some(0.1),
-        reasoning_effort: None,
+        // Thinking off where supported: it ate the token budget and cut the JSON off.
+        reasoning_effort: step.reasoning_effort.map(str::to_owned),
     };
     let model = request.model.clone();
-    let completion = emily_llm::complete(step.provider, request).await?;
-    emily_llm::log_usage("memory", &model, &completion.usage);
-    let text = completion.message.text();
-    let value = parse_json_object(&text)
-        .ok_or_else(|| MemoryError::InvalidResponse(text.chars().take(200).collect()))?;
+    // One retry when the reply is not a JSON object.
+    let mut value = None;
+    let mut last_text = String::new();
+    for attempt in 1..=PARSE_ATTEMPTS {
+        let completion = emily_llm::complete(step.provider, request.clone()).await?;
+        emily_llm::log_usage("memory", &model, &completion.usage);
+        last_text = completion.message.text();
+        value = parse_json_object(&last_text);
+        if value.is_some() {
+            break;
+        }
+        tracing::warn!(attempt, "tidy merge response was not valid JSON");
+    }
+    let value =
+        value.ok_or_else(|| MemoryError::InvalidResponse(last_text.chars().take(200).collect()))?;
     if value.get("merge").and_then(Value::as_bool) != Some(true) {
         return Ok(None);
     }
@@ -566,5 +581,64 @@ mod tests {
         assert!(store.claim_tidy(now, 7));
         assert!(!store.claim_tidy(now + Duration::days(3), 7));
         assert!(store.claim_tidy(now + Duration::days(8), 7));
+    }
+
+    /// Answers the merge question with canned replies, one per call (the last repeats).
+    struct Canned {
+        replies: Vec<String>,
+        seen: std::sync::Mutex<Vec<ChatRequest>>,
+    }
+
+    impl LlmProvider for Canned {
+        fn stream(
+            &self,
+            request: ChatRequest,
+        ) -> futures::future::BoxFuture<'_, Result<emily_llm::EventStream, emily_llm::LlmError>>
+        {
+            use futures::StreamExt;
+            let mut seen = self.seen.lock().unwrap();
+            let reply = self.replies[seen.len().min(self.replies.len() - 1)].clone();
+            seen.push(request);
+            Box::pin(async move {
+                let events = vec![
+                    Ok(emily_llm::StreamEvent::TextDelta(reply)),
+                    Ok(emily_llm::StreamEvent::Done {
+                        stop_reason: emily_llm::StopReason::EndTurn,
+                        usage: emily_llm::Usage::default(),
+                    }),
+                ];
+                Ok(futures::stream::iter(events).boxed())
+            })
+        }
+
+        fn id(&self) -> &str {
+            "canned"
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merge_reply_that_is_not_json_is_retried_once_without_thinking() {
+        let (_d, store) = open();
+        let a = put(&store, "Likes pho", MemoryKind::Fact, "Eats pho.");
+        let b = put(&store, "Loves pho", MemoryKind::Fact, "Eats pho often.");
+        let good = format!(
+            r#"{{"merge":true,"keep":"{}","title":"Likes pho","content":"Eats pho often."}}"#,
+            a.id
+        );
+        let provider = Canned {
+            replies: vec!["{\"merge\":tr".to_string(), good],
+            seen: Default::default(),
+        };
+        let step = LlmStep {
+            provider: &provider,
+            model: "m",
+            reasoning_effort: Some("none"),
+        };
+        let kept = llm_merge(&store, &step, &[a.clone(), b]).await.unwrap();
+        assert_eq!(kept.as_deref(), Some(a.id.as_str()));
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].reasoning_effort.as_deref(), Some("none"));
+        assert_eq!(seen[0].max_tokens, 1500);
     }
 }

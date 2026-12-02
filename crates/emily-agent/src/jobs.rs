@@ -1,9 +1,9 @@
 //! Background jobs: long work (`deep_work`) that outlives the conversation turn which started it.
 //!
 //! The [`JobRegistry`] is owned by the app's runtime and handed to the tools that start, inspect
-//! and cancel jobs. At most one job runs at a time. A job is stopped only by `cancel_task`, by
-//! its time budget or by app shutdown: never by wake words, turn cancellation or the end of a
-//! conversation. The registry reports changes to one listener (the orchestrator) as
+//! and cancel jobs. Up to [`MAX_JOBS`] jobs run at a time, each of a [`JobKind`]. A job is
+//! stopped only by `cancel_task`, by its time budget or by app shutdown: never by wake words,
+//! turn cancellation or the end of a conversation. The registry reports changes to one listener (the orchestrator) as
 //! [`JobEvent`]s; results that finish while nobody listens are kept and delivered as soon as a
 //! listener is set.
 
@@ -14,12 +14,37 @@ use tokio::sync::{Notify, mpsc::UnboundedSender};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+/// Background jobs that may run at the same time.
+pub const MAX_JOBS: usize = 3;
 /// Finished jobs kept for delivery while nobody listens.
 const MAX_BACKLOG: usize = 8;
 /// How long after its end a job is still mentioned in [`JobRegistry::turn_note`].
 const RECENT_END: Duration = Duration::from_secs(30 * 60);
 /// Files remembered per job (the list is for status messages, not an inventory).
 const MAX_FILES: usize = 200;
+
+/// What a background job does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JobKind {
+    /// Long thinking or writing (`deep_work`).
+    #[default]
+    Work,
+    /// A file download.
+    Download,
+    /// A coding task.
+    Code,
+}
+
+impl JobKind {
+    /// One lower-case word for the model's notes and for `task_status`.
+    pub fn label(self) -> &'static str {
+        match self {
+            JobKind::Work => "work",
+            JobKind::Download => "download",
+            JobKind::Code => "code",
+        }
+    }
+}
 
 /// How a job ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +77,8 @@ impl JobOutcome {
 pub struct FinishedJob {
     /// Job number, unique within the app run.
     pub id: u64,
+    /// What kind of job it was.
+    pub kind: JobKind,
     /// Short name ("chess program").
     pub title: String,
     /// How it ended.
@@ -87,6 +114,8 @@ impl FinishedJob {
 pub struct RunningJob {
     /// Job number.
     pub id: u64,
+    /// What kind of job it is.
+    pub kind: JobKind,
     /// Short name.
     pub title: String,
     /// Time since it started.
@@ -134,6 +163,7 @@ pub enum JobEvent {
 
 struct Running {
     id: u64,
+    kind: JobKind,
     title: String,
     started: Instant,
     files: Vec<String>,
@@ -144,7 +174,8 @@ struct Running {
 
 #[derive(Default)]
 struct State {
-    running: Option<Running>,
+    /// Running jobs, oldest first.
+    running: Vec<Running>,
     last: Option<FinishedJob>,
     next_id: u64,
     listener: Option<UnboundedSender<JobEvent>>,
@@ -176,20 +207,31 @@ impl JobRegistry {
     /// Register a new job. Fails with a message
     /// for the model when a job already runs.
     pub fn start(&self, title: &str) -> Result<JobHandle, String> {
+        self.start_kind(title, JobKind::Work)
+    }
+
+    /// Register a new job of `kind`. Fails with a message for the model when [`MAX_JOBS`] jobs
+    /// already run.
+    pub fn start_kind(&self, title: &str, kind: JobKind) -> Result<JobHandle, String> {
         let mut state = self.0.state();
-        if let Some(running) = &state.running {
+        if state.running.len() >= MAX_JOBS {
+            let names: Vec<String> = state
+                .running
+                .iter()
+                .map(|r| format!("\"{}\" ({})", r.title, r.kind.label()))
+                .collect();
             return Err(format!(
-                "A background task is already running: \"{}\" (started {} ago). Only one runs at \
-                 a time: tell the user, and wait for it to finish or cancel it with cancel_task.",
-                running.title,
-                describe_duration(running.started.elapsed())
+                "{MAX_JOBS} background tasks are already running: {}. Only {MAX_JOBS} run at a \
+                 time: tell the user, and wait for one to finish or cancel one with cancel_task.",
+                names.join(", ")
             ));
         }
         state.next_id += 1;
         let id = state.next_id;
         let cancel = CancellationToken::new();
-        state.running = Some(Running {
+        state.running.push(Running {
             id,
+            kind,
             title: title.to_owned(),
             started: Instant::now(),
             files: Vec::new(),
@@ -209,36 +251,80 @@ impl JobRegistry {
         })
     }
 
-    /// Whether a job is running right now.
+    /// Whether any job is running right now.
     pub fn is_running(&self) -> bool {
-        self.0.state().running.is_some()
+        !self.0.state().running.is_empty()
     }
 
-    /// What is running, or the last result.
+    /// What is running (the oldest job, when several run), or the last result.
     pub fn status(&self) -> JobStatus {
         let state = self.0.state();
-        match &state.running {
-            Some(r) => JobStatus::Running(RunningJob {
-                id: r.id,
-                title: r.title.clone(),
-                elapsed: r.started.elapsed(),
-                files: r.files.clone(),
-                last_progress: r.last_progress.clone(),
-                rounds: r.rounds,
-            }),
+        match state.running.first() {
+            Some(r) => JobStatus::Running(snapshot(r)),
             None => JobStatus::Idle {
                 last: state.last.clone(),
             },
         }
     }
 
-    /// Ask the running job to stop. Returns its title, or `None` when nothing runs. The job
-    /// ends (and is reported as cancelled) a moment later.
+    /// Every running job, oldest first.
+    pub fn running_jobs(&self) -> Vec<RunningJob> {
+        self.0.state().running.iter().map(snapshot).collect()
+    }
+
+    /// The job that finished most recently, if any.
+    pub fn last_finished(&self) -> Option<FinishedJob> {
+        self.0.state().last.clone()
+    }
+
+    /// Ask every running job to stop (app shutdown). Returns the title of the oldest, or `None`
+    /// when nothing runs. The jobs end (and are reported as cancelled) a moment later.
     pub fn cancel(&self) -> Option<String> {
         let state = self.0.state();
-        let running = state.running.as_ref()?;
-        running.cancel.cancel();
-        Some(running.title.clone())
+        for r in &state.running {
+            r.cancel.cancel();
+        }
+        state.running.first().map(|r| r.title.clone())
+    }
+
+    /// Ask one running job to stop: the one whose title matches `title` (ignoring case; a part
+    /// of the title is enough when only one job matches), or, with no title, the only running
+    /// job.
+    pub fn cancel_one(&self, title: Option<&str>) -> CancelResult {
+        let state = self.0.state();
+        if state.running.is_empty() {
+            return CancelResult::NothingRunning;
+        }
+        let wanted = title
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty());
+        let matches: Vec<&Running> = match &wanted {
+            None => state.running.iter().collect(),
+            Some(w) => {
+                let exact: Vec<&Running> = state
+                    .running
+                    .iter()
+                    .filter(|r| r.title.to_lowercase() == *w)
+                    .collect();
+                if exact.is_empty() {
+                    state
+                        .running
+                        .iter()
+                        .filter(|r| r.title.to_lowercase().contains(w.as_str()))
+                        .collect()
+                } else {
+                    exact
+                }
+            }
+        };
+        match matches.as_slice() {
+            [one] => {
+                one.cancel.cancel();
+                CancelResult::Cancelled(one.title.clone())
+            }
+            [] => CancelResult::NotFound(titles(&state.running)),
+            many => CancelResult::Ambiguous(many.iter().map(|r| label(r)).collect()),
+        }
     }
 
     /// Receive [`JobEvent`]s from now on (replacing any earlier listener). Results that
@@ -257,7 +343,7 @@ impl JobRegistry {
             let notified = self.0.idle.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.0.state().running.is_none() {
+            if self.0.state().running.is_empty() {
                 return;
             }
             notified.await;
@@ -266,7 +352,7 @@ impl JobRegistry {
 
     fn set_rounds(&self, id: u64, rounds: u32) {
         let mut state = self.0.state();
-        if let Some(running) = state.running.as_mut().filter(|r| r.id == id) {
+        if let Some(running) = state.running.iter_mut().find(|r| r.id == id) {
             running.rounds = rounds;
         }
     }
@@ -275,22 +361,44 @@ impl JobRegistry {
     /// what ended in the last [`RECENT_END`]. `None` when there is nothing worth saying. It is
     /// the model's source of truth about jobs, so it never has to guess from memory.
     pub fn turn_note(&self) -> Option<String> {
-        match self.status() {
-            JobStatus::Running(job) => Some(format!(
+        let running = self.running_jobs();
+        match running.as_slice() {
+            [] => match self.last_finished() {
+                Some(job) if job.finished_at.elapsed() < RECENT_END => {
+                    Some(format!("{}.", job.headline()))
+                }
+                _ => None,
+            },
+            [job] => Some(format!(
                 "{}, {} file(s) written.",
                 job.headline(),
                 job.files.len()
             )),
-            JobStatus::Idle { last: Some(job) } if job.finished_at.elapsed() < RECENT_END => {
-                Some(format!("{}.", job.headline()))
+            jobs => {
+                let items: Vec<String> = jobs
+                    .iter()
+                    .map(|j| {
+                        format!(
+                            "\"{}\" ({}), {} so far, {} file(s) written",
+                            j.title,
+                            j.kind.label(),
+                            describe_duration(j.elapsed),
+                            j.files.len()
+                        )
+                    })
+                    .collect();
+                Some(format!(
+                    "{} background tasks ARE running: {}.",
+                    jobs.len(),
+                    items.join("; ")
+                ))
             }
-            JobStatus::Idle { .. } => None,
         }
     }
 
     fn report(&self, id: u64, files: Option<Vec<String>>, message: Option<String>) {
         let mut state = self.0.state();
-        let Some(running) = state.running.as_mut().filter(|r| r.id == id) else {
+        let Some(running) = state.running.iter_mut().find(|r| r.id == id) else {
             return;
         };
         if let Some(mut files) = files {
@@ -305,14 +413,13 @@ impl JobRegistry {
 
     fn finish(&self, id: u64, outcome: JobOutcome, summary: String) {
         let mut state = self.0.state();
-        if !state.running.as_ref().is_some_and(|r| r.id == id) {
-            return;
-        }
-        let Some(running) = state.running.take() else {
+        let Some(at) = state.running.iter().position(|r| r.id == id) else {
             return;
         };
+        let running = state.running.remove(at);
         let job = FinishedJob {
             id,
+            kind: running.kind,
             title: running.title,
             outcome,
             summary,
@@ -336,6 +443,39 @@ impl JobRegistry {
         drop(state);
         self.0.idle.notify_waiters();
     }
+}
+
+/// What [`JobRegistry::cancel_one`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelResult {
+    /// The job with this title was asked to stop.
+    Cancelled(String),
+    /// No job runs.
+    NothingRunning,
+    /// No running job has this title; holds the running ones ("title" (kind)).
+    NotFound(Vec<String>),
+    /// More than one job fits; holds those ("title" (kind)).
+    Ambiguous(Vec<String>),
+}
+
+fn snapshot(r: &Running) -> RunningJob {
+    RunningJob {
+        id: r.id,
+        kind: r.kind,
+        title: r.title.clone(),
+        elapsed: r.started.elapsed(),
+        files: r.files.clone(),
+        last_progress: r.last_progress.clone(),
+        rounds: r.rounds,
+    }
+}
+
+fn label(r: &Running) -> String {
+    format!("\"{}\" ({})", r.title, r.kind.label())
+}
+
+fn titles(running: &[Running]) -> Vec<String> {
+    running.iter().map(label).collect()
 }
 
 fn notify(state: &State, event: JobEvent) {
@@ -420,16 +560,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_job_at_a_time() {
+    fn up_to_three_jobs_run_and_a_fourth_is_refused() {
         let jobs = JobRegistry::new();
         let first = jobs.start("chess program").unwrap();
+        let _second = jobs.start_kind("big file", JobKind::Download).unwrap();
+        let _third = jobs.start_kind("fix tests", JobKind::Code).unwrap();
         let err = jobs.start("todo app").err().unwrap();
         assert!(
-            err.contains("chess program") && err.contains("cancel_task"),
+            err.contains("chess program")
+                && err.contains("(download)")
+                && err.contains("cancel_task"),
             "{err}"
         );
+        assert_eq!(jobs.running_jobs().len(), MAX_JOBS);
         first.finish(JobOutcome::Done, "ok".into());
+        assert!(jobs.is_running(), "two jobs are still running");
         assert!(jobs.start("todo app").is_ok());
+    }
+
+    #[test]
+    fn jobs_have_distinct_ids_and_kinds() {
+        let jobs = JobRegistry::new();
+        let _a = jobs.start("a").unwrap();
+        let _b = jobs.start_kind("b", JobKind::Code).unwrap();
+        let running = jobs.running_jobs();
+        assert_ne!(running[0].id, running[1].id);
+        assert_eq!(
+            (running[0].kind, running[1].kind),
+            (JobKind::Work, JobKind::Code)
+        );
+    }
+
+    #[test]
+    fn cancel_one_picks_by_title_or_the_only_job() {
+        let jobs = JobRegistry::new();
+        assert_eq!(jobs.cancel_one(None), CancelResult::NothingRunning);
+        let only = jobs.start("chess program").unwrap();
+        assert_eq!(
+            jobs.cancel_one(None),
+            CancelResult::Cancelled("chess program".into())
+        );
+        assert!(only.cancel_token().is_cancelled());
+        let other = jobs
+            .start_kind("chess download", JobKind::Download)
+            .unwrap();
+        // Two jobs and no title: ask which.
+        let CancelResult::Ambiguous(list) = jobs.cancel_one(None) else {
+            panic!("ambiguous");
+        };
+        assert_eq!(list.len(), 2);
+        // A part of the title that fits both is still ambiguous; a longer one is not.
+        assert!(matches!(
+            jobs.cancel_one(Some("chess")),
+            CancelResult::Ambiguous(_)
+        ));
+        assert!(!other.cancel_token().is_cancelled());
+        assert_eq!(
+            jobs.cancel_one(Some("CHESS DOWN")),
+            CancelResult::Cancelled("chess download".into())
+        );
+        assert!(other.cancel_token().is_cancelled());
+        assert!(
+            matches!(jobs.cancel_one(Some("nothing like it")), CancelResult::NotFound(l) if l.len() == 2)
+        );
+    }
+
+    #[test]
+    fn the_turn_note_lists_every_running_job() {
+        let jobs = JobRegistry::new();
+        let _a = jobs.start("report").unwrap();
+        let _b = jobs.start_kind("movie", JobKind::Download).unwrap();
+        let note = jobs.turn_note().unwrap();
+        assert!(note.starts_with("2 background tasks ARE running"), "{note}");
+        assert!(
+            note.contains("\"report\" (work)") && note.contains("\"movie\" (download)"),
+            "{note}"
+        );
     }
 
     #[test]

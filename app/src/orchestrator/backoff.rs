@@ -3,7 +3,8 @@
 //! A denied microphone does not fix itself: retrying every 30 seconds forever would be noise in
 //! the log and a needless stream open each time, so the delay grows (30 s, 2 min, 10 min) and
 //! stays at the last step. A failed model download backs off too (the network may be down for
-//! a while). Anything else keeps the short delay: it is usually a headset being plugged in.
+//! a while). Anything else keeps the short delay (usually a headset being plugged in), but a
+//! wedged audio system (`Stuck`) grows too and must not be hammered all night.
 //! The counters start over when the user changes something (the mode, the config) or when the
 //! failure has demonstrably gone away.
 
@@ -16,18 +17,22 @@ pub enum Failure {
     Permission,
     /// The model could not be downloaded.
     Download,
-    /// Anything else (no input device, the stream died).
+    /// Anything else (no input device, the stream died): retried at a flat 30 s, because it is
+    /// usually a headset being plugged in.
     Other,
+    /// The audio system is not answering (an open timed out or is still stuck): backs off.
+    Stuck,
 }
 
 impl Failure {
-    const COUNT: usize = 3;
+    const COUNT: usize = 4;
 
     fn index(self) -> usize {
         match self {
             Failure::Permission => 0,
             Failure::Download => 1,
             Failure::Other => 2,
+            Failure::Stuck => 3,
         }
     }
 
@@ -45,10 +50,18 @@ impl Failure {
             Duration::from_secs(5 * 60),
         ];
         const OTHER: [Duration; 1] = [Duration::from_secs(30)];
+        // A wedged audio system (CoreAudio not answering): a retry every 30 s for hours piled
+        // up stuck threads, so this one grows.
+        const STUCK: [Duration; 3] = [
+            Duration::from_secs(30),
+            Duration::from_secs(2 * 60),
+            Duration::from_secs(10 * 60),
+        ];
         match self {
             Failure::Permission => &PERMISSION,
             Failure::Download => &DOWNLOAD,
             Failure::Other => &OTHER,
+            Failure::Stuck => &STUCK,
         }
     }
 }
@@ -114,11 +127,20 @@ mod tests {
     }
 
     #[test]
-    fn other_failures_keep_the_short_delay() {
+    fn a_missing_device_stays_at_thirty_seconds() {
         let mut b = Backoff::default();
         for _ in 0..5 {
             assert_eq!(secs(b.next_delay(Failure::Other)), 30);
         }
+    }
+
+    #[test]
+    fn a_stuck_audio_system_backs_off_to_ten_minutes_and_resets_on_success() {
+        let mut b = Backoff::default();
+        let delays: Vec<u64> = (0..5).map(|_| secs(b.next_delay(Failure::Stuck))).collect();
+        assert_eq!(delays, vec![30, 120, 600, 600, 600]);
+        b.clear(Failure::Stuck);
+        assert_eq!(secs(b.next_delay(Failure::Stuck)), 30);
     }
 
     #[test]
@@ -146,7 +168,12 @@ mod tests {
 
     #[test]
     fn every_schedule_is_non_empty_and_never_decreases() {
-        for kind in [Failure::Permission, Failure::Download, Failure::Other] {
+        for kind in [
+            Failure::Permission,
+            Failure::Download,
+            Failure::Other,
+            Failure::Stuck,
+        ] {
             let s = kind.schedule();
             assert!(!s.is_empty());
             assert!(s.windows(2).all(|w| w[0] <= w[1]), "{kind:?}");

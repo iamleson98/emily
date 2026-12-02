@@ -126,11 +126,13 @@ fn tidy_cmd(store: &MemoryStore, ctx: &Ctx, dry_run: bool, no_llm: bool) -> Resu
         Some((
             build_provider(&cfg, &profile.provider)?,
             profile.model.clone(),
+            emily_memory::extraction_effort(&profile.provider, profile.reasoning_effort.as_deref()),
         ))
     };
-    let step = provider.as_ref().map(|(p, model)| LlmStep {
+    let step = provider.as_ref().map(|(p, model, effort)| LlmStep {
         provider: &**p,
         model,
+        reasoning_effort: effort.as_deref(),
     });
     let report = runtime.block_on(tidy::run(store, log.as_ref(), step, &opts))?;
     store.claim_tidy(opts.now, 0); // record the run so the automatic weekly pass waits

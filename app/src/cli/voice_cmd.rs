@@ -71,6 +71,7 @@ pub async fn transcribe(ctx: &Ctx, args: TranscribeArgs) -> Result<()> {
         languages: cfg.stt.languages.clone(),
         vocabulary: stt_vocabulary(&cfg, None),
         previous_text: None,
+        prefer: None,
         beam_size: cfg.stt.beam_size,
         cancel: None,
     };

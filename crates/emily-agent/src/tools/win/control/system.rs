@@ -90,6 +90,10 @@ pub struct OpenUrl;
 
 #[async_trait]
 impl Tool for OpenUrl {
+    fn egress(&self) -> bool {
+        true
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "open_url".into(),

@@ -35,10 +35,12 @@ mod wasapi_aec;
 mod wasapi_glue;
 mod wav;
 
-pub use barge::{BARGE_IN_SPEECH_MS, BARGE_IN_WARMUP, BargeIn, BargeInWatcher};
+pub use barge::{
+    BARGE_IN_SPEECH_MS, BARGE_IN_WARMUP, BargeIn, BargeInWatcher, HEADSET_FLOOR, HEADSET_SPEECH_MS,
+};
 pub use capture::{Capture, CaptureEvent, CaptureOptions, Utterance};
 pub use cues::{Cue, synthesize_cue};
-pub use devices::{list_input_devices, list_output_devices};
+pub use devices::{default_output_name, list_input_devices, list_output_devices};
 pub use echo::EchoLink;
 pub use error::AudioError;
 pub use hub::{CHUNK_SAMPLES as MIC_CHUNK_SAMPLES, MicChunk, MicFeeder, MicHub, MicSubscription};

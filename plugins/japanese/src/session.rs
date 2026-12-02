@@ -5,26 +5,34 @@
 //! plugin reads it for [`note`](Shared::note) and [`listen_policy`](Shared::listen_policy), so
 //! the listening policy and the note always agree with what the tool did.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::NaiveDate;
 use emily_plugin::{Card, CardSink, ListenPolicy, TurnInput, TurnReply};
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::content::{Pack, Vocab};
-use crate::drill::{Drill, DrillItem, Kind, Step};
-use crate::heard::{Heard, classify};
+use crate::content::{Kana, Pack, Vocab};
+use crate::drill::{Drill, DrillItem, Kind, Stage, Step};
+use crate::heard::{Heard, More, classify, is_acknowledgement, max_seconds_for, more_kind};
+use crate::profile::{KnownKana, NOTABLE, Profile};
 use crate::progress::Progress;
 use crate::reading::{Analyzer, word_tones};
-use crate::score::Checker;
+use crate::romaji;
+use crate::rows;
+use crate::saved::Saved;
+use crate::score::{Check, Checker, Limits, Verdict};
 
 /// Most items `start` hands over.
 pub const MAX_START_ITEMS: usize = 8;
 /// Most characters of items `start` hands over (about 800).
 pub const MAX_START_CHARS: usize = 800;
+/// Most due reviews a kana `start` with a `row` mixes in before the row's own kana.
+const MAX_ROW_REVIEWS: usize = 3;
 
 /// What the practice is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Focus {
     /// Vocabulary, in the beginner path.
     Words,
@@ -109,6 +117,26 @@ fn vocab_item(v: &Vocab) -> Item {
     }
 }
 
+/// A kana as an item to practise.
+fn kana_item(k: &Kana) -> Item {
+    Item {
+        key: k.char.clone(),
+        ruby: None,
+        gloss: k.romaji.clone(),
+        line: format!("{} ({})", k.char, k.romaji),
+        drill: DrillItem {
+            key: k.char.clone(),
+            text: k.char.clone(),
+            kana: k.char.clone(),
+            romaji: k.romaji.clone(),
+            meaning: None,
+            hint: crate::hints::shape(&k.char),
+            fresh: false,
+            tones: None,
+        },
+    }
+}
+
 /// What a claimed turn changed, kept so the turn can be taken back (the user carried on
 /// talking before the reply was heard).
 struct Undo {
@@ -118,6 +146,29 @@ struct Undo {
     weak: Vec<String>,
     drill: Option<Drill>,
     pitch_weak: Vec<String>,
+}
+
+/// What the model last put on the card with `show`: the item it is teaching now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    /// As shown.
+    pub text: String,
+    /// Its reading in kana: what a turn is graded against.
+    pub kana: String,
+    /// The shape hint for a kana (or each kana of a short text), when there is one.
+    pub hint: Option<String>,
+}
+
+/// What `start` did.
+#[derive(Debug)]
+pub struct Started {
+    /// The items to hand to the model (empty when a saved drill was picked up again).
+    pub items: Vec<Item>,
+    /// A drill saved earlier the same day was resumed instead of starting a new one.
+    pub resumed: bool,
+    /// Words or phrases were asked for but the learner can read none of them yet: nothing was
+    /// started, kana come first.
+    pub needs_kana: bool,
 }
 
 /// The practice session so far.
@@ -135,6 +186,30 @@ struct State {
     pitch_weak: Vec<String>,
     /// How things were before the last claimed turn was answered.
     undo: Option<Undo>,
+    /// What the recogniser made of the last unclaimed turn, for the model's next note.
+    heard_note: Option<String>,
+    /// The kana row asked for (focus kana only).
+    row: Option<String>,
+    /// What `show` last put on the card.
+    last_shown: Option<Shown>,
+    /// What "more" starts after a drill ended: the focus and the row.
+    next_set: Option<(Focus, Option<String>)>,
+    /// A drill cut off earlier (the conversation ended, or it was paused).
+    saved: Option<Saved>,
+    /// The drill was paused because the learner seemed to be doing something else.
+    paused: bool,
+    /// The drill running now was picked up from `saved`.
+    resumed: bool,
+    /// Teach the shapes of kana before phrases (the learner's preference, from the profile).
+    shapes_first: bool,
+    /// The next note carries the learner line (once, after `start`).
+    profile_pending: bool,
+    /// The items of the set that just ended, for "again" after a drill with no row.
+    last_keys: Vec<String>,
+    /// Practise exactly these kana (set by "again" after a drill with no row).
+    only: Option<Vec<String>>,
+    /// The kana row drill is a review of what was learned: no new kana are added.
+    review: bool,
 }
 
 /// Everything the tool and the plugin share.
@@ -145,6 +220,10 @@ pub struct Shared {
     pub(crate) checker: Arc<dyn Checker>,
     pub(crate) ui: CardSink,
     today: Box<dyn Fn() -> NaiveDate + Send + Sync>,
+    /// Where a cut-off drill is kept (`None` = nowhere, tests).
+    saved_path: Option<PathBuf>,
+    /// Where the learner profile is kept (`None` = nowhere, tests).
+    profile_path: Option<PathBuf>,
     state: Mutex<State>,
 }
 
@@ -166,6 +245,8 @@ impl Shared {
             checker,
             ui,
             today: Box::new(today),
+            saved_path: None,
+            profile_path: None,
             state: Mutex::new(State {
                 focus: None,
                 progress,
@@ -175,8 +256,41 @@ impl Shared {
                 drill: None,
                 pitch_weak: Vec::new(),
                 undo: None,
+                heard_note: None,
+                row: None,
+                last_shown: None,
+                next_set: None,
+                saved: None,
+                paused: false,
+                resumed: false,
+                shapes_first: true,
+                profile_pending: false,
+                review: false,
+                last_keys: Vec::new(),
+                only: None,
             }),
         }
+    }
+
+    /// Keep the learner profile in the file at `path`, and take the saved preference from it.
+    pub fn keeping_profile_at(mut self, path: PathBuf) -> Self {
+        self.state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .shapes_first = Profile::load_preference(&path);
+        self.profile_path = Some(path);
+        self
+    }
+
+    /// Keep a cut-off drill in the file at `path`, and pick up the one already there.
+    pub fn keeping_drill_at(mut self, path: PathBuf) -> Self {
+        let saved = Saved::load(&path);
+        self.state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .saved = saved;
+        self.saved_path = Some(path);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -188,30 +302,77 @@ impl Shared {
         self.lock().focus.is_some()
     }
 
-    /// Switch practice on for `focus` with fresh counters; returns the items to start with
-    /// (at most [`MAX_START_ITEMS`] and [`MAX_START_CHARS`] characters).
-    pub fn start(&self, focus: Focus) -> Vec<Item> {
-        // Reading the words may load VOICEVOX, so do it before taking the lock.
+    /// Switch practice on for `focus` (and, for kana, the `row` asked for) with fresh counters.
+    /// A drill saved earlier the same day for the same focus (and row, when one is given) is
+    /// picked up again; anything else starts fresh and forgets the saved drill. Returns the
+    /// items to hand over (at most [`MAX_START_ITEMS`] and [`MAX_START_CHARS`] characters). A
+    /// drill that runs now is replaced.
+    pub fn start(&self, focus: Focus, row: Option<&str>) -> Started {
+        self.start_with(focus, row, false, None)
+    }
+
+    /// [`Shared::start`]; with `review` a kana row is practised only with kana already started.
+    /// `only` names the kana to practise (a drill with no row, once more).
+    fn start_with(
+        &self,
+        focus: Focus,
+        row: Option<&str>,
+        review: bool,
+        only: Option<Vec<String>>,
+    ) -> Started {
         let mut state = self.lock();
+        // The same focus and row while a drill runs: keep it where it is.
+        let same = state.focus == Some(focus)
+            && row.is_none_or(|r| state.row.as_deref() == Some(r))
+            && state.drill.is_some();
+        if same {
+            state.heard_note = None;
+            state.next_set = None;
+            state.undo = None;
+            if let Some(drill) = state.drill.as_mut() {
+                drill.rewind();
+            }
+            state.resumed = true;
+            return Started {
+                items: Vec::new(),
+                resumed: true,
+                needs_kana: false,
+            };
+        }
+        // Words and phrases need kana the learner can read: with none, kana come first.
+        if focus != Focus::Kana && self.readable_vocab(&state, focus).is_empty() {
+            return Started {
+                items: Vec::new(),
+                resumed: false,
+                needs_kana: true,
+            };
+        }
         state.focus = Some(focus);
+        state.row = row.map(str::to_owned);
+        state.review = review;
+        state.only = only;
+        state.profile_pending = true;
+        state.heard_note = None;
+        state.last_shown = None;
+        state.next_set = None;
+        state.paused = false;
+        state.resumed = false;
+        state.undo = None;
+        state.drill = None;
         state.done = 0;
         state.correct = 0;
         state.weak.clear();
         state.pitch_weak.clear();
-        let mut items = self.items(&state, focus);
-        items.truncate(MAX_START_ITEMS);
-        let mut chars = 0;
-        let mut keep = 0;
-        for item in &items {
-            chars += item.line.chars().count();
-            if keep > 0 && chars > MAX_START_CHARS {
-                break;
-            }
-            keep += 1;
+        if self.resume(&mut state, focus, row) {
+            return Started {
+                items: Vec::new(),
+                resumed: true,
+                needs_kana: false,
+            };
         }
-        items.truncate(keep);
+        self.clear_saved(&mut state);
+        let items = self.first_items(&state, focus, row);
         // With the scorer, words, phrases and kana run as a drill that grades by listening.
-        state.drill = None;
         if focus != Focus::Conversation && self.checker.available() {
             let kind = if focus == Focus::Kana {
                 Kind::Kana
@@ -226,16 +387,236 @@ impl Shared {
                     item.fresh = !state.progress.started(&item.key);
                 }
             }
-            state.undo = None;
-            state.drill = Drill::new(kind, drill_items, self.credit());
+            let confusions = self.contrast_candidates(&state, &items);
+            let set = self.set_name(row, &drill_items);
+            let known = KnownKana::from_progress(&state.progress, self.pack);
+            // A kana brought back only for a contrast, and not due, must not move its box.
+            let today = (self.today)();
+            let practice: Vec<String> = confusions
+                .iter()
+                .map(|(target, _)| target.clone())
+                .filter(|t| state.progress.started(t) && !state.progress.is_due(t, today))
+                .collect();
+            let next = self.next_phrase(&state, set.as_deref(), &drill_items);
+            state.drill = Drill::new(kind, drill_items, self.credit()).map(|drill| {
+                let drill = drill.knowing(known);
+                match kind {
+                    Kind::Kana => drill
+                        .planned(set, confusions)
+                        .practising(practice)
+                        .then(next),
+                    Kind::Word => drill,
+                }
+            });
             self.checker.prewarm();
         }
+        self.save_profile(&state);
+        Started {
+            items,
+            resumed: false,
+            needs_kana: false,
+        }
+    }
+
+    /// What "next" starts after the set `set`, for the end-of-set line: the rest of the row when
+    /// kana are left in it, else the next row that has kana not started (the row `answer_more`
+    /// starts). `None` when there is nothing more to teach.
+    fn next_phrase(&self, state: &State, set: Option<&str>, items: &[DrillItem]) -> Option<String> {
+        let set = set?;
+        let left = |name: &str| {
+            self.pack.hiragana().any(|k| {
+                rows::in_row(name, k)
+                    && !state.progress.started(&k.char)
+                    && !items.iter().any(|i| i.key == k.char)
+            })
+        };
+        if left(set) {
+            return Some("the rest of this row".to_owned());
+        }
+        let mut current = set;
+        while let Some(next) = rows::next_after(current) {
+            if left(next) {
+                return Some(rows::spoken_next(next));
+            }
+            current = next;
+        }
+        None
+    }
+
+    /// The first row after `row`, in teaching order, that still has kana not started.
+    fn next_row_with_new(&self, state: &State, row: &str) -> Option<String> {
+        let mut current = row;
+        while let Some(next) = rows::next_after(current) {
+            if self.has_unstarted(state, next) {
+                return Some(next.to_owned());
+            }
+            current = next;
+        }
+        None
+    }
+
+    /// The kana group a drill is about: the row asked for, or the group of its new kana when they
+    /// all come from one.
+    fn set_name(&self, row: Option<&str>, items: &[DrillItem]) -> Option<String> {
+        if let Some(row) = row {
+            return Some(row.to_owned());
+        }
+        let groups: Vec<String> = items
+            .iter()
+            .filter(|i| i.fresh)
+            .filter_map(|i| self.pack.hiragana().find(|k| k.char == i.key))
+            .map(rows::group_of)
+            .collect();
+        let first = groups.first()?;
+        groups.iter().all(|g| g == first).then(|| first.clone())
+    }
+
+    /// The confusions a drill over `items` may answer with a contrast step: mixed up at least
+    /// [`NOTABLE`] times, a pair worth comparing, the kana asked for is in the drill. Most
+    /// frequent first, each with the kana it was mixed up with.
+    fn contrast_candidates(&self, state: &State, items: &[Item]) -> Vec<(String, DrillItem)> {
+        state
+            .progress
+            .confusions()
+            .into_iter()
+            .filter(|(target, heard, count)| {
+                *count >= NOTABLE
+                    && rows::is_common_pair(target, heard)
+                    && state.progress.started(target)
+                    && state.progress.started(heard)
+                    && items.iter().any(|i| i.key == *target)
+            })
+            .filter_map(|(target, heard, _)| {
+                let other = self.pack.hiragana().find(|k| k.char == heard)?;
+                Some((target, kana_item(other).drill))
+            })
+            .collect()
+    }
+
+    /// The kana the learner has started.
+    pub fn known_kana(&self) -> KnownKana {
+        KnownKana::from_progress(&self.lock().progress, self.pack)
+    }
+
+    /// The learner profile as it stands.
+    fn profile(&self, state: &State) -> Profile {
+        Profile::build(&state.progress, self.pack, state.shapes_first)
+    }
+
+    /// Set whether kana come before phrases: with `false` words and phrases are not held back
+    /// for kana the learner has not started. Saved in the profile. Returns the new profile line.
+    pub fn set_shapes_first(&self, on: bool) -> String {
+        let mut state = self.lock();
+        state.shapes_first = on;
+        self.save_profile(&state);
+        self.profile(&state).line()
+    }
+
+    /// The one-line learner profile, for the model.
+    pub fn profile_line(&self) -> String {
+        self.profile(&self.lock()).line()
+    }
+
+    /// Save the progress and the learner profile.
+    fn persist(&self, state: &State) {
+        if let Err(error) = state.progress.save() {
+            tracing::warn!(%error, "could not save the Japanese progress");
+        }
+        self.save_profile(state);
+    }
+
+    /// Save the learner profile.
+    fn save_profile(&self, state: &State) {
+        if let Some(path) = &self.profile_path {
+            self.profile(state).save(path);
+        }
+    }
+
+    /// The items `start` hands over: the plan for `focus`, cut to the size limits.
+    fn first_items(&self, state: &State, focus: Focus, row: Option<&str>) -> Vec<Item> {
+        let mut items = self.items(state, focus, row);
+        items.truncate(MAX_START_ITEMS);
+        let mut chars = 0;
+        let mut keep = 0;
+        for item in &items {
+            chars += item.line.chars().count();
+            if keep > 0 && chars > MAX_START_CHARS {
+                break;
+            }
+            keep += 1;
+        }
+        items.truncate(keep);
         items
     }
 
-    /// The first line and card of the drill `start` began, if it began one.
+    /// Pick up the saved drill if it is from today, has this focus (and this row, when one is
+    /// asked for) and can still be graded. Returns whether it was.
+    fn resume(&self, state: &mut State, focus: Focus, row: Option<&str>) -> bool {
+        let fits = state.saved.as_ref().is_some_and(|s| {
+            s.focus == focus
+                && s.date == (self.today)()
+                && row.is_none_or(|r| s.row.as_deref() == Some(r))
+        });
+        if !fits || !self.checker.available() {
+            return false;
+        }
+        let Some(saved) = state.saved.take() else {
+            return false;
+        };
+        self.forget_saved_file();
+        let mut drill = saved.drill;
+        drill.rewind();
+        state.row = saved.row;
+        state.drill = Some(drill);
+        state.resumed = true;
+        self.checker.prewarm();
+        true
+    }
+
+    /// Forget the saved drill, in memory and on disk.
+    fn clear_saved(&self, state: &mut State) {
+        state.saved = None;
+        state.paused = false;
+        self.forget_saved_file();
+    }
+
+    fn forget_saved_file(&self) {
+        if let Some(path) = &self.saved_path {
+            Saved::remove(path);
+        }
+    }
+
+    /// Keep `drill` for later, in memory and on disk.
+    fn save_drill(&self, state: &mut State, drill: Drill) {
+        let Some(focus) = state.focus else {
+            return;
+        };
+        let saved = Saved {
+            drill,
+            focus,
+            row: state.row.clone(),
+            date: (self.today)(),
+        };
+        if let Some(path) = &self.saved_path {
+            saved.store(path);
+        }
+        state.saved = Some(saved);
+    }
+
+    /// The first line and card of the drill `start` began (or picked up again), if any.
     pub fn drill_opening(&self) -> Option<(String, Card)> {
-        self.lock().drill.as_ref().map(Drill::opening)
+        let state = self.lock();
+        let drill = state.drill.as_ref()?;
+        Some(if state.resumed {
+            drill.resume_opening()
+        } else {
+            drill.opening()
+        })
+    }
+
+    /// Whether a drill is running.
+    pub fn has_drill(&self) -> bool {
+        self.lock().drill.is_some()
     }
 
     /// The credit the card shows for the Japanese voice.
@@ -244,18 +625,22 @@ impl Shared {
         (!speaker.is_empty()).then(|| format!("VOICEVOX:{speaker}"))
     }
 
-    /// Whether this turn belongs to the running drill (an attempt or a drill command).
+    /// Whether this turn belongs to the running drill (an attempt or a drill command), or, with
+    /// no drill and a finished set behind it, asks for the next set.
     pub fn claims(&self, turn: &TurnInput) -> bool {
         let state = self.lock();
+        let secs = seconds(&turn.audio);
         let Some(drill) = &state.drill else {
-            return false;
+            return state.focus.is_some()
+                && state.next_set.is_some()
+                && secs <= MAX_MORE_SECS
+                && more_kind(&turn.text).is_some();
         };
-        classify(
-            &turn.text,
-            turn.confidence,
-            seconds(&turn.audio),
-            drill.current(),
-        ) != Heard::Other
+        // A rule is only listened to: "okay" or "I understand" belongs to it, not to the model.
+        if drill.stage() == Stage::Rule && is_acknowledgement(&turn.text) {
+            return true;
+        }
+        classify(&turn.text, turn.confidence, secs, drill.current()) != Heard::Other
     }
 
     /// Answer a claimed turn: grade the attempt (blocking: the scorer may load) or act on the
@@ -264,8 +649,10 @@ impl Shared {
         let (heard, item) = {
             let mut state = self.lock();
             state.undo = None;
+            state.heard_note = None;
             let Some(drill) = &state.drill else {
-                return TurnReply::default();
+                drop(state);
+                return self.answer_more(&turn.text);
             };
             let item = drill.current().clone();
             (
@@ -273,12 +660,24 @@ impl Shared {
                 item,
             )
         };
-        let check = match heard {
-            Heard::Attempt => self
-                .checker
-                .check(&turn.audio, &item.kana, item.tones.as_deref()),
-            _ => None,
-        };
+        // A rule is only listened to: there is nothing to grade, so nothing is scored.
+        let rule = self
+            .lock()
+            .drill
+            .as_ref()
+            .is_some_and(|d| d.stage() == Stage::Rule);
+        let scored = !rule
+            && matches!(
+                heard,
+                Heard::Attempt | Heard::Unsure | Heard::CommandOrAttempt(_)
+            );
+        let check = scored
+            .then(|| {
+                self.checker
+                    .check(&turn.audio, &item.kana, item.tones.as_deref())
+            })
+            .flatten();
+        let limits = self.config.strictness.limits();
         let mut state = self.lock();
         let Some(drill) = state.drill.as_mut() else {
             return TurnReply::default();
@@ -298,15 +697,47 @@ impl Shared {
         let Some(drill) = state.drill.as_mut() else {
             return TurnReply::default();
         };
-        let step: Step = match heard {
-            Heard::Command(command) => drill.command(command),
-            _ => drill.attempt(check.as_ref(), &self.config.strictness.limits()),
+        // A one-word command that may be a kana is an attempt if it sounded right.
+        let sounds_right = check.as_ref().is_some_and(|c| {
+            !matches!(c.verdict(&limits), Verdict::Sound(..) | Verdict::Unrelated)
+        });
+        let hide_target = drill.answer_hidden();
+        let (step, attempted): (Step, bool) = match heard {
+            Heard::Command(command) | Heard::CommandOrAttempt(command) if rule => {
+                (drill.command(command), false)
+            }
+            _ if rule => (
+                drill.hear_rule(turn.text.chars().any(char::is_alphanumeric)),
+                false,
+            ),
+            Heard::Command(command) => (drill.command(command), false),
+            Heard::CommandOrAttempt(_) if sounds_right => {
+                (drill.attempt(check.as_ref(), &limits), true)
+            }
+            Heard::CommandOrAttempt(command) => (drill.command(command), false),
+            Heard::Unsure => (drill.unsure(check.as_ref(), &limits), true),
+            _ => (drill.attempt(check.as_ref(), &limits), true),
         };
+        let heard_line = check
+            .as_ref()
+            .filter(|_| attempted)
+            .and_then(|c| miss_line(c, &item, &limits, hide_target));
         if step.finished {
-            state.drill = None;
+            self.finish_drill(&mut state, step.paused);
+        } else if let Some(drill) = state.drill.clone() {
+            // Kept after every step, so a quit or an install loses nothing.
+            self.save_drill(&mut state, drill);
         }
         if let Some((key, correct)) = &step.record {
             self.note_result(&mut state, key, *correct);
+        }
+        if let Some((target, said)) = &step.confusion {
+            state.progress.confuse(target, said);
+            self.persist(&state);
+        }
+        if let Some((target, other)) = &step.settled {
+            state.progress.relieve(target, other);
+            self.persist(&state);
         }
         if let Some(key) = &step.pitch_miss {
             state.pitch_weak.retain(|w| w != key);
@@ -315,7 +746,72 @@ impl Shared {
         TurnReply {
             speech: step.speech,
             card: Some(step.card),
+            heard: heard_line,
         }
+    }
+
+    /// The drill is over. A paused one is kept for later; a finished one is remembered as the
+    /// set "more" repeats.
+    fn finish_drill(&self, state: &mut State, paused: bool) {
+        let drill = state.drill.take();
+        match drill {
+            Some(drill) if paused => {
+                self.save_drill(state, drill);
+                state.paused = true;
+            }
+            _ => {
+                self.clear_saved(state);
+                let row = state
+                    .row
+                    .clone()
+                    .or_else(|| drill.as_ref().and_then(|d| d.set().map(str::to_owned)));
+                state.last_keys = drill.as_ref().map(Drill::keys).unwrap_or_default();
+                state.next_set = state.focus.map(|focus| (focus, row));
+            }
+        }
+    }
+
+    /// After a set: "next"/"more"/"continue" start the next one, "again" or "more practice"
+    /// practise the same row once more, as review. The next set is the rest of the row when it
+    /// has kana left, else the first later row (in teaching order) with kana not started.
+    fn answer_more(&self, said: &str) -> TurnReply {
+        let next = self.lock().next_set.take();
+        let Some((focus, row)) = next else {
+            return TurnReply::default();
+        };
+        let again = more_kind(said) == Some(More::Again);
+        let (row, review, only) = {
+            let state = self.lock();
+            match row {
+                None if again && focus == Focus::Kana && !state.last_keys.is_empty() => {
+                    (None, true, Some(state.last_keys.clone()))
+                }
+                None => (None, false, None),
+                Some(r) if again => (Some(r), true, None),
+                Some(r) if self.has_unstarted(&state, &r) => (Some(r), false, None),
+                Some(r) => (self.next_row_with_new(&state, &r), false, None),
+            }
+        };
+        self.start_with(focus, row.as_deref(), review, only);
+        match self.drill_opening() {
+            Some((speech, card)) => TurnReply {
+                speech,
+                card: Some(card),
+                heard: None,
+            },
+            None => TurnReply {
+                speech: "That's all for today.".to_owned(),
+                card: None,
+                heard: None,
+            },
+        }
+    }
+
+    /// Whether the kana row `row` still has a kana never practised.
+    fn has_unstarted(&self, state: &State, row: &str) -> bool {
+        self.pack
+            .hiragana()
+            .any(|k| rows::in_row(row, k) && !state.progress.started(&k.char))
     }
 
     /// The last claimed turn was taken back before its reply was heard: put the drill, the
@@ -332,16 +828,40 @@ impl Shared {
         state.weak = undo.weak;
         state.drill = undo.drill;
         state.pitch_weak = undo.pitch_weak;
-        if let Err(error) = state.progress.save() {
-            tracing::warn!(%error, "could not save the Japanese progress");
+        // The turn may have ended or paused the drill: it runs again.
+        state.next_set = None;
+        self.clear_saved(&mut state);
+        if let Some(drill) = state.drill.clone() {
+            self.save_drill(&mut state, drill);
         }
+        self.persist(&state);
     }
 
-    /// Switch practice off; returns the one-line summary.
+    /// Switch practice off; returns the one-line summary. A saved drill is forgotten: the
+    /// learner said stop.
     pub fn stop(&self) -> String {
+        self.stop_keeping(false)
+    }
+
+    /// The conversation ended: practice goes, but a drill that was running is kept for the next
+    /// lesson the same day.
+    pub fn end_session(&self) {
+        self.stop_keeping(true);
+    }
+
+    fn stop_keeping(&self, keep_drill: bool) -> String {
         let mut state = self.lock();
         state.undo = None;
-        state.drill = None;
+        state.heard_note = None;
+        state.last_shown = None;
+        state.next_set = None;
+        state.paused = false;
+        match state.drill.take() {
+            Some(drill) if keep_drill => self.save_drill(&mut state, drill),
+            _ if !keep_drill => self.clear_saved(&mut state),
+            _ => {}
+        }
+        state.row = None;
         let was_on = state.focus.take().is_some();
         let summary = match (was_on, state.done) {
             (false, _) => "Practice was not on.".to_owned(),
@@ -365,6 +885,89 @@ impl Shared {
         summary
     }
 
+    /// End only the running drill; practice stays on. Returns a one-line summary.
+    pub fn stop_drill(&self) -> String {
+        let mut state = self.lock();
+        state.undo = None;
+        state.heard_note = None;
+        state.next_set = None;
+        self.clear_saved(&mut state);
+        if state.drill.take().is_none() {
+            return "No drill was running.".to_owned();
+        }
+        format!(
+            "Drill stopped; practice is still on. {} done, {} correct.",
+            state.done, state.correct
+        )
+    }
+
+    /// The model put `shown` on the card: it is what it teaches now, so a drill that runs is
+    /// replaced by it, and the next unclaimed turn is graded against it.
+    /// Returns whether a drill was running: it is saved, and `start` resumes it.
+    pub fn shown(&self, shown: Shown) -> bool {
+        let mut state = self.lock();
+        state.undo = None;
+        state.heard_note = None;
+        state.next_set = None;
+        state.paused = false;
+        let had_drill = state.drill.is_some();
+        if let Some(drill) = state.drill.take() {
+            self.save_drill(&mut state, drill);
+        }
+        state.last_shown = Some(shown);
+        self.checker.prewarm();
+        had_drill
+    }
+
+    /// Look at a turn the drill did not claim. While practice is on and no drill runs, a short
+    /// turn is graded against the item the model last showed and the result is kept for the
+    /// next note: the transcript is English speech-to-text and misreads short Japanese.
+    pub fn hear(&self, turn: &TurnInput) {
+        let shown = {
+            let mut state = self.lock();
+            state.heard_note = None;
+            // Whatever this turn is, a finished set's offer of "more" is over.
+            state.next_set = None;
+            if state.focus.is_none() || state.drill.is_some() {
+                return;
+            }
+            state.last_shown.clone()
+        };
+        let Some(shown) = shown else {
+            return;
+        };
+        // Only a turn that could be an attempt at the shown item is graded: not a sentence.
+        let item = shown_item(&shown);
+        let secs = seconds(&turn.audio);
+        let heard = classify(&turn.text, turn.confidence, secs, &item);
+        if secs > max_seconds_for(&shown.kana) || heard == Heard::Other {
+            return;
+        }
+        // The scorer may load or run for a moment: outside the lock.
+        let Some(check) = self.checker.check(&turn.audio, &shown.kana, None) else {
+            return;
+        };
+        // A bare "Yes." or "Again." may be plain English: say something only if it sounded
+        // right, never "not right" for what was not an attempt.
+        let limits = self.config.strictness.limits();
+        if heard != Heard::Attempt
+            && matches!(
+                check.verdict(&limits),
+                crate::score::ctc::Verdict::Sound(..) | crate::score::ctc::Verdict::Unrelated
+            )
+        {
+            return;
+        }
+        let Some(note) = hear_note(&shown, &check, &limits) else {
+            return;
+        };
+        let mut state = self.lock();
+        // Practice may have ended while listening.
+        if state.focus.is_some() && state.last_shown.as_ref() == Some(&shown) {
+            state.heard_note = Some(note);
+        }
+    }
+
     /// Record how an attempt at `text` went, save the progress, and return the next item, if
     /// any. Pack words are recorded under their written form, so the model may pass the reading.
     pub fn record(&self, text: &str, correct: bool) -> Option<Item> {
@@ -378,17 +981,18 @@ impl Shared {
         };
         let mut state = self.lock();
         state.undo = None;
+        state.next_set = None;
         self.note_result(&mut state, &key, correct);
         let focus = state.focus.unwrap_or(Focus::Words);
-        self.items(&state, focus).into_iter().next()
+        self.items(&state, focus, state.row.as_deref())
+            .into_iter()
+            .next()
     }
 
     /// Save one result and count it in today's session.
     fn note_result(&self, state: &mut State, key: &str, correct: bool) {
         state.progress.record(key, correct, (self.today)());
-        if let Err(error) = state.progress.save() {
-            tracing::warn!(%error, "could not save the Japanese progress");
-        }
+        self.persist(state);
         state.done += 1;
         state.weak.retain(|w| w != key);
         if correct {
@@ -398,18 +1002,13 @@ impl Shared {
         }
     }
 
-    /// What to practise now for `focus`: due items, then new ones.
-    fn items(&self, state: &State, focus: Focus) -> Vec<Item> {
+    /// What to practise now for `focus`: due items, then new ones. `row` only matters for kana.
+    fn items(&self, state: &State, focus: Focus, row: Option<&str>) -> Vec<Item> {
         let today = (self.today)();
         let new_per_day = self.config.new_per_day as usize;
         match focus {
             Focus::Words | Focus::Conversation | Focus::Phrases => {
-                let phrases = focus == Focus::Phrases;
-                let universe: Vec<&Vocab> = self
-                    .pack
-                    .path()
-                    .filter(|v| !phrases || v.pos == "expression")
-                    .collect();
+                let universe = self.readable_vocab(state, focus);
                 let keys: Vec<&str> = universe.iter().map(|v| v.word.as_str()).collect();
                 state
                     .progress
@@ -419,47 +1018,136 @@ impl Shared {
                     .map(vocab_item)
                     .collect()
             }
-            Focus::Kana => {
-                let kana: Vec<_> = self.pack.hiragana().collect();
-                let chars: Vec<&str> = kana.iter().map(|k| k.char.as_str()).collect();
-                let mut keys = state.progress.plan(today, 0, &chars);
-                // New kana: the first unstarted row (cut to fit), then whole rows while they fit.
-                let mut rows: Vec<(&str, Vec<&str>)> = Vec::new();
-                for k in kana.iter().filter(|k| !state.progress.started(&k.char)) {
-                    match rows.last_mut() {
-                        Some((row, chars)) if *row == k.row => chars.push(&k.char),
-                        _ => rows.push((&k.row, vec![&k.char])),
-                    }
-                }
-                let mut first = true;
-                for (_, chars) in rows {
-                    let room = MAX_START_ITEMS.saturating_sub(keys.len());
-                    if room == 0 || (!first && chars.len() > room) {
-                        break;
-                    }
-                    keys.extend(chars.into_iter().take(room).map(str::to_owned));
-                    first = false;
-                }
-                keys.iter()
-                    .filter_map(|key| kana.iter().find(|k| k.char == *key))
-                    .map(|k| Item {
-                        key: k.char.clone(),
-                        ruby: None,
-                        gloss: k.romaji.clone(),
-                        line: format!("{} ({})", k.char, k.romaji),
-                        drill: DrillItem {
-                            key: k.char.clone(),
-                            text: k.char.clone(),
-                            kana: k.char.clone(),
-                            romaji: k.romaji.clone(),
-                            meaning: None,
-                            hint: crate::hints::shape(&k.char),
-                            fresh: false,
-                            tones: None,
-                        },
-                    })
-                    .collect()
+            Focus::Kana => match (&state.only, row) {
+                (Some(keys), _) => keys
+                    .iter()
+                    .filter_map(|key| self.pack.hiragana().find(|k| k.char == *key))
+                    .map(kana_item)
+                    .collect(),
+                (None, Some(row)) => self.row_items(state, row),
+                (None, None) => self.next_row_items(state),
+            },
+        }
+    }
+
+    /// The vocabulary the learner can read: entries whose reading uses only kana they have
+    /// started, in teaching order, but the ones written in such kana (あさ, いえ) first.
+    fn readable_vocab(&self, state: &State, focus: Focus) -> Vec<&'static Vocab> {
+        let known = KnownKana::from_progress(&state.progress, self.pack);
+        let phrases = focus == Focus::Phrases;
+        let mut universe: Vec<&'static Vocab> = self
+            .pack
+            .path()
+            .filter(|v| {
+                (!phrases || v.pos == "expression")
+                    && (!state.shapes_first || known.reads(&v.reading))
+            })
+            .collect();
+        // A stable sort: the teaching order stays inside each half.
+        universe.sort_by_key(|v| !known.reads(&v.word));
+        universe
+    }
+
+    /// The kana whose confusion the next kana lesson should contrast, if one is notable: the
+    /// most frequent mix-up of a pair worth comparing, whose kana has been started.
+    fn top_contrast(&self, state: &State) -> Option<String> {
+        state
+            .progress
+            .confusions()
+            .into_iter()
+            .find(|(target, heard, count)| {
+                *count >= NOTABLE
+                    && rows::is_common_pair(target, heard)
+                    && state.progress.started(target)
+                    && state.progress.started(heard)
+                    && self.pack.is_hiragana(heard)
+            })
+            .map(|(target, _, _)| target)
+    }
+
+    /// Kana with no row asked for: what is due, then the kana of the top confusion (so a
+    /// contrast follows), then the first unstarted row (cut to fit), then whole rows while they
+    /// fit.
+    fn next_row_items(&self, state: &State) -> Vec<Item> {
+        let today = (self.today)();
+        let kana: Vec<_> = self.pack.hiragana().collect();
+        let chars: Vec<&str> = kana.iter().map(|k| k.char.as_str()).collect();
+        let mut keys = state.progress.plan(today, 0, &chars);
+        if let Some(target) = self.top_contrast(state)
+            && !keys.contains(&target)
+            && keys.len() < MAX_START_ITEMS
+        {
+            keys.push(target);
+        }
+        let mut rows: Vec<(String, Vec<&str>)> = Vec::new();
+        for k in kana.iter().filter(|k| !state.progress.started(&k.char)) {
+            let group = rows::group_of(k);
+            match rows.last_mut() {
+                Some((row, chars)) if *row == group => chars.push(&k.char),
+                _ => rows.push((group, vec![&k.char])),
             }
+        }
+        let mut first = true;
+        for (_, chars) in rows {
+            let room = MAX_START_ITEMS.saturating_sub(keys.len());
+            if room == 0 || (!first && chars.len() > room) {
+                break;
+            }
+            keys.extend(chars.into_iter().take(room).map(str::to_owned));
+            first = false;
+        }
+        keys.iter()
+            .filter_map(|key| kana.iter().find(|k| k.char == *key))
+            .map(|k| kana_item(k))
+            .collect()
+    }
+
+    /// Kana of the row `row`: a few due reviews first, then the row's unstarted kana. A row
+    /// that is fully started is practised as review: its due kana first, then the rest.
+    fn row_items(&self, state: &State, row: &str) -> Vec<Item> {
+        let today = (self.today)();
+        let all: Vec<&Kana> = self.pack.hiragana().collect();
+        let chars: Vec<&str> = all.iter().map(|k| k.char.as_str()).collect();
+        let in_row: Vec<&str> = all
+            .iter()
+            .filter(|k| rows::in_row(row, k) && (!state.review || state.progress.started(&k.char)))
+            .map(|k| k.char.as_str())
+            .collect();
+        let mut keys: Vec<String> = state.progress.plan(today, 0, &chars);
+        keys.truncate(MAX_ROW_REVIEWS);
+        let new: Vec<&str> = in_row
+            .iter()
+            .copied()
+            .filter(|c| !state.progress.started(c))
+            .collect();
+        if new.is_empty() {
+            // Nothing new in the row: its due kana first, then the others, as review.
+            let mut review: Vec<String> = state.progress.plan(today, 0, &in_row);
+            review.extend(in_row.iter().map(|c| (*c).to_owned()));
+            keys = review;
+        } else {
+            keys.extend(new.iter().map(|c| (*c).to_owned()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        keys.retain(|k| seen.insert(k.clone()));
+        keys.iter()
+            .filter_map(|key| all.iter().find(|k| k.char == *key).copied())
+            .map(kana_item)
+            .collect()
+    }
+
+    /// Log a mix-up as if it had been heard (tests).
+    #[cfg(test)]
+    pub(crate) fn log_confusion(&self, target: &str, heard: &str) {
+        self.lock().progress.confuse(target, heard);
+    }
+
+    /// The learner has started every hiragana, long ago (tests of words and phrases).
+    #[cfg(test)]
+    pub(crate) fn know_all_kana(&self) {
+        let mut state = self.lock();
+        for kana in self.pack.hiragana() {
+            state.progress.know_for_tests(&kana.char);
         }
     }
 
@@ -471,10 +1159,14 @@ impl Shared {
 
     /// The note for the model's next message while practice is on.
     pub fn note(&self) -> Option<String> {
-        let state = self.lock();
+        let mut state = self.lock();
         let focus = state.focus?;
+        let row = state
+            .row
+            .as_ref()
+            .map_or(String::new(), |row| format!(", row {row}"));
         let mut note = format!(
-            "Japanese practice on ({}). Today: {} done, {} correct",
+            "Japanese practice on ({}{row}). Today: {} done, {} correct",
             focus.name(),
             state.done,
             state.correct
@@ -500,24 +1192,128 @@ impl Shared {
             note.push_str(&format!("; pitch to practise: {}", words.join(", ")));
         }
         note.push('.');
+        // The learner line is in the `start` result; the note repeats it once, then leaves it out.
+        if std::mem::take(&mut state.profile_pending) {
+            note.push(' ');
+            note.push_str(&self.profile(&state).line());
+        }
         if let Some(drill) = &state.drill {
             note.push(' ');
             note.push_str(&drill.note());
+        } else {
+            if state.paused {
+                note.push_str(PAUSED_NOTE);
+            }
+            if let Some(shown) = &state.last_shown {
+                note.push_str(&format!(" Last shown: 「{}」", shown.text));
+                if let Some(hint) = &shown.hint {
+                    note.push_str(&format!(", shape hint: \"{hint}\""));
+                }
+                note.push('.');
+            }
+        }
+        if let Some(heard) = &state.heard_note {
+            note.push(' ');
+            note.push_str(heard);
         }
         Some(note)
     }
 
-    /// How to listen while practising: English and Japanese, and a pause long enough to think.
-    /// While a drill runs (it exists only with the scorer) the attempt is graded from the audio,
-    /// so the app makes the transcript fast and keeps it whatever its confidence; it then reads
-    /// English only, whatever `languages` says.
+    /// How to listen while practising: English and Japanese, a pause long enough to think, and
+    /// a long follow-up window with a spoken nudge. A turn the recogniser is unsure of is kept
+    /// (short Japanese is often heard as doubtful English), so the learner is never told "I
+    /// didn't catch that". While a drill runs (it exists only with the scorer) the attempt is
+    /// graded from the audio, so the app makes the transcript fast and keeps it whatever its
+    /// confidence; it then reads English only, whatever `languages` says.
     pub fn listen_policy(&self) -> Option<ListenPolicy> {
+        let drilling = self.lock().drill.is_some();
         self.is_on().then(|| ListenPolicy {
             languages: Some(vec!["en".to_owned(), "ja".to_owned()]),
             min_end_silence_ms: Some(self.config.pause_ms),
-            audio_graded: self.lock().drill.is_some().then_some(true),
+            audio_graded: drilling.then_some(true),
+            min_follow_up_secs: Some(FOLLOW_UP_SECS),
+            keep_doubtful: Some(true),
+            nudge: Some(if drilling { NUDGE } else { PLAIN_NUDGE }.to_owned()),
         })
     }
+}
+
+/// What is said when the learner has been quiet through a follow-up window.
+const NUDGE: &str = "Take your time. Say \"I don't know\" if you're stuck.";
+
+/// What `shown` is as a drill item, so a turn can be classified against it.
+fn shown_item(shown: &Shown) -> DrillItem {
+    DrillItem {
+        key: shown.text.clone(),
+        text: shown.text.clone(),
+        kana: shown.kana.clone(),
+        romaji: romaji::to_romaji(&shown.kana),
+        meaning: None,
+        hint: None,
+        fresh: false,
+        tones: None,
+    }
+}
+
+/// What is said when nothing is on the card to wait for.
+const PLAIN_NUDGE: &str = "Take your time.";
+
+/// What the model is told after a drill was paused.
+const PAUSED_NOTE: &str = " The drill was paused because the learner seemed to be doing \
+    something else. Ask what they want; japanese start with the same focus resumes it.";
+
+/// The follow-up window while practising: a learner looks at the kana and thinks, and a short
+/// window ended the conversation.
+const FOLLOW_UP_SECS: u32 = 30;
+
+/// The longest turn that can ask for "more" after a set.
+const MAX_MORE_SECS: f32 = 3.0;
+
+/// What to show as the user's words for a missed attempt: `heard: ka · target: ga`. Only a wrong
+/// sound, a wrong length or audio that was no attempt: a right attempt keeps the transcript.
+fn miss_line(
+    check: &Check,
+    item: &DrillItem,
+    limits: &Limits,
+    hide_target: bool,
+) -> Option<String> {
+    if check.heard.is_empty()
+        || !matches!(
+            check.verdict(limits),
+            Verdict::Sound(..) | Verdict::Length(..) | Verdict::Unrelated
+        )
+    {
+        return None;
+    }
+    let heard = romaji::to_romaji(&check.heard);
+    let target = romaji::to_romaji(&item.kana);
+    // A recall has not shown the answer yet: do not give it away.
+    (!heard.trim().is_empty()).then(|| {
+        if hide_target {
+            format!("heard: {heard}")
+        } else {
+            format!("heard: {heard} · target: {target}")
+        }
+    })
+}
+
+/// The note for the model after a turn graded against what it showed. `None` when the audio
+/// was not an attempt at it (the model should not trust the scorer then).
+fn hear_note(shown: &Shown, check: &Check, limits: &Limits) -> Option<String> {
+    let verdict = check.verdict(limits);
+    if verdict == Verdict::Unrelated {
+        return None;
+    }
+    let heard = romaji::to_romaji(&check.heard);
+    let target = romaji::to_romaji(&shown.kana);
+    let result = match verdict {
+        Verdict::Sound(..) => format!(": not right, the sound was {heard} not {target}"),
+        _ => ", sounds right".to_owned(),
+    };
+    Some(format!(
+        "The recogniser checked this turn against 「{}」: heard 「{}」 ({heard}){result}.",
+        shown.text, check.heard
+    ))
 }
 
 /// Seconds of 16 kHz audio.

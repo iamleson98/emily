@@ -11,13 +11,14 @@
 use gpui_kit::prelude::*;
 use gpui_kit::{
     BorderStyle, Bounds, BoxShadow, Context, Corners, Font, FontFallbacks, FontWeight, Hsla,
-    PathBuilder, Pixels, Point, Rgba, ScrollHandle, Window, WindowAppearance, canvas, div, font,
-    linear_color_stop, linear_gradient, point, px, quad, relative, size,
+    PathBuilder, Pixels, Point, Rgba, Role, ScrollHandle, SharedString, Window, WindowAppearance,
+    canvas, div, font, linear_color_stop, linear_gradient, point, px, quad, relative, size,
 };
 
 use super::anim::Look;
 use super::card_view::{self, CardPlan, Heard};
 use super::geometry::{ORB_LEFT, ORB_SIZE, ORB_TOP};
+use super::labels;
 use super::orb::{Shape, scene};
 use super::palette::Palette;
 use super::protocol::Frame;
@@ -66,6 +67,11 @@ pub struct OverlayView {
     look: Look,
     scroll: ScrollHandle,
     inputs: InputSender,
+    /// What the assistant is called (`agent.name`), for the screen-reader labels.
+    name: String,
+    /// The labels, made when the frame changes (not on every redraw).
+    orb_label: SharedString,
+    card_label: Option<SharedString>,
 }
 
 impl OverlayView {
@@ -74,23 +80,45 @@ impl OverlayView {
         frame: Frame,
         look: Look,
         inputs: InputSender,
+        name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         // Light and dark are read when drawing; just draw again when the system switches.
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
-        Self {
+        let mut view = Self {
             frame,
             look,
             scroll: ScrollHandle::new(),
             inputs,
-        }
+            name,
+            orb_label: SharedString::default(),
+            card_label: None,
+        };
+        view.make_labels();
+        view
     }
 
     /// Show another frame.
     pub fn set_frame(&mut self, frame: Frame) {
         self.frame = frame;
+        self.make_labels();
+    }
+
+    /// The assistant was renamed (after a config reload).
+    pub fn set_name(&mut self, name: String) {
+        if self.name != name {
+            self.name = name;
+            self.make_labels();
+        }
+    }
+
+    /// Words for screen readers. Made once per frame: a frame carries a whole sentence, so the
+    /// reader hears it once, not as it is drawn.
+    fn make_labels(&mut self) {
+        self.orb_label = labels::orb_label(&self.frame, &self.name).into();
+        self.card_label = labels::card_label(&self.frame).map(Into::into);
     }
 
     /// Show another moment of the animation.
@@ -118,6 +146,8 @@ impl OverlayView {
         let shapes = scene(&self.look.orb, palette);
         div()
             .id("orb")
+            .role(Role::Button)
+            .aria_label(self.orb_label.clone())
             .mt(px(ORB_TOP as f32))
             .size(px(ORB_SIZE as f32))
             .flex_none()
@@ -238,9 +268,14 @@ impl OverlayView {
                     .child(div().flex_none().child(previous.to_owned())),
             );
         }
+        let sentence = div().id("sentence");
+        // A screen reader announces the line as it changes.
+        let sentence = match self.card_label.clone() {
+            Some(label) => sentence.role(Role::Status).aria_label(label),
+            None => sentence,
+        };
         card.child(
-            div()
-                .id("sentence")
+            sentence
                 .min_h_0()
                 .max_h(px(SENTENCE_MAX_HEIGHT))
                 .overflow_y_scroll()

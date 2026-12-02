@@ -27,7 +27,9 @@
 //!   runs without asking. Commands, messages, screen actions and anything outside the workspace
 //!   ask.
 //!
-//! With trust off every untrusted result is [`Source::Outside`].
+//! With trust off every untrusted result is [`Source::Outside`], except that private text (the
+//! user's files outside the workspace, the clipboard, the screen) stays [`Source::Private`]: it
+//! taints exactly as much, and the egress guard still needs to know it was read.
 
 use super::{Tool, ToolContext};
 
@@ -41,6 +43,10 @@ pub enum Source {
     UserFiles,
     /// The output of a command the user asked for.
     UserCommands,
+    /// Private text from the user's own machine that others may have written into too: the
+    /// clipboard, text on the screen, notes, messages, the calendar. Taints like
+    /// [`Source::Outside`], and counts for the egress guard (see [`Source::is_private`]).
+    Private,
 }
 
 /// How far a result taints the rest of the turn.
@@ -58,10 +64,17 @@ impl Source {
     /// How much a result of this source taints the turn.
     pub fn taint(self) -> Taint {
         match self {
-            Source::Outside => Taint::Outside,
+            Source::Outside | Source::Private => Taint::Outside,
             Source::UserFiles => Taint::UserFiles,
             Source::UserCommands => Taint::Clean,
         }
+    }
+
+    /// Whether the text read is the user's private text, which the egress guard keeps from
+    /// being sent to the network unasked: the user's files outside the workspace, and
+    /// [`Source::Private`] reads.
+    pub fn is_private(self) -> bool {
+        matches!(self, Source::UserFiles | Source::Private)
     }
 }
 
@@ -86,12 +99,10 @@ impl ToolContext {
     /// Whose content the result of this call is, when it is untrusted at all (`None`: it is the
     /// user's own workspace, or the tool does not read anything). The only place that decides.
     pub fn taint_source_of(&self, tool: &dyn Tool, input: &serde_json::Value) -> Option<Source> {
-        tool.untrusted_for(input).then(|| {
-            if self.trust_active() {
-                tool.source()
-            } else {
-                Source::Outside
-            }
+        tool.untrusted_for(input).then(|| match tool.source() {
+            source if self.trust_active() => source,
+            source if source.is_private() => Source::Private,
+            _ => Source::Outside,
         })
     }
 
@@ -163,6 +174,10 @@ pub(crate) fn taint_reason(sources: &[String]) -> String {
         "text on your screen"
     } else if first.contains("clipboard") {
         "your clipboard"
+    } else if first.contains("note") {
+        "your notes"
+    } else if first.contains("calendar") || first.contains("reminder") {
+        "your calendar or reminders"
     } else if first.contains("file") || first.contains("list") || first.contains("read") {
         "a file from outside my workspace"
     } else if first == "run_command" {
@@ -332,7 +347,8 @@ mod tests {
         let on = ctx(true, true);
         // Inside the workspace: the user's own, never taints.
         assert_eq!(on.taint_source_of(&files, &json!({"outside": false})), None);
-        // Outside it: taints, as the user's own file in trust mode, as outside content without.
+        // Outside it: taints, as the user's own file in trust mode, as private text (tainting
+        // as far as outside content) without.
         let outside = json!({"outside": true});
         assert_eq!(
             on.taint_source_of(&files, &outside),
@@ -340,13 +356,18 @@ mod tests {
         );
         assert_eq!(
             ctx(false, true).taint_source_of(&files, &outside),
-            Some(Source::Outside)
+            Some(Source::Private)
         );
         // No user to ask (a sub-agent): trust is not in effect either.
         assert_eq!(
             ctx(true, false).taint_source_of(&files, &outside),
-            Some(Source::Outside)
+            Some(Source::Private)
         );
+        // Private text (the clipboard, the screen) stays private in both modes.
+        let private = Reader(Source::Private);
+        for c in [&on, &ctx(false, true)] {
+            assert_eq!(c.taint_source_of(&private, &outside), Some(Source::Private));
+        }
         assert_eq!(
             on.taint_source_of(&Reader(Source::Outside), &outside),
             Some(Source::Outside)
@@ -365,6 +386,23 @@ mod tests {
             Trust::Tainted("I just read a file from outside my workspace".into())
         );
         assert_eq!(ctx(false, true).trust(), Trust::Off);
+    }
+
+    #[test]
+    fn private_sources_taint_like_outside_content_and_count_for_the_egress_guard() {
+        assert_eq!(Source::Private.taint(), Source::Outside.taint());
+        assert!(Source::Private.is_private() && Source::UserFiles.is_private());
+        assert!(!Source::Outside.is_private() && !Source::UserCommands.is_private());
+        let c = ctx(true, true);
+        assert!(!c.private_read());
+        c.note_taint_from("web", Source::Outside);
+        assert!(!c.private_read());
+        c.note_taint_from("clipboard_read", Source::Private);
+        assert!(c.private_read());
+        assert_eq!(c.private_names(), ["clipboard_read"]);
+        let mut earlier = ctx(true, true);
+        earlier.prior_private = true;
+        assert!(earlier.private_read());
     }
 
     #[test]

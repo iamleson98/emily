@@ -16,6 +16,10 @@ pub enum Cue {
     Error,
     /// A short single low blip: the action was cancelled.
     Cancelled,
+    /// One very soft tick: Emily is still working, the answer is not here yet.
+    Thinking,
+    /// Two tiny rising blips: the last turn was taken back and Emily is still listening.
+    StillListening,
 }
 
 /// Synthesize `cue` as mono `f32` samples; returns `(samples, sample_rate)`.
@@ -38,6 +42,12 @@ pub fn synthesize_cue(cue: Cue) -> (Vec<f32>, u32) {
             buzz(&mut out, 130.0, 90, 0.22);
         }
         Cue::Cancelled => blip(&mut out, 330.0, 70, 0.16),
+        Cue::Thinking => blip(&mut out, 520.0, 40, 0.07),
+        Cue::StillListening => {
+            blip(&mut out, 740.0, 35, 0.10);
+            silence(&mut out, 8);
+            blip(&mut out, 990.0, 35, 0.10);
+        }
     }
     (out, CUE_RATE)
 }
@@ -84,11 +94,13 @@ fn buzz(out: &mut Vec<f32>, freq: f32, ms: u32, volume: f32) {
 mod tests {
     use super::*;
 
-    const ALL: [Cue; 4] = [
+    const ALL: [Cue; 6] = [
         Cue::ListenStart,
         Cue::ListenStop,
         Cue::Error,
         Cue::Cancelled,
+        Cue::Thinking,
+        Cue::StillListening,
     ];
 
     #[test]
@@ -109,6 +121,12 @@ mod tests {
         assert!((100..=140).contains(&ms), "{ms}");
         let (s, rate) = synthesize_cue(Cue::Cancelled);
         assert!(s.len() as u32 * 1000 / rate < 100);
+        // The new cues are shorter and quieter than the others: they must not startle.
+        for cue in [Cue::Thinking, Cue::StillListening] {
+            let (s, rate) = synthesize_cue(cue);
+            assert!(s.len() as u32 * 1000 / rate <= 90, "{cue:?}");
+            assert!(s.iter().all(|v| v.abs() <= 0.11), "{cue:?} is too loud");
+        }
     }
 
     #[test]

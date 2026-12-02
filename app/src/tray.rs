@@ -122,6 +122,12 @@ pub struct TrayModel {
     pub prompt: Option<String>,
     /// The background task's status line ("Working on: chess program, 2 min").
     pub task: Option<String>,
+    /// Wake listening is paused from the menu ("Mute microphone").
+    pub muted: bool,
+    /// What Emily answered last, for "Copy last answer".
+    pub last_answer: Option<String>,
+    /// The "Today: ..." token line.
+    pub usage: String,
 }
 
 /// Everything the menu shows, computed from the model. [`TrayView::refresh`] compares it with
@@ -138,6 +144,14 @@ pub struct Rendered {
     pub tooltip: String,
     /// Which mode carries the checkmark.
     pub checks: [bool; 3],
+    /// The "Mute microphone" checkmark.
+    pub muted: bool,
+    /// Muting means something (Emily is off: nothing opens the microphone anyway).
+    pub can_mute: bool,
+    /// There is an answer to copy.
+    pub can_copy: bool,
+    /// The "Today: ..." token line.
+    pub usage: String,
     /// Which icon to show.
     pub icon: IconKind,
 }
@@ -158,6 +172,9 @@ impl TrayModel {
             name: cfg.agent.display_name().to_owned(),
             prompt: None,
             task: None,
+            muted: false,
+            last_answer: None,
+            usage: String::new(),
         }
     }
 
@@ -173,6 +190,10 @@ impl TrayModel {
             },
             tooltip: self.tooltip(),
             checks: self.mode_checks(),
+            muted: self.muted,
+            can_mute: self.mode != AssistantMode::Off,
+            can_copy: self.last_answer.is_some(),
+            usage: self.usage.clone(),
             icon: self.icon_kind(),
         }
     }
@@ -214,7 +235,10 @@ impl TrayModel {
                     self.notice = None;
                 }
             }
-            UiEvent::LastExchange { user, .. } => self.last = Some(user.clone()),
+            UiEvent::LastExchange { user, assistant } => {
+                self.last = Some(user.clone());
+                self.last_answer = Some(assistant.clone()).filter(|a| !a.trim().is_empty());
+            }
             UiEvent::Notice(text) => self.notice = Some(text.clone()),
             UiEvent::Task(line) => self.task.clone_from(line),
             UiEvent::AssistantDelta(_)
@@ -235,6 +259,9 @@ impl TrayModel {
     fn standing_by_text(&self) -> String {
         match (self.mode, &self.wake) {
             (AssistantMode::Off, _) => format!("{} is off", self.name),
+            (AssistantMode::Wake | AssistantMode::Click, _) if self.muted => {
+                "Microphone muted: click to talk".to_owned()
+            }
             (AssistantMode::Wake, WakeStatus::Listening) => {
                 format!("Listening for \u{201C}{}\u{201D}", self.wake_phrase)
             }
@@ -303,6 +330,19 @@ impl TrayModel {
         }
     }
 
+    /// Problems Emily already knows about, in plain words, for "Something wrong?": the wake
+    /// word being down (with the fix) and unfinished setup.
+    pub fn known_problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let (AssistantMode::Wake, WakeStatus::Unavailable(why)) = (self.mode, &self.wake) {
+            out.push(crate::orchestrator::wake_down::message(why));
+        }
+        if let Some(n) = self.notice.as_deref().filter(|n| is_persistent_notice(n)) {
+            out.push(n.to_owned());
+        }
+        out
+    }
+
     /// Hover text of the icon.
     pub fn tooltip(&self) -> String {
         format!(
@@ -327,12 +367,21 @@ pub(crate) enum MenuAction {
     Talk,
     SetMode(AssistantMode),
     OpenSettings,
+    /// Pause or resume wake-word listening.
+    ToggleMute,
+    /// Put the last answer on the clipboard.
+    CopyAnswer,
+    /// Run the quick health check and open the log folder.
+    Diagnose,
     Quit,
 }
 
 pub(crate) struct MenuIds {
     talk: MenuId,
     modes: [MenuId; 3],
+    mute: MenuId,
+    copy: MenuId,
+    diagnose: MenuId,
     settings: MenuId,
     quit: MenuId,
 }
@@ -342,6 +391,9 @@ impl MenuIds {
         let fixed = [
             (&self.talk, MenuAction::Talk),
             (&self.settings, MenuAction::OpenSettings),
+            (&self.mute, MenuAction::ToggleMute),
+            (&self.copy, MenuAction::CopyAnswer),
+            (&self.diagnose, MenuAction::Diagnose),
             (&self.quit, MenuAction::Quit),
         ];
         fixed
@@ -372,6 +424,9 @@ pub(crate) struct TrayView {
     status: MenuItem,
     last: MenuItem,
     talk: MenuItem,
+    mute: CheckMenuItem,
+    copy: MenuItem,
+    usage: MenuItem,
     mode_items: [CheckMenuItem; 3],
     pub(crate) ids: MenuIds,
     pub(crate) model: TrayModel,
@@ -406,15 +461,21 @@ impl TrayView {
         )
         .context("could not build the Mode menu")?;
         let last = MenuItem::new("No conversation yet", false, None);
+        let mute = CheckMenuItem::new("Mute microphone", true, false, None);
+        let copy = MenuItem::new("Copy last answer", false, None);
+        let usage = MenuItem::new("Today: 0 tokens", false, None);
+        let diagnose = MenuItem::new("Something wrong?", true, None);
         let settings = MenuItem::new("Settings\u{2026}", true, None);
         let quit = MenuItem::new(format!("Quit {}", model.name), true, None);
         let menu = Menu::new();
-        let (sep1, sep2) = (
+        let (sep1, sep2, sep3) = (
+            PredefinedMenuItem::separator(),
             PredefinedMenuItem::separator(),
             PredefinedMenuItem::separator(),
         );
         menu.append_items(&[
-            &status, &talk, &mode_menu, &sep1, &last, &sep2, &settings, &quit,
+            &status, &talk, &mode_menu, &mute, &sep1, &last, &copy, &usage, &sep2, &diagnose,
+            &sep3, &settings, &quit,
         ])
         .context("could not build the tray menu")?;
         let ids = MenuIds {
@@ -424,6 +485,9 @@ impl TrayView {
                 mode_items[1].id().clone(),
                 mode_items[2].id().clone(),
             ],
+            mute: mute.id().clone(),
+            copy: copy.id().clone(),
+            diagnose: diagnose.id().clone(),
             settings: settings.id().clone(),
             quit: quit.id().clone(),
         };
@@ -452,6 +516,9 @@ impl TrayView {
             status,
             last,
             talk,
+            mute,
+            copy,
+            usage,
             mode_items,
             ids,
             model,
@@ -484,6 +551,18 @@ impl TrayView {
             for (item, checked) in self.mode_items.iter().zip(now.checks) {
                 item.set_checked(checked);
             }
+        }
+        if before.is_none_or(|d| d.muted != now.muted) {
+            self.mute.set_checked(now.muted);
+        }
+        if before.is_none_or(|d| d.can_mute != now.can_mute) {
+            self.mute.set_enabled(now.can_mute);
+        }
+        if before.is_none_or(|d| d.can_copy != now.can_copy) {
+            self.copy.set_enabled(now.can_copy);
+        }
+        if before.is_none_or(|d| d.usage != now.usage) {
+            self.usage.set_text(&now.usage);
         }
         if before.is_none_or(|d| d.tooltip != now.tooltip)
             && let Err(e) = self.tray.set_tooltip(Some(now.tooltip.clone()))
@@ -567,6 +646,24 @@ impl TrayView {
         self.refresh();
     }
 
+    /// Show the menu-bar "Mute microphone" state.
+    pub(crate) fn set_muted(&mut self, muted: bool) {
+        self.model.muted = muted;
+        self.refresh();
+    }
+
+    /// Put the checkmark back to what the model says (the menu flips it by itself on a click,
+    /// also when the click was ignored).
+    pub(crate) fn resync_mute(&self) {
+        self.mute.set_checked(self.model.muted);
+    }
+
+    /// Show the token line ("Today: 12.3k tokens").
+    pub(crate) fn set_usage(&mut self, line: String) {
+        self.model.usage = line;
+        self.refresh();
+    }
+
     pub(crate) fn set_config(&mut self, cfg: &Config) {
         self.model.hotkey_label = pretty_hotkey(&cfg.hotkey.key);
         self.model.wake_phrase = title_case(&cfg.assistant.wake_phrase);
@@ -646,6 +743,48 @@ mod tests {
         m.notice = None;
         assert_eq!(m.status_text(), standing_by);
         assert!(affects_tray(&UiEvent::Task(None)));
+    }
+
+    #[test]
+    fn muting_shows_in_the_status_and_the_last_answer_can_be_copied() {
+        let mut m = model(AssistantMode::Wake);
+        m.apply(&UiEvent::Wake(WakeStatus::Listening));
+        assert!(!m.render().can_copy);
+        m.muted = true;
+        assert_eq!(m.status_text(), "Microphone muted: click to talk");
+        assert!(m.render().muted && m.render().can_mute);
+        assert!(!model(AssistantMode::Off).render().can_mute);
+        // Click-only mode still has follow-ups and talking over a reply to mute.
+        let mut click = model(AssistantMode::Click);
+        click.muted = true;
+        assert_eq!(click.status_text(), "Microphone muted: click to talk");
+        m.apply(&UiEvent::LastExchange {
+            user: "hi".into(),
+            assistant: "Hello there".into(),
+        });
+        assert!(m.render().can_copy);
+        assert_eq!(m.last_answer.as_deref(), Some("Hello there"));
+        m.apply(&UiEvent::LastExchange {
+            user: "hi".into(),
+            assistant: "  ".into(),
+        });
+        assert!(!m.render().can_copy);
+    }
+
+    #[test]
+    fn known_problems_name_the_wake_word_and_unfinished_setup() {
+        let mut m = model(AssistantMode::Wake);
+        assert!(m.known_problems().is_empty());
+        m.apply(&UiEvent::Wake(WakeStatus::Unavailable(
+            "no microphone found".into(),
+        )));
+        m.apply(&UiEvent::Notice("Setup needed: a key".into()));
+        let found = m.known_problems();
+        assert_eq!(found.len(), 2);
+        assert!(found[0].contains("Plug in a microphone"), "{found:?}");
+        assert_eq!(found[1], "Setup needed: a key");
+        m.mode = AssistantMode::Click;
+        assert_eq!(m.known_problems().len(), 1);
     }
 
     #[test]

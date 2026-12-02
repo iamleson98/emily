@@ -242,8 +242,10 @@ fn key_status(provider: &ProviderConfig) -> Option<(String, SecretSource)> {
     ))
 }
 
-fn check_provider_keys(cfg: &Config, all: &mut Vec<Check>) -> bool {
-    let mut fast_ok = true;
+/// One check per provider the config uses, without printing; the flag says the provider
+/// serves the fast role.
+fn provider_key_checks(cfg: &Config) -> Vec<(Check, bool)> {
+    let mut out = Vec::new();
     for (provider_id, roles) in provider_roles(cfg) {
         let name = format!(
             "API key: {} ({})",
@@ -273,12 +275,84 @@ fn check_provider_keys(cfg: &Config, all: &mut Vec<Check>) -> bool {
                 ),
             },
         };
-        if check.status == Status::Fail && roles.contains(&"fast") {
+        out.push((check, roles.contains(&"fast")));
+    }
+    out
+}
+
+fn check_provider_keys(cfg: &Config, all: &mut Vec<Check>) -> bool {
+    let mut fast_ok = true;
+    for (check, fast) in provider_key_checks(cfg) {
+        if check.status == Status::Fail && fast {
             fast_ok = false;
         }
         emit(check, all);
     }
     fast_ok
+}
+
+/// The checks that need no microphone, speaker or network: keys, models, folders. The menu's
+/// "Something wrong?" runs these (the full `emily doctor` also makes a paid model request).
+pub fn quick_checks(cfg: &Config) -> Vec<Check> {
+    let mut all: Vec<Check> = provider_key_checks(cfg)
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    if let Ok(models_dir) = emily_core::paths::models_dir() {
+        all.push(check_stt_model(cfg, &models_dir));
+        all.push(check_tts(cfg, &models_dir));
+        all.push(check_wake_word(cfg, &models_dir));
+    }
+    all.push(check_dir_writable("workspace", &cfg.workspace_dir()));
+    all
+}
+
+/// Where to fix a failed check, in words for someone who never opens a terminal.
+fn friendly_fix(check: &Check) -> &'static str {
+    let name = check.name.as_str();
+    if name.starts_with("API key") {
+        "Open Settings > My brain and add the key."
+    } else if name.starts_with("workspace") {
+        "Open Settings > General and choose another workspace folder."
+    } else {
+        // Models and voices come from Setup.
+        "Open Settings > This computer > Run Setup again."
+    }
+}
+
+/// The one most important problem, for a notification (which is cut at a couple of hundred
+/// letters): the first thing Emily already knows about, else the first failed check. When
+/// there is nothing wrong it is the same "No problems found" line as [`report`].
+pub fn headline(checks: &[Check], known: &[String]) -> String {
+    match known.first() {
+        Some(first) => first.clone(),
+        None => report(checks, &[]),
+    }
+}
+
+/// What the "Something wrong?" menu item says: the problems Emily already knows about (the
+/// wake word is down, setup is unfinished), then the first failed check and how to fix it.
+/// Plain words, no commands.
+pub fn report(checks: &[Check], known: &[String]) -> String {
+    let failed: Vec<&Check> = checks.iter().filter(|c| c.status == Status::Fail).collect();
+    let mut parts: Vec<String> = known.to_vec();
+    if let Some(first) = failed.first() {
+        let more = if failed.len() > 1 {
+            format!(" (and {} more)", failed.len() - 1)
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "Problem: {}{more}. {}",
+            first.name,
+            friendly_fix(first)
+        ));
+    }
+    if parts.is_empty() {
+        "No problems found. The log folder is open if you need it.".to_owned()
+    } else {
+        parts.join(" ")
+    }
 }
 
 async fn check_model_request(cfg: &Config, keys_ok: bool) -> Check {
@@ -664,6 +738,33 @@ fn check_finnhub() -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_names_known_problems_and_the_first_failed_check_in_plain_words() {
+        let ok = [Check::pass("config", "x")];
+        assert!(report(&ok, &[]).starts_with("No problems found"));
+        let bad = [
+            Check::pass("config", "x"),
+            Check::fail("speech model", "missing", "run `emily models download x`"),
+            Check::fail("workspace", "read-only", "check permissions"),
+        ];
+        let text = report(&bad, &["Wake word off: no microphone found.".to_owned()]);
+        assert!(text.starts_with("Wake word off: no microphone found. Problem: speech model"));
+        assert!(text.contains("(and 1 more)") && text.contains("Run Setup again"));
+        assert!(!text.contains("emily models"), "no commands: {text}");
+        let key = [Check::fail(
+            "API key: X (fast)",
+            "missing",
+            "run `emily keys`",
+        )];
+        assert!(report(&key, &[]).contains("Settings > My brain"));
+        assert!(report(&ok, &["Setup needed: a key".to_owned()]).starts_with("Setup needed"));
+        // A notification carries one problem: the known one first, else the failed check.
+        let known = ["Wake word is off.".to_owned()];
+        assert_eq!(headline(&bad, &known), "Wake word is off.");
+        assert!(headline(&bad, &[]).starts_with("Problem: speech model"));
+        assert!(headline(&ok, &[]).starts_with("No problems found"));
+    }
 
     #[test]
     fn rendering_marks_and_hints() {

@@ -15,8 +15,13 @@ use std::time::Duration;
 /// sound before the level rises (a soft "h") plus the leading context the spotter wants.
 pub(crate) const PREROLL: Duration = Duration::from_millis(1_000);
 /// How long the gate stays open after the last loud chunk: longer than the pause the spotter
-/// needs after a phrase before it reports it.
-pub(crate) const HOLD: Duration = Duration::from_millis(1_500);
+/// needs after a phrase before it reports it. Kept short so typing or a breath that opened the
+/// gate does not keep the spotter running for long.
+pub(crate) const HOLD: Duration = Duration::from_millis(800);
+/// How much loud audio in a row must be heard before the gate opens. A key click or a breath is
+/// one or two chunks; a spoken phrase is far longer. The [`PREROLL`] replays this lead-in, so
+/// waiting costs the spotter nothing.
+pub(crate) const MIN_LOUD: Duration = Duration::from_millis(60);
 /// How much louder than the noise floor (dB) a chunk must be to open the gate. Speech onsets are
 /// typically 10–30 dB above a room's floor; chunk-to-chunk noise wobbles by 1–3 dB.
 const OPEN_ABOVE_FLOOR_DB: f32 = 6.0;
@@ -37,6 +42,8 @@ pub(crate) struct SoundGate {
     floor_db: f32,
     /// Samples since the last chunk loud enough to open the gate.
     since_loud: usize,
+    /// Samples of loud audio heard in a row (reset by any quiet chunk).
+    loud_run: usize,
     /// Whether at least one chunk has been seen (the first one seeds the floor).
     primed: bool,
 }
@@ -46,6 +53,7 @@ impl Default for SoundGate {
         Self {
             floor_db: FLOOR_MIN_DB,
             since_loud: usize::MAX,
+            loud_run: 0,
             primed: false,
         }
     }
@@ -64,11 +72,18 @@ impl SoundGate {
             self.primed = true;
         }
         let loud = level >= MIN_OPEN_DB && level >= self.floor_db + OPEN_ABOVE_FLOOR_DB;
-        self.since_loud = if loud {
-            0
+        if loud {
+            self.loud_run = self.loud_run.saturating_add(samples.len());
+            // Already open: any loud chunk extends the hold. Closed: it must be sustained.
+            if self.is_open() || self.loud_run as f32 >= MIN_LOUD.as_secs_f32() * SAMPLE_RATE {
+                self.since_loud = 0;
+            } else {
+                self.since_loud = self.since_loud.saturating_add(samples.len());
+            }
         } else {
-            self.since_loud.saturating_add(samples.len())
-        };
+            self.loud_run = 0;
+            self.since_loud = self.since_loud.saturating_add(samples.len());
+        }
         // The floor drops at once to a quieter chunk and rises slowly towards a louder one.
         self.floor_db = if level < self.floor_db {
             level.max(FLOOR_MIN_DB)
@@ -123,15 +138,14 @@ mod tests {
     fn speech_over_the_floor_opens_it_at_once_and_it_holds_after() {
         let mut gate = SoundGate::default();
         run(&mut gate, &tone(-60.0, 3.0));
-        assert!(
-            gate.update(&tone(-35.0, 0.02)[0]),
-            "opens on the first loud chunk"
-        );
+        let onset = run(&mut gate, &tone(-35.0, 0.1));
+        assert!(!onset[0], "one loud chunk is not enough");
+        assert!(onset[2], "open after 60 ms of loud audio");
         // Still open through the pause the spotter waits for after a phrase...
-        let after = run(&mut gate, &tone(-60.0, 1.4));
+        let after = run(&mut gate, &tone(-60.0, 0.7));
         assert!(after.iter().all(|o| *o));
         // ...and closed once the hold has passed.
-        let later = run(&mut gate, &tone(-60.0, 0.5));
+        let later = run(&mut gate, &tone(-60.0, 0.3));
         assert!(!later.last().copied().unwrap_or(true));
     }
 
@@ -139,7 +153,8 @@ mod tests {
     fn a_soft_voice_a_few_db_over_a_quiet_floor_still_opens_it() {
         let mut gate = SoundGate::default();
         run(&mut gate, &tone(-62.0, 5.0));
-        assert!(gate.update(&tone(-55.0, 0.02)[0]), "7 dB over the floor");
+        let open = run(&mut gate, &tone(-55.0, 0.1));
+        assert!(open.last().copied().unwrap_or(false), "7 dB over the floor");
     }
 
     #[test]
@@ -148,13 +163,29 @@ mod tests {
         run(&mut gate, &tone(-70.0, 3.0));
         // A fan at -45 dB: loud at first, then the floor catches up (25 dB at 3 dB/s).
         let fan = run(&mut gate, &tone(-45.0, 15.0));
-        assert!(fan[0]);
+        assert!(fan.iter().take(10).any(|o| *o));
         assert!(
             !fan.last().copied().unwrap_or(true),
             "settles shut over a steady fan"
         );
         // A voice over the fan opens it again.
-        assert!(gate.update(&tone(-30.0, 0.02)[0]));
+        assert!(
+            run(&mut gate, &tone(-30.0, 0.1))
+                .last()
+                .copied()
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn a_click_or_a_breath_does_not_open_it() {
+        let mut gate = SoundGate::default();
+        run(&mut gate, &tone(-60.0, 3.0));
+        // Many short bursts (two chunks, 40 ms) with quiet between: never open.
+        for _ in 0..20 {
+            assert!(run(&mut gate, &tone(-35.0, 0.04)).iter().all(|o| !o));
+            assert!(run(&mut gate, &tone(-60.0, 0.1)).iter().all(|o| !o));
+        }
     }
 
     #[test]
@@ -162,7 +193,8 @@ mod tests {
         let mut gate = SoundGate::default();
         run(&mut gate, &tone(-60.0, 3.0));
         // Two seconds of continuous speech stays open from start to end.
-        assert!(run(&mut gate, &tone(-35.0, 2.0)).iter().all(|o| *o));
+        let spoken = run(&mut gate, &tone(-35.0, 2.0));
+        assert!(spoken[2..].iter().all(|o| *o));
     }
 
     #[test]
@@ -170,6 +202,11 @@ mod tests {
         let mut gate = SoundGate::default();
         let zeros = vec![vec![0.0f32; 320]; 200];
         assert!(run(&mut gate, &zeros).iter().all(|o| !o));
-        assert!(gate.update(&tone(-40.0, 0.02)[0]));
+        assert!(
+            run(&mut gate, &tone(-40.0, 0.1))
+                .last()
+                .copied()
+                .unwrap_or(false)
+        );
     }
 }

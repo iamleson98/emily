@@ -21,6 +21,8 @@ fn main() {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect(),
+        // Optional: PREFER=ja tries Japanese first.
+        prefer: std::env::var("PREFER").ok().filter(|s| !s.is_empty()),
         ..TranscribeOptions::default()
     };
     for wav in &args[3..] {

@@ -18,13 +18,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use emily_core::Config;
 use emily_core::config::AssistantMode;
+use emily_core::{AssistantState, Config};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::future::{Either, select};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
-use gpui_kit::{ActivationPolicy, App, AsyncApp, QuitMode};
+use gpui_kit::{ActivationPolicy, App, AsyncApp, ClipboardItem, QuitMode};
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
@@ -48,6 +48,10 @@ enum ShellMsg {
     Gui(GuiMsg),
     /// Read the config file again and apply it (after the Settings window saved).
     ReloadConfig,
+    /// A one-line message from a helper thread (the health check).
+    Notice(String),
+    /// The "Today: ..." token line, read from the usage log on a helper thread.
+    Usage(String),
 }
 
 /// The sending half of the shell's channel. Cheap to clone; usable from any thread.
@@ -208,7 +212,18 @@ struct Shell {
     cfg: Config,
     /// The orchestrator has loaded everything.
     ready: bool,
+    /// For helper threads to report back.
+    tx: ShellTx,
+    /// The tokio runtime, for helper threads that post notifications.
+    runtime: tokio::runtime::Handle,
+    /// When the token line was last refreshed.
+    usage_read_at: Option<Instant>,
+    /// A refresh that was held back by the throttle is due then.
+    usage_due: Option<Instant>,
 }
+
+/// The token line is read at most this often.
+const USAGE_EVERY: Duration = Duration::from_secs(30);
 
 impl Shell {
     /// Show a one-line message in the menu.
@@ -221,15 +236,18 @@ impl Shell {
     /// The soonest time the loop must run again by itself.
     fn next_wake(&self) -> Option<Instant> {
         let icon = self.view.as_ref().and_then(|v| v.next_frame);
-        match (self.overlay.next_wake(), icon) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [self.overlay.next_wake(), icon, self.usage_due]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Timers: the overlay's deadlines and the next icon frame.
     fn tick(&mut self, now: Instant, cx: &mut App) {
         self.overlay.poll(now, cx);
+        if self.usage_due.is_some_and(|due| now >= due) {
+            self.refresh_usage(now);
+        }
         if let Some(v) = self.view.as_mut() {
             v.tick(now);
         }
@@ -244,6 +262,9 @@ impl Shell {
                 }
                 if matches!(event, UiEvent::Ready) {
                     self.ready = true;
+                }
+                if matches!(event, UiEvent::Ready | UiEvent::State(AssistantState::Idle)) {
+                    self.refresh_usage(now);
                 }
                 self.overlay.handle(&event, now, cx);
                 if let Some(v) = self.view.as_mut() {
@@ -267,6 +288,12 @@ impl Shell {
                 return self.on_action(action, cx);
             }
             ShellMsg::ReloadConfig => self.reload_config(cx),
+            ShellMsg::Notice(text) => self.notice(text),
+            ShellMsg::Usage(line) => {
+                if let Some(v) = self.view.as_mut() {
+                    v.set_usage(line);
+                }
+            }
         }
         Flow::Continue
     }
@@ -316,10 +343,106 @@ impl Shell {
             Some(MenuAction::Talk) => self.talk(),
             Some(MenuAction::SetMode(mode)) => self.set_mode(mode),
             Some(MenuAction::OpenSettings) => self.open_window(GuiKind::Settings, cx),
+            Some(MenuAction::ToggleMute) => self.toggle_mute(),
+            Some(MenuAction::CopyAnswer) => self.copy_answer(cx),
+            Some(MenuAction::Diagnose) => self.diagnose(),
             Some(MenuAction::Quit) => return self.quit(),
             None => {}
         }
         Flow::Continue
+    }
+
+    /// Pause or resume wake-word listening (clicks and the hotkey keep working).
+    fn toggle_mute(&mut self) {
+        if !self.ready {
+            self.starting_notice();
+            // The menu flipped the checkmark by itself; put it back.
+            if let Some(v) = self.view.as_ref() {
+                v.resync_mute();
+            }
+            return;
+        }
+        let Some(muted) = self.view.as_ref().map(|v| !v.model.muted) else {
+            return;
+        };
+        self.inputs.send(Input::Mute(muted));
+        if let Some(v) = self.view.as_mut() {
+            v.set_muted(muted);
+        }
+    }
+
+    /// Put Emily's last answer on the clipboard.
+    fn copy_answer(&mut self, cx: &mut App) {
+        let answer = self.view.as_ref().and_then(|v| v.model.last_answer.clone());
+        if let Some(text) = answer {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.notice("Copied the last answer.".into());
+        }
+    }
+
+    /// "Something wrong?": open the log folder and run the quick health check in the
+    /// background; its verdict appears in the status line.
+    fn diagnose(&mut self) {
+        match emily_core::paths::log_dir() {
+            Ok(dir) => crate::platform::open_detached(&dir, false),
+            Err(e) => tracing::warn!("no log folder: {e}"),
+        }
+        self.notice("Checking\u{2026}".into());
+        let tx = self.tx.clone();
+        let cfg = self.cfg.clone();
+        let known = self
+            .view
+            .as_ref()
+            .map(|v| v.model.known_problems())
+            .unwrap_or_default();
+        let name = self.cfg.agent.display_name().to_owned();
+        let runtime = self.runtime.clone();
+        let spawned = std::thread::Builder::new()
+            .name("quick-check".into())
+            .spawn(move || {
+                let checks = crate::cli::doctor::quick_checks(&cfg);
+                let text = crate::cli::doctor::report(&checks, &known);
+                tx.send(ShellMsg::Notice(text.clone()));
+                // Also as a notification: the menu is closed by now. The notifier spawns on the
+                // runtime, so enter it from this plain thread.
+                let _guard = runtime.enter();
+                // The notification carries only the main problem (it is cut at a few hundred
+                // letters); the menu line has all of it.
+                let short =
+                    crate::ui::truncate_chars(&crate::cli::doctor::headline(&checks, &known), 200);
+                (crate::orchestrator::notify::system())(&name, &short);
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("could not start the health check: {e}");
+        }
+    }
+
+    /// Refresh the "Today: ..." menu line from the usage log, off the main thread.
+    fn refresh_usage(&mut self, now: Instant) {
+        if let Some(at) = self.usage_read_at
+            && now.duration_since(at) < USAGE_EVERY
+        {
+            // One more read when the throttle ends, so the line is not left stale.
+            self.usage_due = Some(at + USAGE_EVERY);
+            return;
+        }
+        self.usage_due = None;
+        self.usage_read_at = Some(now);
+        let Ok(path) = emily_core::usage::default_path() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("usage-read".into())
+            .spawn(move || {
+                let summary = crate::usage_view::load(&path, chrono::Local::now());
+                tx.send(ShellMsg::Usage(crate::usage_view::menu_line(
+                    &summary.today,
+                )));
+            });
+        if let Err(e) = spawned {
+            tracing::debug!("could not read the usage log: {e}");
+        }
     }
 
     /// Start spoken wake-word training (from the Settings window).
@@ -354,6 +477,7 @@ impl Shell {
             self.notice(warning);
         }
         self.overlay.set_enabled(new_cfg.assistant.overlay, cx);
+        self.overlay.set_name(new_cfg.agent.display_name(), cx);
         if let Some(v) = self.view.as_mut() {
             v.set_config(&new_cfg);
         }
@@ -455,6 +579,8 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
     };
 
     let with_tray = !args.no_tray;
+    let shell_tx = tx.clone();
+    let runtime = rt.handle().clone();
     let quit_inputs = inputs.clone();
     let quit_finished = Arc::clone(&finished);
     gpui_kit::application()
@@ -500,12 +626,20 @@ pub fn run(rt: tokio::runtime::Runtime, ctx: Ctx, args: RunArgs) -> Result<()> {
             let shell = Shell {
                 view: view.flatten(),
                 hotkey,
-                overlay: Overlay::new(cfg.assistant.overlay, inputs.clone()),
+                overlay: Overlay::new(
+                    cfg.assistant.overlay,
+                    inputs.clone(),
+                    cfg.agent.display_name().to_owned(),
+                ),
                 gui,
                 inputs,
                 config_path,
                 cfg,
                 ready: false,
+                tx: shell_tx,
+                runtime,
+                usage_read_at: None,
+                usage_due: None,
             };
             // First run (no key, or models missing): the Setup window opens by itself.
             shell.gui.backend().check_first_run();

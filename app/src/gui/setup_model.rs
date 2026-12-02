@@ -866,7 +866,12 @@ impl SetupModel {
                 }
             }
             // The rest belongs to the Settings window.
-            GuiEvent::SettingsInit(_) | GuiEvent::Saved { .. } | GuiEvent::Folder(_) => {}
+            GuiEvent::SettingsInit(_)
+            | GuiEvent::Saved { .. }
+            | GuiEvent::Folder(_)
+            | GuiEvent::Speakers(_)
+            | GuiEvent::AudioRule { .. }
+            | GuiEvent::Usage(_) => {}
         }
         Vec::new()
     }

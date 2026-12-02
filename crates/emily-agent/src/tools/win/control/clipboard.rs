@@ -68,6 +68,12 @@ impl Tool for ClipboardRead {
         true
     }
 
+    /// The user's own private text: what it says may not leave the machine unasked (see
+    /// [`Tool::egress`]).
+    fn source(&self) -> crate::tools::trust::Source {
+        crate::tools::trust::Source::Private
+    }
+
     async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
         let out = ps::run(READ_SCRIPT, &[], TIMEOUT)
             .await

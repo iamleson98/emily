@@ -239,6 +239,17 @@ pub enum GuiEvent {
     ModelsDone(Outcome),
     /// The microphones of this computer.
     Mics(Vec<String>),
+    /// The speakers (output devices) of this computer.
+    Speakers(Vec<String>),
+    /// The audio settings and the system speaker's name, for the "Talk over me" rule.
+    AudioRule {
+        /// The config's audio section.
+        audio: Box<emily_core::config::AudioConfig>,
+        /// The default speaker, when it could be found.
+        default_output: Option<String>,
+    },
+    /// Token use from the usage log, for the Usage page.
+    Usage(crate::usage_view::UsageSummary),
     /// Microphone level, 0 to 1, a few times a second.
     Level(f32),
     /// The microphone check ended.

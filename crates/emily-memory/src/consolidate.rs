@@ -17,8 +17,26 @@ const MAX_OPS: usize = 8;
 const ASSISTANT_TURN_CHARS: usize = 600;
 /// User turns longer than this are truncated.
 const USER_TURN_CHARS: usize = 1500;
-/// Cap on the rendered transcript; the oldest lines are dropped first.
-const TRANSCRIPT_CHARS: usize = 24_000;
+/// Cap on the rendered transcript; the oldest lines are dropped first. The agent's session
+/// archive (`ARCHIVE_MAX_CHARS` in `emily-agent`) is capped at the same size.
+const TRANSCRIPT_CHARS: usize = 60_000;
+
+/// Token budget for the reply (a full set of ops plus the episode).
+const MAX_TOKENS: u32 = 3000;
+/// The reasoning effort to ask for when extracting memories: the extract profile's own when it
+/// has one, else "none" for providers known to accept it (DeepSeek, which thinks by default and
+/// let the thoughts cut the JSON off). Other providers get no `reasoning_effort` at all, since
+/// an unknown value could make them reject the request.
+pub fn extraction_effort(provider: &str, profile_effort: Option<&str>) -> Option<String> {
+    match profile_effort.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(own) => Some(own.to_owned()),
+        None if provider.eq_ignore_ascii_case("deepseek") => Some("none".to_owned()),
+        None => None,
+    }
+}
+
+/// How many times the model is asked when its reply cannot be parsed.
+const PARSE_ATTEMPTS: usize = 2;
 
 /// What a consolidation run changed. Entries are memory titles.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -142,6 +160,17 @@ pub async fn consolidate(
     model: &str,
     transcript: &[Message],
 ) -> Result<ConsolidationReport, MemoryError> {
+    consolidate_with(store, provider, model, Some("none"), transcript).await
+}
+
+/// Like [`consolidate`], with the `reasoning_effort` to send (see [`extraction_effort`]).
+pub async fn consolidate_with(
+    store: &MemoryStore,
+    provider: &dyn LlmProvider,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    transcript: &[Message],
+) -> Result<ConsolidationReport, MemoryError> {
     let Some(rendered) = render_transcript(transcript) else {
         return Ok(ConsolidationReport::default());
     };
@@ -155,16 +184,29 @@ pub async fn consolidate(
             chrono::Local::now().date_naive(),
         ))],
         tools: Vec::new(),
-        max_tokens: 1500,
+        max_tokens: MAX_TOKENS,
         temperature: Some(0.2),
-        reasoning_effort: None,
+        // Thinking off where supported: DeepSeek thinks by default and the thoughts ate the
+        // token budget, which cut the JSON off and lost the whole session's memories.
+        reasoning_effort: reasoning_effort.map(str::to_owned),
     };
     let model = request.model.clone();
-    let completion = emily_llm::complete(provider, request).await?;
-    emily_llm::log_usage("memory", &model, &completion.usage);
-    let text = completion.message.text();
-    let (ops, episode) = parse_response(&text)
-        .ok_or_else(|| MemoryError::InvalidResponse(text.chars().take(200).collect::<String>()))?;
+    // One retry when the reply cannot be read at all (a cut-off reply is already salvaged).
+    let mut parsed = None;
+    let mut last_text = String::new();
+    for attempt in 1..=PARSE_ATTEMPTS {
+        let completion = emily_llm::complete(provider, request.clone()).await?;
+        emily_llm::log_usage("memory", &model, &completion.usage);
+        last_text = completion.message.text();
+        parsed = parse_response(&last_text);
+        if parsed.is_some() {
+            break;
+        }
+        tracing::warn!(attempt, "consolidation response was not valid JSON");
+    }
+    let (ops, episode) = parsed.ok_or_else(|| {
+        MemoryError::InvalidResponse(last_text.chars().take(200).collect::<String>())
+    })?;
     let mut report = apply_ops(store, ops)?;
     if let Some((title, summary)) = episode {
         report.episode = apply_one(store.upsert(MemoryDraft {
@@ -299,7 +341,9 @@ pub(crate) type Parsed = (Vec<Op>, Option<(String, String)>);
 
 /// Extract the operations and the optional episode `(title, summary)` from a model reply.
 pub(crate) fn parse_response(text: &str) -> Option<Parsed> {
-    let value = extract_json(text)?;
+    let Some(value) = extract_json(text) else {
+        return salvage_ops(text);
+    };
     let ops = value
         .get("ops")?
         .as_array()?
@@ -320,6 +364,55 @@ pub(crate) fn parse_response(text: &str) -> Option<Parsed> {
         _ => None,
     });
     Some((ops, episode))
+}
+
+/// Rescue the complete ops from a reply that was cut off (`{"ops":[{...},{...},{"op":"ad`).
+///
+/// Walks the array after `"ops"` and keeps every top-level `{...}` that closed. The episode is
+/// lost (it comes after the ops). Returns `None` when no complete op was found, so the caller
+/// can retry instead of treating an empty salvage as "nothing to remember".
+fn salvage_ops(text: &str) -> Option<Parsed> {
+    let key = text.find("\"ops\"")?;
+    let rest = &text[key + 5..];
+    let open = rest.find('[')?;
+    let body = &rest[open + 1..];
+    let mut ops = Vec::new();
+    let (mut depth, mut start) = (0usize, None);
+    let (mut in_str, mut escaped) = (false, false);
+    for (i, c) in body.char_indices() {
+        if in_str {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(s) = start.take()
+                    && let Ok(v) = serde_json::from_str::<Value>(&body[s..=i])
+                    && let Some(op) = parse_op(&v)
+                {
+                    ops.push(op);
+                }
+            }
+            ']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    ops.truncate(MAX_OPS);
+    (!ops.is_empty()).then_some((ops, None))
 }
 
 /// Extract the operations from a model reply. Returns `None` if no JSON object with an `ops`
@@ -549,14 +642,19 @@ mod tests {
     use std::sync::Mutex;
 
     struct FakeProvider {
-        reply: String,
+        /// Answers by call number; the last one repeats.
+        replies: Vec<String>,
         seen: Mutex<Vec<ChatRequest>>,
     }
 
     impl FakeProvider {
         fn new(reply: &str) -> Self {
+            Self::sequence(&[reply])
+        }
+
+        fn sequence(replies: &[&str]) -> Self {
             Self {
-                reply: reply.into(),
+                replies: replies.iter().map(|r| (*r).to_string()).collect(),
                 seen: Mutex::new(Vec::new()),
             }
         }
@@ -564,8 +662,10 @@ mod tests {
 
     impl LlmProvider for FakeProvider {
         fn stream(&self, request: ChatRequest) -> BoxFuture<'_, Result<EventStream, LlmError>> {
-            self.seen.lock().unwrap().push(request);
-            let (a, b) = self.reply.split_at(self.reply.len() / 2);
+            let mut seen = self.seen.lock().unwrap();
+            let reply = &self.replies[seen.len().min(self.replies.len() - 1)];
+            seen.push(request);
+            let (a, b) = reply.split_at(reply.len() / 2);
             let (a, b) = (a.to_string(), b.to_string());
             Box::pin(async move {
                 let events = vec![
@@ -795,7 +895,8 @@ mod tests {
         assert_eq!(seen.len(), 1);
         let req = &seen[0];
         assert_eq!(req.model, "fake-model");
-        assert_eq!(req.max_tokens, 1500);
+        assert_eq!(req.max_tokens, 3000);
+        assert_eq!(req.reasoning_effort.as_deref(), Some("none"));
         assert_eq!(req.temperature, Some(0.2));
         assert!(req.tools.is_empty());
         let prompt = req.messages[0].text();
@@ -820,6 +921,87 @@ mod tests {
         ));
         let report = consolidate(&store, &provider, "m", &[]).await.unwrap();
         assert!(report.is_empty());
+        assert_eq!(
+            provider.seen.lock().unwrap().len(),
+            2,
+            "the unreadable reply was retried once; the empty transcript made no call"
+        );
+    }
+
+    #[test]
+    fn extraction_effort_prefers_the_profile_then_deepseek_none() {
+        assert_eq!(
+            extraction_effort("openai", Some("low")).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            extraction_effort("deepseek", Some("high")).as_deref(),
+            Some("high")
+        );
+        assert_eq!(extraction_effort("deepseek", None).as_deref(), Some("none"));
+        assert_eq!(
+            extraction_effort("deepseek", Some(" ")).as_deref(),
+            Some("none")
+        );
+        assert_eq!(extraction_effort("openai", None), None);
+        assert_eq!(extraction_effort("anthropic", None), None);
+    }
+
+    #[tokio::test]
+    async fn the_given_effort_is_sent_and_none_means_not_sent() {
+        let (_d, store) = open();
+        let provider = FakeProvider::new(r#"{"ops":[]}"#);
+        let t = vec![Message::user_text("hello")];
+        consolidate_with(&store, &provider, "m", Some("low"), &t)
+            .await
+            .unwrap();
+        consolidate_with(&store, &provider, "m", None, &t)
+            .await
+            .unwrap();
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen[0].reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(seen[1].reasoning_effort, None);
+    }
+
+    #[test]
+    fn a_cut_off_reply_keeps_its_complete_ops() {
+        let cut = r#"{"ops":[{"op":"add","title":"Likes pho","kind":"preference","content":"Eats {pho} a lot."},{"op":"delete","id":"old-one"},{"op":"add","title":"Half","kind":"fact","cont"#;
+        let (ops, episode) = parse_response(cut).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(
+            matches!(&ops[0], Op::Add { title, content, .. } if title == "Likes pho" && content == "Eats {pho} a lot.")
+        );
+        assert_eq!(
+            ops[1],
+            Op::Delete {
+                id: "old-one".into()
+            }
+        );
+        assert!(episode.is_none());
+        // Inside a code fence, and cut before the first op closes: nothing to salvage.
+        assert!(parse_response("```json\n{\"ops\":[{\"op\":\"add\",\"ti").is_none());
+        assert!(parse_response("no json at all").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_reply_is_retried_once_then_applied() {
+        let (_d, store) = open();
+        let good = r#"{"ops":[{"op":"add","title":"Likes tea","kind":"preference","content":"Green tea."}]}"#;
+        let provider = FakeProvider::sequence(&["{\"ops\":[{\"op\":\"ad", good]);
+        let t = vec![Message::user_text("I like green tea")];
+        let report = consolidate(&store, &provider, "m", &t).await.unwrap();
+        assert_eq!(report.added, vec!["Likes tea"]);
+        assert_eq!(provider.seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_reply_is_salvaged_without_a_retry() {
+        let (_d, store) = open();
+        let cut = r#"{"ops":[{"op":"add","title":"Likes tea","kind":"preference","content":"Green tea."},{"op":"add","ti"#;
+        let provider = FakeProvider::new(cut);
+        let t = vec![Message::user_text("I like green tea")];
+        let report = consolidate(&store, &provider, "m", &t).await.unwrap();
+        assert_eq!(report.added, vec!["Likes tea"]);
         assert_eq!(provider.seen.lock().unwrap().len(), 1);
     }
 
@@ -844,6 +1026,24 @@ mod tests {
             )])
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_long_session_keeps_its_oldest_turns_up_to_the_cap() {
+        // 40,000 characters of short lines: more than the old 24,000 cap, less than the new one.
+        let mut msgs = vec![Message::user_text("the very first turn")];
+        for i in 0..400 {
+            msgs.push(Message::assistant_text(format!("{i} {}", "a".repeat(90))));
+        }
+        let r = render_transcript(&msgs).unwrap();
+        assert!(r.starts_with("User: the very first turn"), "{}", &r[..40]);
+        // Far past the cap, the oldest lines go.
+        for i in 0..800 {
+            msgs.push(Message::assistant_text(format!("{i} {}", "b".repeat(90))));
+        }
+        let r = render_transcript(&msgs).unwrap();
+        assert!(!r.starts_with("User: the very first turn"));
+        assert!(r.chars().count() <= TRANSCRIPT_CHARS + 120);
     }
 
     #[test]

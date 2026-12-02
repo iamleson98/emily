@@ -163,6 +163,7 @@ async fn run_cmd(ctx: &Ctx, args: EvalRunArgs) -> Result<()> {
         languages: cfg.stt.languages.clone(),
         vocabulary: vocabulary.clone(),
         previous_text: None,
+        prefer: None,
         beam_size: cfg.stt.beam_size,
         cancel: None,
     };

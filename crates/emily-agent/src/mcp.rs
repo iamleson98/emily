@@ -119,6 +119,10 @@ struct McpTool {
 
 #[async_trait]
 impl Tool for McpTool {
+    fn egress(&self) -> bool {
+        true
+    }
+
     fn untrusted(&self) -> bool {
         true
     }

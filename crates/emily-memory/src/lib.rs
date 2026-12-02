@@ -22,7 +22,7 @@ pub mod tidy;
 #[cfg(test)]
 mod testutil;
 
-pub use consolidate::{ConsolidationReport, consolidate};
+pub use consolidate::{ConsolidationReport, consolidate, consolidate_with, extraction_effort};
 pub use embed::{EmbedKind, Embedder, HashedNgramEmbedder};
 pub use error::MemoryError;
 pub use log::{ConversationLog, TurnRecord};

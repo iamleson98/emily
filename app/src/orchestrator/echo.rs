@@ -24,6 +24,15 @@ pub(super) struct EchoSession {
     pub(super) releasing: Option<JoinHandle<()>>,
     /// The "a device is named in the config" rule has been logged.
     pub(super) rule_logged: bool,
+    /// Engaged in headset mode: the plain microphone with a stricter barge-in watcher, no echo
+    /// unit (so nothing to switch back on release).
+    pub(super) headset: bool,
+    /// The headset decision last logged: `Some(true)` "headset mode", `Some(false)` "not
+    /// used". Logged again only when it changes (a headset plugged in later).
+    pub(super) headset_logged: Option<bool>,
+    /// The system's default output device, looked up off the event loop (a stuck audio system
+    /// must not freeze it) and refreshed in the background after each use.
+    pub(super) default_output: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// Counts the engagements, so the result of one that is over is recognised.
     pub(super) generation: u64,
     /// The switch is being made in the background (see [`Orchestrator::engage_echo`]).
@@ -41,6 +50,9 @@ impl Default for EchoSession {
             watcher: None,
             releasing: None,
             rule_logged: false,
+            headset: false,
+            headset_logged: None,
+            default_output: refreshed_default_output(Default::default()),
             generation: 0,
             engaging: None,
             ready: tokio::sync::watch::channel(true).0,
@@ -78,6 +90,36 @@ impl Orchestrator {
             return;
         }
         if !audio.use_echo_cancel() {
+            // The default output only matters when the config does not name one. It is read
+            // from the cache and looked up again in the background for next time.
+            let default_output = if audio.output_device.trim().is_empty() {
+                let cached = self
+                    .echo
+                    .default_output
+                    .lock()
+                    .ok()
+                    .and_then(|name| name.clone());
+                refreshed_default_output(std::sync::Arc::clone(&self.echo.default_output));
+                cached
+            } else {
+                None
+            };
+            let headset = if self.machine.policy.muted {
+                Err("the microphone is muted")
+            } else {
+                audio.headset_barge_in_mode(default_output.as_deref())
+            };
+            match headset {
+                Ok(()) => {
+                    self.engage_headset();
+                    return;
+                }
+                Err(why) => {
+                    if self.echo.headset_logged.replace(false) != Some(false) {
+                        tracing::info!(why, "barge-in on a headset is not used");
+                    }
+                }
+            }
             if !std::mem::replace(&mut self.echo.rule_logged, true) {
                 tracing::info!(
                     "echo cancellation is off because an input or output device is set in the \
@@ -91,7 +133,7 @@ impl Orchestrator {
         if self.rt.player.is_none() {
             return;
         }
-        let watch = audio.use_barge_in();
+        let watch = audio.use_barge_in() && !self.machine.policy.muted;
         let voice = self.voice.clone();
         let tx = self.msgs_tx.clone();
         let done = self.msgs_tx.clone();
@@ -147,6 +189,68 @@ impl Orchestrator {
         }));
     }
 
+    /// Headset mode: a named input device that looks like a headset cannot use the echo unit,
+    /// but it has no speaker echo either, so the barge-in watcher runs on the plain stream
+    /// with a stricter threshold. Nothing is switched, so replies need not wait.
+    fn engage_headset(&mut self) {
+        let Some(hub) = self.hub() else { return };
+        let Some(player) = self.rt.player.clone() else {
+            return;
+        };
+        if self.echo.headset_logged.replace(true) != Some(true) {
+            tracing::info!(
+                device = %self.rt.cfg.audio.input_device,
+                "barge-in mode: headset on the plain microphone (stricter threshold; no echo \
+                 cancellation)"
+            );
+        }
+        let voice = self.voice.clone();
+        let tx = self.msgs_tx.clone();
+        let done = self.msgs_tx.clone();
+        self.echo.generation += 1;
+        let generation = self.echo.generation;
+        self.echo.engaged = true;
+        self.echo.headset = true;
+        self.echo.hub = None;
+        let previous = self.echo.releasing.take();
+        self.echo.engaging = Some(tokio::spawn(async move {
+            // The last conversation's release must be over first.
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            // Subscribing may open the microphone: off the async threads.
+            let started = tokio::task::spawn_blocking(move || {
+                BargeInWatcher::start_headset(
+                    &hub,
+                    move || player.is_busy(),
+                    voice,
+                    move |found| {
+                        let _ = tx.send(TaskMsg::BargeIn {
+                            at: found.at,
+                            speech_ms: found.speech_ms,
+                        });
+                    },
+                )
+            })
+            .await;
+            let watcher = match started {
+                Ok(Ok(watcher)) => Some(watcher),
+                Ok(Err(e)) => {
+                    tracing::warn!("could not listen for talking over Emily: {e}");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("starting the headset barge-in watcher failed: {e}");
+                    None
+                }
+            };
+            let _ = done.send(TaskMsg::EchoEngaged {
+                generation,
+                watcher,
+            });
+        }));
+    }
+
     /// The switch to the echo canceller is done: keep the watcher and let the reply play. A
     /// result from a conversation that is over already is dropped.
     pub(super) fn on_echo_engaged(&mut self, generation: u64, watcher: Option<BargeInWatcher>) {
@@ -183,10 +287,23 @@ impl Orchestrator {
             return;
         }
         self.echo.engaged = false;
+        let headset = std::mem::take(&mut self.echo.headset);
         // Nothing waits for a switch that is no longer wanted.
         self.echo.ready.send_replace(true);
         let engaging = self.echo.engaging.take();
         let watcher = self.echo.watcher.take();
+        if headset {
+            // No echo unit was switched on: only the watcher goes.
+            self.echo.releasing = Some(tokio::spawn(async move {
+                if let Some(engaging) = engaging {
+                    let _ = engaging.await;
+                }
+                if let Some(watcher) = watcher {
+                    let _ = tokio::task::spawn_blocking(move || drop(watcher)).await;
+                }
+            }));
+            return;
+        }
         let Some(hub) = self.echo.hub.take() else {
             return;
         };
@@ -203,4 +320,24 @@ impl Orchestrator {
             .await;
         }));
     }
+}
+
+/// Look the system's default output device up on a short-lived thread and store it in
+/// `cache`; returns `cache`. CoreAudio can hang, so this never runs on the event loop.
+fn refreshed_default_output(
+    cache: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+) -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
+    let shared = std::sync::Arc::clone(&cache);
+    let spawned = std::thread::Builder::new()
+        .name("default-output".into())
+        .spawn(move || {
+            let name = emily_audio::default_output_name();
+            if let Ok(mut slot) = shared.lock() {
+                *slot = name;
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("could not look up the default output: {e}");
+    }
+    cache
 }

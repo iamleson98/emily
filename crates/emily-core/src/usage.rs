@@ -38,6 +38,10 @@ pub struct UsageRecord {
     pub output: u64,
     /// Of `output`, the reasoning tokens.
     pub reasoning: u64,
+    /// Set on a record that counts one tool call instead of a model request: the tool's name
+    /// (the token fields are then 0). Older logs have no such field, and older readers skip it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 static SINK: OnceLock<PathBuf> = OnceLock::new();
@@ -75,9 +79,33 @@ pub fn record(source: &str, model: &str, input: u32, cached: u32, output: u32, r
         cached: cached.into(),
         output: output.into(),
         reasoning: reasoning.into(),
+        tool: None,
     };
     if let Err(e) = append(path, &rec, MAX_LOG_BYTES) {
         tracing::debug!("could not write the usage log: {e}");
+    }
+}
+
+/// Count one call of the tool `name`. Does nothing before [`init`]; never fails.
+pub fn record_tool(name: &str) {
+    let Some(path) = SINK.get() else { return };
+    let rec = tool_record(name, Local::now());
+    if let Err(e) = append(path, &rec, MAX_LOG_BYTES) {
+        tracing::debug!("could not write the usage log: {e}");
+    }
+}
+
+/// The log record for one call of the tool `name`.
+fn tool_record(name: &str, now: DateTime<Local>) -> UsageRecord {
+    UsageRecord {
+        ts: now.to_rfc3339(),
+        source: "tool".to_owned(),
+        model: String::new(),
+        input: 0,
+        cached: 0,
+        output: 0,
+        reasoning: 0,
+        tool: Some(name.to_owned()),
     }
 }
 
@@ -192,6 +220,7 @@ pub fn summarize(records: &[UsageRecord], now: DateTime<Local>) -> Vec<Window> {
     ];
     let parsed: Vec<(DateTime<Local>, &UsageRecord)> = records
         .iter()
+        .filter(|r| r.tool.is_none())
         .filter_map(|r| {
             let t = DateTime::parse_from_rfc3339(&r.ts).ok()?;
             Some((t.with_timezone(&Local), r))
@@ -212,6 +241,43 @@ pub fn summarize(records: &[UsageRecord], now: DateTime<Local>) -> Vec<Window> {
             w
         })
         .collect()
+}
+
+/// How many times each tool was called, from the log's tool records (name -> calls), most used
+/// first and then by name.
+pub fn tool_counts(records: &[UsageRecord]) -> Vec<(String, u64)> {
+    let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+    for name in records.iter().filter_map(|r| r.tool.as_deref()) {
+        *counts.entry(name).or_default() += 1;
+    }
+    let mut out: Vec<(String, u64)> = counts.into_iter().map(|(n, c)| (n.to_owned(), c)).collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// The text `emily usage --tools` prints: calls per tool, then per pack. `pack_of` names the
+/// pack of a tool (`None`: a core tool, listed as "core").
+pub fn format_tool_report(
+    counts: &[(String, u64)],
+    pack_of: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    if counts.is_empty() {
+        return "No tool calls recorded yet. They are logged as Emily uses her tools.\n".into();
+    }
+    let mut out = String::from("Tool calls\n");
+    let mut packs: BTreeMap<String, u64> = BTreeMap::new();
+    for (name, n) in counts {
+        let pack = pack_of(name).unwrap_or_else(|| "core".to_owned());
+        out.push_str(&format!("  {name}: {} ({pack})\n", grouped(*n)));
+        *packs.entry(pack).or_default() += n;
+    }
+    let mut packs: Vec<(String, u64)> = packs.into_iter().collect();
+    packs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.push_str("\nBy pack\n");
+    for (pack, n) in packs {
+        out.push_str(&format!("  {pack}: {}\n", grouped(n)));
+    }
+    out
 }
 
 /// Prices per million tokens, in whatever currency the user chose.
@@ -310,6 +376,7 @@ mod tests {
             cached,
             output,
             reasoning: output / 2,
+            tool: None,
         }
     }
 
@@ -335,6 +402,89 @@ mod tests {
         );
         assert_eq!(read_records(&path), vec![a, b]);
         assert!(read_records(&dir.path().join("none")).is_empty());
+    }
+
+    #[test]
+    fn tool_records_are_backward_compatible_and_stay_out_of_the_token_sums() {
+        // An old line (no `tool` field) still reads.
+        let old = r#"{"ts":"2026-01-01T00:00:00+00:00","source":"conversation","model":"m","input":1,"cached":0,"output":2,"reasoning":0}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        std::fs::write(&path, format!("{old}\n")).unwrap();
+        append(
+            &path,
+            &tool_record("fetch_url", Local::now()),
+            MAX_LOG_BYTES,
+        )
+        .unwrap();
+        append(
+            &path,
+            &tool_record("fetch_url", Local::now()),
+            MAX_LOG_BYTES,
+        )
+        .unwrap();
+        append(&path, &tool_record("get_time", Local::now()), MAX_LOG_BYTES).unwrap();
+        let records = read_records(&path);
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0].tool, None);
+        // A normal record does not write the field at all.
+        assert!(!serde_json::to_string(&records[0]).unwrap().contains("tool"));
+        assert_eq!(
+            tool_counts(&records),
+            [("fetch_url".to_owned(), 2), ("get_time".to_owned(), 1)]
+        );
+        // Tool calls are not model requests.
+        let w = summarize(&records, Local::now());
+        assert_eq!(
+            w[2].total.requests, 0,
+            "the old line is from 2026-01-01, a tool call is not one"
+        );
+        let now = Local::now();
+        let mut mixed = vec![rec(now, "conversation", 5, 0, 1)];
+        mixed.push(tool_record("get_time", now));
+        assert_eq!(summarize(&mixed, now)[0].total.requests, 1);
+    }
+
+    #[test]
+    fn record_tool_writes_to_the_initialised_log() {
+        // The sink is global and set once: this is the only test in this crate that sets it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        init(path.clone());
+        record_tool("fetch_url");
+        record_tool("get_time");
+        let records = read_records(&path);
+        assert_eq!(
+            tool_counts(&records),
+            [("fetch_url".to_owned(), 1), ("get_time".to_owned(), 1)]
+        );
+        assert!(records.iter().all(|r| r.source == "tool" && r.input == 0));
+        // A later `init` is ignored, so the file stays the one chosen first.
+        init(dir.path().join("other.jsonl"));
+        record_tool("fetch_url");
+        assert_eq!(
+            tool_counts(&read_records(&path))[0],
+            ("fetch_url".to_owned(), 2)
+        );
+    }
+
+    #[test]
+    fn the_tool_report_counts_per_tool_and_per_pack() {
+        let counts = vec![
+            ("stock_quote".to_owned(), 3),
+            ("exchange_rate".to_owned(), 2),
+            ("get_time".to_owned(), 5),
+        ];
+        let pack_of =
+            |n: &str| (n == "stock_quote" || n == "exchange_rate").then(|| "finance".to_owned());
+        let text = format_tool_report(&counts, &pack_of);
+        assert!(text.contains("  get_time: 5 (core)"), "{text}");
+        assert!(text.contains("  stock_quote: 3 (finance)"), "{text}");
+        assert!(
+            text.contains("By pack\n  core: 5\n  finance: 5\n"),
+            "{text}"
+        );
+        assert!(format_tool_report(&[], &pack_of).starts_with("No tool calls recorded"));
     }
 
     #[test]

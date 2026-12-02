@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use super::Limits;
 use super::length::{self, Measured};
 use super::pitch::{Pitch, PitchFault};
+use crate::romaji;
 
 /// Small kana that join the mora before them.
 const SMALL: &str = "ゃゅょぁぃぅぇぉゎ";
@@ -119,6 +120,54 @@ pub fn moras(kana: &[char]) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Above this share of the longer romaji changed, what was heard is not an attempt at a target
+/// of two or more moras. Real wrong attempts at words sat near 0.4 (こんにちは heard as
+/// かんりちゅうは); garbage near 0.8 (じゃね heard as ざざああ).
+const UNRELATED_ABOVE: f64 = 0.65;
+
+/// Whether `c` can start a mora (a small kana, っ and ー cannot).
+fn starts_mora(c: char) -> bool {
+    !SMALL.contains(c) && c != 'っ' && c != 'ー'
+}
+
+/// The number of single-character edits that turn `a` into `b`.
+fn edit_distance(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, &x) in a.iter().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, &y) in b.iter().enumerate() {
+            let up = row[j + 1];
+            row[j + 1] = (diag + usize::from(x != y)).min(up + 1).min(row[j] + 1);
+            diag = up;
+        }
+    }
+    row[b.len()]
+}
+
+/// Is what was heard (`heard`, the kana the model decoded on its own) clearly not an attempt at
+/// `target`? Nothing, or only a stray small kana, is not an attempt. A one-mora target accepts
+/// any sound (a beginner says it with a tail or twice). A longer target is unrelated when most
+/// of its romaji would have to change to give what was heard.
+pub fn unrelated(heard: &str, target: &[char]) -> bool {
+    let heard = to_hiragana(heard);
+    let start = heard.iter().position(|&c| starts_mora(c));
+    let Some(start) = start else {
+        return true;
+    };
+    if moras(target).len() <= 1 {
+        return false;
+    }
+    let said: Vec<char> = romaji::to_romaji(&heard[start..].iter().collect::<String>())
+        .chars()
+        .collect();
+    let want: Vec<char> = romaji::to_romaji(&target.iter().collect::<String>())
+        .chars()
+        .collect();
+    let longest = said.len().max(want.len()).max(1);
+    edit_distance(&said, &want) as f64 / longest as f64 > UNRELATED_ABOVE
+}
+
 /// Spellings the model may use for the sound at `kana[j]` (spelling vs sound: は read as わ,
 /// a long vowel written ー or as the vowel).
 fn equivalents(kana: &[char], j: usize) -> Vec<char> {
@@ -126,10 +175,16 @@ fn equivalents(kana: &[char], j: usize) -> Vec<char> {
     let mut alt = vec![c];
     match c {
         'わ' => alt.push('は'),
+        // Only inside a longer text: a lone は or へ is read as it is written.
+        'は' if kana.len() > 1 => alt.push('わ'),
         'え' => alt.push('へ'),
+        'へ' if kana.len() > 1 => alt.push('え'),
         'お' => alt.push('を'),
+        'を' => alt.push('お'),
         'ず' => alt.push('づ'),
+        'づ' => alt.push('ず'),
         'じ' => alt.push('ぢ'),
+        'ぢ' => alt.push('じ'),
         _ => {}
     }
     let pv = j.checked_sub(1).and_then(|p| vowel_of(kana[p]));
@@ -243,6 +298,18 @@ fn neighbours(head: char) -> Vec<char> {
     out
 }
 
+/// Kana spelled differently but said the same (じ/ぢ, ず/づ, お/を): saying one for the other is
+/// not a mistake.
+fn sounds_alike(target: char, said: &str) -> bool {
+    let mut chars = said.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    [('じ', 'ぢ'), ('ず', 'づ'), ('お', 'を')]
+        .iter()
+        .any(|&(a, b)| (target == a && c == b) || (target == b && c == a))
+}
+
 /// The likely mistakes for `kana`.
 pub fn variants(kana: &[char]) -> Vec<Variant> {
     let spans = moras(kana);
@@ -278,6 +345,10 @@ pub fn variants(kana: &[char]) -> Vec<Variant> {
                     sounds.extend(neighbours(head).into_iter().map(String::from));
                 }
                 for sound in sounds {
+                    // A rival that sounds exactly like the target (じ and ぢ) is no fault.
+                    if sound.chars().eq([head]) || sounds_alike(head, &sound) {
+                        continue;
+                    }
                     let mut rep: Vec<char> = sound.chars().collect();
                     rep.extend_from_slice(tail);
                     let said: String = rep.iter().collect();
@@ -509,6 +580,9 @@ pub enum Verdict<'a> {
     Length(usize, &'a Fault),
     /// The pitch goes the wrong way.
     Pitch(PitchFault),
+    /// What was heard is not an attempt at the target (see [`unrelated`]): nothing here is a
+    /// fault of the learner's, so it is not graded.
+    Unrelated,
 }
 
 /// The result of checking one attempt.
@@ -525,6 +599,8 @@ pub struct Check {
     pub lengths: Vec<Option<Measured>>,
     /// The pitch, when it was measured (set by the scorer, not by [`check`]).
     pub pitch: Option<Pitch>,
+    /// What was heard is not an attempt at the target (see [`unrelated`]).
+    pub unrelated: bool,
 }
 
 impl Check {
@@ -558,8 +634,12 @@ impl Check {
             .map(|(i, _, fault)| (i, fault))
     }
 
-    /// The first thing to correct: a sound, else a length, else the pitch.
+    /// The first thing to correct: a sound, else a length, else the pitch. Audio that is not
+    /// an attempt at all comes first.
     pub fn verdict(&self, limits: &Limits) -> Verdict<'_> {
+        if self.unrelated {
+            return Verdict::Unrelated;
+        }
         if let Some((mora, fault)) = self.worst(limits.margin) {
             return Verdict::Sound(mora, fault);
         }
@@ -613,8 +693,10 @@ pub fn check(lp: &LogProbs, kana: &[char]) -> Check {
         }
     }
     let frames = mora_frames(&aligned, &spans);
+    let heard = lp.greedy();
     Check {
-        heard: lp.greedy(),
+        unrelated: unrelated(&heard, kana),
+        heard,
         lengths: length::measure(kana, &frames),
         spans: frames,
         moras: out,
@@ -699,6 +781,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn kana_that_sound_the_same_pass_for_each_other() {
+        for (target, said) in [
+            ("ぢ", "じ"),
+            ("じ", "ぢ"),
+            ("づ", "ず"),
+            ("ず", "づ"),
+            ("を", "お"),
+            ("お", "を"),
+        ] {
+            let result = check(&speaking(said), &k(target));
+            assert!(result.passed(5.0), "{target} said as {said}: {result:?}");
+        }
+        // A different sound is still a fault.
+        let result = check(&speaking("じ"), &k("ず"));
+        assert!(!result.passed(5.0));
+    }
+
+    #[test]
+    fn a_lone_ha_or_he_is_not_read_as_wa_or_e_but_the_particle_is() {
+        for (target, said) in [("は", "わ"), ("へ", "え")] {
+            let result = check(&speaking(said), &k(target));
+            assert!(!result.passed(5.0), "{target} said as {said}");
+        }
+        for (target, said) in [("こんにちは", "こんにちわ"), ("へや", "えや")] {
+            let result = check(&speaking(said), &k(target));
+            assert!(result.passed(5.0), "{target} said as {said}: {result:?}");
+        }
+    }
+
+    #[test]
     fn a_wrong_kana_is_named() {
         let result = check(&speaking("え"), &k("い"));
         assert_eq!(result.worst(5.0), Some((0, &Fault::Sound("え".into()))));
@@ -723,6 +835,45 @@ pub(crate) mod tests {
         assert!(many > 15, "{many}");
         let few = variants(&k("ありがとう")).len();
         assert!(few < 20, "{few}");
+    }
+
+    #[test]
+    fn what_is_not_an_attempt_is_unrelated_and_a_wrong_attempt_is_not() {
+        // (target, heard) pairs from real sessions.
+        let limits = crate::config::Strictness::Normal.limits();
+        let not_attempts = [
+            ("じゃね", "ざざああ"),
+            ("またあした", "ゃ"),
+            ("またあした", "じい"),
+            ("た", "ゃ"),
+        ];
+        for (target, heard) in not_attempts {
+            assert!(unrelated(heard, &k(target)), "{target} / {heard}");
+            let result = check(&speaking(heard), &k(target));
+            assert_eq!(result.verdict(&limits), Verdict::Unrelated, "{target}");
+        }
+        let attempts = [
+            ("す", "しょう"),
+            ("そ", "しゅ"),
+            ("と", "きょう"),
+            ("と", "じょう"),
+            ("け", "けん"),
+            ("か", "かあ"),
+            ("き", "きい"),
+            ("せ", "かああ"),
+            ("に", "りい"),
+            ("ぬ", "むんむん"),
+            ("つ", "と"),
+            ("こんにちは", "かんりちゅうは"),
+            ("て", "でんてえ"),
+        ];
+        for (target, heard) in attempts {
+            assert!(!unrelated(heard, &k(target)), "{target} / {heard}");
+            let result = check(&speaking(heard), &k(target));
+            assert_ne!(result.verdict(&limits), Verdict::Unrelated, "{target}");
+        }
+        // Nothing heard at all is not an attempt either.
+        assert!(unrelated("", &k("あ")));
     }
 
     #[test]

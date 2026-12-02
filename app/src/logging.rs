@@ -98,10 +98,41 @@ pub fn init(verbosity: u8, sinks: Sinks) -> LogGuard {
         .with(file_layer)
         .with(console_layer)
         .try_init();
+    install_panic_hook();
     if let Some(note) = file_note {
         tracing::warn!("file logging disabled: {note}");
     }
     LogGuard { _file: guard }
+}
+
+/// Make panics reach the log file: the default hook only prints to stderr, which nobody sees
+/// when Emily runs from the menu bar, so a dead worker thread left no trace. Logs the message,
+/// location, thread and a backtrace, then calls the previous hook. Safe to call twice.
+fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = info.payload();
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "(non-text panic payload)".to_owned());
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+            let thread = std::thread::current();
+            let backtrace = std::backtrace::Backtrace::force_capture();
+            tracing::error!(
+                thread = thread.name().unwrap_or("<unnamed>"),
+                location = location.as_deref().unwrap_or("<unknown>"),
+                %backtrace,
+                "panic: {message}"
+            );
+            previous(info);
+        }));
+    });
 }
 
 fn file_writer() -> Result<(tracing_appender::non_blocking::NonBlocking, WorkerGuard), String> {
@@ -119,6 +150,45 @@ fn file_writer() -> Result<(tracing_appender::non_blocking::NonBlocking, WorkerG
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Collects what the log layer receives.
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut v) = self.0.lock() {
+                v.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_panic_is_logged_with_message_location_thread_and_backtrace() {
+        let capture = Capture::default();
+        let sink = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .finish();
+        install_panic_hook();
+        install_panic_hook(); // twice is harmless
+        // The hook logs through this thread's subscriber, so panic on this thread.
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let result = std::panic::catch_unwind(|| {
+            panic!("boom for the log");
+        });
+        assert!(result.is_err());
+        let text = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
+        assert!(text.contains("panic: boom for the log"), "{text}");
+        assert!(text.contains("logging.rs"), "{text}");
+        assert!(text.contains("panic_is_logged"), "thread name: {text}");
+        assert!(text.contains("backtrace"), "{text}");
+    }
 
     #[test]
     fn verbosity_maps_to_directives() {

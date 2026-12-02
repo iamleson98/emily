@@ -25,6 +25,7 @@
 pub mod anim;
 pub mod card_view;
 pub mod geometry;
+pub mod labels;
 pub mod model;
 pub mod motion;
 pub mod native;
@@ -70,6 +71,8 @@ pub struct Overlay {
     anim: Animation,
     enabled: bool,
     inputs: InputSender,
+    /// What the assistant is called, for the screen-reader labels.
+    name: String,
     live: Option<Live>,
     /// The view has not been given the model's latest frame.
     frame_dirty: bool,
@@ -85,8 +88,9 @@ pub struct Overlay {
 
 impl Overlay {
     /// A hidden overlay. Clicks on the orb go to `inputs`.
-    pub fn new(enabled: bool, inputs: InputSender) -> Self {
+    pub fn new(enabled: bool, inputs: InputSender, name: String) -> Self {
         Self {
+            name,
             model: OverlayModel::new(),
             anim: Animation::new(Instant::now(), false),
             enabled,
@@ -97,6 +101,18 @@ impl Overlay {
             next_draw: None,
             last_draw: None,
             broken: false,
+        }
+    }
+
+    /// The assistant's name changed (`agent.name`, after a config reload).
+    pub fn set_name(&mut self, name: &str, cx: &mut App) {
+        if self.name == name {
+            return;
+        }
+        name.clone_into(&mut self.name);
+        if let Some(live) = &self.live {
+            let name = name.to_owned();
+            let _ = live.handle.update(cx, |view, _, _| view.set_name(name));
         }
     }
 
@@ -325,9 +341,10 @@ impl Overlay {
         let frame = self.model.frame().clone();
         let look = Animation::new(now, cx.reduce_motion()).look(now, false);
         let inputs = self.inputs.clone();
+        let name = self.name.clone();
         let handle = cx
             .open_window(options, move |window, cx| {
-                cx.new(|cx| OverlayView::new(frame, look, inputs, window, cx))
+                cx.new(|cx| OverlayView::new(frame, look, inputs, name, window, cx))
             })
             .context("could not create the overlay window")?;
         let scale = handle

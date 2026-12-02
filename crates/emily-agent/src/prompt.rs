@@ -166,7 +166,9 @@ Japanese voice reads it.\n",
     if have_tools {
         p.push_str(
             "- Don't announce what you're about to do (\"Let me check…\") unless a tool will take a while;\n  \
-the app already plays a short hint while tools run.\n",
+the app already plays a short hint while tools run.\n\
+- When a turn has `<channel screen=\"no\"/>`, the user cannot see a screen: say the result itself\n  \
+(names, counts, sizes), never \"I opened it\" or \"it is on screen\".\n",
         );
     }
     p.push('\n');
@@ -191,9 +193,7 @@ Never do sums in your head.\n",
             );
         }
         if has(tools, "exchange_rate") {
-            p.push_str(
-                "- For money in other currencies, use `exchange_rate` (live daily rates).\n",
-            );
+            p.push_str(EXCHANGE_LINE);
         }
     } else {
         p.push_str(
@@ -271,9 +271,11 @@ the result before you report (read the file back), then name the exact files.\n"
         ));
         if has(tools, "edit_file") {
             p.push_str(
-                "- Files: paths may be workspace-relative or under ~ (e.g. ~/Desktop/x.txt). delete_file moves\n  \
-to the Trash.\n",
+                "- Files: paths may be workspace-relative or under ~ (e.g. ~/Desktop/x.txt).\n",
             );
+        }
+        if has(tools, "delete_file") {
+            p.push_str(TRASH_LINE);
         }
         if has(tools, "edit_file") && has(tools, "search_files") {
             p.push_str(&code_work_section(tools));
@@ -457,6 +459,14 @@ Mac notifies the user even when you are not running.\n";
 const REMINDERS_LINE: &str = "- \"Remind me\" about something later than today goes to `reminders` with a due time: it is saved in\n  \
 the user's task list, so it is not lost when you are not running.\n";
 
+/// The `exchange_rate` guidance (shared by the prompt and the `finance` pack).
+const EXCHANGE_LINE: &str =
+    "- For money in other currencies, use `exchange_rate` (live daily rates).\n";
+
+/// The `delete_file` guidance (shared by the prompt and the `files_admin` pack).
+const TRASH_LINE: &str =
+    "- delete_file moves to the Trash, and always asks the user first, with the size.\n";
+
 /// How to act on the user's Mac and its apps, for the tools that are offered.
 fn mac_apps_section(tools: &[ToolSpec]) -> String {
     let mut p = format!(
@@ -466,6 +476,13 @@ Ask only when something essential is missing, such as the time of an event.\n\
 {PERMISSION_LINE}"
     );
     p.push_str(WINDOWS_ONLY_NOTE);
+    p.push_str(&mac_tool_lines(tools));
+    p
+}
+
+/// The per-tool lines of [`mac_apps_section`]: one line for each of these tools that is offered.
+fn mac_tool_lines(tools: &[ToolSpec]) -> String {
+    let mut p = String::new();
     if has(tools, "screen_context") {
         p.push_str(
             "- \"This page\", \"this article\", \"what am I looking at\": call `screen_context` to see the\n  \
@@ -508,6 +525,28 @@ text has no line breaks (press Return with a key action).\n",
     }
     if has(tools, "reminders") {
         p.push_str(REMINDERS_LINE);
+    }
+    p
+}
+
+/// What to tell the model when it loads `pack` (the tools of the pack are `tools`): the same
+/// guidance the system prompt carries for these tools when the pack is always on. The system
+/// prompt itself never changes when a pack loads.
+pub(crate) fn pack_guidance(pack: &str, tools: &[ToolSpec]) -> String {
+    use crate::packs::{APPS, CONTROL, FILES_ADMIN, FINANCE};
+    let mut p = String::new();
+    match pack {
+        CONTROL => {
+            p.push_str(PERMISSION_LINE);
+            p.push_str(&mac_tool_lines(tools));
+        }
+        APPS => {
+            p.push_str(WINDOWS_ONLY_NOTE);
+            p.push_str(&mac_tool_lines(tools));
+        }
+        FINANCE if has(tools, "exchange_rate") => p.push_str(EXCHANGE_LINE),
+        FILES_ADMIN if has(tools, "delete_file") => p.push_str(TRASH_LINE),
+        _ => {}
     }
     p
 }
@@ -583,6 +622,12 @@ pub fn wrap_user_turn(turn: &UserTurn, relevant_block: &str, low_threshold: f32)
     out
 }
 
+/// The note added to a user message when the user has no screen this turn (see
+/// [`UserTurn::screen`]); `None` when there is one.
+pub fn channel_note(turn: &UserTurn) -> Option<&'static str> {
+    (!turn.screen).then_some("<channel screen=\"no\"/>")
+}
+
 /// Ids of the memories listed in a `prompt_block` (lines of the form `- [id] …`).
 pub fn block_ids(block: &str) -> HashSet<String> {
     block
@@ -605,8 +650,11 @@ then read_file the part you will change. Line numbers in read_file are not part 
 leave them out of `find` and `replace`.\n\
 - Change with edit_file (`edits` for several changes in one file), never by rewriting a whole\n  \
 file. If an edit fails, the error says where the text really is: read that place and retry\n  \
-once. If the user says it was wrong, call undo_change.\n",
+once.\n",
     );
+    if has(tools, "undo_change") {
+        p.push_str("- If the user says an edit was wrong, call undo_change.\n");
+    }
     if has(tools, "set_project") {
         p.push_str(
             "- When the user names a project (\"work on my emily project in Documents\"), call\n  \
@@ -638,8 +686,15 @@ mod tests {
     /// setup builds (all tools, trust mode). Raise it only with a reason.
     const PROMPT_CHAR_BUDGET: usize = 9500;
 
-    /// The tool list (names, descriptions and schemas) is sent with every request too.
-    const TOOLS_CHAR_BUDGET: usize = 30_000;
+    /// The core tool list (names, descriptions and schemas) is sent with every request too. The
+    /// tools of the on-demand packs are not part of it.
+    const TOOLS_CHAR_BUDGET: usize = 15_000;
+
+    /// The core tools plus the always-on packs of the default setup (`files_admin`).
+    const OFFERED_CHAR_BUDGET: usize = 18_500;
+
+    /// One on-demand pack's tool list, sent only after `load_tools` added it.
+    const PACK_CHAR_BUDGET: usize = 9_000;
 
     fn spec(name: &str) -> ToolSpec {
         ToolSpec {
@@ -681,6 +736,7 @@ mod tests {
             text: text.into(),
             stt_confidence: conf,
             language: None,
+            screen: true,
         }
     }
 
@@ -921,27 +977,44 @@ mod tests {
         assert!(!build(&cfg, &[], None).contains("Trust mode"));
     }
 
-    /// Every tool of a default setup (memory and conversation log included), as the model sees
-    /// them.
-    fn full_registry_specs(cfg: &Config) -> Vec<ToolSpec> {
+    /// The registry of a default setup (memory and conversation log included).
+    fn full_registry(cfg: &Config) -> crate::tools::ToolRegistry {
         let dir = crate::testutil::TempDir::new("prompt-size");
         let memory = Arc::new(emily_memory::MemoryStore::open(&dir.path().join("m")).unwrap());
         let log =
             Arc::new(emily_memory::ConversationLog::open(&dir.path().join("l.jsonl")).unwrap());
         let provider = crate::testutil::ScriptedProvider::new(|_, _| unreachable!("not called"));
-        crate::tools::ToolRegistry::with_builtins(cfg, provider, Some(memory), Some(log)).specs()
+        crate::tools::ToolRegistry::with_builtins(cfg, provider, Some(memory), Some(log))
+    }
+
+    fn spec_chars(specs: &[ToolSpec]) -> usize {
+        specs
+            .iter()
+            .map(|t| t.name.len() + t.description.len() + t.input_schema.to_string().len())
+            .sum()
     }
 
     #[test]
     fn the_full_prompt_and_tool_list_stay_within_their_budgets() {
         let mut cfg = Config::default();
-        let specs = full_registry_specs(&cfg);
-        assert!(specs.len() >= 40, "{} tools", specs.len());
-        let tools_chars: usize = specs
+        let reg = full_registry(&cfg);
+        let specs = reg.specs();
+        assert!(specs.len() >= 20, "{} tools", specs.len());
+        assert_eq!(specs, reg.core_specs(), "nothing is loaded yet");
+        // The core: everything that is not in a pack, plus `load_tools` itself.
+        let core: Vec<ToolSpec> = specs
             .iter()
-            .map(|t| t.name.len() + t.description.len() + t.input_schema.to_string().len())
-            .sum();
-        assert!(tools_chars < TOOLS_CHAR_BUDGET, "tools: {tools_chars}");
+            .filter(|t| crate::packs::pack_of_tool(&t.name).is_none())
+            .cloned()
+            .collect();
+        let core_chars = spec_chars(&core);
+        assert!(core_chars <= TOOLS_CHAR_BUDGET, "core tools: {core_chars}");
+        // With the always-on packs (files_admin by default) the list is longer, but bounded.
+        let offered_chars = spec_chars(&specs);
+        assert!(
+            offered_chars <= OFFERED_CHAR_BUDGET,
+            "tools offered by default: {offered_chars}"
+        );
         cfg.agent.trust = true;
         let prompt = build(&cfg, &specs, Some(""));
         assert!(
@@ -957,5 +1030,89 @@ mod tests {
                 "{name} is described {mentions} times in the prompt"
             );
         }
+    }
+
+    #[test]
+    fn each_on_demand_pack_stays_within_its_budget() {
+        let mut cfg = Config::default();
+        cfg.tools.packs.files_admin = emily_core::config::PackMode::OnDemand;
+        let reg = full_registry(&cfg);
+        let on_demand = reg.packs().on_demand_names();
+        for pack in ["files_admin", "finance"] {
+            assert!(on_demand.contains(&pack), "{pack} in {on_demand:?}");
+        }
+        for pack in on_demand {
+            let specs = reg.pack_specs(pack);
+            assert!(!specs.is_empty(), "{pack}");
+            let chars = spec_chars(&specs);
+            assert!(chars < PACK_CHAR_BUDGET, "{pack}: {chars}");
+        }
+    }
+
+    #[test]
+    fn the_prompt_stays_within_budget_with_every_pack_always_on() {
+        use emily_core::config::PackMode;
+        let mut cfg = Config::default();
+        cfg.agent.trust = true;
+        cfg.tools.packs.control = PackMode::Always;
+        cfg.tools.packs.apps = PackMode::Always;
+        cfg.tools.packs.finance = PackMode::Always;
+        let specs = full_registry(&cfg).specs();
+        let prompt = build(&cfg, &specs, Some(""));
+        assert!(
+            prompt.len() < PROMPT_CHAR_BUDGET,
+            "prompt: {}",
+            prompt.len()
+        );
+    }
+
+    #[test]
+    fn loading_every_pack_does_not_change_the_system_prompt() {
+        let mut cfg = Config::default();
+        cfg.agent.trust = true;
+        let reg = full_registry(&cfg);
+        let before = build(&cfg, &reg.core_specs(), Some(""));
+        let offered_before = reg.specs();
+        for pack in reg.packs().on_demand_names() {
+            reg.packs().load(pack);
+        }
+        let after = build(&cfg, &reg.core_specs(), Some(""));
+        assert_eq!(before, after, "byte for byte");
+        // The tool list only grew at its end.
+        let offered_after = reg.specs();
+        assert!(offered_after.len() > offered_before.len());
+        assert_eq!(offered_after[..offered_before.len()], offered_before[..]);
+        // And it starts over with the session.
+        reg.reset_session();
+        assert_eq!(reg.specs(), offered_before);
+    }
+
+    #[test]
+    fn pack_guidance_carries_the_text_the_prompt_no_longer_has() {
+        let mut cfg = Config::default();
+        cfg.agent.trust = true;
+        let reg = full_registry(&cfg);
+        let prompt = build(&cfg, &reg.core_specs(), Some(""));
+        // On-demand: the prompt does not carry it, the pack does.
+        assert!(!prompt.contains("exchange_rate"));
+        let finance = pack_guidance("finance", &reg.pack_specs("finance"));
+        assert!(finance.contains("exchange_rate"), "{finance}");
+        #[cfg(target_os = "macos")]
+        {
+            let apps = pack_guidance("apps", &reg.pack_specs("apps"));
+            assert!(
+                apps.contains("reminders") && apps.contains("messages_read"),
+                "{apps}"
+            );
+            let control = pack_guidance("control", &reg.pack_specs("control"));
+            assert!(
+                control.contains("screen_read") && control.contains("ui_look"),
+                "{control}"
+            );
+            assert!(!prompt.contains("messages_read") && !prompt.contains("screen_read"));
+        }
+        // Always-on files_admin: its guidance is in the prompt.
+        assert!(prompt.contains("delete_file moves to the Trash"));
+        assert_eq!(pack_guidance("computer", &[]), "");
     }
 }

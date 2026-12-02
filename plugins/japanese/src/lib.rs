@@ -6,7 +6,7 @@
 //! listens while practising.
 //!
 //! Everything goes through one tool, [`JapaneseTool`] (`japanese`): `start` returns the teaching
-//! rules and today's items and switches practice on, `show` puts a word on the card, `lookup`
+//! rules and today's items and switches practice on (for kana, a `row` picks the row), `show` puts a word on the card, `lookup`
 //! searches the pack, `result` records an attempt, `stop` switches practice off. The tool and
 //! the [`JapanesePlugin`] share one [`Shared`] state, so the listening policy and the note for
 //! the model always match what the tool did.
@@ -26,9 +26,12 @@ mod content;
 pub mod drill;
 pub mod heard;
 mod hints;
+mod profile;
 mod progress;
 mod reading;
 mod romaji;
+mod rows;
+mod saved;
 pub mod score;
 mod session;
 mod tool;
@@ -165,6 +168,8 @@ impl JapanesePlugin {
         checker: Arc<dyn Checker>,
         today: impl Fn() -> chrono::NaiveDate + Send + Sync + 'static,
     ) -> Self {
+        let saved_path = progress_path.with_file_name("drill.json");
+        let profile_path = progress_path.with_file_name("profile.json");
         let shared = Shared::new(
             config,
             content::pack(),
@@ -173,7 +178,9 @@ impl JapanesePlugin {
             checker,
             ui,
             today,
-        );
+        )
+        .keeping_drill_at(saved_path)
+        .keeping_profile_at(profile_path);
         Self {
             shared: Arc::new(shared),
         }
@@ -213,6 +220,11 @@ impl Plugin for JapanesePlugin {
         })
     }
 
+    /// Look at a short turn the drill did not claim, so the model can judge single sounds.
+    fn hear(&self, turn: &TurnInput) {
+        self.shared.hear(turn);
+    }
+
     /// The user carried on before the reply was heard: undo the last answered turn.
     fn turn_taken_back(&self) {
         self.shared.take_back_turn();
@@ -228,9 +240,10 @@ impl Plugin for JapanesePlugin {
         self.shared.note()
     }
 
-    /// A conversation that ends takes practice with it.
+    /// A conversation that ends takes practice with it, but a drill that was running is kept
+    /// for the next lesson the same day.
     fn session_ended(&self) {
-        self.shared.stop();
+        self.shared.end_session();
         self.shared.ui.show(None);
     }
 }
@@ -279,7 +292,7 @@ mod tests {
     fn without_the_scoring_model_no_turn_is_claimed() {
         let dir = tempfile::tempdir().unwrap();
         let plugin = JapanesePlugin::new(context("", dir.path())).unwrap();
-        plugin.shared().start(session::Focus::Kana);
+        plugin.shared().start(session::Focus::Kana, None);
         let policy = plugin.listen_policy().unwrap();
         assert_eq!(policy.audio_graded, None, "no drill without the scorer");
         let turn = emily_plugin::TurnInput {

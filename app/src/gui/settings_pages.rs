@@ -18,11 +18,13 @@ use super::protocol::{GuiKind, Link, Request};
 use emily_plugin::{Setting, SettingKind, Status as PluginStatus};
 
 use super::settings::{PluginValue, SettingsForm};
+use super::settings_choices::{language_options, languages_from_text, unload_options};
 use super::settings_model::{Brain, SettingsModel};
 use super::settings_rows::{
     Control, Row, button_row, choose, custom, dropdown, edit, enum_dropdown, key_row, request_row,
     setup_row, slider, switch, text, toggle,
 };
+use crate::usage_view::{Tally, compact};
 use gpui_kit::component::Disableable as _;
 
 /// A small heading over a card of rows.
@@ -62,44 +64,59 @@ pub(super) struct Page {
     pub icon: IconName,
     /// Builds the sections of the page.
     pub build: BuildSections,
+    /// Opening the page asks for fresh usage numbers.
+    pub loads_usage: bool,
 }
 
 /// Every page, in the order of the sidebar.
-pub(super) const PAGES: [Page; 7] = [
+pub(super) const PAGES: [Page; 8] = [
     Page {
         title: "General",
         icon: IconName::User,
         build: general,
+        loads_usage: false,
     },
     Page {
         title: "Listening",
         icon: IconName::Mic,
         build: listening,
+        loads_usage: false,
     },
     Page {
         title: "Voice",
         icon: IconName::AudioLines,
         build: voice,
+        loads_usage: false,
     },
     Page {
         title: "What I may do",
         icon: IconName::ShieldCheck,
         build: abilities,
+        loads_usage: false,
     },
     Page {
         title: "My brain",
         icon: IconName::Brain,
         build: brain,
+        loads_usage: false,
     },
     Page {
         title: "Plugins",
         icon: IconName::Puzzle,
         build: plugins,
+        loads_usage: false,
+    },
+    Page {
+        title: "Usage",
+        icon: IconName::ChartPie,
+        build: usage,
+        loads_usage: true,
     },
     Page {
         title: "This computer",
         icon: IconName::Monitor,
         build: computer,
+        loads_usage: false,
     },
 ];
 
@@ -175,6 +192,7 @@ fn general(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App)
 
 fn listening(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
     let phrase = wake_phrase(model, cx);
+    let languages = languages_text(&model.read(cx).form.languages);
     let listen = [
         ("wake", format!("Listen for \u{201C}{phrase}\u{201D}")),
         ("click", "Only when I click or use the shortcut".to_owned()),
@@ -216,6 +234,21 @@ fn listening(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &Ap
                     "Train\u{2026}",
                     || Request::TrainWake,
                 ),
+            ],
+        ),
+        Section::new(
+            "Languages",
+            vec![
+                Row::new(
+                    "Languages I speak",
+                    dropdown(
+                        model,
+                        language_options(&languages),
+                        |f| languages_text(&f.languages),
+                        |f, v| f.languages = v.to_owned(),
+                    ),
+                )
+                .description("Helps me understand you. Fewer languages means fewer mistakes."),
             ],
         ),
         Section::new(
@@ -261,6 +294,12 @@ fn voice(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -
     mics.extend(state.mics.iter().map(|m| (m.clone(), m.clone())));
     if !current_mic.is_empty() && !state.mics.contains(&current_mic) {
         mics.push((current_mic.clone(), current_mic));
+    }
+    let current_speaker = state.form.output_device.clone();
+    let mut speakers = vec![(String::new(), "Default speaker".to_owned())];
+    speakers.extend(state.speakers.iter().map(|s| (s.clone(), s.clone())));
+    if !current_speaker.is_empty() && !state.speakers.contains(&current_speaker) {
+        speakers.push((current_speaker.clone(), current_speaker));
     }
     let voice_field = if voices.is_empty() {
         text(model, |f| &f.voice, |f, v| f.voice = v)
@@ -361,6 +400,17 @@ fn voice(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -
                         |f, v| f.input_device = v.to_owned(),
                     ),
                 ),
+                Row::new(
+                    "Speaker",
+                    dropdown(
+                        model,
+                        speakers,
+                        |f| f.output_device.clone(),
+                        |f, v| f.output_device = v.to_owned(),
+                    ),
+                )
+                .description("Where I speak. Choosing one turns off \"Talk over me\" unless it is a headset."),
+                talk_over_row(model, cx),
                 Row::new(
                     "Only listen to my voice",
                     switch(model, |f| f.only_my_voice, |f, v| f.only_my_voice = v),
@@ -767,6 +817,100 @@ fn status_row(status: &PluginStatus) -> Row {
     .description(status.description.clone())
 }
 
+/// "Talk over me": a switch, or (when the chosen devices rule it out) an off switch that cannot
+/// be pressed, with the reason.
+fn talk_over_row(model: &Entity<SettingsModel>, cx: &App) -> Row {
+    use super::settings_choices::{TalkOver, talk_over};
+    let state = model.read(cx);
+    let verdict = state
+        .audio_rule
+        .as_ref()
+        .map_or(TalkOver::Works, |(audio, default)| {
+            talk_over(
+                audio,
+                &state.form.input_device,
+                &state.form.output_device,
+                default.as_deref(),
+            )
+        });
+    let row = |control| Row::new("Talk over me", control);
+    let live = || switch(model, |f| f.talk_over, |f, v| f.talk_over = v);
+    match verdict {
+        TalkOver::Works => row(live()).description("Interrupt me by talking, without saying stop."),
+        TalkOver::Unsure => row(live()).description(
+            "May be off: it needs the default microphone and speaker, or a headset for both.",
+        ),
+        TalkOver::Off => row(toggle(|_| false, |_, _| {}))
+            .description(
+                "Off for now: it needs the default microphone and speaker, or a headset. \
+                 Choose those above to use it.",
+            )
+            .disabled(true),
+    }
+}
+
+/// A list of languages in the form, in the one spelling the drop-down stores (so `" EN "` and
+/// `"en"` are the same choice).
+fn languages_text(raw: &str) -> String {
+    languages_from_text(raw).join(",")
+}
+
+/// A read-only value on the right of a row.
+fn value_text(text: String) -> Control {
+    custom(move |_, _, cx| {
+        div()
+            .text_size(gpui_kit::px(14.))
+            .text_color(cx.theme().muted_foreground)
+            .child(text.clone())
+    })
+}
+
+/// "12.3k tokens, 8 requests".
+fn tally_text(t: &Tally) -> String {
+    let asks = if t.requests == 1 {
+        "request"
+    } else {
+        "requests"
+    };
+    format!("{} tokens, {} {asks}", compact(t.total()), t.requests)
+}
+
+/// The rows for one period: what was sent, what came back.
+fn tally_rows(t: &Tally) -> Vec<Row> {
+    vec![
+        Row::new("In total", value_text(tally_text(t))),
+        Row::new("Sent to the AI", value_text(compact(t.input))),
+        Row::new("Written by the AI", value_text(compact(t.output))),
+    ]
+}
+
+fn usage(model: &Entity<SettingsModel>, _: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
+    let Some(usage) = model.read(cx).usage.clone() else {
+        return vec![Section::new(
+            "Reading the log\u{2026}",
+            vec![Row::new("One moment", value_text(String::new()))],
+        )];
+    };
+    let mut sections = vec![
+        Section::new("Today", tally_rows(&usage.today)),
+        Section::new("Last 7 days", tally_rows(&usage.week)),
+    ];
+    let by_model = if usage.models.is_empty() {
+        vec![
+            Row::new("Nothing yet", value_text(String::new()))
+                .description("This fills in as I talk to the AI."),
+        ]
+    } else {
+        usage
+            .models
+            .iter()
+            .map(|(name, t)| Row::new(name.clone(), value_text(tally_text(t))))
+            .collect()
+    };
+    sections.push(Section::new("By model, last 7 days", by_model));
+    sections
+}
+
 fn computer(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App) -> Vec<Section> {
     let path = model
         .read(cx)
@@ -774,7 +918,30 @@ fn computer(model: &Entity<SettingsModel>, backend: &Rc<dyn Requester>, cx: &App
         .map(|i| i.config_path.clone())
         .unwrap_or_default();
     let help = Rc::clone(backend);
+    let keep = unload_options(model.read(cx).form.keep_models_secs);
     vec![
+        Section::new(
+            "Memory use",
+            vec![
+                Row::new(
+                    "Keep models ready",
+                    dropdown(
+                        model,
+                        keep,
+                        |f| f.keep_models_secs.to_string(),
+                        |f, v| {
+                            if let Ok(secs) = v.parse() {
+                                f.keep_models_secs = secs;
+                            }
+                        },
+                    ),
+                )
+                .description(
+                    "How long my speech models stay in memory when we are not talking. \
+                     Shorter saves memory; longer answers the first words faster.",
+                ),
+            ],
+        ),
         Section::new(
             "Files and setup",
             vec![
@@ -838,6 +1005,7 @@ mod tests {
                 "What I may do",
                 "My brain",
                 "Plugins",
+                "Usage",
                 "This computer"
             ]
         );

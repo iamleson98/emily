@@ -632,6 +632,12 @@ impl Tool for MessagesRead {
         true
     }
 
+    /// The user's own private text: what it says may not leave the machine unasked (see
+    /// [`Tool::egress`]).
+    fn source(&self) -> crate::tools::trust::Source {
+        crate::tools::trust::Source::Private
+    }
+
     fn timeout(&self) -> Duration {
         Duration::from_secs(20)
     }

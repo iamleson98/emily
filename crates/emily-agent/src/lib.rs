@@ -12,6 +12,7 @@ pub mod confirm;
 pub mod error;
 pub mod jobs;
 pub mod mcp;
+pub mod packs;
 pub mod prompt;
 pub mod speech;
 pub mod tools;
@@ -22,6 +23,8 @@ mod testutil;
 pub use agent::{Agent, AgentEvent, TurnNotes, TurnOutcome, UserTurn};
 pub use confirm::{ConfirmRegistry, MIN_HEARD_BEFORE_ANSWER, PendingAction, QuestionPlayed};
 pub use error::AgentError;
-pub use jobs::{FinishedJob, JobEvent, JobOutcome, JobRegistry, JobStatus};
+pub use jobs::{
+    CancelResult, FinishedJob, JobEvent, JobKind, JobOutcome, JobRegistry, JobStatus, MAX_JOBS,
+};
 pub use tools::timers::{TimerEvent, TimerKind, TimerRegistry};
 pub use tools::{Tool, ToolContext, ToolProgress, ToolRegistry};

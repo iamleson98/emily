@@ -60,6 +60,7 @@ pub(crate) fn test_ctx(workspace: &Path) -> ToolContext {
         confirm: Some(Arc::new(crate::confirm::ConfirmRegistry::new())),
         taint: Arc::default(),
         prior_taint: Arc::default(),
+        prior_private: false,
     }
 }
 

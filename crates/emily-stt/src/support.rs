@@ -104,6 +104,15 @@ pub(crate) fn normalize_languages(languages: &[String]) -> Vec<String> {
     out
 }
 
+/// The language to decode first: `prefer` when it is one of `allowed` (already normalised),
+/// otherwise the first allowed language, or `None` when unrestricted.
+pub(crate) fn primary_language(allowed: &[String], prefer: Option<&str>) -> Option<String> {
+    let wanted = prefer.map(|p| p.trim().to_ascii_lowercase());
+    wanted
+        .filter(|p| allowed.contains(p))
+        .or_else(|| allowed.first().cloned())
+}
+
 /// Choose the most probable language among `allowed`, given whisper's per-language
 /// probabilities indexed by language id (`id_of` maps a code to its id).
 pub(crate) fn pick_language(
@@ -124,10 +133,48 @@ pub(crate) fn pick_language(
 /// Below this confidence the primary-language decode is double-checked by language detection.
 pub(crate) const SECOND_OPINION_BELOW: f32 = 0.55;
 
-/// Should the primary-language result be second-guessed? Low confidence, nothing recognised, or
-/// text that looks like the wrong language was forced.
+/// With several allowed languages the bar is higher: a wrong-language decode (Japanese speech
+/// "translated" into English) often scores 0.75-0.85 while a right one scores 0.9 or more, and
+/// the language check costs only one cheap encoder pass.
+pub(crate) const LANGUAGE_CHECK_BELOW: f32 = 0.85;
+
+/// Should the primary-language result be second-guessed (several languages allowed)? Low
+/// confidence, nothing recognised, or text that looks like the wrong language was forced.
 pub(crate) fn needs_second_opinion(pass: &crate::Pass) -> bool {
-    pass.text.is_empty() || pass.confidence < SECOND_OPINION_BELOW || pass.poor_fit
+    pass.text.is_empty() || pass.confidence < LANGUAGE_CHECK_BELOW || pass.poor_fit
+}
+
+/// How much more confident a re-decode in another language must be to replace the first result.
+pub(crate) const LANGUAGE_SWITCH_MARGIN: f32 = 0.05;
+
+/// After language detection: is a re-decode worth its cost? Always when detection disagrees
+/// with the first decode's language. When it agrees, only a wider beam can help, and only when
+/// the first result was really doubtful (below [`SECOND_OPINION_BELOW`], a poor fit or empty),
+/// so a 0.55-0.85 result confirmed as English costs just the detection pass.
+pub(crate) fn redecode_after_detection(same: bool, beam: bool, best: &crate::Pass) -> bool {
+    !same
+        || (beam
+            && (best.confidence < SECOND_OPINION_BELOW || best.poor_fit || best.text.is_empty()))
+}
+
+/// Should the re-decode `alt` replace the first result `best`? It must be more confident, must
+/// not be a poor fit when the first was not, and needs a margin when it switches language.
+pub(crate) fn keep_alt(best: &crate::Pass, alt: &crate::Pass) -> bool {
+    // An empty first pass has nothing to protect: any text beats it.
+    if alt.poor_fit && !best.poor_fit && !best.text.is_empty() {
+        return false;
+    }
+    let margin = if alt.language != best.language {
+        LANGUAGE_SWITCH_MARGIN
+    } else {
+        0.0
+    };
+    alt.confidence > best.confidence + margin
+}
+
+/// Is `c` hiragana, katakana (also half-width) or a CJK ideograph?
+fn is_japanese_script(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{4E00}'..='\u{9FFF}' | '\u{FF66}'..='\u{FF9F}')
 }
 
 /// Heuristic for "this text is what whisper produces when forced into the wrong language":
@@ -135,8 +182,16 @@ pub(crate) fn needs_second_opinion(pass: &crate::Pass) -> bool {
 /// * at least four words, most of them one or two characters (syllables of another language
 ///   chopped into fragments), or
 /// * `language` is English and the text contains two or more accented/non-ASCII letters, which
-///   happens when whisper "translates" French or German speech and keeps the names.
+///   happens when whisper "translates" French or German speech and keeps the names, or
+/// * `language` is Japanese but the text has no Japanese script at all (English speech forced
+///   into Japanese comes out as English words).
 pub(crate) fn looks_poor_fit(text: &str, language: Option<&str>) -> bool {
+    if language == Some("ja")
+        && text.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 3
+        && !text.chars().any(is_japanese_script)
+    {
+        return true;
+    }
     if language == Some("en")
         && text
             .chars()
@@ -187,6 +242,119 @@ pub fn confidence(token_probs: &[f32], no_speech_probs: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_preferred_language_goes_first_only_when_it_is_allowed() {
+        let allowed = vec!["en".to_owned(), "ja".to_owned()];
+        let first = |p: Option<&str>| super::primary_language(&allowed, p);
+        assert_eq!(first(None).as_deref(), Some("en"));
+        assert_eq!(first(Some("ja")).as_deref(), Some("ja"));
+        assert_eq!(first(Some(" JA ")).as_deref(), Some("ja"));
+        assert_eq!(first(Some("en")).as_deref(), Some("en"));
+        assert_eq!(
+            first(Some("fr")).as_deref(),
+            Some("en"),
+            "not allowed: ignored"
+        );
+        assert_eq!(
+            super::primary_language(&[], Some("ja")),
+            None,
+            "unrestricted"
+        );
+    }
+
+    #[test]
+    fn english_words_under_a_japanese_label_are_a_poor_fit() {
+        assert!(super::looks_poor_fit(
+            "What's the weather like?",
+            Some("ja")
+        ));
+        assert!(!super::looks_poor_fit(
+            "明日の天気はどうですか。",
+            Some("ja")
+        ));
+        assert!(!super::looks_poor_fit("今日はMacで作業します", Some("ja")));
+        assert!(
+            !super::looks_poor_fit("ok", Some("ja")),
+            "too short to judge"
+        );
+        assert!(!super::looks_poor_fit("What's the weather?", Some("en")));
+    }
+
+    fn pass_in(lang: &str, confidence: f32, poor_fit: bool, text: &str) -> crate::Pass {
+        crate::Pass {
+            text: text.into(),
+            language: Some(lang.into()),
+            confidence,
+            poor_fit,
+        }
+    }
+
+    #[test]
+    fn a_confirmed_language_is_re_decoded_only_when_the_first_result_was_doubtful() {
+        let ok = pass_in("en", 0.80, false, "hello");
+        assert!(
+            !super::redecode_after_detection(true, true, &ok),
+            "0.55-0.85, agreed"
+        );
+        assert!(
+            super::redecode_after_detection(false, false, &ok),
+            "detection disagrees"
+        );
+        assert!(
+            !super::redecode_after_detection(true, false, &pass_in("en", 0.3, false, "x")),
+            "no beam"
+        );
+        assert!(super::redecode_after_detection(
+            true,
+            true,
+            &pass_in("en", 0.4, false, "x")
+        ));
+        assert!(super::redecode_after_detection(
+            true,
+            true,
+            &pass_in("en", 0.8, true, "x")
+        ));
+        assert!(super::redecode_after_detection(
+            true,
+            true,
+            &pass_in("en", 0.8, false, "")
+        ));
+    }
+
+    #[test]
+    fn a_re_decode_must_beat_the_first_result_fairly() {
+        let best = pass_in("en", 0.70, false, "a");
+        assert!(super::keep_alt(&best, &pass_in("en", 0.75, false, "b")));
+        assert!(!super::keep_alt(&best, &pass_in("en", 0.70, false, "b")));
+        // A poor fit never replaces a good one, whatever its confidence.
+        assert!(!super::keep_alt(&best, &pass_in("en", 0.99, true, "b")));
+        // A poor fit may replace a poor fit.
+        assert!(super::keep_alt(
+            &pass_in("en", 0.5, true, "a"),
+            &pass_in("en", 0.6, true, "b")
+        ));
+        // Switching language needs a margin.
+        assert!(!super::keep_alt(&best, &pass_in("ja", 0.73, false, "b")));
+        assert!(super::keep_alt(&best, &pass_in("ja", 0.76, false, "b")));
+        // An empty first pass has nothing to protect: even a poor fit beats it.
+        assert!(super::keep_alt(
+            &pass_in("en", 0.0, false, ""),
+            &pass_in("ja", 0.4, true, "b")
+        ));
+    }
+
+    #[test]
+    fn several_languages_get_a_language_check_below_85_percent() {
+        let pass = |confidence: f32| crate::Pass {
+            text: "hello there".into(),
+            language: Some("en".into()),
+            confidence,
+            poor_fit: false,
+        };
+        assert!(super::needs_second_opinion(&pass(0.80)));
+        assert!(!super::needs_second_opinion(&pass(0.90)));
+    }
+
+    #[test]
     fn poor_fit_detects_fragmented_text() {
         assert!(super::looks_poor_fit("ti we o ha no to ay", None));
         assert!(!super::looks_poor_fit(
@@ -215,8 +383,8 @@ mod tests {
             poor_fit,
         };
         assert!(!super::needs_second_opinion(&pass("hello", 0.9, false)));
-        assert!(super::needs_second_opinion(&pass("hello", 0.54, false)));
-        assert!(!super::needs_second_opinion(&pass("hello", 0.55, false)));
+        assert!(super::needs_second_opinion(&pass("hello", 0.84, false)));
+        assert!(!super::needs_second_opinion(&pass("hello", 0.85, false)));
         assert!(super::needs_second_opinion(&pass("", 0.9, false)));
         assert!(super::needs_second_opinion(&pass("hello", 0.9, true)));
     }

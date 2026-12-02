@@ -248,6 +248,12 @@ impl Tool for ScreenRead {
         true
     }
 
+    /// The user's own private text: what it says may not leave the machine unasked (see
+    /// [`Tool::egress`]).
+    fn source(&self) -> crate::tools::trust::Source {
+        crate::tools::trust::Source::Private
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
         let whole_screen = match input.get("area").and_then(Value::as_str) {
             None | Some("window") => false,

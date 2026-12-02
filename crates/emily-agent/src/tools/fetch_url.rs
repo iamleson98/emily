@@ -255,6 +255,10 @@ async fn fetch(mut url: reqwest::Url, focus: Option<&str>) -> Result<String, Age
 
 #[async_trait]
 impl Tool for FetchUrl {
+    fn egress(&self) -> bool {
+        true
+    }
+
     fn untrusted(&self) -> bool {
         true
     }

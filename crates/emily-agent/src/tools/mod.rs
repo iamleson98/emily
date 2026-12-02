@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use emily_core::Config;
-use emily_core::config::{CommandMode, SearchProvider};
+use emily_core::config::{CommandMode, PackMode, SearchProvider};
 use emily_llm::{LlmProvider, Message, ToolSpec};
 use emily_memory::{ConversationLog, MemoryStore};
 use tokio_util::sync::CancellationToken;
@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::confirm::{ConfirmRegistry, PendingAction};
 use crate::error::AgentError;
 use crate::jobs::JobRegistry;
+use crate::packs::{self, PackSet};
 use timers::TimerRegistry;
 
 pub mod ask_expert;
@@ -28,6 +29,7 @@ pub mod file_ops;
 pub(crate) mod file_write;
 pub mod files;
 pub mod get_time;
+pub mod load_tools;
 /// AppleScript-based tools: macOS only. Windows does not offer them (yet).
 #[cfg(target_os = "macos")]
 pub mod mac;
@@ -49,6 +51,7 @@ pub mod project;
 pub mod recall;
 pub mod run_command;
 pub mod search;
+pub mod size;
 pub mod stock;
 pub mod system_status;
 pub mod task;
@@ -112,6 +115,10 @@ pub struct ToolContext {
     /// [`ToolContext::taint_sources`] look back this far. [`BLOCKED_BY_TAINT`] (refusing
     /// sensitive tools) deliberately stays per turn: it does not read this.
     pub prior_taint: Arc<Vec<String>>,
+    /// Whether private text was read ([`trust::Source::is_private`]) in the previous two user
+    /// turns. With the private reads of this turn, it decides whether a call that sends
+    /// something to the network must ask first (see [`Tool::egress`]).
+    pub prior_private: bool,
 }
 
 impl ToolContext {
@@ -132,6 +139,14 @@ impl ToolContext {
              does it after their yes; do not ask, do not repeat the call, and do not say it is \
              done."
         ))
+    }
+
+    /// Stage `action` for the user's confirmation even in trust mode: for what must never run
+    /// on the model's word alone (deleting). Like [`ToolContext::stage`], with the reason added
+    /// when the turn read outside content.
+    pub fn stage_always(&self, mut action: PendingAction) -> Result<String, AgentError> {
+        action.description = self.with_trust_reason(&action.description);
+        self.stage(action)
     }
 
     /// Record that `tool` returned content from outside the user's control this turn.
@@ -157,6 +172,37 @@ impl ToolContext {
             }
         }
         sources
+    }
+
+    /// Names of the tools whose result was private text this turn (including calls of the round
+    /// now running), see [`trust::Source::is_private`].
+    pub(crate) fn private_names(&self) -> Vec<String> {
+        let sources = self.taint.lock().unwrap_or_else(|e| e.into_inner());
+        sources
+            .iter()
+            .filter(|(_, source)| source.is_private())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Whether private text was read this turn or in the previous two user turns: a call that
+    /// reaches the network must then ask first ([`Tool::egress`]).
+    pub fn private_read(&self) -> bool {
+        self.prior_private || !self.private_names().is_empty()
+    }
+
+    /// Whether `needle` appears in what the user said this turn (ignoring case, spacing and a
+    /// final full stop): their own words, so a call naming it is theirs.
+    pub fn user_said(&self, needle: &str) -> bool {
+        let norm = |t: &str| {
+            t.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        let needle = norm(needle);
+        let needle = needle.trim_end_matches('.');
+        !needle.is_empty() && norm(&self.user_text).contains(needle)
     }
 
     /// Names of the tools that returned untrusted content in this turn only.
@@ -191,6 +237,26 @@ pub struct ToolProgress {
     pub tool: String,
     /// Short human-readable message, suitable for speaking.
     pub message: String,
+}
+
+/// Where an egress call goes (see [`Tool::egress_target`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressTarget {
+    /// What the call does, as the question says it: "contact example.com/page", "search the web
+    /// for ...".
+    pub shown: String,
+    /// The text to look for in what the user said this turn (a URL without its scheme, or the
+    /// query).
+    pub said: String,
+}
+
+/// A URL as a person would say or type it: no scheme, no `www.`, no closing slash.
+fn url_as_said(url: &str) -> String {
+    let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+    let (authority, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    format!("{host}{tail}").trim_end_matches('/').to_owned()
 }
 
 /// A capability the model can invoke.
@@ -244,6 +310,38 @@ pub trait Tool: Send + Sync {
     /// Upper bound on one call; the agent aborts the call when it elapses.
     fn timeout(&self) -> Duration {
         DEFAULT_TOOL_TIMEOUT
+    }
+
+    /// Whether a call of this tool sends something to the network (a page fetched, a search, a
+    /// link opened, a third-party server called). After private text was read, the agent asks
+    /// the user first (see [`ToolContext::private_read`]), unless the user said the address or
+    /// the words themselves this turn.
+    fn egress(&self) -> bool {
+        false
+    }
+
+    /// What an [`egress`](Tool::egress) call sends out: the host (or a short query) shown in
+    /// the question, and the text that, if the user said it themself this turn, makes the call
+    /// fine. The default reads a `url`, `directions_to` or `query` argument; a tool with neither (a
+    /// third-party server) has no target and always asks.
+    fn egress_target(&self, input: &serde_json::Value) -> Option<EgressTarget> {
+        if let Some(url) = opt_str_field(input, "url") {
+            return Some(EgressTarget {
+                shown: format!("contact {}", summary_url(url)),
+                said: url_as_said(url),
+            });
+        }
+        if let Some(place) = opt_str_field(input, "directions_to") {
+            return Some(EgressTarget {
+                shown: format!("look up directions to {}", summary_excerpt(place, 60)),
+                said: place.to_owned(),
+            });
+        }
+        let query = opt_str_field(input, "query")?;
+        Some(EgressTarget {
+            shown: format!("search the web for \"{}\"", summary_excerpt(query, 60)),
+            said: query.to_owned(),
+        })
     }
 
     /// Whether the result carries content from outside the user's control (web pages, search
@@ -338,6 +436,31 @@ pub struct ToolRegistry {
     project: project::ProjectState,
     /// The background jobs behind `deep_work` / `task_status`, when those are registered.
     pub(crate) jobs: Option<JobRegistry>,
+    /// The tool packs left out until `load_tools` asks for them (see [`crate::packs`]).
+    packs: Arc<PackSet>,
+}
+
+#[cfg(test)]
+impl ToolRegistry {
+    /// A registry with these core tools, one on-demand pack called `pack` (offered with
+    /// `load_tools`), and `off` as a pack switched off.
+    pub(crate) fn with_test_pack(
+        core: Vec<Arc<dyn Tool>>,
+        pack: &'static str,
+        pack_tools: Vec<Arc<dyn Tool>>,
+        off: &'static str,
+    ) -> Self {
+        let mut reg = Self::new();
+        for tool in core {
+            reg.register(tool);
+        }
+        let mut set = PackSet::default();
+        set.add_on_demand(pack, pack_tools);
+        set.add_off(off);
+        reg.packs = Arc::new(set);
+        reg.register(Arc::new(load_tools::LoadTools::new(Arc::clone(&reg.packs))));
+        reg
+    }
 }
 
 impl ToolRegistry {
@@ -366,9 +489,37 @@ impl ToolRegistry {
         }
     }
 
-    /// Specs of all registered tools.
+    /// Specs of the tools on offer: the core and always-on tools, then the tools of the packs
+    /// loaded so far, in load order. Loading only ever appends, so what comes before stays
+    /// the same (and cached).
     pub fn specs(&self) -> Vec<ToolSpec> {
+        let mut specs = self.core_specs();
+        specs.extend(self.packs.loaded_specs());
+        specs
+    }
+
+    /// Specs of the core and always-on tools only: the part the system prompt is built from and
+    /// the part that never changes during a session.
+    pub fn core_specs(&self) -> Vec<ToolSpec> {
         self.tools.iter().map(|(_, t)| t.spec()).collect()
+    }
+
+    /// The specs of one on-demand pack, loaded or not (empty for any other name).
+    pub fn pack_specs(&self, pack: &str) -> Vec<ToolSpec> {
+        self.packs.pack_specs(pack)
+    }
+
+    /// The on-demand packs and which are loaded.
+    pub fn packs(&self) -> &Arc<PackSet> {
+        &self.packs
+    }
+
+    /// Every tool, including those of on-demand packs that are not loaded (to prepare their
+    /// spoken phrases at start-up).
+    pub fn every_tool(&self) -> Vec<Arc<dyn Tool>> {
+        let mut all: Vec<Arc<dyn Tool>> = self.tools.iter().map(|(_, t)| Arc::clone(t)).collect();
+        all.extend(self.packs.every_tool());
+        all
     }
 
     /// The folder the file tools and `run_command` should use instead of the configured
@@ -378,24 +529,27 @@ impl ToolRegistry {
         self.project.get()
     }
 
-    /// Look a tool up by name.
+    /// Look a tool up by name: the core tools, then the tools of loaded packs.
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, t)| Arc::clone(t))
+            .or_else(|| self.packs.get_loaded(name))
     }
 
-    /// Tell every tool that the conversation session ended or was reset.
+    /// Tell every tool that the conversation session ended or was reset, and forget the loaded
+    /// packs.
     pub fn reset_session(&self) {
+        self.packs.unload_all();
         for (_, tool) in &self.tools {
             tool.reset_session();
         }
     }
 
-    /// Number of registered tools.
+    /// Number of tools on offer (see [`ToolRegistry::specs`]).
     pub fn len(&self) -> usize {
-        self.tools.len()
+        self.tools.len() + self.packs.loaded_specs().len()
     }
 
     /// Whether no tools are registered.
@@ -403,9 +557,9 @@ impl ToolRegistry {
         self.tools.is_empty()
     }
 
-    /// Whether a tool with this name is registered.
+    /// Whether a tool with this name is on offer.
     pub fn contains(&self, name: &str) -> bool {
-        self.tools.iter().any(|(n, _)| n == name)
+        self.get(name).is_some()
     }
 
     /// Built-ins enabled by config. `deep_work` and `ask_expert` run on the `smart` provider;
@@ -451,6 +605,7 @@ impl ToolRegistry {
         timers: TimerRegistry,
     ) -> Self {
         let mut reg = Self::new();
+        let mut pack_tools = PackBuilder::default();
         let smart_for_expert = Arc::clone(&smart);
         reg.register(Arc::new(get_time::GetTime));
         if cfg.tools.weather {
@@ -458,7 +613,7 @@ impl ToolRegistry {
         }
         let research = research_tools(cfg);
         for tool in &research {
-            reg.register(Arc::clone(tool));
+            pack_tools.register(&mut reg, Arc::clone(tool));
         }
         let files_ok = cfg.tools.files && workspace_is_safe(cfg);
         if files_ok {
@@ -481,7 +636,7 @@ impl ToolRegistry {
                 if name == "append_file" || (deep.is_some() && name == "write_file") {
                     continue;
                 }
-                reg.register(tool);
+                pack_tools.register(&mut reg, tool);
             }
             // The conversation's versions of the file tools reach the home folder (asking before
             // any change) and add edit_file, delete_file and move_file; `deep_work`'s sub-agent
@@ -493,7 +648,7 @@ impl ToolRegistry {
                 if deep.is_some() && tool.spec().name == "write_file" {
                     continue;
                 }
-                reg.register(tool);
+                pack_tools.register(&mut reg, tool);
             }
             if let Some(profile) = deep {
                 let mut profile = profile.clone();
@@ -528,13 +683,13 @@ impl ToolRegistry {
         #[cfg(target_os = "macos")]
         if cfg.tools.mac_apps {
             for tool in mac::mac_tools() {
-                reg.register(tool);
+                pack_tools.register(&mut reg, tool);
             }
         }
         #[cfg(windows)]
         if cfg.tools.mac_apps {
             for tool in win::windows_tools() {
-                reg.register(tool);
+                pack_tools.register(&mut reg, tool);
             }
         }
         if cfg.tools.run_command != CommandMode::Off {
@@ -553,7 +708,72 @@ impl ToolRegistry {
                 Duration::from_secs(cfg.agent.coding_agent_timeout_secs),
             )));
         }
+        pack_tools.finish(cfg, &mut reg);
         reg
+    }
+}
+
+/// Collects the tools that belong to a pack while the registry is built, then offers each pack
+/// as its mode says (see [`crate::packs`]).
+#[derive(Default)]
+struct PackBuilder {
+    by_pack: Vec<(&'static str, Vec<Arc<dyn Tool>>)>,
+}
+
+impl PackBuilder {
+    /// Register a core tool in `reg`; keep a pack tool for [`PackBuilder::finish`]. A later tool
+    /// of the same name replaces the earlier one, as in [`ToolRegistry::register`].
+    fn register(&mut self, reg: &mut ToolRegistry, tool: Arc<dyn Tool>) {
+        let name = tool.spec().name;
+        let Some(pack) = packs::pack_of_tool(&name) else {
+            reg.register(tool);
+            return;
+        };
+        let at = match self.by_pack.iter().position(|(p, _)| *p == pack) {
+            Some(at) => at,
+            None => {
+                self.by_pack.push((pack, Vec::new()));
+                self.by_pack.len() - 1
+            }
+        };
+        let tools = &mut self.by_pack[at].1;
+        match tools.iter_mut().find(|t| t.spec().name == name) {
+            Some(slot) => *slot = tool,
+            None => tools.push(tool),
+        }
+    }
+
+    /// Add `load_tools` when a pack is on demand, then the always-on packs; on-demand packs
+    /// wait in the registry's [`PackSet`]. Everything is appended after the core tools.
+    fn finish(mut self, cfg: &Config, reg: &mut ToolRegistry) {
+        let mut set = PackSet::default();
+        let mut always: Vec<Arc<dyn Tool>> = Vec::new();
+        for name in packs::PACK_NAMES {
+            let tools = self
+                .by_pack
+                .iter_mut()
+                .find(|(p, _)| *p == name)
+                .map(|(_, t)| std::mem::take(t))
+                .unwrap_or_default();
+            match cfg.tools.packs.mode(name).unwrap_or_default() {
+                PackMode::Always => {
+                    if !tools.is_empty() {
+                        set.add_always(name);
+                    }
+                    always.extend(tools);
+                }
+                PackMode::OnDemand if !tools.is_empty() => set.add_on_demand(name, tools),
+                PackMode::OnDemand => {}
+                PackMode::Off => set.add_off(name),
+            }
+        }
+        reg.packs = Arc::new(set);
+        if !reg.packs.on_demand_names().is_empty() {
+            reg.register(Arc::new(load_tools::LoadTools::new(Arc::clone(&reg.packs))));
+        }
+        for tool in always {
+            reg.register(tool);
+        }
     }
 }
 
@@ -773,90 +993,76 @@ mod tests {
     #[test]
     fn builtins_follow_config() {
         let default = builtin_names(&Config::default());
+        // The core tools come first, then `load_tools`, then the always-on packs.
         let mut expected: Vec<&str> = vec![
             "get_time",
             "weather",
             "calculate",
             "convert_units",
-            "exchange_rate",
-            "stock_quote",
             "fetch_url",
             "web_search",
             "read_file",
             "list_files",
             "open_file",
             "read_pdf",
-            "make_pdf",
             "search_files",
             "find_files",
             "edit_file",
-            "make_folder",
-            "delete_file",
-            "move_file",
-            "undo_change",
             "set_project",
             "deep_work",
             "task_status",
             "cancel_task",
             "ask_expert",
             "system_status",
+            "run_command",
+            "load_tools",
+            // files_admin (always on by default)
+            "make_pdf",
+            "make_folder",
+            "delete_file",
+            "move_file",
+            "undo_change",
         ];
-        // The app tools of this system.
-        #[cfg(target_os = "macos")]
-        expected.extend([
-            "reminders_list",
+        // Without the on-demand packs (control, apps, finance) in the list.
+        for left_out in [
+            "stock_quote",
+            "exchange_rate",
             "reminders",
-            "calendar_events",
-            "calendar_add",
-            "notes_search",
-            "notes_read",
-            "notes_create",
-            "contacts_find",
-            "mail_draft",
-            "send_message",
-            "messages_read",
             "media",
-            "volume",
-            "apps",
-            "appearance",
-            "clipboard_read",
-            "clipboard_write",
-            "shortcuts_list",
-            "shortcuts_run",
-            "screen_context",
-            "screen_read",
-            "open_url",
-            "screen_power",
-            "ui_look",
             "ui_act",
-        ]);
-        // No iMessage and no Shortcuts on Windows; the Microsoft account tools come last.
-        #[cfg(windows)]
-        expected.extend([
-            "media",
-            "volume",
-            "apps",
-            "appearance",
-            "clipboard_read",
-            "clipboard_write",
-            "screen_context",
-            "screen_read",
-            "open_url",
-            "screen_power",
-            "ui_look",
-            "ui_act",
-            "reminders_list",
-            "reminders",
-            "calendar_events",
-            "calendar_add",
-            "notes_search",
-            "notes_read",
-            "notes_create",
-            "contacts_find",
-            "mail_draft",
-        ]);
-        expected.push("run_command");
+        ] {
+            assert!(!default.iter().any(|n| n == left_out), "{left_out}");
+        }
         assert_eq!(default, expected);
+        expected.clear();
+
+        // With every pack always on, the tools of this system are all there.
+        let mut all = Config::default();
+        all.tools.packs.control = PackMode::Always;
+        all.tools.packs.apps = PackMode::Always;
+        all.tools.packs.finance = PackMode::Always;
+        let names = builtin_names(&all);
+        assert!(
+            !names.contains(&"load_tools".to_string()),
+            "nothing to load"
+        );
+        for finance in ["exchange_rate", "stock_quote"] {
+            assert!(names.contains(&finance.to_string()), "{finance}");
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        for app in [
+            "reminders",
+            "notes_create",
+            "media",
+            "ui_act",
+            "screen_read",
+        ] {
+            assert!(names.contains(&app.to_string()), "{app}");
+        }
+        #[cfg(target_os = "macos")]
+        for mac_only in ["send_message", "messages_read", "shortcuts_run"] {
+            assert!(names.contains(&mac_only.to_string()), "{mac_only}");
+        }
 
         let mut cfg = Config::default();
         cfg.tools.weather = false;
@@ -968,6 +1174,111 @@ mod tests {
     }
 
     #[test]
+    fn pack_modes_and_group_switches_decide_what_is_offered() {
+        use crate::packs::Loaded;
+        let provider = || crate::testutil::ScriptedProvider::new(|_, _| unreachable!());
+        let build = |cfg: &Config| ToolRegistry::with_builtins(cfg, provider(), None, None);
+        // Default: finance is on demand, so it is not offered, but it can be loaded.
+        let reg = build(&Config::default());
+        assert!(reg.get("stock_quote").is_none() && reg.get("load_tools").is_some());
+        assert!(matches!(reg.packs().load("finance"), Loaded::Now(s) if s.len() == 2));
+        assert!(reg.get("stock_quote").is_some() && reg.get("exchange_rate").is_some());
+        assert!(matches!(reg.packs().load("Finance"), Loaded::Already(_)));
+        assert!(matches!(reg.packs().load("files_admin"), Loaded::Always));
+        assert!(matches!(reg.packs().load("bogus"), Loaded::Unknown));
+        // `computer` has no tools yet: always on, nothing to load.
+        assert!(matches!(reg.packs().load("computer"), Loaded::Unavailable));
+        reg.reset_session();
+        assert!(reg.get("stock_quote").is_none());
+
+        // An `off` pack is never offered and cannot be loaded.
+        let mut cfg = Config::default();
+        cfg.tools.packs.finance = PackMode::Off;
+        let reg = build(&cfg);
+        assert!(matches!(reg.packs().load("finance"), Loaded::Off));
+        assert!(reg.get("stock_quote").is_none() && reg.get("exchange_rate").is_none());
+
+        // `always` puts the tools in the core list, and then there is nothing to load.
+        let mut cfg = Config::default();
+        cfg.tools.packs.finance = PackMode::Always;
+        let reg = build(&cfg);
+        assert!(reg.core_specs().iter().any(|s| s.name == "stock_quote"));
+        assert!(matches!(reg.packs().load("finance"), Loaded::Always));
+
+        // A group that is switched off stays off, whatever its pack says.
+        let mut cfg = Config::default();
+        cfg.tools.packs.finance = PackMode::Always;
+        cfg.tools.stocks = false;
+        cfg.tools.exchange_rates = false;
+        let reg = build(&cfg);
+        assert!(reg.get("stock_quote").is_none() && reg.get("exchange_rate").is_none());
+        let mut cfg = Config::default();
+        cfg.tools.packs.files_admin = PackMode::Always;
+        cfg.tools.files = false;
+        assert!(build(&cfg).get("delete_file").is_none());
+
+        // With no on-demand pack left there is no `load_tools`.
+        let mut cfg = Config::default();
+        cfg.tools.packs.control = PackMode::Off;
+        cfg.tools.packs.apps = PackMode::Off;
+        cfg.tools.packs.finance = PackMode::Off;
+        assert!(build(&cfg).get("load_tools").is_none());
+    }
+
+    #[test]
+    fn the_load_tools_spec_lists_the_packs_and_never_changes() {
+        let provider = crate::testutil::ScriptedProvider::new(|_, _| unreachable!());
+        let reg = ToolRegistry::with_builtins(&Config::default(), provider, None, None);
+        let spec = |reg: &ToolRegistry| reg.get("load_tools").unwrap().spec();
+        let before = spec(&reg);
+        assert!(
+            before
+                .description
+                .contains("finance (stocks, exchange rates)")
+        );
+        reg.packs().load("finance");
+        assert_eq!(spec(&reg), before, "a stable spec keeps the cache");
+    }
+
+    #[test]
+    fn network_tools_and_private_readers_say_so() {
+        let mut cfg = Config::default();
+        cfg.tools.packs.control = PackMode::Always;
+        cfg.tools.packs.apps = PackMode::Always;
+        let provider = crate::testutil::ScriptedProvider::new(|_, _| unreachable!());
+        let reg = ToolRegistry::with_builtins(&cfg, provider, None, None);
+        let mut egress: Vec<String> = reg
+            .every_tool()
+            .iter()
+            .filter(|t| t.egress())
+            .map(|t| t.spec().name)
+            .collect();
+        egress.sort();
+        let mut expected = vec!["fetch_url", "web_search"];
+        if cfg!(any(target_os = "macos", windows)) {
+            expected.push("open_url");
+        }
+        expected.sort();
+        assert_eq!(egress, expected);
+        #[cfg(target_os = "macos")]
+        for name in [
+            "clipboard_read",
+            "screen_read",
+            "screen_context",
+            "ui_look",
+            "notes_search",
+            "notes_read",
+            "messages_read",
+            "calendar_events",
+        ] {
+            let tool = reg.get(name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(tool.source(), super::trust::Source::Private, "{name}");
+        }
+        // Files outside the workspace are the user's private text too.
+        assert!(reg.get("read_file").unwrap().source().is_private());
+    }
+
+    #[test]
     fn all_builtin_specs_are_valid() {
         let mut cfg = Config::default();
         cfg.tools.web_search = SearchProvider::Tavily;
@@ -976,8 +1287,13 @@ mod tests {
         let tmp = crate::testutil::TempDir::new("builtins");
         let store = Arc::new(MemoryStore::open(&tmp.path().join("m")).unwrap());
         let reg = ToolRegistry::with_builtins(&cfg, provider, Some(store), None);
-        // Windows has no iMessage and no Shortcuts tools (4 fewer).
-        assert_eq!(reg.len(), if cfg!(windows) { 52 } else { 56 });
+        // Everything on offer: core and always-on tools, then (once loaded) the on-demand packs.
+        assert!(reg.len() >= 26, "{} tools", reg.len());
+        reg.packs().load("apps");
+        reg.packs().load("control");
+        reg.packs().load("finance");
+        // Windows has no iMessage and no Shortcuts tools (4 fewer); one more is load_tools.
+        assert_eq!(reg.len(), if cfg!(windows) { 53 } else { 57 });
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(

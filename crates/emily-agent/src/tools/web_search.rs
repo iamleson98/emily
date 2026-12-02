@@ -449,6 +449,10 @@ impl WebSearch {
 
 #[async_trait]
 impl Tool for WebSearch {
+    fn egress(&self) -> bool {
+        true
+    }
+
     fn untrusted(&self) -> bool {
         true
     }

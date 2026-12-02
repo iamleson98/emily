@@ -27,7 +27,7 @@ use std::sync::Arc;
 use emily_agent::Tool;
 use futures::future::BoxFuture;
 
-pub use card::{Card, CardSink, Segment, Tone};
+pub use card::{Card, CardSink, Glyph, Segment, Tone};
 pub use manifest::{Manifest, Setting, SettingKind, Status, Unit, Value};
 pub use set::PluginSet;
 
@@ -60,6 +60,11 @@ pub trait Plugin: Send + Sync {
     /// the same words come back joined with the rest, as a new turn. Called at most once per
     /// answered turn, after `answer` has finished.
     fn turn_taken_back(&self) {}
+
+    /// Called on a blocking thread before the model answers a voice turn that no plugin
+    /// claimed. A plugin may look at the audio and keep something for its next `note`. It may
+    /// take a few hundred milliseconds, so do work only when it matters.
+    fn hear(&self, _turn: &TurnInput) {}
 
     /// A short text for the model's next user message, for example what happened in claimed
     /// turns. `None` = nothing to say.
@@ -97,6 +102,9 @@ pub struct TurnReply {
     pub speech: String,
     /// Shown in the overlay when the speech starts.
     pub card: Option<Card>,
+    /// What the plugin heard, shown as the user's words instead of the transcript (a drill shows
+    /// the kana it heard, not the recogniser's English guess).
+    pub heard: Option<String>,
 }
 
 /// How Emily listens while a plugin is active. Each field is `None` when the plugin has no wish.
@@ -111,6 +119,17 @@ pub struct ListenPolicy {
     /// transcript is only used to spot commands, so it is made fast (primary language only, no
     /// beam re-decode) and is never dropped for low confidence.
     pub audio_graded: Option<bool>,
+    /// The follow-up window after a reply is at least this many seconds (a learner looks at the
+    /// kana and thinks).
+    pub min_follow_up_secs: Option<u32>,
+    /// While set, a turn the recogniser is unsure of (empty or low confidence) is passed on as a
+    /// turn instead of "I didn't catch that", and a bare "thank you" does not end the
+    /// conversation: a learner's short Japanese is often heard as doubtful English.
+    pub keep_doubtful: Option<bool>,
+    /// Spoken once when the follow-up window ends with nobody speaking, after which the window
+    /// opens one more time (a learner who is thinking is not left in silence, and one who has
+    /// gone is let go).
+    pub nudge: Option<String>,
 }
 
 /// What a plugin is given when it is built.

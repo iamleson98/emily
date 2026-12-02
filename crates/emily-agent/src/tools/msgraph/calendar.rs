@@ -242,6 +242,12 @@ impl Tool for CalendarEvents {
         true
     }
 
+    /// The user's own private text: what it says may not leave the machine unasked (see
+    /// [`Tool::egress`]).
+    fn source(&self) -> crate::tools::trust::Source {
+        crate::tools::trust::Source::Private
+    }
+
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let (from, to) = list_range(
             opt_str_field(&input, "from"),

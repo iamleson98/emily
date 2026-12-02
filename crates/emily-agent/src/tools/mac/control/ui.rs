@@ -660,6 +660,12 @@ impl Tool for UiLook {
         true
     }
 
+    /// The user's own private text: what it says may not leave the machine unasked (see
+    /// [`Tool::egress`]).
+    fn source(&self) -> crate::tools::trust::Source {
+        crate::tools::trust::Source::Private
+    }
+
     fn reset_session(&self) {
         *self.shared.last() = None;
         *self
@@ -1977,6 +1983,12 @@ impl Tool for UiAct {
     // The returned state is window text.
     fn untrusted(&self) -> bool {
         true
+    }
+
+    /// The user's own private text: what it says may not leave the machine unasked (see
+    /// [`Tool::egress`]).
+    fn source(&self) -> crate::tools::trust::Source {
+        crate::tools::trust::Source::Private
     }
 
     fn reset_session(&self) {

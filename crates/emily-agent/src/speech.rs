@@ -18,9 +18,14 @@ const FORCE_CLAUSE_MIN_CHARS: usize = 100;
 const HARD_SPLIT_CHARS: usize = 400;
 /// The first chunk may end at a clause break (`, ; :` or a dash, followed by a space) once it has
 /// this many characters: the sooner speech starts the better (synthesis costs about 12 ms per
-/// character), and the next chunk is synthesised while this one plays. Earlier breaks
-/// ("Well, ...") sound like a sentence end.
-const FIRST_CLAUSE_MIN_CHARS: usize = 32;
+/// character plus about 400 ms fixed), and the next chunk is synthesised while this one plays.
+/// Earlier breaks ("Well, ...") sound like a sentence end, so the chunk must also hold at least
+/// two words. The second chunk has its own, later threshold; the rest end only at sentences.
+const FIRST_CLAUSE_MIN_CHARS: usize = 20;
+/// The second chunk, when its sentence runs on, is cut at the first clause break from this many
+/// characters in, so synthesis stays ahead of playback instead of waiting for a long sentence
+/// to end. Sentences shorter than this end at their full stop as before.
+const SECOND_CLAUSE_MIN_CHARS: usize = 50;
 /// Where the soft cut may fall at the earliest (it has no punctuation to lean on).
 const FIRST_SOFT_CUT_MIN_CHARS: usize = 40;
 /// Same for CJK clause marks (`，；：、`), where a character carries much more speech.
@@ -54,8 +59,10 @@ enum Seg {
 /// Incrementally splits streamed text into speakable chunks.
 ///
 /// Chunks end at sentence boundaries and at line breaks. The first chunk may instead end at a
-/// clause break (`,` `;` `:` or a dash followed by a space) once it is at least 50 characters
-/// long, for a faster first audio without an unnatural mid-phrase cut. Numbers (`3.14`, `1,000`), common abbreviations (`e.g.`, `Mr.`, `U.S.`),
+/// clause break (`,` `;` `:` or a dash followed by a space) once it is at least 20 characters
+/// and two words long, for a faster first audio without an unnatural mid-phrase cut; the second
+/// chunk does the same from 50 characters on. Numbers (`3.14`, `1,000`), common abbreviations
+/// (`e.g.`, `Mr.`, `U.S.`),
 /// list markers (`1.`), ellipses and URLs never end a chunk. Fenced code blocks are dropped, even
 /// when the fence is split across deltas. A sentence that runs past about 300 characters is
 /// split at its last clause break, or on a space if it has none. The first chunk, which has no
@@ -68,7 +75,8 @@ pub struct SentenceChunker {
     buf: String,
     held: String,
     in_code: bool,
-    first: bool,
+    /// Chunks emitted so far (the first two may be cut at clause breaks).
+    emitted: usize,
 }
 
 impl Default for SentenceChunker {
@@ -84,7 +92,7 @@ impl SentenceChunker {
             buf: String::new(),
             held: String::new(),
             in_code: false,
-            first: true,
+            emitted: 0,
         }
     }
 
@@ -122,7 +130,7 @@ impl SentenceChunker {
         let text = text.trim();
         if has_content(text) {
             out.push(text.to_owned());
-            self.first = false;
+            self.emitted += 1;
         }
     }
 
@@ -130,7 +138,7 @@ impl SentenceChunker {
         loop {
             let start = self.buf.len() - self.buf.trim_start().len();
             self.buf.drain(..start);
-            let Some(end) = find_boundary(&self.buf, self.first) else {
+            let Some(end) = find_boundary(&self.buf, self.emitted) else {
                 return;
             };
             let chunk: String = self.buf.drain(..end).collect();
@@ -216,7 +224,9 @@ fn soft_cut_point(buf: &str, window: &[(usize, char)]) -> Option<usize> {
 
 /// Find the end (byte offset, exclusive) of the first complete chunk in `buf`, if any.
 /// `buf` has no leading whitespace.
-fn find_boundary(buf: &str, first: bool) -> Option<usize> {
+fn find_boundary(buf: &str, emitted: usize) -> Option<usize> {
+    let first = emitted == 0;
+    let second = emitted == 1;
     let chars: Vec<(usize, char)> = buf.char_indices().collect();
     let n = chars.len();
     let mut i = 0;
@@ -285,15 +295,26 @@ fn find_boundary(buf: &str, first: bool) -> Option<usize> {
             }
             return Some(next_pos);
         }
-        if first {
-            if i + 1 >= FIRST_CLAUSE_MIN_CHARS && is_clause_mark(&chars, i) {
+        if first || second {
+            let min = if first {
+                FIRST_CLAUSE_MIN_CHARS
+            } else {
+                SECOND_CLAUSE_MIN_CHARS
+            };
+            if i + 1 >= min
+                && is_clause_mark(&chars, i)
+                && chars[..i].iter().any(|(_, c)| c.is_whitespace())
+            {
                 match chars.get(i + 1) {
                     None => return force_split(buf, &chars),
                     Some((p, nc)) if nc.is_whitespace() => return Some(*p),
                     Some(_) => {}
                 }
             }
-            if i + 1 >= FIRST_CJK_CLAUSE_MIN_CHARS && matches!(c, '，' | '；' | '：' | '、') {
+            if first
+                && i + 1 >= FIRST_CJK_CLAUSE_MIN_CHARS
+                && matches!(c, '，' | '；' | '：' | '、')
+            {
                 return Some(pos + c.len_utf8());
             }
         }
@@ -837,12 +858,18 @@ mod tests {
 
     #[test]
     fn short_first_clause_does_not_split() {
-        // Under 32 chars a comma, semicolon, colon or dash is not a break.
-        let text = "Well, it is sunny; clear skies. Ok.";
-        assert_eq!(chunks(&[text]), ["Well, it is sunny; clear skies.", "Ok."]);
-        let text = "Well, it is sunny; ok: yes, so go";
-        assert_eq!(chunks(&[text]), ["Well, it is sunny; ok: yes, so go"]);
-        // From 32 chars on, the first clause break is a cut.
+        // Under 20 chars a comma, semicolon, colon or dash is not a break.
+        let text = "Well, it is; clear skies. Ok.";
+        assert_eq!(chunks(&[text]), ["Well, it is; clear skies.", "Ok."]);
+        let text = "Hi, so; ok: go";
+        assert_eq!(chunks(&[text]), ["Hi, so; ok: go"]);
+        // A single long word before the mark is not a chunk of its own.
+        let text = "Unfortunately, the server is down right now. Ok.";
+        assert_eq!(
+            chunks(&[text]),
+            ["Unfortunately, the server is down right now.", "Ok."]
+        );
+        // From 20 chars and two words on, the first clause break is a cut.
         let out = chunks(&["Sure, I can check the weather in Hanoi, if you like. Ok."]);
         assert_eq!(
             out,
@@ -852,6 +879,49 @@ mod tests {
                 "Ok."
             ]
         );
+    }
+
+    #[test]
+    fn first_chunk_cuts_early_at_a_comma_after_two_words() {
+        let out = chunks(&["Sounds good to everyone, I will look that up for you now. Ok."]);
+        assert_eq!(
+            out,
+            [
+                "Sounds good to everyone,",
+                "I will look that up for you now.",
+                "Ok."
+            ]
+        );
+        // The same text streamed in tiny deltas gives the same chunks.
+        let text = "Sounds good to everyone, I will look that up for you now. Ok.";
+        let deltas = char_stream(text, 2);
+        let refs: Vec<&str> = deltas.iter().map(String::as_str).collect();
+        assert_eq!(chunks(&refs), out);
+    }
+
+    #[test]
+    fn a_long_second_chunk_is_cut_at_its_first_clause_mark_after_50_chars() {
+        let text = "First one. The second sentence is quite long and wanders on for a while, \
+                    and then it finally stops here. Third.";
+        let out = chunks(&[text]);
+        assert_eq!(
+            out,
+            [
+                "First one.",
+                "The second sentence is quite long and wanders on for a while,",
+                "and then it finally stops here.",
+                "Third."
+            ]
+        );
+        let deltas = char_stream(text, 3);
+        let refs: Vec<&str> = deltas.iter().map(String::as_str).collect();
+        assert_eq!(chunks(&refs), out);
+        // A short second sentence is untouched, and the third chunk is never cut early.
+        let out = chunks(&[
+            "First one. Second, short one. Third sentence is long and wanders on for a while, and then stops.",
+        ]);
+        assert_eq!(out[1], "Second, short one.");
+        assert_eq!(out.len(), 3);
     }
 
     #[test]
@@ -877,11 +947,14 @@ mod tests {
     fn later_chunks_ignore_clause_marks() {
         let mut c = SentenceChunker::new();
         assert_eq!(c.push("First one. "), ["First one."]);
-        let out = c.push("Second, with a comma and more words after it, and still more to say here, until done. ");
+        assert_eq!(c.push("Second one. "), ["Second one."]);
+        let out = c.push(
+            "Third, with a comma and more words after it, and still more to say here, until done. ",
+        );
         assert_eq!(
             out,
             [
-                "Second, with a comma and more words after it, and still more to say here, until done."
+                "Third, with a comma and more words after it, and still more to say here, until done."
             ]
         );
     }

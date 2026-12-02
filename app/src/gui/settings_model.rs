@@ -92,6 +92,12 @@ pub struct SettingsModel {
     login_saved: bool,
     /// The microphones found (without the default one).
     pub mics: Vec<String>,
+    /// The speakers found (without the default one).
+    pub speakers: Vec<String>,
+    /// What the "Talk over me" rule needs from the config, once known.
+    pub audio_rule: Option<(emily_core::config::AudioConfig, Option<String>)>,
+    /// Token use, once the log has been read.
+    pub usage: Option<crate::usage_view::UsageSummary>,
     /// Waiting for the answer to a save.
     pub saving: bool,
     /// The line next to the Save button.
@@ -121,6 +127,9 @@ impl SettingsModel {
             login: false,
             login_saved: false,
             mics: Vec::new(),
+            speakers: Vec::new(),
+            audio_rule: None,
+            usage: None,
             saving: false,
             status: StatusLine::empty(),
             fatal: None,
@@ -231,6 +240,12 @@ impl SettingsModel {
             }
             GuiEvent::Fatal(text) => self.fatal = Some(text),
             GuiEvent::Mics(devices) => self.mics = devices,
+            GuiEvent::Speakers(devices) => self.speakers = devices,
+            GuiEvent::AudioRule {
+                audio,
+                default_output,
+            } => self.audio_rule = Some((*audio, default_output)),
+            GuiEvent::Usage(summary) => self.usage = Some(summary),
             GuiEvent::Folder(path) => {
                 self.form.workspace = path;
                 self.status = StatusLine::new("Folder chosen. Press Save to keep it.", Tone::Muted);
@@ -519,6 +534,18 @@ mod tests {
         assert_eq!(m.form.workspace, "/Users/me/Emily");
         assert!(m.is_dirty());
         assert!(m.status.text.contains("Press Save"));
+    }
+
+    #[test]
+    fn speakers_and_usage_arrive_without_making_the_form_dirty() {
+        let mut m = loaded();
+        assert!(m.usage.is_none());
+        m.apply(GuiEvent::Speakers(vec!["Desk speakers".into()]));
+        assert_eq!(m.speakers, ["Desk speakers"]);
+        let summary = crate::usage_view::UsageSummary::default();
+        m.apply(GuiEvent::Usage(summary.clone()));
+        assert_eq!(m.usage, Some(summary));
+        assert!(!m.is_dirty());
     }
 
     #[test]

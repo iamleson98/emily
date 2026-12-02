@@ -5,7 +5,8 @@
 //! sentence being spoken. [`plan`] decides which of those are shown and how they are worded;
 //! [`plugin_card`] draws the plugin's part, since gpui has no `<ruby>`: each segment is a small
 //! column with its reading above it, and every column reserves the same room for the reading so
-//! the text of all segments sits on one line.
+//! the text of all segments sits on one line. A card may also lead with a "hero" line of big
+//! glyphs (a kana to learn) and end with a row of progress dots.
 
 use emily_plugin::{Card, Segment, Tone};
 use gpui_kit::{Div, FontWeight, IntoElement, ParentElement, Rgba, Styled, div, px};
@@ -25,8 +26,18 @@ pub const FOOTER_SIZE: f32 = 10.0;
 pub const ROW_HEIGHT: f32 = 32.3;
 /// The room reserved above every segment for its reading.
 pub const RUBY_ROOM: f32 = 11.0;
-/// The plugin card never grows taller than this.
-pub const PLUGIN_MAX_HEIGHT: f32 = 150.0;
+/// A hero glyph (a kana the learner must see before reading anything).
+pub const HERO_SIZE: f32 = 56.0;
+/// The line height of a hero glyph.
+pub const HERO_HEIGHT: f32 = 62.0;
+/// The caption (romaji) under a hero glyph.
+pub const CAPTION_SIZE: f32 = 11.0;
+/// The arrow between two hero glyphs.
+pub const ARROW_SIZE: f32 = 24.0;
+/// A progress dot's diameter.
+pub const DOT_SIZE: f32 = 7.0;
+/// The plugin card never grows taller than this (a hero card is about 160 pt).
+pub const PLUGIN_MAX_HEIGHT: f32 = 190.0;
 
 /// One piece of a row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,13 +50,30 @@ pub struct Item {
     pub tone: Tone,
 }
 
+/// One big glyph of the hero line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeroGlyph {
+    /// The character.
+    pub text: String,
+    /// The small line under it.
+    pub caption: Option<String>,
+    /// Its colour role.
+    pub tone: Tone,
+}
+
 /// A plugin's card, ready to draw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginPlan {
     /// The heading, in capitals.
     pub title: Option<String>,
+    /// The big glyphs above the rows (empty for a plain card).
+    pub hero: Vec<HeroGlyph>,
+    /// An arrow between the hero glyphs.
+    pub hero_arrow: bool,
     /// The rows of pieces.
     pub rows: Vec<Vec<Item>>,
+    /// The progress dots, one colour role each.
+    pub dots: Vec<Tone>,
     /// The credit line.
     pub footer: Option<String>,
 }
@@ -104,6 +132,18 @@ pub fn group_row(row: &[Segment]) -> Vec<Item> {
 pub fn plugin_plan(card: &Card) -> PluginPlan {
     PluginPlan {
         title: Some(card.title.to_uppercase()).filter(|t| !t.is_empty()),
+        hero: card
+            .hero
+            .iter()
+            .filter(|g| !g.text.is_empty())
+            .map(|g| HeroGlyph {
+                text: g.text.clone(),
+                caption: g.caption.clone().filter(|c| !c.is_empty()),
+                tone: g.tone,
+            })
+            .collect(),
+        hero_arrow: card.hero_arrow,
+        dots: card.dots.clone(),
         rows: card
             .rows
             .iter()
@@ -184,7 +224,71 @@ fn item_view(item: &Item, palette: &Palette) -> Div {
         )
 }
 
-/// A plugin's card: title, rows, credit line, closed off by a thin line underneath.
+/// The hero line: big glyphs side by side, each with its caption under it.
+fn hero_view(plan: &PluginPlan, palette: &Palette) -> Div {
+    let mut line = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(14.0))
+        .mb(px(2.0));
+    for (i, glyph) in plan.hero.iter().enumerate() {
+        if i > 0 && plan.hero_arrow {
+            line = line.child(
+                div()
+                    .text_size(px(ARROW_SIZE))
+                    .text_color(palette.ink_dim)
+                    .child("\u{2192}"),
+            );
+        }
+        line = line.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(HERO_SIZE))
+                        .line_height(px(HERO_HEIGHT))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tone_color(glyph.tone, palette))
+                        .child(glyph.text.clone()),
+                )
+                .child(
+                    div()
+                        .h(px(CAPTION_SIZE * 1.4))
+                        .text_size(px(CAPTION_SIZE))
+                        .line_height(px(CAPTION_SIZE * 1.4))
+                        .text_color(palette.ink_dim)
+                        .children(glyph.caption.clone()),
+                ),
+        );
+    }
+    line
+}
+
+/// The progress dots: one small circle per item.
+fn dots_view(dots: &[Tone], palette: &Palette) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .children(dots.iter().map(|&tone| {
+            let mut colour = tone_color(tone, palette);
+            if tone == Tone::Dim {
+                colour.a *= 0.5;
+            }
+            div()
+                .w(px(DOT_SIZE))
+                .h(px(DOT_SIZE))
+                .rounded(px(DOT_SIZE / 2.0))
+                .bg(colour)
+        }))
+}
+
+/// A plugin's card: title, hero glyphs, rows, dots and credit line, closed off by a thin line
+/// underneath.
 pub fn plugin_card(plan: &PluginPlan, palette: &Palette) -> impl IntoElement {
     let mut card = div()
         .min_h_0()
@@ -205,6 +309,9 @@ pub fn plugin_card(plan: &PluginPlan, palette: &Palette) -> impl IntoElement {
                 .child(title.clone()),
         );
     }
+    if !plan.hero.is_empty() {
+        card = card.child(hero_view(plan, palette));
+    }
     for row in &plan.rows {
         card = card.child(
             div()
@@ -217,17 +324,22 @@ pub fn plugin_card(plan: &PluginPlan, palette: &Palette) -> impl IntoElement {
                 .children(row.iter().map(|item| item_view(item, palette))),
         );
     }
-    if let Some(footer) = &plan.footer {
+    if plan.footer.is_some() || !plan.dots.is_empty() {
         let mut dim = palette.ink_dim;
         dim.a *= 0.8;
-        card = card.child(
-            div()
-                .mt(px(2.0))
-                .text_size(px(FOOTER_SIZE))
-                .line_height(px(FOOTER_SIZE * 1.4))
-                .text_color(dim)
-                .child(footer.clone()),
-        );
+        let mut foot = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .mt(px(2.0))
+            .text_size(px(FOOTER_SIZE))
+            .line_height(px(FOOTER_SIZE * 1.4))
+            .text_color(dim);
+        if !plan.dots.is_empty() {
+            foot = foot.child(dots_view(&plan.dots, palette));
+        }
+        card = card.child(foot.children(plan.footer.clone()));
     }
     card
 }
@@ -330,6 +442,7 @@ mod tests {
                 vec![seg("", None, Tone::Normal)],
             ],
             footer: Some(String::new()),
+            ..Card::default()
         };
         let plan = plugin_plan(&card);
         assert_eq!(plan.title.as_deref(), Some("REPEAT"));
@@ -342,6 +455,60 @@ mod tests {
             ..Card::default()
         });
         assert_eq!(credit.footer.as_deref(), Some("VOICEVOX:No.7"));
+    }
+
+    #[test]
+    fn a_hero_card_keeps_its_glyphs_captions_and_dots() {
+        let card = Card {
+            title: "New kana".into(),
+            hero: vec![
+                emily_plugin::Glyph {
+                    text: "か".into(),
+                    caption: Some("ka".into()),
+                    tone: Tone::Normal,
+                },
+                emily_plugin::Glyph {
+                    text: String::new(),
+                    caption: None,
+                    tone: Tone::Normal,
+                },
+                emily_plugin::Glyph {
+                    text: "が".into(),
+                    caption: Some(String::new()),
+                    tone: Tone::Accent,
+                },
+            ],
+            hero_arrow: true,
+            dots: vec![Tone::Good, Tone::Bad, Tone::Dim],
+            ..Card::default()
+        };
+        let plan = plugin_plan(&card);
+        // An empty glyph vanishes and an empty caption is no caption.
+        assert_eq!(plan.hero.len(), 2);
+        assert_eq!(plan.hero[0].caption.as_deref(), Some("ka"));
+        assert_eq!(plan.hero[1].caption, None);
+        assert!(plan.hero_arrow);
+        assert_eq!(plan.dots, [Tone::Good, Tone::Bad, Tone::Dim]);
+        // A card without a hero keeps the plain layout.
+        let plain = plugin_plan(&Card::default());
+        assert!(plain.hero.is_empty() && plain.dots.is_empty() && !plain.hero_arrow);
+    }
+
+    #[test]
+    fn a_hero_card_fits_in_the_card() {
+        // Title, hero with caption, a hint that wraps to two lines, dots and footer, padding.
+        let height = TITLE_SIZE * 1.4
+            + 3.0
+            + HERO_HEIGHT
+            + CAPTION_SIZE * 1.4
+            + 2.0
+            + RUBY_ROOM
+            + 2.0 * (ROW_HEIGHT - RUBY_ROOM)
+            + FOOTER_SIZE * 1.4
+            + 2.0
+            + 7.0;
+        assert!(height < PLUGIN_MAX_HEIGHT, "{height}");
+        const { assert!(HERO_HEIGHT >= HERO_SIZE) };
     }
 
     #[test]

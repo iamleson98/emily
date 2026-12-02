@@ -31,7 +31,17 @@ pub enum AudioError {
     Thread(String),
 }
 
+/// The phrase the "audio system is stuck" errors share (see [`AudioError::is_unresponsive`]).
+pub(crate) const UNRESPONSIVE: &str = "the audio system is not responding";
+
 impl AudioError {
+    /// Is this the audio system not answering (an open that timed out, or one refused because
+    /// an earlier open is still stuck)? Unlike a missing device, plugging something in does
+    /// not fix it, so callers should back off.
+    pub fn is_unresponsive(&self) -> bool {
+        matches!(self, Self::Device(m) if m.contains(UNRESPONSIVE))
+    }
+
     /// Map a cpal error to the most specific variant.
     pub(crate) fn from_cpal(err: &cpal::Error, input: bool) -> Self {
         match err.kind() {
@@ -46,6 +56,14 @@ impl AudioError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stuck_audio_is_told_apart_from_a_missing_device() {
+        let timeout = AudioError::Device(format!("timed out; {UNRESPONSIVE} (check Sound)"));
+        assert!(timeout.is_unresponsive());
+        assert!(!AudioError::NoInputDevice.is_unresponsive());
+        assert!(!AudioError::Device("something else".into()).is_unresponsive());
+    }
 
     #[test]
     fn permission_message_mentions_settings() {

@@ -44,6 +44,7 @@ use super::platform_paths::{
     normalize_separators, path_starts_with, protected_by_name, strip_base,
 };
 use super::project::ProjectState;
+use super::size;
 use super::undo::{UndoChange, UndoJournal};
 use super::{Tool, ToolContext, str_field, summary_excerpt};
 use crate::confirm::PendingAction;
@@ -51,8 +52,6 @@ use crate::error::AgentError;
 
 /// How long backups of changed files are kept.
 const BACKUP_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
-/// Items counted in a folder before the count is reported as "more than".
-const COUNT_CAP: usize = 10_000;
 /// Characters of the old and new text shown in an edit confirmation.
 const PREVIEW_CHARS: usize = 120;
 
@@ -535,29 +534,6 @@ pub(crate) fn prune_backups(dir: &Path, max_age: Duration) {
             let _ = std::fs::remove_file(e.path());
         }
     }
-}
-
-/// Items (files and folders, links and junctions not followed) below `dir`, counting at most
-/// [`COUNT_CAP`].
-fn count_items(dir: &Path) -> (usize, bool) {
-    let mut stack = vec![dir.to_path_buf()];
-    let mut n = 0;
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            n += 1;
-            if n >= COUNT_CAP {
-                return (n, true);
-            }
-            let is_real_dir = e.metadata().is_ok_and(|m| m.is_dir() && !is_link_like(&m));
-            if is_real_dir {
-                stack.push(e.path());
-            }
-        }
-    }
-    (n, false)
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -1044,7 +1020,8 @@ impl Tool for DeleteFile {
             name: "delete_file".into(),
             description: format!(
                 "Move a file or folder (workspace path or ~/ path) to the {}. The deletion is \
-                 staged: Emily asks the user herself and does it after their yes.",
+                 always staged, even in trust mode: Emily asks the user herself, stating the \
+                 size, and does it after their yes.",
                 platform_paths::trash_name()
             ),
             input_schema: json!({
@@ -1065,19 +1042,22 @@ impl Tool for DeleteFile {
         // A junction is a folder to `is_dir`, but only the link itself is moved.
         let description = if meta.is_dir() && !is_link_like(&meta) {
             let dir = r.full.clone();
-            let (n, capped) = tokio::task::spawn_blocking(move || count_items(&dir))
-                .await
-                .map_err(|e| err(format!("delete failed: {e}")))?;
-            let items = if n == 0 {
-                "it is empty".to_owned()
-            } else if capped {
-                format!("it holds more than {} items", COUNT_CAP - 1)
-            } else {
-                format!("it holds {}", plural(n, "item", "items"))
-            };
-            format!("Move the folder {shown} to the {bin} ({items})")
-        } else {
+            let found = tokio::task::spawn_blocking(move || {
+                size::tree_size(&dir, size::WALK_MAX_ENTRIES, size::WALK_MAX_TIME)
+            })
+            .await
+            .map_err(|e| err(format!("delete failed: {e}")))?;
+            format!(
+                "Move the folder {shown} to the {bin} (it is {})",
+                found.describe()
+            )
+        } else if is_link_like(&meta) {
             format!("Move {shown} to the {bin}")
+        } else {
+            format!(
+                "Move {shown} to the {bin} ({})",
+                size::human_size(meta.len())
+            )
         };
         let env = Arc::clone(&ops.env);
         let trash = Arc::clone(&ops.trash);
@@ -1093,7 +1073,8 @@ impl Tool for DeleteFile {
             journal.record_trash(&full, trashed, &shown);
             Ok(format!("moved {shown} to the {bin}"))
         });
-        ctx.stage_or_run(action).await
+        // Always asks, trust mode or not: a delete is never done on the model's word alone.
+        ctx.stage_always(action)
     }
 }
 
@@ -1888,7 +1869,9 @@ mod tests {
             .unwrap();
         assert!(staged(&out), "{out}");
         assert!(
-            out.contains("Move the folder ~/Desktop/old stuff to the Trash (it holds 3 items)"),
+            out.contains(
+                "Move the folder ~/Desktop/old stuff to the Trash (it is 3 items, 2 bytes)"
+            ),
             "{out}"
         );
         assert!(dir.exists());
@@ -1904,7 +1887,7 @@ mod tests {
             .call(json!({"path": "w.txt"}), &ctx(&f, 3, "x"))
             .await
             .unwrap();
-        assert!(out.contains("Move w.txt to the Trash"), "{out}");
+        assert!(out.contains("Move w.txt to the Trash (1 byte)"), "{out}");
         assert!(f.ws.join("w.txt").exists());
         // Off limits and missing.
         for p in ["~/.ssh", "~/Library", "~", "nothing.txt"] {
@@ -2464,7 +2447,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_trust_mode_a_delete_runs_now_through_the_trash_and_can_be_undone() {
+    async fn in_trust_mode_a_delete_still_asks_and_states_the_size() {
         let f = fixture();
         let (_, del, _) = tools(&f);
         let file = f.home.join("Desktop/gone.txt");
@@ -2473,26 +2456,29 @@ mod tests {
             .call(json!({"path": "~/Desktop/gone.txt"}), &trusting(&f, 1))
             .await
             .unwrap();
+        assert!(staged(&out), "{out}");
+        assert!(file.exists(), "nothing is deleted before the yes");
+        assert!(f.trashed.lock().unwrap().is_empty());
+        let q = f.reg.question().unwrap();
         assert!(
-            out.starts_with("Done: moved ~/Desktop/gone.txt to the"),
-            "{out}"
+            q.contains("Move ~/Desktop/gone.txt to the") && q.contains("(3 bytes)"),
+            "{q}"
         );
-        assert!(!file.exists());
-        assert_eq!(
-            *f.trashed.lock().unwrap(),
-            vec![file.clone()],
-            "went through the trash"
-        );
-        assert!(f.reg.question().is_none());
-        // Journaled, so undo_change knows about it.
-        assert_eq!(f.ops.journal.len(), 1);
-        // A delete in the workspace too.
+        // Anything but a yes drops it.
+        assert!(matches!(say(&f, 2, "no").await, Resolution::Cancelled));
+        assert!(file.exists());
+        // A delete in the workspace asks too.
         std::fs::write(f.ws.join("w.txt"), "x").unwrap();
-        del.call(json!({"path": "w.txt"}), &trusting(&f, 2))
+        let out = del
+            .call(json!({"path": "w.txt"}), &trusting(&f, 3))
             .await
             .unwrap();
-        assert!(!f.ws.join("w.txt").exists());
-        assert_eq!(f.trashed.lock().unwrap().len(), 2);
+        assert!(staged(&out), "{out}");
+        assert!(f.ws.join("w.txt").exists());
+        // After the yes it goes through the Trash and can be undone.
+        assert!(matches!(say(&f, 4, "yes").await, Resolution::Ran(_)));
+        assert_eq!(*f.trashed.lock().unwrap(), vec![f.ws.join("w.txt")]);
+        assert_eq!(f.ops.journal.len(), 1);
     }
 
     #[tokio::test]

@@ -15,7 +15,9 @@ pub mod intent;
 pub mod machine;
 pub mod notify;
 pub mod progress;
+mod thinking;
 mod voice_slot;
+pub mod wake_down;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -233,12 +235,20 @@ impl SttInputs {
                 self.languages
             },
             vocabulary: stt_vocabulary(&self.cfg, self.memory.as_deref()),
-            previous_text: self.previous_text,
+            // A graded turn is a single kana: the last text ("Okay.") would bias the decoder
+            // to hear it again.
+            previous_text: if self.graded {
+                None
+            } else {
+                self.previous_text
+            },
             beam_size: if self.graded {
                 1
             } else {
                 self.cfg.stt.beam_size
             },
+            // No hint yet: the English-first decode re-detects Japanese on its own.
+            prefer: None,
             cancel: Some(cancel),
         }
     }
@@ -284,6 +294,8 @@ enum TaskMsg {
     Finished {
         job: JobId,
     },
+    /// A conversation ended inside a turn task: fold it into memory.
+    Consolidate(Vec<emily_llm::Message>),
     Reloaded(Result<Box<Runtime>, String>),
     /// The user started talking over Emily's reply (heard on the echo-cancelled microphone).
     BargeIn {
@@ -457,6 +469,10 @@ struct JobHandle {
     id: JobId,
     cancel: CancellationToken,
     gate: Arc<PlayGate>,
+    /// Whether the end of this job counts as activity in the conversation: true for turns (a
+    /// plugin's claimed turn never reaches the agent), false for notices (an error, "I didn't
+    /// catch that"), so false wake-ups cannot keep a session alive.
+    touches_session: bool,
     /// Shows each sentence in the overlay as it starts playing. Dropped (so aborted) with the
     /// job, so a sentence still waiting for its turn cannot light up the overlay after the
     /// conversation has ended.
@@ -516,13 +532,21 @@ fn is_own_voice(
 /// How long the microphone stays open for an answer to a "needs your OK" question, at least.
 const CONFIRM_FOLLOW_UP: Duration = Duration::from_secs(20);
 
-/// The follow-up window: the configured one, made longer while a yes is awaited.
-fn follow_up_window(configured: Duration, awaiting_yes: bool) -> Duration {
+/// The follow-up window: the configured one, made longer while a yes is awaited and at least
+/// as long as a plugin asks (`plugin_min`).
+fn follow_up_window(
+    configured: Duration,
+    awaiting_yes: bool,
+    plugin_min: Option<Duration>,
+) -> Duration {
+    let mut window = configured;
     if awaiting_yes {
-        configured.max(CONFIRM_FOLLOW_UP)
-    } else {
-        configured
+        window = window.max(CONFIRM_FOLLOW_UP);
     }
+    if let Some(min) = plugin_min {
+        window = window.max(min);
+    }
+    window
 }
 
 /// Timing facts about the utterance in flight, for the latency log.
@@ -572,6 +596,10 @@ pub struct Orchestrator {
     fast_end: FastEndState,
     tasks: JoinSet<()>,
     consolidations: JoinSet<()>,
+    /// The user ended the conversation while the agent was busy winding down a turn, so its
+    /// history is still there: it is ended on a later tick, unless a new conversation starts
+    /// first.
+    pending_end_session: bool,
     last_published: Option<AssistantState>,
     last_user_text: Option<String>,
     /// The speech of the job that ended last (for the self-name guard).
@@ -599,6 +627,10 @@ pub struct Orchestrator {
     /// The failure has been logged at warning level; repeats of it are not (it would fill the
     /// log). Cleared only once the microphone has delivered real audio.
     wake_notified: bool,
+    /// How long the wake word has been down (for the one notification).
+    wake_down: wake_down::WakeDownWatch,
+    /// When the soft "thinking" tick is due (see [`thinking`]).
+    thinking_at: Option<tokio::time::Instant>,
     /// Extra wake keywords: the configured ones, replaced by what training just learned.
     wake_extra: Vec<String>,
     /// The hub is told to avoid a Bluetooth microphone (only while the wake word listens).
@@ -691,6 +723,7 @@ impl Orchestrator {
             fast_end: FastEndState::default(),
             tasks: JoinSet::new(),
             consolidations: JoinSet::new(),
+            pending_end_session: false,
             last_published: None,
             last_user_text: None,
             last_playback: None,
@@ -707,6 +740,8 @@ impl Orchestrator {
             wake_retry_at: None,
             wake_backoff: Backoff::default(),
             wake_notified: false,
+            wake_down: wake_down::WakeDownWatch::default(),
+            thinking_at: None,
             avoid_bluetooth: false,
             echo: EchoSession::default(),
             voice: None,
@@ -738,6 +773,8 @@ impl Orchestrator {
             policy.assistant = AssistantMode::Click;
             policy.follow_up = Duration::ZERO;
         }
+        // A reload does not unmute the microphone.
+        policy.muted = self.machine.policy.muted;
         policy
     }
 
@@ -797,15 +834,20 @@ impl Orchestrator {
                 }
                 () = sleep_until_opt(self.follow_up_deadline) => {
                     self.follow_up_deadline = None;
-                    self.step(Event::FollowUpTimeout, Instant::now()).await;
+                    let nudge = self.rt.plugins.listen_policy().nudge;
+                    self.step(Event::FollowUpTimeout { nudge }, Instant::now())
+                        .await;
                 }
                 () = sleep_until_opt(self.fast_end.deadline) => self.consider_fast_end(),
                 () = sleep_until_opt(self.level_deadline) => self.report_level(),
                 () = sleep_until_opt(self.wake_retry_at) => self.retry_wake(),
+                () = sleep_until_opt(self.thinking_at) => self.thinking_tick(),
                 event = wake_event(&mut self.wake) => self.on_wake_event(event).await,
                 _ = tick.tick() => {
                     self.check_wake_health();
+                    self.check_wake_down();
                     self.refresh_task_line();
+                    self.retry_pending_end_session();
                     self.step(Event::Tick, Instant::now()).await;
                 }
                 Some(done) = self.tasks.join_next() => {
@@ -876,13 +918,15 @@ impl Orchestrator {
                 heard,
                 patient,
             } => {
+                let policy = self.rt.plugins.listen_policy();
                 let event = Event::Transcribed {
                     patient,
                     job,
                     empty: heard.text.trim().is_empty(),
                     confidence: heard.confidence,
                     text: heard.text.clone(),
-                    graded: self.rt.plugins.listen_policy().audio_graded == Some(true),
+                    graded: policy.audio_graded == Some(true),
+                    keep_doubtful: policy.keep_doubtful == Some(true),
                 };
                 self.stt_cancel = None;
                 if self.machine.phase == (Phase::Transcribing { job })
@@ -913,9 +957,15 @@ impl Orchestrator {
                 {
                     // Its speech is over; what it said stays on record for the self-name guard.
                     self.remember_playback(Arc::clone(&done.gate));
+                    // A claimed turn (a drill) never touched the agent: keep its session from
+                    // timing out in the middle of the lesson. Notices do not count.
+                    if done.touches_session {
+                        self.touch_agent();
+                    }
                 }
                 self.step(Event::JobFinished { job }, now).await;
             }
+            TaskMsg::Consolidate(history) => self.spawn_consolidation(history),
             TaskMsg::Trained { id, result } => self.on_trained(id, result, now).await,
             TaskMsg::Reloaded(result) => {
                 self.reload_in_flight = false;
@@ -970,6 +1020,8 @@ impl Orchestrator {
             JobEvent::Changed => self.refresh_task_line(),
             JobEvent::Finished(job) => {
                 self.refresh_task_line();
+                // The result is about to be told to the user: the conversation goes on.
+                self.touch_agent();
                 tracing::info!(
                     title = %job.title,
                     outcome = ?job.outcome,
@@ -1025,11 +1077,49 @@ impl Orchestrator {
         self.last_user_text = None;
         self.rt.plugins.session_ended();
         self.ui.emit(UiEvent::Card(None));
+        self.pending_end_session = false;
         let Some(agent) = &self.rt.agent else { return };
-        let history = agent.try_lock().ok().and_then(|mut a| a.end_session());
+        match agent.try_lock().map(|mut a| a.end_session()) {
+            Ok(Some(history)) => {
+                tracing::info!("conversation ended by the user; consolidating memories");
+                self.spawn_consolidation(history);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                // Still winding down a turn: keep the history for now, end it on a later tick.
+                tracing::info!("agent busy; ending the conversation shortly");
+                self.pending_end_session = true;
+            }
+        }
+    }
+
+    /// Finish an [`end_session`](Self::end_session) that found the agent busy, as soon as it is
+    /// free.
+    fn retry_pending_end_session(&mut self) {
+        if !self.pending_end_session {
+            return;
+        }
+        let Some(agent) = &self.rt.agent else {
+            self.pending_end_session = false;
+            return;
+        };
+        let Ok(history) = agent.try_lock().map(|mut a| a.end_session()) else {
+            return;
+        };
+        self.pending_end_session = false;
         if let Some(history) = history {
             tracing::info!("conversation ended by the user; consolidating memories");
             self.spawn_consolidation(history);
+        }
+    }
+
+    /// Something happened in the conversation that never reached the agent (a plugin answered,
+    /// a task result was spoken): it is not idle. A busy agent is active anyway.
+    fn touch_agent(&self) {
+        if let Some(agent) = &self.rt.agent
+            && let Ok(mut agent) = agent.try_lock()
+        {
+            agent.touch();
         }
     }
 
@@ -1230,6 +1320,8 @@ impl Orchestrator {
         self.wake_retry_at = None;
         self.wake_notified = false;
         self.wake_backoff.reset();
+        // A settings save starts the outage over (the user may have just fixed it).
+        self.wake_down.recovered();
         self.ensure_wake_model();
         self.report_wake_status();
     }
@@ -1338,6 +1430,7 @@ impl Orchestrator {
             MicHealth::Working => {
                 if self.wake_backoff != Backoff::default() || self.wake_notified {
                     tracing::info!("the wake word is working again");
+                    self.wake_down.recovered();
                     self.wake_backoff.reset();
                     self.wake_notified = false;
                 }
@@ -1404,7 +1497,10 @@ impl Orchestrator {
         if want != self.avoid_bluetooth {
             self.avoid_bluetooth = want;
             if let Some(hub) = self.hub() {
-                hub.set_avoid_bluetooth(want);
+                // Off the loop: it may reopen the microphone (see `hub_worker`).
+                drop(crate::hub_worker::submit(move || {
+                    hub.set_avoid_bluetooth(want);
+                }));
             }
         }
     }
@@ -1414,10 +1510,16 @@ impl Orchestrator {
             return;
         };
         // Before the stream opens, so it opens on the right device the first time.
-        if !self.avoid_bluetooth {
+        // The setter runs on the hub thread; the start below waits for it before it subscribes.
+        // With no setter to send, an empty job still queues behind earlier ones (a device change
+        // from a reload), so every queued setter has run before the stream opens.
+        let policy_set = if self.avoid_bluetooth {
+            crate::hub_worker::submit(|| ())
+        } else {
             self.avoid_bluetooth = true;
-            hub.set_avoid_bluetooth(true);
-        }
+            let hub = hub.clone();
+            crate::hub_worker::submit(move || hub.set_avoid_bluetooth(true))
+        };
         self.next_wake_generation += 1;
         let generation = self.next_wake_generation;
         let opts = WakeOptions {
@@ -1430,9 +1532,13 @@ impl Orchestrator {
         self.wake = WakeSlot::Starting { generation, key };
         let tx = self.msgs_tx.clone();
         self.tasks.spawn(async move {
-            let result = tokio::task::spawn_blocking(move || WakeListener::start(opts))
-                .await
-                .unwrap_or_else(|e| Err(WakeError::Thread(e.to_string())));
+            let result = tokio::task::spawn_blocking(move || {
+                // A stuck CoreAudio must not block the start for ever.
+                let _ = policy_set.recv_timeout(Duration::from_secs(6));
+                WakeListener::start(opts)
+            })
+            .await
+            .unwrap_or_else(|e| Err(WakeError::Thread(e.to_string())));
             let _ = tx.send(TaskMsg::WakeStarted { generation, result });
         });
     }
@@ -1485,6 +1591,8 @@ impl Orchestrator {
                 self.block_wake(Failure::Download, why);
             }
             e if e.is_permission() => self.block_wake(Failure::Permission, why),
+            // A stuck audio system: retry later and later, so stuck openers don't pile up.
+            e if e.is_unresponsive() => self.block_wake(Failure::Stuck, why),
             _ => self.block_wake(Failure::Other, why),
         }
     }
@@ -1542,7 +1650,12 @@ impl Orchestrator {
     async fn perform(&mut self, action: Action) -> Option<Event> {
         match action {
             Action::Publish(state) => self.publish(state),
-            Action::Cue(cue) => self.earcon(cue),
+            Action::Cue(cue) => {
+                self.earcon(cue);
+                if cue == Cue::ListenStop {
+                    self.arm_thinking_tick();
+                }
+            }
             Action::ExpireSession => self.expire_session(),
             Action::StartCapture { preroll_from } => self.start_capture(preroll_from),
             Action::WakeAck => self.ui.emit(UiEvent::WakeAck),
@@ -1579,7 +1692,14 @@ impl Orchestrator {
                     .agent
                     .as_ref()
                     .is_some_and(|a| a.try_lock().is_ok_and(|a| a.has_pending_confirmation()));
-                let window = follow_up_window(self.machine.policy.follow_up, awaiting_yes);
+                let plugin_min = self
+                    .rt
+                    .plugins
+                    .listen_policy()
+                    .min_follow_up_secs
+                    .map(|s| Duration::from_secs(u64::from(s)));
+                let window =
+                    follow_up_window(self.machine.policy.follow_up, awaiting_yes, plugin_min);
                 self.follow_up_deadline = Some(tokio::time::Instant::now() + window);
             }
             Action::DisarmFollowUpTimeout => self.follow_up_deadline = None,
@@ -2203,6 +2323,12 @@ impl Orchestrator {
         timing.stt_confidence = heard.confidence;
         timing.language = heard.language.clone();
         let claim = self.claim(&heard);
+        // A voice turn nobody claims still goes past the plugins' ears before the model answers.
+        let hear = if claim.is_none() {
+            self.turn_input(&heard)
+        } else {
+            None
+        };
         let flags = self
             .fast_end
             .begin_turn(timing.fast_end, job, &heard, timing.end_of_speech);
@@ -2216,6 +2342,7 @@ impl Orchestrator {
             id: job,
             cancel: cancel.clone(),
             gate: Arc::clone(&gate),
+            touches_session: true,
             _display: self.show_sentences(&gate, &cancel),
         });
 
@@ -2235,11 +2362,17 @@ impl Orchestrator {
             return;
         }
         let ctx = TurnCtx {
+            // The user said goodbye while the agent was busy: the turn task ends that
+            // conversation as soon as it has the agent, so this turn starts a fresh one.
+            end_first: std::mem::take(&mut self.pending_end_session),
             job,
             turn: UserTurn {
                 text: heard.text,
                 stt_confidence: Some(heard.confidence),
                 language: heard.language,
+                // Every spoken turn has the overlay for now; a headphones-only or remote
+                // channel sets this to false.
+                screen: true,
             },
             agent,
             tts,
@@ -2251,6 +2384,7 @@ impl Orchestrator {
             flags,
             provider_id: self.rt.fast_provider_id.clone(),
             earcons: self.rt.cfg.audio.earcons,
+            hear: hear.map(|input| (Arc::clone(&self.rt.plugins), input)),
         };
         self.tasks.spawn(run_turn_job(ctx));
     }
@@ -2259,6 +2393,14 @@ impl Orchestrator {
     /// None when no plugin is enabled or wants it, and while an action waits for the user's yes
     /// (that answer belongs to the agent). Voice only: text mode has no audio to offer.
     fn claim(&self, heard: &Heard) -> Option<(Arc<dyn Plugin>, TurnInput)> {
+        let input = self.turn_input(heard)?;
+        let plugin = self.rt.plugins.claimant(&input)?;
+        Some((plugin, input))
+    }
+
+    /// The turn as a plugin sees it. None for a turn heard without audio (text mode) and while
+    /// an action waits for the user's yes.
+    fn turn_input(&self, heard: &Heard) -> Option<TurnInput> {
         let audio = heard.audio.clone()?;
         let confirming = self.rt.agent.as_ref().is_none_or(|a| match a.try_lock() {
             Ok(agent) => agent.has_pending_confirmation(),
@@ -2267,14 +2409,12 @@ impl Orchestrator {
         if confirming {
             return None;
         }
-        let input = TurnInput {
+        Some(TurnInput {
             text: heard.text.clone(),
             language: heard.language.clone(),
             confidence: Some(heard.confidence),
             audio,
-        };
-        let plugin = self.rt.plugins.claimant(&input)?;
-        Some((plugin, input))
+        })
     }
 
     /// Show each sentence in the overlay at the moment it starts playing. The task ends with
@@ -2333,6 +2473,7 @@ impl Orchestrator {
             id: job,
             cancel: cancel.clone(),
             gate: Arc::clone(&gate),
+            touches_session: false,
             _display: self.show_sentences(&gate, &cancel),
         });
         self.tasks.spawn(async move {
@@ -2440,13 +2581,24 @@ impl Orchestrator {
         // The registry is the same object (a reload keeps it); this makes sure it is ours.
         self.rt.jobs.set_listener(self.job_tx.clone());
         self.rt.timers.set_listener(self.timer_tx.clone());
-        if let Some(agent) = &old.agent
-            && let Ok(mut agent) = agent.try_lock()
-            && let Some(history) = agent.end_session()
+        // The old agent may still be winding down a turn: wait for it (a little) in the
+        // background rather than dropping its conversation unsaved.
+        if let Some(agent) = old.agent.clone()
             && let Some(consolidator) = old.consolidator.clone()
         {
-            self.consolidations
-                .spawn(async move { consolidator.run(history).await });
+            self.consolidations.spawn(async move {
+                // The old tools are not shared with the new runtime (a reload builds its own
+                // registry, project folder and undo journal), so ending the session resets
+                // nothing the new conversation uses.
+                let Ok(mut agent) = tokio::time::timeout(WIND_DOWN, agent.lock()).await else {
+                    tracing::warn!("the old conversation was still busy; it is not saved");
+                    return;
+                };
+                if let Some(history) = agent.end_session() {
+                    drop(agent);
+                    consolidator.run(history).await;
+                }
+            });
         }
         // Components the new runtime shares are left running; the rest are released.
         tokio::spawn(old.shutdown());
@@ -2543,6 +2695,8 @@ fn task_line(status: &JobStatus) -> Option<String> {
 
 /// Everything a turn task needs; moved into the task.
 struct TurnCtx {
+    /// End the agent's current conversation (and consolidate it) before running this turn.
+    end_first: bool,
     job: JobId,
     turn: UserTurn,
     agent: Arc<tokio::sync::Mutex<emily_agent::Agent>>,
@@ -2555,6 +2709,8 @@ struct TurnCtx {
     flags: Arc<TurnFlags>,
     provider_id: String,
     earcons: bool,
+    /// The plugins and this voice turn's audio, so they can listen before the model answers.
+    hear: Option<(Arc<emily_plugin::PluginSet>, TurnInput)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2743,6 +2899,7 @@ async fn forward_tool_progress(
 /// The turn task: run the agent, speak the reply sentence by sentence, report the outcome.
 async fn run_turn_job(ctx: TurnCtx) {
     let TurnCtx {
+        end_first,
         job,
         turn,
         agent,
@@ -2755,6 +2912,7 @@ async fn run_turn_job(ctx: TurnCtx) {
         flags,
         provider_id,
         earcons,
+        hear,
     } = ctx;
     // Always reports `Finished`, even if this task panics or is dropped.
     let _finished = FinishGuard {
@@ -2815,6 +2973,24 @@ async fn run_turn_job(ctx: TurnCtx) {
     };
     let user_text = turn.text.clone();
 
+    // Let the plugins listen first, so their note is ready when the agent asks for notes. It
+    // runs off the async threads, and a cancelled job does not wait for it.
+    if let Some((plugins, input)) = hear {
+        let listening = tokio::task::spawn_blocking(move || plugins.hear(&input));
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                sink.finish().await;
+                return;
+            }
+            done = listening => {
+                if let Err(e) = done {
+                    tracing::warn!(error = %e, "a plugin failed while listening to a turn");
+                }
+            }
+        }
+    }
+
     // The agent is locked by a cancelled predecessor for a moment at most.
     let locked = tokio::select! {
         biased;
@@ -2825,6 +3001,9 @@ async fn run_turn_job(ctx: TurnCtx) {
         sink.finish().await;
         return;
     };
+    if end_first && let Some(history) = agent.end_session() {
+        let _ = tx.send(TaskMsg::Consolidate(history));
+    }
     // Long tools ("Wrote parser.py") report here: the card shows the latest and the next
     // reassurance says it.
     let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3029,8 +3208,13 @@ async fn run_plugin_turn(ctx: PluginTurnCtx) {
         ui.emit(UiEvent::Card(Some(card)));
     }
     if !speech.is_empty() {
+        // A plugin that grades the audio shows what it heard, not the recogniser's guess.
+        let user = match reply.heard.as_deref().map(str::trim) {
+            Some(heard) if !heard.is_empty() => heard.to_owned(),
+            _ => user_text,
+        };
         ui.emit(UiEvent::LastExchange {
-            user: user_text,
+            user,
             assistant: speech,
         });
     }
@@ -3805,6 +3989,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let (tx, rx) = unbounded_channel();
         let ctx = TurnCtx {
+            end_first: false,
             job: 1,
             turn: UserTurn::typed("tell me"),
             agent: Arc::clone(&agent),
@@ -3825,6 +4010,7 @@ mod tests {
             },
             provider_id: "deepseek".into(),
             earcons: false,
+            hear: None,
         };
         Turn {
             ctx,
@@ -3874,6 +4060,42 @@ mod tests {
             .expect("no panic");
 
         assert_eq!(last_reply(&agent).await, "One. [interrupted]");
+    }
+
+    /// Counts the samples of every turn it is let hear.
+    struct Listener(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Plugin for Listener {
+        fn id(&self) -> &'static str {
+            "listener"
+        }
+        fn hear(&self, turn: &TurnInput) {
+            self.0.fetch_add(turn.audio.len(), Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn plugins_hear_an_unclaimed_voice_turn_before_the_agent_runs() {
+        let heard = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut t = turn(
+            agent_with(ScriptedProvider::text(&["Hi."]), None),
+            LenTts::scaled(1),
+            FakeOut::new(),
+        );
+        t.ctx.hear = Some((
+            Arc::new(PluginSet::new(vec![Arc::new(Listener(Arc::clone(&heard)))])),
+            TurnInput {
+                text: "zu".into(),
+                language: Some("en".into()),
+                confidence: Some(0.3),
+                audio: Arc::from(vec![0.0_f32; 8_000]),
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(5), run_turn_job(t.ctx))
+            .await
+            .expect("the turn ends");
+        assert_eq!(heard.load(Ordering::SeqCst), 8_000);
+        assert_eq!(last_reply(&t.agent).await, "Hi.");
     }
 
     #[tokio::test]
@@ -4022,6 +4244,7 @@ mod tests {
             id,
             cancel: CancellationToken::new(),
             gate: Arc::clone(gate),
+            touches_session: false,
             _display: None,
         }
     }
@@ -4129,10 +4352,22 @@ mod tests {
     #[test]
     fn the_follow_up_window_is_longer_while_a_yes_is_awaited() {
         let eight = Duration::from_secs(8);
-        assert_eq!(follow_up_window(eight, false), eight);
-        assert_eq!(follow_up_window(eight, true), CONFIRM_FOLLOW_UP);
+        assert_eq!(follow_up_window(eight, false, None), eight);
+        assert_eq!(follow_up_window(eight, true, None), CONFIRM_FOLLOW_UP);
         let long = Duration::from_secs(30);
-        assert_eq!(follow_up_window(long, true), long);
+        assert_eq!(follow_up_window(long, true, None), long);
+    }
+
+    #[test]
+    fn a_plugin_can_lengthen_the_follow_up_window_but_not_shorten_it() {
+        let twelve = Duration::from_secs(12);
+        let thirty = Duration::from_secs(30);
+        assert_eq!(follow_up_window(twelve, false, Some(thirty)), thirty);
+        assert_eq!(follow_up_window(thirty, false, Some(twelve)), thirty);
+        assert_eq!(
+            follow_up_window(twelve, true, Some(twelve)),
+            CONFIRM_FOLLOW_UP
+        );
     }
 
     #[tokio::test]
@@ -4723,6 +4958,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stuck_audio_system_is_retried_later_and_later() {
+        let (mut o, _ui) = orchestrator().await;
+        o.wake_model_ready = true;
+        for expected in [30, 120, 600, 600] {
+            fail_start(
+                &mut o,
+                WakeError::Audio(emily_audio::AudioError::Device(
+                    "timed out after 3s opening the microphone; the audio system is not responding"
+                        .into(),
+                )),
+            );
+            assert_eq!(secs_until_retry(&o), expected);
+            o.retry_wake();
+        }
+    }
+
+    #[tokio::test]
     async fn a_permission_failure_is_logged_once_until_real_audio_has_been_seen() {
         let (mut o, _ui) = orchestrator().await;
         o.wake_model_ready = true;
@@ -4907,6 +5159,99 @@ mod tests {
         o.end_session();
         assert!(o.last_user_text.is_none());
         assert!(o.heard.is_none());
+    }
+
+    #[tokio::test]
+    async fn ending_a_session_while_the_agent_is_busy_is_retried_on_a_later_tick() {
+        let (mut o, _ui) = orchestrator().await;
+        let mut agent = agent_with(ScriptedProvider::text(&["Hi."]), None);
+        let (events, _rx) = unbounded_channel();
+        agent
+            .run_turn(UserTurn::typed("hello"), events, CancellationToken::new())
+            .await
+            .expect("turn");
+        let agent = Arc::new(tokio::sync::Mutex::new(agent));
+        o.rt.agent = Some(Arc::clone(&agent));
+
+        let busy = agent.lock().await;
+        o.end_session();
+        assert!(o.pending_end_session, "the agent was locked: end it later");
+        o.retry_pending_end_session();
+        assert!(o.pending_end_session, "still busy on the next tick");
+        drop(busy);
+        o.retry_pending_end_session();
+        assert!(!o.pending_end_session);
+        assert!(agent.lock().await.history().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_turns_keep_the_session_alive_not_notices() {
+        let (mut o, _ui) = orchestrator().await;
+        let mut agent = agent_with(ScriptedProvider::text(&["Hi."]), None);
+        let (events, _rx) = unbounded_channel();
+        agent
+            .run_turn(UserTurn::typed("hello"), events, CancellationToken::new())
+            .await
+            .expect("turn");
+        let agent = Arc::new(tokio::sync::Mutex::new(agent));
+        o.rt.agent = Some(Arc::clone(&agent));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let gate = gate_saying(&["Sorry, I didn't catch that."]);
+        let idle = || async { agent.lock().await.idle_for().expect("a session") };
+
+        // A notice (an error, "I didn't catch that") says nothing about the conversation.
+        o.job = Some(job_handle(5, &gate));
+        o.on_task_msg(TaskMsg::Finished { job: 5 }).await;
+        assert!(idle().await >= Duration::from_millis(60));
+
+        // A turn that never reached the agent (a plugin's drill step) does.
+        let mut turn_job = job_handle(6, &gate);
+        turn_job.touches_session = true;
+        o.job = Some(turn_job);
+        o.on_task_msg(TaskMsg::Finished { job: 6 }).await;
+        assert!(idle().await < Duration::from_millis(60));
+    }
+
+    #[tokio::test]
+    async fn a_turn_started_after_a_busy_goodbye_ends_the_old_conversation_first() {
+        let replies = vec![
+            crate::testkit::reply(&["Hi."]),
+            crate::testkit::reply(&["Hello again."]),
+        ];
+        let mut agent = agent_with(ScriptedProvider::rounds(replies), None);
+        let (events, _rx) = unbounded_channel();
+        agent
+            .run_turn(
+                UserTurn::typed("old talk"),
+                events,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("turn");
+        let mut t = turn(agent, LenTts::scaled(1), FakeOut::new());
+        t.ctx.end_first = true;
+        let agent = Arc::clone(&t.agent);
+        let mut rx = t.rx;
+        run_turn_job(t.ctx).await;
+        let mut consolidated = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let TaskMsg::Consolidate(history) = msg {
+                consolidated = Some(history);
+            }
+        }
+        let old = consolidated.expect("the old conversation was handed over");
+        assert_eq!(old[0].text(), "old talk");
+        let agent = agent.lock().await;
+        assert_eq!(agent.history()[0].text(), "tell me", "a fresh conversation");
+        assert_eq!(agent.history().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ending_a_session_with_a_free_agent_leaves_nothing_pending() {
+        let (mut o, _ui) = orchestrator().await;
+        o.pending_end_session = true;
+        o.end_session();
+        assert!(!o.pending_end_session);
     }
 
     // ---- reassurance while a long tool runs -------------------------------------------------
@@ -5341,6 +5686,7 @@ mod tests {
         let running = |secs: u64, files: usize| {
             JobStatus::Running(RunningJob {
                 id: 1,
+                kind: emily_agent::JobKind::Work,
                 title: "chess program".into(),
                 elapsed: Duration::from_secs(secs),
                 files: (0..files).map(|i| format!("f{i}.py")).collect(),
@@ -5439,6 +5785,7 @@ mod tests {
                         title: "Drill".into(),
                         ..Card::default()
                     }),
+                    heard: None,
                 }
             })
         }
@@ -5646,6 +5993,9 @@ mod tests {
             languages: Some(vec!["ja".into()]),
             min_end_silence_ms: None,
             audio_graded: None,
+            min_follow_up_secs: None,
+            keep_doubtful: None,
+            nudge: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -5679,18 +6029,33 @@ mod tests {
         cfg.stt.beam_size = 5;
         o.rt.cfg = Arc::new(cfg);
         let cancel = Arc::new(AtomicBool::new(false));
+        o.last_user_text = Some("Okay.".into());
         o.rt.plugins = Practice::set(Some(ListenPolicy {
             languages: Some(vec!["en".into(), "ja".into()]),
             min_end_silence_ms: None,
             audio_graded: Some(true),
+            min_follow_up_secs: None,
+            keep_doubtful: None,
+            nudge: None,
         }));
         let fast = o.stt_inputs().options(Arc::clone(&cancel));
         assert_eq!(fast.languages, ["en"]);
         assert_eq!(fast.beam_size, 1);
+        assert_eq!(fast.previous_text, None);
+        // A plugin that only keeps doubtful turns does not make them fast graded ones.
+        o.rt.plugins = Practice::set(Some(ListenPolicy {
+            languages: Some(vec!["en".into(), "ja".into()]),
+            keep_doubtful: Some(true),
+            ..ListenPolicy::default()
+        }));
+        let kept = o.stt_inputs().options(Arc::clone(&cancel));
+        assert_eq!(kept.previous_text.as_deref(), Some("Okay."));
+        assert_eq!(kept.beam_size, 5);
         o.rt.plugins = Practice::set(None);
         let normal = o.stt_inputs().options(cancel);
         assert_eq!(normal.languages, ["en", "ja"]);
         assert_eq!(normal.beam_size, 5);
+        assert_eq!(normal.previous_text.as_deref(), Some("Okay."));
     }
 
     #[tokio::test]
@@ -5741,6 +6106,9 @@ mod tests {
                 languages: None,
                 min_end_silence_ms: Some(asked),
                 audio_graded: None,
+                min_follow_up_secs: None,
+                keep_doubtful: None,
+                nudge: None,
             }));
             assert_eq!(o.capture_options().end_silence, Duration::from_millis(want));
         }

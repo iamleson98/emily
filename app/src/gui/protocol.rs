@@ -134,6 +134,10 @@ pub enum Request {
     Finish,
     /// The microphone names.
     ListMics,
+    /// The speaker names.
+    ListSpeakers,
+    /// Read the usage log (for the Usage page).
+    LoadUsage,
     /// Show the level of the microphone for a few seconds.
     MicStart {
         /// The device name; empty is the default.

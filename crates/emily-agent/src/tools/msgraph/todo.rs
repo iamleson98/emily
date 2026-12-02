@@ -428,6 +428,12 @@ impl Tool for RemindersList {
         true
     }
 
+    /// The user's own private text: what it says may not leave the machine unasked (see
+    /// [`Tool::egress`]).
+    fn source(&self) -> crate::tools::trust::Source {
+        crate::tools::trust::Source::Private
+    }
+
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let list_name = opt_str_field(&input, "list").unwrap_or("");
         let g = Graph::connect(ctx).await?;

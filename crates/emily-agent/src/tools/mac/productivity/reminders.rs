@@ -296,6 +296,12 @@ impl Tool for RemindersList {
         true
     }
 
+    /// The user's own private text: what it says may not leave the machine unasked (see
+    /// [`Tool::egress`]).
+    fn source(&self) -> crate::tools::trust::Source {
+        crate::tools::trust::Source::Private
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
         let list = opt_str_field(&input, "list").unwrap_or("");
         let out = osa::run(Lang::JavaScript, &script(LIST_JS), &[list], SCRIPT_TIMEOUT).await?;

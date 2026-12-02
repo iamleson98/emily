@@ -138,6 +138,7 @@ impl SettingsView {
         cx.on_release(move |_, _| owner.window_closed()).detach();
         backend.request(GuiKind::Settings, Request::Ready);
         backend.request(GuiKind::Settings, Request::ListMics);
+        backend.request(GuiKind::Settings, Request::ListSpeakers);
         Self {
             model,
             backend,
@@ -167,6 +168,7 @@ impl SettingsView {
             .border_color(look.hairline)
             .children(PAGES.iter().enumerate().map(|(ix, page)| {
                 let selected = ix == self.page;
+                let loads_usage = page.loads_usage;
                 div()
                     .id(("page", ix))
                     .flex()
@@ -185,6 +187,10 @@ impl SettingsView {
                     .child(page.title)
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.page = ix;
+                        // Fresh numbers each time the Usage page is opened.
+                        if loads_usage {
+                            view.backend.request(GuiKind::Settings, Request::LoadUsage);
+                        }
                         cx.notify();
                     }))
             }))

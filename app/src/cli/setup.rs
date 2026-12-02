@@ -76,6 +76,7 @@ fn set_profile(cfg: &mut Config, name: &str, provider: &str, model: &str) {
         temperature: None,
         reasoning_effort: None,
         tools: true,
+        context_tokens: emily_core::config::DEFAULT_CONTEXT_TOKENS,
     };
     let profile = cfg.llm.profiles.entry(name.to_owned()).or_insert(fallback);
     if profile.provider != provider {

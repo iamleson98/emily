@@ -31,10 +31,15 @@ pub const NO_SPEECH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Non-speech after speech that starts a speculative transcription while the microphone is
 /// still open (see `Orchestrator::on_pause`). The recorder counts the quiet after its own
 /// hangover, so the voice has really been quiet for longer when this fires (the pause reports
-/// how long). The recogniser needs about a second, so every millisecond here is a millisecond
+/// how long). The recogniser needs about 350 ms, so every millisecond here is a millisecond
 /// off the reply; a pause that turns out to be a breath costs only a discarded recognition,
 /// which stops at once (the recogniser's abort flag) and is replaced by the next pause's.
-pub const PAUSE_AFTER: Duration = Duration::from_millis(32);
+/// At 32 ms nearly every tiny gap between words started a decode (830 discarded against 392
+/// used in the logs). The pause fires on a whole 16 ms VAD frame at or past this value (96 ms is
+/// exactly six frames) after the recorder's 150 ms hangover, so about 250 ms of real quiet;
+/// with the ~350 ms decode the transcript is ready at about 600 ms, close to
+/// [`FAST_END_MIN_SILENCE`] (500 ms), so fast end of turn is hardly delayed.
+pub const PAUSE_AFTER: Duration = Duration::from_millis(96);
 /// When the early transcript looks cut off, the pause may last this long in total before the
 /// recording ends (instead of `audio.end_silence_ms`).
 pub const UNFINISHED_PAUSE: Duration = Duration::from_secs(3);
@@ -85,6 +90,24 @@ pub enum FastEnd {
     No,
 }
 
+/// Is the transcript just "thank you" or "thanks" (any case, any punctuation)?
+fn is_plain_thanks(text: &str) -> bool {
+    let words: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect();
+    matches!(
+        words
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["thank", "you"] | ["thanks"]
+    )
+}
+
 /// Decide whether the early transcript (`text`, recognised with `confidence`) of the current
 /// pause allows ending the recording now. `silence` is how long the voice has really been quiet.
 /// `min_confidence` is the threshold the final transcript will have to pass anyway, so a fast
@@ -132,6 +155,10 @@ pub enum Input {
     SetMode(AssistantMode),
     /// Learn the user's own pronunciation of the wake word (from the tray menu).
     TrainWake,
+    /// Mute (`true`) or unmute the microphone's automatic opening from the tray menu: no wake
+    /// word, no follow-up window, no talking over a reply. A click or the hotkey still listens.
+    /// Not saved.
+    Mute(bool),
     /// Shut down gracefully.
     Shutdown,
 }
@@ -168,8 +195,12 @@ pub enum Event {
     },
     /// Learning the wake word finished (or could not start).
     TrainingFinished,
-    /// Nobody spoke within the follow-up window.
-    FollowUpTimeout,
+    /// Nobody spoke within the follow-up window. `nudge` is what a plugin asks to be said once
+    /// before the window is given up on (a learner who is thinking), if anything.
+    FollowUpTimeout {
+        /// The spoken nudge, when a plugin asked for one.
+        nudge: Option<String>,
+    },
     /// The VAD heard the start of speech.
     SpeechStarted,
     /// The VAD heard trailing silence after speech.
@@ -218,6 +249,10 @@ pub enum Event {
         /// A plugin grades this turn from the audio itself (a pronunciation drill): the
         /// transcript is only a hint, so its confidence is not held against it.
         graded: bool,
+        /// A plugin wants doubtful (low confidence) transcripts of speech passed on, not
+        /// rejected: a learner's short Japanese is often heard as doubtful English. An empty
+        /// transcript is still a miss. A bare "thank you" does not end the conversation.
+        keep_doubtful: bool,
     },
     /// Speech recognition failed.
     TranscribeFailed {
@@ -378,6 +413,9 @@ pub struct Policy {
     pub max_follow_ups: u32,
     /// When set, a press speaks this hint instead of listening (a component is missing).
     pub setup_hint: Option<String>,
+    /// The user muted the microphone: nothing opens it by itself (wake word, follow-up window,
+    /// talking over a reply). Clicks and the hotkey still work.
+    pub muted: bool,
 }
 
 impl Policy {
@@ -394,6 +432,7 @@ impl Policy {
             follow_up_min_confidence: FOLLOW_UP_MIN_CONFIDENCE,
             max_follow_ups: cfg.assistant.max_follow_ups,
             setup_hint,
+            muted: false,
         }
     }
 }
@@ -459,6 +498,8 @@ pub struct Machine {
     misses: u8,
     /// Follow-up turns taken since the conversation was started by a wake word or a click.
     follow_ups: u32,
+    /// A plugin's nudge was spoken since the user last said something.
+    nudged: bool,
     /// The conversation was started by the wake word: the microphone opens without a beep
     /// (it would play over the first words).
     quiet_start: bool,
@@ -556,7 +597,10 @@ pub enum WakeDesire {
 /// reply). It is paused while the user's own utterance is being recorded and transcribed, and
 /// in the follow-up window, where any speech already continues the conversation.
 pub fn wake_desire(machine: &Machine) -> WakeDesire {
-    if machine.policy.assistant != AssistantMode::Wake || machine.policy.setup_hint.is_some() {
+    if machine.policy.assistant != AssistantMode::Wake
+        || machine.policy.setup_hint.is_some()
+        || machine.policy.muted
+    {
         return WakeDesire::Off;
     }
     match machine.phase {
@@ -636,6 +680,7 @@ impl Machine {
             from_follow_up: false,
             misses: 0,
             follow_ups: 0,
+            nudged: false,
             quiet_start: false,
             last_hold: false,
             continuing: false,
@@ -676,6 +721,17 @@ impl Machine {
         out.push(Action::Speak { job, text });
     }
 
+    /// Nobody spoke in the follow-up window, but a plugin asked for a nudge: say it, once, and
+    /// open the window again. The next silence ends the conversation as usual.
+    fn nudge(&mut self, text: String, out: &mut Vec<Action>) {
+        tracing::info!("nobody spoke in the follow-up window; nudging once");
+        self.nudged = true;
+        out.push(Action::DisarmFollowUpTimeout);
+        out.push(Action::CancelCapture);
+        self.notice(text, None, out);
+        self.after_reply = After::FollowUp;
+    }
+
     /// Stand by. Forgets everything about the conversation that just ended.
     fn go_idle(&mut self, out: &mut Vec<Action>) {
         self.phase = Phase::Idle;
@@ -683,6 +739,7 @@ impl Machine {
         self.from_follow_up = false;
         self.misses = 0;
         self.follow_ups = 0;
+        self.nudged = false;
         self.quiet_start = false;
         self.continuing = false;
         self.continuations = 0;
@@ -747,6 +804,7 @@ impl Machine {
     /// or incomplete, or the user has already followed up as often as allowed in a row.
     fn wants_follow_up(&self) -> bool {
         !self.policy.follow_up.is_zero()
+            && !self.policy.muted
             && self.policy.assistant != AssistantMode::Off
             && self.policy.setup_hint.is_none()
             && (self.policy.max_follow_ups == 0 || self.follow_ups < self.policy.max_follow_ups)
@@ -1067,6 +1125,7 @@ impl Machine {
     /// another false barge-in. Not once barge-in was turned off for the conversation.
     pub fn barge_in_allowed(&self) -> bool {
         self.policy.assistant != AssistantMode::Off
+            && !self.policy.muted
             && !self.barge_off
             && matches!(self.phase, Phase::Responding { job, .. } if self.notice_job != Some(job))
     }
@@ -1170,6 +1229,18 @@ impl Machine {
         }
     }
 
+    /// Mute or unmute. Muting while the follow-up window is open closes it (the microphone
+    /// stops listening and Emily goes idle), silently.
+    fn mute(&mut self, muted: bool, out: &mut Vec<Action>) {
+        self.policy.muted = muted;
+        if muted && matches!(self.phase, Phase::FollowUp { .. }) {
+            out.push(Action::DisarmFollowUpTimeout);
+            out.push(Action::CancelCapture);
+            self.go_idle(out);
+            out.push(Action::Publish(AssistantState::Idle));
+        }
+    }
+
     fn shutdown(&mut self, out: &mut Vec<Action>) {
         self.drop_held(out);
         match self.phase {
@@ -1196,10 +1267,17 @@ impl Machine {
         job: JobId,
         text: &str,
         patient: bool,
+        plugin_listens: bool,
         now: Instant,
         out: &mut Vec<Action>,
     ) {
         match self.policy.end_phrases.classify(text) {
+            // A graded turn is often a short kana the recogniser wrote as "Thank you.": the
+            // plugin decides from the audio, so it is not a goodbye.
+            Some(EndIntent::Thanks) if plugin_listens && is_plain_thanks(text) => {
+                tracing::info!("\"thank you\" kept as a turn for the plugin, not a goodbye");
+                self.begin_turn(job, out);
+            }
             Some(EndIntent::Thanks) => {
                 tracing::info!("conversation ended by the user");
                 out.push(Action::EndSession);
@@ -1258,6 +1336,7 @@ impl Machine {
         }
         self.from_follow_up = false;
         self.misses = 0;
+        self.nudged = false;
         self.continuing = false;
         self.continuations = 0;
         self.barge_listening = false;
@@ -1285,6 +1364,7 @@ impl Machine {
             Event::Input(Input::Cancel) => self.cancel(out),
             Event::Input(Input::SetMode(mode)) => self.set_mode(mode, out),
             Event::Input(Input::TrainWake) => self.train_wake(out),
+            Event::Input(Input::Mute(muted)) => self.mute(muted, out),
             Event::TrainingFinished => {
                 if self.phase == Phase::Training {
                     self.go_idle(out);
@@ -1297,17 +1377,24 @@ impl Machine {
             Event::Wake { kind, own_name, at } => self.wake(kind, own_name, at, out),
             Event::BargeIn { at } => self.barge_in(at, now, out),
             Event::ResumeAfterFastEnd { job, at } => self.resume_after_fast_end(job, at, now, out),
-            Event::FollowUpTimeout => {
-                if matches!(self.phase, Phase::FollowUp { .. }) {
-                    // Nobody answered: say goodbye softly.
-                    tracing::info!("conversation ended: no speech started in the follow-up window");
-                    out.push(Action::DisarmFollowUpTimeout);
-                    out.push(Action::CancelCapture);
-                    out.push(Action::Cue(Cue::ListenStop));
-                    self.go_idle(out);
-                    self.speak_next_announcement(out);
+            Event::FollowUpTimeout { nudge } if matches!(self.phase, Phase::FollowUp { .. }) => {
+                match nudge.filter(|_| !self.nudged) {
+                    Some(text) => self.nudge(text, out),
+                    None => {
+                        // Nobody answered: say goodbye softly.
+                        tracing::info!(
+                            "conversation ended: no speech started in the follow-up window"
+                        );
+                        out.push(Action::DisarmFollowUpTimeout);
+                        out.push(Action::CancelCapture);
+                        out.push(Action::Cue(Cue::ListenStop));
+                        self.go_idle(out);
+                        self.speak_next_announcement(out);
+                    }
                 }
             }
+            // A stray timeout outside a follow-up window changes nothing.
+            Event::FollowUpTimeout { .. } => {}
             Event::TaskFinished {
                 title,
                 outcome,
@@ -1445,6 +1532,7 @@ impl Machine {
                 text,
                 patient,
                 graded,
+                keep_doubtful,
             } => {
                 if self.phase == (Phase::Transcribing { job }) {
                     // What is said in a follow-up window must be understood well: it did not
@@ -1456,14 +1544,20 @@ impl Machine {
                     } else {
                         self.policy.min_confidence
                     };
-                    // Graded turns are judged by the plugin from the audio: any recorded speech
-                    // is passed on, even an empty or doubtful transcript (the speech length was
-                    // already checked when the recording ended). A doubtful transcript is not
-                    // trusted to end the conversation either ("Thank you." is a common
-                    // misreading of a short sound), so it goes straight to the turn.
-                    if graded && (empty || !confidence.is_finite() || confidence < min) {
+                    // A plugin may want doubtful transcripts kept. A graded turn is judged
+                    // from the audio, so even an empty one is passed on, whatever it says. A
+                    // turn the plugin only wants kept must have a word (an empty one is a normal
+                    // miss); its end phrases still work, and a bare "thank you" is a turn
+                    // ("Thank you." is a common misreading of a short sound).
+                    let doubtful = empty || !confidence.is_finite() || confidence < min;
+                    // At least one real word: punctuation alone is not speech.
+                    let has_word = text.chars().any(char::is_alphanumeric);
+                    if doubtful && graded {
                         tracing::info!(confidence, "graded turn kept despite low confidence");
                         self.begin_turn(job, out);
+                    } else if doubtful && keep_doubtful && has_word {
+                        tracing::info!(confidence, "doubtful turn kept for the plugin");
+                        self.understood(job, &text, true, true, now, out);
                     } else {
                         match classify_transcript(empty, confidence, min) {
                             Heard::NotCaught if self.continuing => {
@@ -1483,7 +1577,14 @@ impl Machine {
                                 );
                                 self.missed(true, out);
                             }
-                            Heard::Understood => self.understood(job, &text, patient, now, out),
+                            Heard::Understood => self.understood(
+                                job,
+                                &text,
+                                patient,
+                                graded || keep_doubtful,
+                                now,
+                                out,
+                            ),
                         }
                     }
                 }
@@ -1570,6 +1671,7 @@ mod tests {
             follow_up_min_confidence: FOLLOW_UP_MIN_CONFIDENCE,
             max_follow_ups: 3,
             setup_hint: None,
+            muted: false,
         }
     }
 
@@ -1831,6 +1933,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -1872,6 +1975,7 @@ mod tests {
                 Event::Transcribed {
                     patient: false,
                     graded: false,
+                    keep_doubtful: false,
                     job,
                     empty,
                     confidence,
@@ -1904,6 +2008,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2099,6 +2204,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2153,6 +2259,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.8,
@@ -2196,6 +2303,7 @@ mod tests {
                 Event::Transcribed {
                     patient: false,
                     graded: false,
+                    keep_doubtful: false,
                     job,
                     empty: false,
                     confidence: 0.9,
@@ -2226,6 +2334,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2342,6 +2451,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2377,6 +2487,7 @@ mod tests {
                 Event::Transcribed {
                     patient: false,
                     graded: false,
+                    keep_doubtful: false,
                     job,
                     empty: false,
                     confidence: 0.9,
@@ -2430,6 +2541,7 @@ mod tests {
                 Event::Transcribed {
                     patient: false,
                     graded: false,
+                    keep_doubtful: false,
                     job,
                     empty: text.is_empty(),
                     confidence,
@@ -2916,6 +3028,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -2934,6 +3047,27 @@ mod tests {
 
     /// A short clip in the follow-up window, transcribed with this confidence.
     fn follow_up_clip(graded: bool, empty: bool, confidence: f32) -> Vec<Action> {
+        follow_up_clip_saying(graded, empty, confidence, "Thank you.")
+    }
+
+    /// Like `follow_up_clip`, with the transcript `said` (when not empty).
+    fn follow_up_clip_saying(
+        graded: bool,
+        empty: bool,
+        confidence: f32,
+        said: &str,
+    ) -> Vec<Action> {
+        follow_up_clip_kept(graded, false, empty, confidence, said)
+    }
+
+    /// Like `follow_up_clip_saying`, with the plugin's `keep_doubtful` too.
+    fn follow_up_clip_kept(
+        graded: bool,
+        keep_doubtful: bool,
+        empty: bool,
+        confidence: f32,
+        said: &str,
+    ) -> Vec<Action> {
         let mut s = Sim::siri(AssistantMode::Wake);
         let job = s.through_a_reply();
         s.at(5000, Event::JobFinished { job });
@@ -2954,14 +3088,11 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded,
+                keep_doubtful,
                 job,
                 empty,
                 confidence,
-                text: if empty {
-                    String::new()
-                } else {
-                    "Thank you.".into()
-                },
+                text: if empty { String::new() } else { said.into() },
             },
         )
     }
@@ -2976,6 +3107,166 @@ mod tests {
             );
             assert!(!a.contains(&Action::ExpireSession));
         }
+    }
+
+    #[test]
+    fn a_confident_graded_thank_you_is_a_turn_but_other_end_phrases_still_end() {
+        let a = follow_up_clip_saying(true, false, 0.95, "Thank you.");
+        assert!(
+            a.iter().any(|x| matches!(x, Action::StartTurn { .. })),
+            "{a:?}"
+        );
+        assert!(!a.contains(&Action::EndSession));
+        let a = follow_up_clip_saying(true, false, 0.95, "Thanks");
+        assert!(a.iter().any(|x| matches!(x, Action::StartTurn { .. })));
+        // An ungraded one still ends the conversation.
+        let a = follow_up_clip_saying(false, false, 0.95, "Thank you.");
+        assert!(a.contains(&Action::EndSession), "{a:?}");
+        // Another end phrase ends it even when graded.
+        let a = follow_up_clip_saying(true, false, 0.95, "Goodbye.");
+        assert!(a.contains(&Action::EndSession), "{a:?}");
+    }
+
+    fn starts_a_turn(a: &[Action]) -> bool {
+        a.iter().any(|x| matches!(x, Action::StartTurn { .. }))
+    }
+
+    #[test]
+    fn a_kept_doubtful_transcript_is_a_turn_but_an_empty_one_is_a_miss() {
+        // Words, low confidence: passed on.
+        let a = follow_up_clip_kept(false, true, false, 0.34, "Okay.");
+        assert!(starts_a_turn(&a), "{a:?}");
+        // Nothing recognised: a normal miss (graded would have kept it).
+        let a = follow_up_clip_kept(false, true, true, 0.9, "");
+        assert!(!starts_a_turn(&a), "{a:?}");
+        let a = follow_up_clip_kept(true, false, true, 0.9, "");
+        assert!(starts_a_turn(&a), "{a:?}");
+        // Both set: graded still keeps the empty one.
+        let a = follow_up_clip_kept(true, true, true, 0.9, "");
+        assert!(starts_a_turn(&a), "{a:?}");
+        // Without either flag a doubtful transcript is rejected as before.
+        let a = follow_up_clip_kept(false, false, false, 0.34, "Okay.");
+        assert!(!starts_a_turn(&a), "{a:?}");
+    }
+
+    #[test]
+    fn a_kept_transcript_still_ends_on_stop_or_goodbye_and_bare_thanks_is_a_turn() {
+        for said in ["Goodbye.", "Stop."] {
+            for confidence in [0.34, 0.95] {
+                let a = follow_up_clip_kept(false, true, false, confidence, said);
+                assert!(!starts_a_turn(&a), "{said} {confidence}: {a:?}");
+                assert!(
+                    a.contains(&Action::EndSession)
+                        || a.iter().any(|x| matches!(x, Action::Cue(_))),
+                    "{said} {confidence}: {a:?}"
+                );
+            }
+        }
+        for said in ["Thank you.", "Thanks"] {
+            for confidence in [0.34, 0.95] {
+                let a = follow_up_clip_kept(false, true, false, confidence, said);
+                assert!(starts_a_turn(&a), "{said} {confidence}: {a:?}");
+                assert!(!a.contains(&Action::EndSession));
+            }
+        }
+        // A graded doubtful turn goes straight to the plugin, as it always did.
+        let a = follow_up_clip_kept(true, false, false, 0.2, "Bye.");
+        assert!(starts_a_turn(&a), "{a:?}");
+        // Punctuation alone is not a word for a kept-doubtful plugin: a normal miss.
+        let a = follow_up_clip_kept(false, true, false, 0.2, "...");
+        assert!(!starts_a_turn(&a), "{a:?}");
+    }
+
+    /// The simulation up to the follow-up window being open (the reply has finished).
+    fn in_a_follow_up_window() -> Sim {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        let job = s.through_a_reply();
+        s.at(5000, Event::JobFinished { job });
+        s.at(5050, Event::CaptureStarted);
+        s
+    }
+
+    fn nudge() -> Event {
+        Event::FollowUpTimeout {
+            nudge: Some("Take your time.".into()),
+        }
+    }
+
+    #[test]
+    fn a_nudge_is_spoken_once_and_the_window_opens_again() {
+        let mut s = in_a_follow_up_window();
+        let a = s.at(36_000, nudge());
+        let job = s.job();
+        assert!(
+            a.contains(&Action::Speak {
+                job,
+                text: "Take your time.".into()
+            }),
+            "{a:?}"
+        );
+        assert!(!a.contains(&Action::EndSession));
+        assert!(a.contains(&Action::DisarmFollowUpTimeout));
+        assert!(matches!(s.m.phase, Phase::Responding { .. }));
+        // When she has said it, the microphone opens and the window is armed again.
+        let a = s.at(37_000, Event::JobFinished { job });
+        assert!(a.contains(&Action::ArmFollowUpTimeout), "{a:?}");
+        assert!(a.contains(&Action::ShowFollowUp), "{a:?}");
+        assert!(matches!(s.m.phase, Phase::FollowUp { .. }));
+        // The next silence ends as it always did, even with a nudge on offer.
+        let a = s.at(67_000, nudge());
+        assert!(a.contains(&Action::Cue(Cue::ListenStop)), "{a:?}");
+        assert_eq!(s.m.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn without_a_nudge_the_timeout_ends_as_before() {
+        let mut s = in_a_follow_up_window();
+        let a = s.at(36_000, Event::FollowUpTimeout { nudge: None });
+        assert_eq!(s.m.phase, Phase::Idle);
+        assert!(a.contains(&Action::Cue(Cue::ListenStop)));
+    }
+
+    #[test]
+    fn speaking_after_a_nudge_earns_a_new_nudge_later() {
+        let mut s = in_a_follow_up_window();
+        s.at(36_000, nudge());
+        let job = s.job();
+        s.at(37_000, Event::JobFinished { job });
+        // They answer: a new turn, so the next quiet window nudges again.
+        s.at(38_000, Event::SpeechStarted);
+        s.at(38_600, Event::SpeechEnded);
+        let job = s.job();
+        s.at(
+            38_610,
+            Event::Captured {
+                job,
+                speech_ms: 600,
+                silent_input: false,
+            },
+        );
+        s.at(
+            39_000,
+            Event::Transcribed {
+                patient: false,
+                graded: false,
+                keep_doubtful: true,
+                job,
+                empty: false,
+                confidence: 0.9,
+                text: "Okay.".into(),
+            },
+        );
+        s.at(40_000, Event::JobFinished { job });
+        s.at(40_050, Event::CaptureStarted);
+        let a = s.at(70_000, nudge());
+        assert!(a.iter().any(|x| matches!(x, Action::Speak { .. })), "{a:?}");
+    }
+
+    #[test]
+    fn a_nudge_does_nothing_outside_a_follow_up_window() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        assert!(s.at(1_000, nudge()).is_empty());
+        assert_eq!(s.m.phase, Phase::Idle);
     }
 
     #[test]
@@ -2998,7 +3289,7 @@ mod tests {
         let job = s.through_a_reply();
         s.at(5000, Event::JobFinished { job });
         s.at(5050, Event::CaptureStarted);
-        let a = s.at(11_000, Event::FollowUpTimeout);
+        let a = s.at(11_000, Event::FollowUpTimeout { nudge: None });
         assert_eq!(
             a,
             vec![
@@ -3010,7 +3301,10 @@ mod tests {
         );
         assert_eq!(s.m.phase, Phase::Idle);
         // A stray timeout later changes nothing.
-        assert!(s.at(12_000, Event::FollowUpTimeout).is_empty());
+        assert!(
+            s.at(12_000, Event::FollowUpTimeout { nudge: None })
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3018,7 +3312,7 @@ mod tests {
         let mut s = Sim::siri(AssistantMode::Wake);
         let job = s.through_a_reply();
         s.at(5000, Event::JobFinished { job });
-        s.at(11_000, Event::FollowUpTimeout);
+        s.at(11_000, Event::FollowUpTimeout { nudge: None });
         // Speech events from the discarded microphone are ignored in standby.
         assert!(s.at(11_010, Event::SpeechStarted).is_empty());
         assert!(
@@ -3178,6 +3472,7 @@ mod tests {
                 Event::Transcribed {
                     patient: false,
                     graded: false,
+                    keep_doubtful: false,
                     job,
                     empty: false,
                     confidence: 0.9,
@@ -3496,6 +3791,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -3541,6 +3837,21 @@ mod tests {
     }
 
     #[test]
+    fn muting_stops_the_wake_word_but_not_the_hotkey() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        assert_eq!(wake_desire(&s.m), WakeDesire::Active);
+        assert!(s.input(0, Input::Mute(true)).is_empty());
+        assert_eq!(wake_desire(&s.m), WakeDesire::Off);
+        assert!(
+            !s.input(10, Input::Toggle).is_empty(),
+            "a click still talks"
+        );
+        s.input(20, Input::Cancel);
+        s.input(30, Input::Mute(false));
+        assert_eq!(wake_desire(&s.m), WakeDesire::Active);
+    }
+
+    #[test]
     fn a_missing_component_is_explained_after_the_wake_word_without_listening() {
         let mut s = Sim::siri(AssistantMode::Wake);
         s.m.policy.setup_hint = Some("I need a speech model. Run emily setup.".into());
@@ -3582,6 +3893,7 @@ mod tests {
                 Event::Transcribed {
                     patient: false,
                     graded: false,
+                    keep_doubtful: false,
                     job,
                     empty: text.is_empty(),
                     confidence,
@@ -3659,6 +3971,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -4049,7 +4362,7 @@ mod tests {
         assert!(s.at(5100, task_done("chess program", "Done.")).is_empty());
         assert_eq!(s.m.phase, Phase::FollowUp { opened: true });
         // Silence ends the window: now it is said.
-        let a = s.at(11_000, Event::FollowUpTimeout);
+        let a = s.at(11_000, Event::FollowUpTimeout { nudge: None });
         assert_eq!(speak_text(&a), Some("Your chess program is ready. Done."));
 
         // While transcribing.
@@ -4303,6 +4616,7 @@ mod tests {
             Event::Transcribed {
                 patient: true,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -4334,6 +4648,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -4414,6 +4729,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,
@@ -4462,6 +4778,7 @@ mod tests {
                 Event::Transcribed {
                     patient: false,
                     graded: false,
+                    keep_doubtful: false,
                     job,
                     empty: true,
                     confidence: 0.0,
@@ -4488,6 +4805,7 @@ mod tests {
                 Event::Transcribed {
                     patient: false,
                     graded: false,
+                    keep_doubtful: false,
                     job,
                     empty: false,
                     confidence: 0.9,
@@ -4599,6 +4917,33 @@ mod tests {
     }
 
     #[test]
+    fn muting_closes_an_open_follow_up_window() {
+        let mut s = in_a_follow_up_window();
+        let a = s.at(1_000, Event::Input(Input::Mute(true)));
+        assert_eq!(s.m.phase, Phase::Idle);
+        assert!(a.contains(&Action::CancelCapture));
+        assert!(a.contains(&Action::DisarmFollowUpTimeout));
+        assert!(!a.contains(&Action::Cue(Cue::ListenStop)), "silent");
+        // A mute outside a follow-up window changes no phase.
+        let mut s = Sim::siri(AssistantMode::Wake);
+        assert!(s.input(0, Input::Mute(true)).is_empty());
+    }
+
+    #[test]
+    fn muting_also_blocks_follow_ups_and_talking_over_a_reply() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.m.policy.follow_up = Duration::from_secs(6);
+        assert!(s.m.wants_follow_up());
+        s.through_a_reply();
+        assert!(s.m.barge_in_allowed());
+        s.input(0, Input::Mute(true));
+        assert!(!s.m.wants_follow_up());
+        assert!(!s.m.barge_in_allowed());
+        s.input(1, Input::Mute(false));
+        assert!(s.m.wants_follow_up() && s.m.barge_in_allowed());
+    }
+
+    #[test]
     fn barge_in_comes_back_with_the_next_conversation() {
         let mut s = Sim::siri(AssistantMode::Wake);
         s.m.false_barge_ins = 2;
@@ -4634,6 +4979,7 @@ mod tests {
             Event::Transcribed {
                 patient: false,
                 graded: false,
+                keep_doubtful: false,
                 job,
                 empty: false,
                 confidence: 0.9,

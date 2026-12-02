@@ -1,5 +1,5 @@
-//! `task_status` and `cancel_task`: ask about, or stop, the background job that `deep_work`
-//! started. Both are cheap and not sensitive.
+//! `task_status` and `cancel_task`: ask about, or stop, the background jobs (up to three at a
+//! time). Both are cheap and not sensitive.
 
 use async_trait::async_trait;
 use emily_llm::ToolSpec;
@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use super::{Tool, ToolContext};
 use crate::error::AgentError;
-use crate::jobs::{FinishedJob, JobOutcome, JobRegistry, JobStatus, RunningJob, describe_duration};
+use crate::jobs::{
+    CancelResult, FinishedJob, JobOutcome, JobRegistry, RunningJob, describe_duration,
+};
 
 /// Files named individually in a status message.
 const MAX_LISTED_FILES: usize = 8;
@@ -51,6 +53,9 @@ fn list_files(files: &[String]) -> String {
 
 fn describe_running(job: &RunningJob) -> String {
     let mut text = format!("{}.", job.headline());
+    if job.kind != crate::jobs::JobKind::Work {
+        text.push_str(&format!(" It is a {} job.", job.kind.label()));
+    }
     if job.files.is_empty() {
         text.push_str(" No files written yet.");
     } else {
@@ -94,10 +99,11 @@ impl Tool for TaskStatus {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "task_status".into(),
-            description: "Check the background task started by deep_work: what is running, for \
-                          how many minutes, which files it has written so far, or the result of \
-                          the last task that finished. Use it when the user asks how it is \
-                          going, what was made, or after an announcement that a task is done."
+            description: "Check the background tasks (up to three run at once): what is running, \
+                          for how many minutes, which files each has written so far, or the \
+                          result of the last task that finished. Use it when the user asks how \
+                          it is going, what was made, or after an announcement that a task is \
+                          done."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -108,11 +114,30 @@ impl Tool for TaskStatus {
     }
 
     async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
-        Ok(match self.jobs.status() {
-            JobStatus::Running(job) => describe_running(&job),
-            JobStatus::Idle { last: Some(job) } => describe_finished(&job),
-            JobStatus::Idle { last: None } => {
-                "No background task is running, and none has finished yet.".into()
+        let running = self.jobs.running_jobs();
+        Ok(match running.as_slice() {
+            [job] => describe_running(job),
+            [] => match self.jobs.last_finished() {
+                Some(job) => describe_finished(&job),
+                None => "No background task is running, and none has finished yet.".into(),
+            },
+            many => {
+                let mut text = format!("{} background tasks are running.", many.len());
+                for job in many {
+                    text.push_str(&format!(
+                        "\n- \"{}\" ({}): {} so far, {} file(s) written{}.",
+                        job.title,
+                        job.kind.label(),
+                        describe_duration(job.elapsed),
+                        job.files.len(),
+                        job.last_progress
+                            .as_ref()
+                            .map(|p| format!(", latest: {p}"))
+                            .unwrap_or_default()
+                    ));
+                }
+                text.push_str("\nEach result is announced when it is done.");
+                text
             }
         })
     }
@@ -123,25 +148,41 @@ impl Tool for CancelTask {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "cancel_task".into(),
-            description: "Stop the running background task (started by deep_work). Files it \
-                          already wrote stay in the workspace. Use it when the user asks to \
-                          cancel or stop the task, or wants to start a different one right away."
+            description: "Stop a running background task. Files it already wrote stay in the \
+                          workspace. With several tasks running, give the `title` of the one to \
+                          stop; with one running, no title is needed. Use it when the user asks \
+                          to cancel or stop a task, or wants to start another one right away."
                 .into(),
             input_schema: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Title (or part of it) of the task to stop."
+                    }
+                },
                 "additionalProperties": false
             }),
         }
     }
 
-    async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
-        Ok(match self.jobs.cancel() {
-            Some(title) => format!(
+    async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, AgentError> {
+        let title = super::opt_str_field(&input, "title");
+        Ok(match self.jobs.cancel_one(title) {
+            CancelResult::Cancelled(title) => format!(
                 "Cancelling the background task \"{title}\". Files it already wrote stay in the \
                  workspace. Tell the user it is stopped."
             ),
-            None => "No background task is running.".into(),
+            CancelResult::NothingRunning => "No background task is running.".into(),
+            CancelResult::NotFound(list) => format!(
+                "No running task has that title. Running: {}. Ask the user which one to stop.",
+                list.join(", ")
+            ),
+            CancelResult::Ambiguous(list) => format!(
+                "More than one task fits: {}. Ask the user which one to stop, then call \
+                 cancel_task again with its title.",
+                list.join(", ")
+            ),
         })
     }
 }
@@ -152,6 +193,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::jobs::JobStatus;
     use crate::testutil::{Reply, ScriptedProvider, TempDir, test_ctx};
     use crate::tools::deep_work::DeepWork;
     use emily_llm::{StopReason, StreamEvent, Usage};
@@ -222,6 +264,41 @@ mod tests {
             "{after}"
         );
         assert!(after.contains("Files: board.py"), "{after}");
+    }
+
+    #[tokio::test]
+    async fn several_jobs_are_listed_and_cancelled_by_title() {
+        let tmp = TempDir::new("task-multi");
+        let ctx = test_ctx(tmp.path());
+        let jobs = JobRegistry::new();
+        let status = TaskStatus::new(jobs.clone());
+        let cancel = CancelTask::new(jobs.clone());
+        let report = jobs.start("report").unwrap();
+        let movie = jobs
+            .start_kind("movie", crate::jobs::JobKind::Download)
+            .unwrap();
+        let listed = status.call(json!({}), &ctx).await.unwrap();
+        assert!(
+            listed.starts_with("2 background tasks are running"),
+            "{listed}"
+        );
+        assert!(listed.contains("\"report\" (work)") && listed.contains("\"movie\" (download)"));
+        // No title with two running: a list to choose from, nothing cancelled.
+        let ask = cancel.call(json!({}), &ctx).await.unwrap();
+        assert!(ask.contains("Ask the user which one"), "{ask}");
+        assert!(!report.cancel_token().is_cancelled() && !movie.cancel_token().is_cancelled());
+        let wrong = cancel.call(json!({"title": "zzz"}), &ctx).await.unwrap();
+        assert!(wrong.contains("No running task has that title"), "{wrong}");
+        let ok = cancel.call(json!({"title": "movie"}), &ctx).await.unwrap();
+        assert!(
+            ok.contains("Cancelling the background task \"movie\""),
+            "{ok}"
+        );
+        assert!(movie.cancel_token().is_cancelled() && !report.cancel_token().is_cancelled());
+        movie.finish(JobOutcome::Cancelled, String::new());
+        // One left: no title needed.
+        let ok = cancel.call(json!({}), &ctx).await.unwrap();
+        assert!(ok.contains("\"report\""), "{ok}");
     }
 
     #[tokio::test]

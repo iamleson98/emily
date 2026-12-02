@@ -1,0 +1,197 @@
+//! Tool packs: groups of tools the model rarely needs, so most conversations do not pay for
+//! their descriptions on every request.
+//!
+//! Each pack is `always`, `on_demand` or `off` (`[tools.packs]` in the config). An `always` pack
+//! is part of the tool list from the start. An `on_demand` pack is left out until the model
+//! calls `load_tools`; its tools are then appended at the *end* of the tool list for the rest of
+//! the session, so the system prompt and the core tools in front of them stay byte-identical and
+//! stay cached. Loaded packs are forgotten when the session is reset. An `off` pack never loads.
+//!
+//! Which tool belongs to which pack is a fixed table ([`pack_of_tool`]); the tools themselves
+//! are made by the same code as before, so a whole-group switch that is off (`mac_apps`,
+//! `stocks`, ...) still keeps its tools out whatever the pack says.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use emily_llm::ToolSpec;
+
+use crate::tools::Tool;
+
+/// The Mac control tools: music, volume, apps, clipboard, Shortcuts, screen, UI actions.
+pub const CONTROL: &str = "control";
+/// File administration: delete, move, new folders, undo, PDF making.
+pub const FILES_ADMIN: &str = "files_admin";
+/// Stock quotes and exchange rates.
+pub const FINANCE: &str = "finance";
+/// Notes, reminders, mail drafts, messages, contacts and calendar.
+pub const APPS: &str = "apps";
+/// Computer care (disk use, clean-up, downloads). No tools yet.
+pub const COMPUTER: &str = "computer";
+
+/// Every pack, in the order their tools are added to the tool list.
+pub const PACK_NAMES: [&str; 5] = [COMPUTER, FILES_ADMIN, CONTROL, APPS, FINANCE];
+
+/// The pack a tool belongs to; `None` for a core tool.
+pub fn pack_of_tool(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "media" | "volume" | "apps" | "appearance" | "clipboard_read" | "clipboard_write"
+        | "shortcuts_list" | "shortcuts_run" | "screen_context" | "screen_read" | "open_url"
+        | "screen_power" | "ui_look" | "ui_act" => CONTROL,
+        "delete_file" | "move_file" | "make_folder" | "undo_change" | "make_pdf" => FILES_ADMIN,
+        "stock_quote" | "exchange_rate" => FINANCE,
+        "reminders_list" | "reminders" | "calendar_events" | "calendar_add" | "notes_search"
+        | "notes_read" | "notes_create" | "contacts_find" | "mail_draft" | "send_message"
+        | "messages_read" => APPS,
+        _ => return None,
+    })
+}
+
+/// A few words about a pack, for the `load_tools` description.
+pub fn blurb(pack: &str) -> &'static str {
+    match pack {
+        CONTROL => "music, volume, apps, clipboard, screen, clicks",
+        FILES_ADMIN => "delete, move, new folders, undo, make PDFs",
+        FINANCE => "stocks, exchange rates",
+        APPS => "reminders, calendar, notes, contacts, mail, messages",
+        COMPUTER => "disk space and clean-up",
+        _ => "",
+    }
+}
+
+/// One on-demand pack and its tools.
+struct Entry {
+    name: &'static str,
+    tools: Vec<(String, Arc<dyn Tool>)>,
+}
+
+/// What `load_tools` did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Loaded {
+    /// The pack was added now; holds its tools' specs.
+    Now(Vec<ToolSpec>),
+    /// It was loaded earlier in this session; holds its tools' specs.
+    Already(Vec<ToolSpec>),
+    /// The pack is always offered: nothing to load.
+    Always,
+    /// The pack is switched off in the config.
+    Off,
+    /// No tool of the pack exists on this computer or with these settings.
+    Unavailable,
+    /// There is no such pack.
+    Unknown,
+}
+
+/// The on-demand packs of one registry and which of them are loaded. Shared by the registry
+/// (which offers the loaded tools) and `load_tools` (which loads).
+#[derive(Default)]
+pub struct PackSet {
+    on_demand: Vec<Entry>,
+    always: Vec<&'static str>,
+    off: Vec<&'static str>,
+    /// Indices into `on_demand`, in load order.
+    loaded: Mutex<Vec<usize>>,
+}
+
+impl PackSet {
+    /// Add the tools of an on-demand pack.
+    pub(crate) fn add_on_demand(&mut self, name: &'static str, tools: Vec<Arc<dyn Tool>>) {
+        let tools = tools.into_iter().map(|t| (t.spec().name, t)).collect();
+        self.on_demand.push(Entry { name, tools });
+    }
+
+    /// Note a pack that is always offered.
+    pub(crate) fn add_always(&mut self, name: &'static str) {
+        self.always.push(name);
+    }
+
+    /// Note a pack that is switched off.
+    pub(crate) fn add_off(&mut self, name: &'static str) {
+        self.off.push(name);
+    }
+
+    /// The on-demand packs, in tool-list order.
+    pub fn on_demand_names(&self) -> Vec<&'static str> {
+        self.on_demand.iter().map(|e| e.name).collect()
+    }
+
+    fn loaded(&self) -> std::sync::MutexGuard<'_, Vec<usize>> {
+        self.loaded.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The specs of the tools of one pack (loaded or not).
+    pub fn pack_specs(&self, name: &str) -> Vec<ToolSpec> {
+        self.on_demand
+            .iter()
+            .filter(|e| e.name == name)
+            .flat_map(|e| e.tools.iter().map(|(_, t)| t.spec()))
+            .collect()
+    }
+
+    /// Load a pack for the rest of the session.
+    pub fn load(&self, name: &str) -> Loaded {
+        let name = name.trim().to_lowercase();
+        if let Some(at) = self.on_demand.iter().position(|e| e.name == name) {
+            let mut loaded = self.loaded();
+            let already = loaded.contains(&at);
+            if !already {
+                loaded.push(at);
+            }
+            drop(loaded);
+            let specs = self.pack_specs(&name);
+            return if already {
+                Loaded::Already(specs)
+            } else {
+                Loaded::Now(specs)
+            };
+        }
+        if self.always.contains(&name.as_str()) {
+            Loaded::Always
+        } else if self.off.contains(&name.as_str()) {
+            Loaded::Off
+        } else if PACK_NAMES.contains(&name.as_str()) {
+            Loaded::Unavailable
+        } else {
+            Loaded::Unknown
+        }
+    }
+
+    /// Specs of the loaded packs' tools, in load order.
+    pub fn loaded_specs(&self) -> Vec<ToolSpec> {
+        self.loaded()
+            .iter()
+            .flat_map(|&i| self.on_demand[i].tools.iter().map(|(_, t)| t.spec()))
+            .collect()
+    }
+
+    /// A tool of a loaded pack.
+    pub fn get_loaded(&self, tool: &str) -> Option<Arc<dyn Tool>> {
+        self.loaded().iter().find_map(|&i| {
+            self.on_demand[i]
+                .tools
+                .iter()
+                .find(|(n, _)| n == tool)
+                .map(|(_, t)| Arc::clone(t))
+        })
+    }
+
+    /// Every tool of every on-demand pack, loaded or not.
+    pub fn every_tool(&self) -> Vec<Arc<dyn Tool>> {
+        self.on_demand
+            .iter()
+            .flat_map(|e| e.tools.iter().map(|(_, t)| Arc::clone(t)))
+            .collect()
+    }
+
+    /// Forget which packs are loaded (the session ended).
+    pub fn unload_all(&self) {
+        self.loaded().clear();
+    }
+
+    /// Names of the loaded packs, in load order.
+    pub fn loaded_names(&self) -> Vec<&'static str> {
+        self.loaded()
+            .iter()
+            .map(|&i| self.on_demand[i].name)
+            .collect()
+    }
+}

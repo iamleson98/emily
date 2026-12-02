@@ -59,6 +59,11 @@ impl WakeError {
         matches!(self, Self::Audio(AudioError::PermissionDenied))
     }
 
+    /// Is the audio system not answering (see [`AudioError::is_unresponsive`])?
+    pub fn is_unresponsive(&self) -> bool {
+        matches!(self, Self::Audio(e) if e.is_unresponsive())
+    }
+
     pub(crate) fn io(path: impl Into<PathBuf>) -> impl FnOnce(std::io::Error) -> Self {
         let path = path.into();
         move |source| Self::Io {

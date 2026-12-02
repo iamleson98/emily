@@ -21,7 +21,9 @@ use super::files::{file_tools, resolve_existing};
 use super::{Tool, ToolContext, ToolProgress, ToolRegistry, str_field};
 use crate::agent::{DEEP_WORK_COMPACT_CHARS, LoopConfig, LoopEnd, RoundReport, run_loop};
 use crate::error::AgentError;
-use crate::jobs::{JobHandle, JobOutcome, JobRegistry, JobReporter};
+use crate::jobs::{
+    FinishedJob, JobHandle, JobKind, JobOutcome, JobRegistry, JobReporter, JobStatus,
+};
 use crate::prompt;
 
 /// Maximum model rounds the sub-agent may take. Files are written in pieces, so a program takes
@@ -52,6 +54,8 @@ struct Worker {
     max_tokens: u32,
     temperature: Option<f32>,
     reasoning_effort: Option<String>,
+    /// The smart model's context window, in tokens ([`LoopConfig::context_tokens`]).
+    context_tokens: u32,
     /// Read-only lookup tools (stock prices, web pages, web search) for research tasks.
     research: Vec<Arc<dyn Tool>>,
 }
@@ -210,6 +214,7 @@ impl DeepWork {
                 max_tokens: profile.max_tokens.min(MAX_ROUND_TOKENS),
                 temperature: profile.temperature,
                 reasoning_effort: profile.reasoning_effort.clone(),
+                context_tokens: profile.context_tokens,
                 research,
             }),
             jobs,
@@ -237,6 +242,29 @@ fn effort_from(input: &Value) -> Result<Option<String>, AgentError> {
             "`effort` must be \"low\", \"medium\" or \"high\", not \"{other}\""
         ))),
     }
+}
+
+/// The note put in front of the task when a job continues an unfinished one with the same title:
+/// the files already written and what the last run said, so the sub-agent reads them and carries
+/// on instead of starting over. `None` when `last` is not an unfinished job of that title.
+fn resume_note(last: Option<&FinishedJob>, title: &str) -> Option<String> {
+    let last = last?;
+    if last.outcome != JobOutcome::Unfinished
+        || !last.title.trim().eq_ignore_ascii_case(title.trim())
+    {
+        return None;
+    }
+    let files = if last.files.is_empty() {
+        "none".to_owned()
+    } else {
+        last.files.join(", ")
+    };
+    Some(format!(
+        "RESUMING an unfinished job (\"{}\"). The earlier run stopped early (time limit or error). Files it \
+         wrote in the workspace: {files}. Its last note: {}\nStart by reading those files with \
+         read_file, then finish what is missing; do not rewrite what is already good.\n\n",
+        last.title, last.summary
+    ))
 }
 
 /// A round longer than this is logged as a warning, with its reasoning tokens.
@@ -374,6 +402,7 @@ impl Worker {
             usage_source: "deep_work",
             compact_chars: DEEP_WORK_COMPACT_CHARS,
             claim_guard: false,
+            context_tokens: self.context_tokens,
         };
         // The sub-agent works on its own history and does not see the conversation.
         let mut history = vec![Message::user_text(task)];
@@ -483,6 +512,7 @@ async fn run_job(
         confirm: None,
         taint: Arc::default(),
         prior_taint: Arc::default(),
+        prior_private: false,
         ..ctx
     };
     let (outcome, summary) = worker
@@ -524,20 +554,20 @@ impl Tool for DeepWork {
                 "Hand a substantial task to a stronger model that works in the user's \
                  workspace folder and writes files: code, scripts, documents, reports, plans, \
                  research write-ups, multi-step analysis. It runs in the BACKGROUND: this call \
-                 returns at once and Emily announces the result minutes later; only one such \
-                 task runs at a time (10 minutes by default). It cannot hear the \
+                 returns at once and Emily announces the result minutes later; up to three \
+                 background tasks run at a time (10 minutes by default each). It cannot hear the \
                  conversation, so the task text must be self-contained yet compact: goal, \
                  requirements, language, facts, exact input paths and the output file name. {web}"
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "task": {"type": "string", "description": "Complete, self-contained task description."},
-                    "title": {"type": "string", "description": "2 to 5 words in the user's language, e.g. \"chess program\"; spoken in the announcement."},
+                    "task": {"type": "string", "description": "Complete, self-contained task description, at most about 3000 characters (a longer one is cut off while it is being written and fails): put long source text in a file and give its path."},
+                    "title": {"type": "string", "description": "2 to 5 words in the user's language, e.g. \"chess program\"; spoken in the announcement. To continue a job that ended unfinished, reuse its exact title: the new run starts from the files already written."},
                     "effort": {
                         "type": "string",
                         "enum": ["low", "medium", "high"],
-                        "description": "Default medium (fine for documents and scripts). High only for genuinely hard reasoning or code: it can think for minutes before writing."
+                        "description": "Default medium (fine for documents, scripts and most code). Use high ONLY when the user explicitly asks for deep or careful thinking: a high round can think for 2 to 3 minutes and the job then often runs out of time."
                     },
                     "budget_secs": {
                         "type": "integer",
@@ -566,8 +596,21 @@ impl Tool for DeepWork {
                 &env,
             )?;
         }
-        let handle = self.jobs.start(&title).map_err(AgentError::tool)?;
-        tracing::info!(%title, budget_secs = budget.as_secs(), "deep_work started in the background");
+        // The same title as the job that just ended unfinished means "carry on with it".
+        let resume = match self.jobs.status() {
+            JobStatus::Idle { last } => resume_note(last.as_ref(), &title),
+            JobStatus::Running(_) => None,
+        };
+        let resumed = resume.is_some();
+        let task = match resume {
+            Some(note) => format!("{note}{task}"),
+            None => task,
+        };
+        let handle = self
+            .jobs
+            .start_kind(&title, JobKind::Work)
+            .map_err(AgentError::tool)?;
+        tracing::info!(%title, resumed, budget_secs = budget.as_secs(), "deep_work started in the background");
         let worker = Arc::clone(&self.worker);
         tokio::spawn(run_job(worker, handle, task, budget, ctx.clone(), effort));
         Ok(format!(
@@ -583,7 +626,7 @@ impl Tool for DeepWork {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::{FinishedJob, JobStatus};
+    use crate::jobs::{FinishedJob, JobKind, JobStatus};
     use crate::testutil::{Reply, ScriptedProvider, TempDir, test_ctx};
     use emily_llm::{StopReason, StreamEvent, Usage};
 
@@ -681,13 +724,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_job_is_refused_while_one_runs() {
+    async fn a_fourth_job_is_refused_while_three_run() {
         let tmp = TempDir::new("dw-second");
         let (tool, jobs) = tool(ScriptedProvider::sequence(vec![Reply::hanging(vec![])]));
         let ctx = test_ctx(&tmp.path().join("ws"));
         tool.call(json!({"task": "a", "title": "chess program"}), &ctx)
             .await
             .unwrap();
+        // A second job is fine: up to three run at once.
+        let download = jobs.start_kind("big file", JobKind::Download).unwrap();
+        let code = jobs.start_kind("fix tests", JobKind::Code).unwrap();
         let err = tool
             .call(json!({"task": "b", "title": "todo app"}), &ctx)
             .await
@@ -697,6 +743,8 @@ mod tests {
             err.contains("already running") && err.contains("chess program"),
             "{err}"
         );
+        download.finish(JobOutcome::Done, String::new());
+        code.finish(JobOutcome::Done, String::new());
         jobs.cancel();
         jobs.wait_idle().await;
         // Free again.
@@ -725,6 +773,82 @@ mod tests {
             assert!(tool.call(bad, &ctx).await.is_err());
         }
         assert_eq!(jobs.status(), JobStatus::Idle { last: None });
+    }
+
+    fn finished(title: &str, outcome: JobOutcome) -> FinishedJob {
+        FinishedJob {
+            id: 1,
+            kind: JobKind::Work,
+            title: title.into(),
+            outcome,
+            summary: "I stopped at the limit.".into(),
+            files: files(&["cv/a.md", "cv/b.md"]),
+            rounds: 3,
+            elapsed: Duration::from_secs(600),
+            finished_at: tokio::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn an_unfinished_job_is_resumed_by_the_same_title_only() {
+        let last = finished("CV rewrite", JobOutcome::Unfinished);
+        let note = resume_note(Some(&last), " cv rewrite ").expect("same title resumes");
+        assert!(
+            note.contains("cv/a.md, cv/b.md") && note.contains("read_file"),
+            "{note}"
+        );
+        assert!(resume_note(Some(&last), "other job").is_none());
+        assert!(
+            resume_note(
+                Some(&finished("CV rewrite", JobOutcome::Done)),
+                "CV rewrite"
+            )
+            .is_none()
+        );
+        assert!(resume_note(None, "CV rewrite").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_resumed_job_sees_the_earlier_files_in_its_task() {
+        let tmp = TempDir::new("dw-resume");
+        let ws = tmp.path().join("ws");
+        // First run: writes a file, then the model hangs, so the budget ends it unfinished.
+        let provider = ScriptedProvider::sequence(vec![
+            write_call("w1", "cv/a.md"),
+            Reply::hanging(vec![]),
+            text_reply("Done."),
+        ]);
+        let (tool, jobs) = tool(provider.clone());
+        let ctx = test_ctx(&ws);
+        let first = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "write cv", "title": "cv job", "budget_secs": 5}),
+            &ctx,
+        )
+        .await;
+        assert_eq!(first.outcome, JobOutcome::Unfinished);
+        run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "go on", "title": "CV job"}),
+            &ctx,
+        )
+        .await;
+        let reqs = provider.requests();
+        let text = format!("{:?}", reqs.last().expect("a request").messages);
+        assert!(
+            text.contains("RESUMING") && text.contains("cv/a.md"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_spec_limits_the_brief_and_reserves_high_effort() {
+        let (tool, _) = tool(ScriptedProvider::sequence(vec![]));
+        let schema = tool.spec().input_schema.to_string();
+        assert!(schema.contains("3000 characters"), "{schema}");
+        assert!(schema.contains("ONLY when the user explicitly"), "{schema}");
     }
 
     #[test]
@@ -1000,7 +1124,7 @@ mod tests {
             .to_string();
         assert!(e.contains("effort"), "{e}");
         let desc = tool.spec().input_schema.to_string();
-        assert!(desc.contains("medium") && desc.contains("genuinely hard"));
+        assert!(desc.contains("medium") && desc.contains("explicitly asks"));
     }
 
     #[test]

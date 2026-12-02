@@ -591,23 +591,35 @@ impl MemoryStore {
         prompt_block_ids: &HashSet<String>,
         limit: usize,
     ) -> String {
+        self.relevant_block_ids(query, prompt_block_ids, limit).0
+    }
+
+    /// Like [`relevant_block`](Self::relevant_block), but also returns the ids of the memories
+    /// in the block, so the caller can leave them out of the next one.
+    pub fn relevant_block_ids(
+        &self,
+        query: &str,
+        exclude_ids: &HashSet<String>,
+        limit: usize,
+    ) -> (String, Vec<String>) {
         if limit == 0 {
-            return String::new();
+            return (String::new(), Vec::new());
         }
         let opts = crate::retrieval::RecallOptions {
-            limit: limit + prompt_block_ids.len(),
+            limit: limit + exclude_ids.len(),
             ..Default::default()
         };
         let hits: Vec<Memory> = self
             .recall(query, &opts)
             .into_iter()
             .map(|h| h.memory)
-            .filter(|m| !prompt_block_ids.contains(&m.id))
+            .filter(|m| !exclude_ids.contains(&m.id))
             .take(limit)
             .collect();
         let ids: Vec<String> = hits.iter().map(|m| m.id.clone()).collect();
         self.touch(&ids);
-        hits.iter().map(format_line).collect::<Vec<_>>().join("\n")
+        let block = hits.iter().map(format_line).collect::<Vec<_>>().join("\n");
+        (block, ids)
     }
 
     /// When the weekly tidy last ran (kept in the index), if ever.
@@ -1284,6 +1296,37 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn relevant_block_ids_reports_what_it_showed_so_the_next_call_can_skip_it() {
+        let (_d, store) = open();
+        put(
+            &store,
+            "Hiking trips",
+            MemoryKind::Fact,
+            "Loves hiking",
+            false,
+        );
+        put(
+            &store,
+            "Emily project",
+            MemoryKind::Project,
+            "Voice assistant; hiking the backlog",
+            false,
+        );
+        let mut shown = HashSet::new();
+        let (block, ids) = store.relevant_block_ids("hiking", &shown, 1);
+        assert_eq!(block.lines().count(), 1);
+        assert_eq!(ids.len(), 1);
+        shown.extend(ids.clone());
+        let (_, more) = store.relevant_block_ids("hiking", &shown, 1);
+        assert_eq!(more.len(), 1);
+        assert_ne!(more, ids, "the other memory comes next");
+        shown.extend(more);
+        let (block, ids) = store.relevant_block_ids("hiking", &shown, 1);
+        assert!(block.is_empty());
+        assert!(ids.is_empty());
     }
 
     #[test]

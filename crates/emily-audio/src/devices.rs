@@ -8,6 +8,13 @@ fn name_of(dev: &cpal::Device) -> Option<String> {
     dev.description().ok().map(|d| d.name().to_owned())
 }
 
+/// Name of the system's default output device, if there is one. Does not open it.
+pub fn default_output_name() -> Option<String> {
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|d| name_of(&d))
+}
+
 /// Names of all input devices on the default host.
 pub fn list_input_devices() -> Result<Vec<String>, AudioError> {
     let devices = cpal::default_host()

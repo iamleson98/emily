@@ -105,6 +105,16 @@ pub struct SettingsForm {
     pub japanese_speed: f32,
     /// Microphone name; empty is the system default.
     pub input_device: String,
+    /// Speaker name; empty is the system default.
+    pub output_device: String,
+    /// Talk over Emily to interrupt her (`audio.barge_in`).
+    pub talk_over: bool,
+    /// The languages the user speaks, as ISO codes joined by commas (`stt.languages`); empty is
+    /// any language.
+    pub languages: String,
+    /// Seconds without use before the speech models leave memory; 0 keeps them
+    /// (`assistant.idle_unload_secs`).
+    pub keep_models_secs: u32,
     /// Ignore voices that are not yours.
     pub only_my_voice: bool,
     /// Tool switches.
@@ -152,6 +162,10 @@ pub fn read(cfg: &Config) -> SettingsForm {
         speed: cfg.tts.speed,
         japanese_speed: cfg.tts.japanese_speed,
         input_device: cfg.audio.input_device.clone(),
+        output_device: cfg.audio.output_device.clone(),
+        talk_over: cfg.audio.barge_in,
+        languages: super::settings_choices::languages_to_text(&cfg.stt.languages),
+        keep_models_secs: cfg.assistant.idle_unload_secs,
         only_my_voice: cfg.audio.only_my_voice,
         tools: ToolSwitches {
             weather: cfg.tools.weather,
@@ -243,6 +257,15 @@ pub fn check(form: &SettingsForm) -> Result<()> {
         bail!("The Japanese speed must be between 0.5 and 1.5.");
     }
     plain_text("The microphone", &form.input_device, MAX_TEXT, false)?;
+    plain_text("The speaker", &form.output_device, MAX_TEXT, false)?;
+    if !super::settings_choices::languages_valid(&super::settings_choices::languages_from_text(
+        &form.languages,
+    )) {
+        bail!("Languages are two-letter codes such as en or ja, separated by commas.");
+    }
+    if form.keep_models_secs > emily_core::config::MAX_IDLE_UNLOAD_SECS {
+        bail!("Models cannot be kept ready for more than a day.");
+    }
     for (what, choice) in [("fast", &form.fast), ("heavy-work", &form.smart)] {
         plain_text(
             &format!("The {what} model's provider"),
@@ -466,12 +489,41 @@ pub fn apply(doc: &mut DocumentMut, form: &SettingsForm) -> Result<bool> {
         &before.input_device,
         form.input_device.trim(),
     )?;
+    changed |= put_text(
+        doc,
+        &["audio", "output_device"],
+        &before.output_device,
+        form.output_device.trim(),
+    )?;
+    changed |= put_flag(
+        doc,
+        &["audio", "barge_in"],
+        before.talk_over,
+        form.talk_over,
+    )?;
     changed |= put_flag(
         doc,
         &["audio", "only_my_voice"],
         before.only_my_voice,
         form.only_my_voice,
     )?;
+    let (old_languages, new_languages) = (
+        super::settings_choices::languages_from_text(&before.languages),
+        super::settings_choices::languages_from_text(&form.languages),
+    );
+    if old_languages != new_languages {
+        let list: toml_edit::Array = new_languages.iter().map(String::as_str).collect();
+        put(doc, &["stt", "languages"], Value::Array(list))?;
+        changed = true;
+    }
+    if before.keep_models_secs != form.keep_models_secs {
+        put(
+            doc,
+            &["assistant", "idle_unload_secs"],
+            Value::from(i64::from(form.keep_models_secs)),
+        )?;
+        changed = true;
+    }
 
     let (old, new) = (&before.tools, &form.tools);
     for (key, was, now) in [
@@ -835,6 +887,29 @@ max_tokens = 4000
     }
 
     #[test]
+    fn languages_and_unload_time_are_checked_and_cleared_cleanly() {
+        let mut form = read(&Config::default());
+        assert_eq!(form.languages, "en");
+        assert_eq!(form.keep_models_secs, 300);
+        form.languages = "english".into();
+        assert!(check(&form).is_err());
+        form.languages = " EN , ja ".into();
+        assert!(check(&form).is_ok());
+        form.keep_models_secs = emily_core::config::MAX_IDLE_UNLOAD_SECS + 1;
+        assert!(check(&form).is_err());
+        // "Any language" is an empty list in the file; "Always" is 0.
+        let (_, cfg) = saved("", |f| {
+            f.languages = String::new();
+            f.keep_models_secs = 0;
+        });
+        assert!(cfg.stt.languages.is_empty());
+        assert_eq!(cfg.assistant.idle_unload_secs, 0);
+        // The same list spelled differently is not a change.
+        let (text, _) = saved("", |f| f.languages = " EN ".into());
+        assert!(!text.contains("languages"), "{text}");
+    }
+
+    #[test]
     fn every_setting_is_written_and_read_back() {
         let (text, cfg) = saved("", |f| {
             f.name = "Ada".into();
@@ -848,6 +923,10 @@ max_tokens = 4000
             f.voice = "am_adam".into();
             f.speed = 1.25;
             f.input_device = "USB mic".into();
+            f.output_device = "USB speakers".into();
+            f.talk_over = false;
+            f.languages = "en,ja".into();
+            f.keep_models_secs = 900;
             f.only_my_voice = true;
             f.tools.weather = false;
             f.tools.stocks = false;
@@ -882,6 +961,10 @@ max_tokens = 4000
         assert_eq!(cfg.tts.voice, "am_adam");
         assert!((cfg.tts.speed - 1.25).abs() < 1e-6);
         assert_eq!(cfg.audio.input_device, "USB mic");
+        assert_eq!(cfg.audio.output_device, "USB speakers");
+        assert!(!cfg.audio.barge_in);
+        assert_eq!(cfg.stt.languages, ["en", "ja"]);
+        assert_eq!(cfg.assistant.idle_unload_secs, 900);
         assert!(cfg.audio.only_my_voice);
         assert!(!cfg.tools.weather && !cfg.tools.stocks && !cfg.tools.fetch_url);
         assert!(!cfg.tools.files && !cfg.tools.system_status && !cfg.tools.mac_apps);

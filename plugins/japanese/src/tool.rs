@@ -12,21 +12,27 @@ use emily_plugin::{Card, Segment, Tone};
 use serde_json::{Value, json};
 
 use crate::content::Hit;
+use crate::hints;
+use crate::profile::KnownKana;
 use crate::reading::{self, Reading};
 use crate::romaji;
-use crate::session::{Focus, Item, Shared, vocab_line};
+use crate::rows::{self, ROW_NAMES};
+use crate::session::{Focus, Item, Shared, Shown, vocab_line};
 
 /// The rules for the model, returned by `start` (sent once per practice session).
 pub const TEACHING_RULES: &str = "\
 Teaching rules:
-1. You are a patient Japanese tutor for a complete beginner. Speak English; keep each reply to one or two short sentences.
-2. Write every Japanese word in Japanese script inside 「」, never romaji, so the Japanese voice says it. Say each Japanese item once per reply.
-3. One item at a time: call japanese show for a new word, say it, then \"Repeat after me: 「…」\".
-4. Transcripts of short Japanese are unreliable (い may arrive as \"E\", し as \"Sir\"). Never call an attempt right only because the transcript looks close; if you cannot tell, ask for one more try. If it clearly matches, praise briefly and call japanese result correct=true; after a second miss say it split into syllables (「お・は・よう」), call result correct=false and move on.
-5. After every 3-4 items, a quick review: a kana is shown and the user reads it aloud; for a word, give the English and the user says the Japanese.
-6. Explain grammar only when asked, briefly, with one example. Answer side questions, then return to practice.
-7. When the user wants to stop, call japanese stop and give a one-sentence summary.
-8. When start says a drill runs by itself, do not run the items yourself: the drill grades each attempt by listening and you only get questions. Answer briefly, then end with the prompt the note gives.";
+1. You are a patient tutor for an adult complete beginner. Speak English, one or two short sentences per reply.
+2. Write all Japanese in 「」, never romaji, so the Japanese voice says it.
+3. Never teach or quiz kana by hand. To teach a row or a rule (like dakuten), call japanese start focus=kana row=... (vowels, k, s, t, n, h, m, y, r, w, n-solo, dakuten-k, dakuten-s, dakuten-t, dakuten-h, dakuten, handakuten, yoon). The drill grades by listening.
+4. Never describe a shape unless a tool result gave you the hint; then use that hint.
+5. Never list more than one pair or item in a reply, and never give a table. Call japanese show for every item you name, but while a drill runs do not call show unless the learner wants to leave the drill.
+6. Follow the learner's lead. When they ask for something else, switch at once (stop_drill, or start the new thing) and do not go back to the old plan in the middle of the lesson; offer it once, at the end.
+7. A beginner who cannot read kana learns kana before words or phrases.
+8. While a drill runs you only get the turns that are not attempts. Answer briefly; a rule step is only listened to, not graded, and a side-by-side step is practice, not a test. If they asked about the current item, end with the drill's prompt.
+9. The transcript of short Japanese is unreliable (\"Okay.\", \"Sir.\"). Judge an attempt only from the recogniser note, never from the transcript; if there is no recogniser note twice in a row, judge kindly from the transcript and move on.
+10. Without a drill (words by hand): say the item, then \"Repeat after me: 「…」\"; when the note says it was right call japanese result correct=true; after a second miss say it in syllables, call result correct=false and move on. Explain grammar only when asked, briefly, with one example.
+11. When they want to stop, call japanese stop and give a one-sentence summary.";
 
 /// `japanese`: start and stop practice, show a word, look one up, record a result.
 pub struct JapaneseTool(pub(crate) Arc<Shared>);
@@ -52,13 +58,17 @@ impl Tool for JapaneseTool {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "stop", "show", "lookup", "result"]},
+                    "action": {"type": "string", "enum": ["start", "stop", "stop_drill", "show", "lookup", "result", "profile"]},
                     "focus": {"type": "string", "enum": ["words", "phrases", "kana", "conversation"],
                               "description": "start only; default words"},
+                    "row": {"type": "string", "enum": ROW_NAMES,
+                            "description": "start with focus kana only: the row to teach; default the next unstarted one"},
                     "text": {"type": "string",
                              "description": "show/result: the Japanese; lookup: a word to search"},
                     "meaning": {"type": "string", "description": "show: the English"},
-                    "correct": {"type": "boolean", "description": "result: was the attempt right"}
+                    "correct": {"type": "boolean", "description": "result: was the attempt right"},
+                    "shapes_before_phrases": {"type": "boolean",
+                        "description": "profile only: false = no kana gating"}
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -74,15 +84,24 @@ impl Tool for JapaneseTool {
                 let focus = Focus::parse(name).ok_or_else(|| {
                     AgentError::tool("`focus` must be words, phrases, kana or conversation")
                 })?;
+                let row = row_arg(&input, focus)?;
                 // Reading the words may load VOICEVOX: off the async thread.
                 let shared = Arc::clone(shared);
-                tokio::task::spawn_blocking(move || start(&shared, focus))
+                tokio::task::spawn_blocking(move || start(&shared, focus, row.as_deref()))
                     .await
                     .map_err(|e| AgentError::tool(format!("could not start practice: {e}")))
             }
             Some("stop") => {
                 shared.ui.show(None);
                 Ok(shared.stop())
+            }
+            Some("stop_drill") => {
+                let was_running = shared.has_drill();
+                let summary = shared.stop_drill();
+                if was_running {
+                    shared.ui.show(None);
+                }
+                Ok(summary)
             }
             Some("show") => {
                 let text = text_arg(&input, "show")?.to_owned();
@@ -103,23 +122,82 @@ impl Tool for JapaneseTool {
                     None => "That's all for today.".to_owned(),
                 })
             }
+            Some("profile") => {
+                let on = input
+                    .get("shapes_before_phrases")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        AgentError::tool(
+                            "`shapes_before_phrases` (true or false) is required for profile",
+                        )
+                    })?;
+                Ok(format!("Saved. {}", shared.set_shapes_first(on)))
+            }
             _ => Err(AgentError::tool(
-                "`action` must be start, stop, show, lookup or result",
+                "`action` must be start, stop, stop_drill, show, lookup, result or profile",
             )),
         }
     }
 }
 
-/// `start`: practice on, the rules, today's items, and the "Today's practice" card.
-fn start(shared: &Shared, focus: Focus) -> String {
-    let items = shared.start(focus);
+/// The `row` of a `start`: only for kana, and one of the names in [`ROW_NAMES`].
+fn row_arg(input: &Value, focus: Focus) -> Result<Option<String>, AgentError> {
+    let Some(row) = input
+        .get("row")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    else {
+        return Ok(None);
+    };
+    if focus != Focus::Kana {
+        return Err(AgentError::tool("`row` is only for focus kana"));
+    }
+    if !rows::is_row(row) {
+        return Err(AgentError::tool(format!(
+            "unknown row `{row}`; the rows are {}",
+            ROW_NAMES.join(", ")
+        )));
+    }
+    Ok(Some(row.to_owned()))
+}
+
+/// `start`: practice on, the rules, today's items, and the "Today's practice" card. A drill
+/// saved earlier today is picked up where it stopped.
+fn start(shared: &Shared, focus: Focus, row: Option<&str>) -> String {
+    let started = shared.start(focus, row);
+    if started.needs_kana {
+        return format!(
+            "Practice not started: the learner cannot read {} yet, because they have not \
+             started the kana these need. Tell them so in one sentence and teach kana first: \
+             offer japanese start focus=kana. {}",
+            match focus {
+                Focus::Phrases => "any phrases",
+                Focus::Conversation => "enough words for conversation",
+                _ => "any words",
+            },
+            shared.profile_line()
+        );
+    }
+    let items = started.items;
     let opening = shared.drill_opening();
     let card = match &opening {
         Some((_, card)) => card.clone(),
         None => practice_card(&items),
     };
     shared.ui.show(Some(card));
-    let mut out = format!("{TEACHING_RULES}\n\nPractice on ({}).", focus.name());
+    let mut out = format!(
+        "{TEACHING_RULES}\n\nPractice on ({}). {}",
+        focus.name(),
+        shared.profile_line()
+    );
+    if let (true, Some((line, _))) = (started.resumed, &opening) {
+        out.push_str(&format!(
+            " The drill is still running (or resumed from earlier today) and grades each \
+             attempt by listening. Reply with exactly this and nothing else: \"{line}\""
+        ));
+        return out;
+    }
     if items.is_empty() {
         out.push_str(" Nothing is due and no new items are left today.");
         return out;
@@ -163,6 +241,7 @@ fn practice_card(items: &[Item]) -> Card {
             })
             .collect(),
         footer: None,
+        ..Card::default()
     }
 }
 
@@ -185,10 +264,66 @@ async fn show(
         .filter(|m| !m.is_empty())
         .map(str::to_owned)
         .or_else(|| shared.pack.find(&text).map(|v| v.meaning.clone()));
-    shared
-        .ui
-        .show(Some(show_card(&text, meaning.as_deref(), &reading)));
-    Ok(describe(&reading))
+    shared.ui.show(Some(show_card(
+        &text,
+        meaning.as_deref(),
+        &reading,
+        &shared.known_kana(),
+    )));
+    let hints = shape_hints(&text);
+    let mut line = describe(&reading);
+    if let Some(hints) = &hints {
+        line.push_str(&hints.describe());
+    }
+    let stopped = shared.shown(Shown {
+        kana: reading.kana.clone(),
+        hint: hints.map(|h| h.joined()),
+        text,
+    });
+    if stopped {
+        line.push_str(". The running drill was stopped; japanese start resumes it.");
+    }
+    Ok(line)
+}
+
+/// The shape hints of a short text of kana.
+struct ShapeHints(Vec<(char, String)>);
+
+impl ShapeHints {
+    /// For the tool result: use these hints, do not invent shapes.
+    fn describe(&self) -> String {
+        match self.0.as_slice() {
+            [(kana, hint)] => format!(". Shape hint for 「{kana}」: \"{hint}\" (use only this)"),
+            _ => format!(". Shape hints: {} (use only these)", self.joined()),
+        }
+    }
+
+    /// One hint bare, several as `「あ」: hint; 「め」: hint`.
+    fn joined(&self) -> String {
+        match self.0.as_slice() {
+            [(_, hint)] => hint.clone(),
+            many => many
+                .iter()
+                .map(|(kana, hint)| format!("「{kana}」: {hint}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        }
+    }
+}
+
+/// The most characters of a text whose kana get a shape hint.
+const MAX_HINT_CHARS: usize = 4;
+
+/// The shape hint of each hiragana of `text`, when it is a short text.
+fn shape_hints(text: &str) -> Option<ShapeHints> {
+    if text.chars().count() > MAX_HINT_CHARS {
+        return None;
+    }
+    let hints: Vec<(char, String)> = text
+        .chars()
+        .filter_map(|c| Some((c, hints::shape(&c.to_string())?)))
+        .collect();
+    (!hints.is_empty()).then_some(ShapeHints(hints))
 }
 
 fn segment(text: impl Into<String>, tone: Tone) -> Segment {
@@ -200,14 +335,25 @@ fn segment(text: impl Into<String>, tone: Tone) -> Segment {
 }
 
 /// The card for a word: the text (with its reading above when it has kanji), the reading with
-/// the high moras in the accent colour, the romaji, the meaning, and the voice credit.
-fn show_card(text: &str, meaning: Option<&str>, reading: &Reading) -> Card {
+/// the high moras in the accent colour, the romaji, the meaning, and the voice credit. Kana in
+/// the text that the learner has not started are in the warning tone (once they know any).
+fn show_card(text: &str, meaning: Option<&str>, reading: &Reading, known: &KnownKana) -> Card {
     let mut rows = Vec::new();
-    rows.push(vec![Segment {
-        text: text.to_owned(),
-        ruby: (!romaji::is_kana(text) && reading.kana != text).then(|| reading.kana.clone()),
-        tone: Tone::Normal,
-    }]);
+    if romaji::is_kana(text) && !known.is_empty() {
+        rows.push(
+            known
+                .runs(text)
+                .into_iter()
+                .map(|(run, unknown)| segment(run, if unknown { Tone::Warn } else { Tone::Normal }))
+                .collect(),
+        );
+    } else {
+        rows.push(vec![Segment {
+            text: text.to_owned(),
+            ruby: (!romaji::is_kana(text) && reading.kana != text).then(|| reading.kana.clone()),
+            tone: Tone::Normal,
+        }]);
+    }
     let mut kana_row = Vec::new();
     if reading.has_pitch() {
         for (i, phrase) in reading.phrases.iter().enumerate() {
@@ -237,6 +383,7 @@ fn show_card(text: &str, meaning: Option<&str>, reading: &Reading) -> Card {
         title: "Japanese".to_owned(),
         rows,
         footer: reading.credit.clone(),
+        ..Card::default()
     }
 }
 
@@ -289,6 +436,8 @@ mod tests {
         cards: Arc<Mutex<Vec<Option<Card>>>>,
         dir: tempfile::TempDir,
         fake: Arc<crate::score::fake::Fake>,
+        /// The day of December 2026 it is.
+        day: Arc<std::sync::atomic::AtomicU32>,
     }
 
     fn rig_with(config: Config) -> Rig {
@@ -308,13 +457,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cards = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&cards);
+        let day = Arc::new(std::sync::atomic::AtomicU32::new(1));
+        let clock = Arc::clone(&day);
         let plugin = JapanesePlugin::from_parts(
             config,
             dir.path().join("progress.json"),
             CardSink::new(move |card| log.lock().unwrap().push(card)),
             analyzer,
             Arc::clone(&fake) as Arc<dyn crate::score::Checker>,
-            || NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            move || {
+                let day = clock.load(std::sync::atomic::Ordering::SeqCst);
+                NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+            },
         );
         let tool = plugin.tools().remove(0);
         Rig {
@@ -323,6 +477,7 @@ mod tests {
             cards,
             dir,
             fake,
+            day,
         }
     }
 
@@ -344,10 +499,16 @@ mod tests {
             confirm: None,
             taint: Arc::default(),
             prior_taint: Arc::default(),
+            prior_private: false,
         }
     }
 
     impl Rig {
+        /// The learner has started every kana, so words and phrases can be practised.
+        fn know_kana(&self) {
+            self.plugin.shared().know_all_kana();
+        }
+
         async fn call(&self, input: Value) -> Result<String, AgentError> {
             self.tool.call(input, &ctx()).await
         }
@@ -370,9 +531,22 @@ mod tests {
         assert!(spec.description.len() < 300);
         assert_eq!(
             spec.input_schema["properties"]["action"]["enum"],
-            json!(["start", "stop", "show", "lookup", "result"])
+            json!([
+                "start",
+                "stop",
+                "stop_drill",
+                "show",
+                "lookup",
+                "result",
+                "profile"
+            ])
         );
         assert_eq!(spec.input_schema["required"], json!(["action"]));
+        let rows = spec.input_schema["properties"]["row"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), ROW_NAMES.len());
+        assert!(rows.contains(&json!("dakuten-k")) && rows.contains(&json!("n-solo")));
         assert_eq!(rig().tool.spoken_hint(&json!({"action": "start"})), None);
         assert_eq!(rig().plugin.tools().len(), 1);
     }
@@ -380,6 +554,7 @@ mod tests {
     #[tokio::test]
     async fn start_returns_rules_and_a_few_items_and_turns_the_policy_on() {
         let rig = rig();
+        rig.know_kana();
         assert_eq!(rig.plugin.listen_policy(), None);
         assert_eq!(rig.plugin.note(), None);
         let out = rig.ok(json!({"action": "start"})).await;
@@ -387,6 +562,10 @@ mod tests {
         assert!(out.contains("Practice on (words)."));
         let (rules, items) = out.split_once("Today:\n").unwrap();
         assert!(rules.contains("「」") && rules.contains("result correct=true"));
+        assert!(
+            rules.contains("row=") && rules.contains("dakuten-k"),
+            "{rules}"
+        );
         let lines: Vec<&str> = items.lines().collect();
         assert_eq!(lines.len(), 5, "five new words a day by default");
         assert!(lines[0].starts_with("こんにちは (konnichiwa): Hello"));
@@ -407,7 +586,9 @@ mod tests {
             new_per_day: 20,
             ..Config::default()
         };
-        let out = rig_with(config).ok(json!({"action": "start"})).await;
+        let rig = rig_with(config);
+        rig.know_kana();
+        let out = rig.ok(json!({"action": "start"})).await;
         let items = out.split_once("Today:\n").unwrap().1;
         assert_eq!(items.lines().count(), 8);
         assert!(items.chars().count() <= 800);
@@ -416,6 +597,7 @@ mod tests {
     #[tokio::test]
     async fn start_with_a_focus_and_a_bad_focus() {
         let rig = rig();
+        rig.know_kana();
         let phrases = rig.ok(json!({"action": "start", "focus": "phrases"})).await;
         assert!(phrases.contains("Practice on (phrases)."));
         let conversation = rig
@@ -446,6 +628,7 @@ mod tests {
     #[tokio::test]
     async fn stop_turns_practice_off_and_summarises() {
         let rig = rig();
+        rig.know_kana();
         rig.ok(json!({"action": "start"})).await;
         rig.ok(json!({"action": "result", "text": "こんにちは", "correct": true}))
             .await;
@@ -520,6 +703,7 @@ mod tests {
     #[tokio::test]
     async fn results_move_words_along_and_name_the_next_one() {
         let rig = rig();
+        rig.know_kana();
         rig.ok(json!({"action": "start"})).await;
         let next = rig
             .ok(json!({"action": "result", "text": "こんにちは", "correct": true}))
@@ -543,6 +727,7 @@ mod tests {
             ..Config::default()
         };
         let rig = rig_with(config);
+        rig.know_kana();
         let out = rig.ok(json!({"action": "start"})).await;
         assert_eq!(out.split_once("Today:\n").unwrap().1.lines().count(), 1);
         let done = rig
@@ -556,10 +741,13 @@ mod tests {
     #[tokio::test]
     async fn the_note_tracks_the_session() {
         let rig = rig();
+        rig.know_kana();
         rig.ok(json!({"action": "start"})).await;
         assert_eq!(
             rig.plugin.note().as_deref(),
-            Some("Japanese practice on (words). Today: 0 done, 0 correct.")
+            Some(
+                "Japanese practice on (words). Today: 0 done, 0 correct. Learner: knows rows vowels\u{2013}yoon; shapes before phrases."
+            )
         );
         rig.ok(json!({"action": "result", "text": "こんにちは", "correct": true}))
             .await;
@@ -580,6 +768,7 @@ mod tests {
     #[tokio::test]
     async fn the_end_of_a_conversation_switches_practice_off() {
         let rig = rig();
+        rig.know_kana();
         rig.ok(json!({"action": "start"})).await;
         assert!(rig.plugin.listen_policy().is_some());
         rig.plugin.session_ended();
@@ -622,7 +811,7 @@ mod tests {
             "{}",
             reply.speech
         );
-        assert_eq!(reply.card.unwrap().rows[0][0].text, "い");
+        assert_eq!(reply.card.unwrap().hero[0].text, "い");
 
         // The recogniser wrote "E." but the audio sounded like え: corrected, then moved on.
         rig.fake.say("え");
@@ -649,12 +838,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_kana_written_as_english_is_left_to_the_scorer() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        let policy = rig.plugin.listen_policy().unwrap();
+        assert_eq!(policy.min_follow_up_secs, Some(30));
+        // "Okay." is claimed, and the audio says あ: graded as an attempt.
+        assert!(rig.plugin.claims(&turn("Okay.")));
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert!(
+            reply.speech.contains("Next new one: 「い」."),
+            "{}",
+            reply.speech
+        );
+        assert_eq!(
+            reply.heard, None,
+            "a right attempt keeps the transcript line"
+        );
+        // The audio says え, not い: not counted, and she says what she heard.
+        rig.fake.say("え");
+        let reply = rig.plugin.answer(turn("Thank you.")).await;
+        assert!(
+            reply.speech.starts_with("I heard 「え」."),
+            "{}",
+            reply.speech
+        );
+        assert_eq!(reply.heard.as_deref(), Some("heard: e · target: i"));
+        assert!(rig.plugin.claims(&turn("Okay.")));
+        // A real request still goes to the model.
+        assert!(!rig.plugin.claims(&turn("Wait.")));
+        rig.ok(json!({"action": "stop"})).await;
+        assert_eq!(rig.plugin.listen_policy(), None);
+    }
+
+    #[tokio::test]
     async fn the_recall_pass_records_results_and_the_end_hands_back() {
         let config = Config {
             new_per_day: 1,
             ..Config::default()
         };
         let rig = rig_scoring(config, crate::score::fake::Fake::saying("こんにちわ"));
+        rig.know_kana();
         let out = rig.ok(json!({"action": "start"})).await;
         assert!(
             out.contains("one word today. Repeat after me: 「こんにちは」."),
@@ -677,7 +901,9 @@ mod tests {
         );
         assert_eq!(
             rig.plugin.note().as_deref(),
-            Some("Japanese practice on (words). Today: 1 done, 1 correct.")
+            Some(
+                "Japanese practice on (words). Today: 1 done, 1 correct. Learner: knows rows vowels\u{2013}yoon; shapes before phrases."
+            )
         );
     }
 
@@ -688,9 +914,12 @@ mod tests {
             ..Config::default()
         };
         let rig = rig_scoring(config, crate::score::fake::Fake::saying("こんにちわ"));
+        rig.know_kana();
         rig.ok(json!({"action": "start"})).await;
         // Repeat pass, then the recall attempt that is recorded.
         rig.plugin.answer(turn("Konnichiwa.")).await;
+        // The learner line shows once after start: take it out of the way.
+        rig.plugin.note();
         let before = rig.plugin.note();
         let reply = rig.plugin.answer(turn("Konnichiwa.")).await;
         assert!(reply.speech.contains("1 of 1 right"));
@@ -734,6 +963,7 @@ mod tests {
             crate::score::fake::Fake::saying("こんにちわ"),
             Arc::new(OnePhrase),
         );
+        rig.know_kana();
         // The first transition (low to high) is heard falling.
         rig.fake.sound_pitch(&[Some(-3.0), None, None, None]);
         rig.ok(json!({"action": "start"})).await;
@@ -768,6 +998,737 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_drill_ends_the_drill_and_keeps_practice_on() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        assert_eq!(
+            rig.ok(json!({"action": "stop_drill"})).await,
+            "No drill was running."
+        );
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        let policy = rig.plugin.listen_policy().unwrap();
+        assert_eq!(policy.audio_graded, Some(true));
+        assert_eq!(policy.keep_doubtful, Some(true));
+        let out = rig.ok(json!({"action": "stop_drill"})).await;
+        assert_eq!(
+            out,
+            "Drill stopped; practice is still on. 0 done, 0 correct."
+        );
+        assert!(rig.plugin.shared().is_on());
+        let policy = rig.plugin.listen_policy().unwrap();
+        assert_eq!(policy.keep_doubtful, Some(true));
+        assert_eq!(policy.audio_graded, None);
+        assert!(!rig.plugin.claims(&turn("Okay.")));
+    }
+
+    #[tokio::test]
+    async fn an_unclaimed_turn_is_graded_against_the_item_the_model_showed() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("が"));
+        rig.know_kana();
+        // Practice off: nothing is kept.
+        rig.ok(json!({"action": "show", "text": "が"})).await;
+        rig.plugin.hear(&turn("Gah."));
+        assert_eq!(rig.plugin.note(), None);
+        // Practice on with nothing shown yet: no note.
+        rig.ok(json!({"action": "stop_drill"})).await;
+        rig.ok(json!({"action": "start", "focus": "conversation"}))
+            .await;
+        rig.plugin.hear(&turn("Gah."));
+        assert!(!rig.plugin.note().unwrap().contains("recogniser"));
+        // Shown, said right.
+        rig.ok(json!({"action": "show", "text": "が"})).await;
+        rig.plugin.hear(&turn("Gah."));
+        let note = rig.plugin.note().unwrap();
+        assert!(
+            note.contains(
+                "The recogniser checked this turn against 「が」: heard 「が」 (ga), sounds right."
+            ),
+            "{note}"
+        );
+        // Said wrong.
+        rig.fake.say("か");
+        rig.plugin.hear(&turn("Ka."));
+        let note = rig.plugin.note().unwrap();
+        assert!(
+            note.contains("heard 「か」 (ka): not right, the sound was ka not ga."),
+            "{note}"
+        );
+        // A bare "Yes." that sounds wrong may be plain English: no "not right" note.
+        rig.fake.say("か");
+        rig.plugin.hear(&turn("Yes."));
+        let note = rig.plugin.note().unwrap();
+        assert!(!note.contains("recogniser checked"), "{note}");
+        // Not an attempt at it (a stray small kana): no note.
+        rig.fake.say("ゃ");
+        rig.plugin.hear(&turn("Yeah."));
+        assert!(!rig.plugin.note().unwrap().contains("recogniser checked"));
+        // A long turn is not scored, and an old note goes with the next turn.
+        rig.fake.say("が");
+        rig.plugin.hear(&turn("Gah."));
+        let mut long = turn("Gah.");
+        long.audio = Arc::from(vec![0.0_f32; 16_000 * 4]);
+        rig.plugin.hear(&long);
+        assert!(!rig.plugin.note().unwrap().contains("recogniser checked"));
+        // A drill grades by itself, and a stop clears what was shown.
+        rig.ok(json!({"action": "stop"})).await;
+        assert_eq!(rig.plugin.note(), None);
+    }
+
+    /// Answer each target in turn with audio that sounds right (the transcript says "Okay.").
+    async fn play(rig: &Rig, targets: &[&str]) {
+        for target in targets {
+            rig.fake.say(target);
+            rig.plugin.answer(turn("Okay.")).await;
+        }
+    }
+
+    #[test]
+    fn the_rules_are_short_numbered_and_say_the_stable_things() {
+        assert!(TEACHING_RULES.len() < 2_600, "{}", TEACHING_RULES.len());
+        for phrase in [
+            "Never teach or quiz kana by hand",
+            "japanese start focus=kana row=",
+            "Never describe a shape unless a tool result gave you the hint",
+            "Call japanese show for every item you name",
+            "Follow the learner's lead",
+            "kana before words or phrases",
+            "only get the turns that are not attempts",
+            "never from the transcript",
+            "call japanese stop",
+        ] {
+            assert!(TEACHING_RULES.contains(phrase), "{phrase}");
+        }
+        assert_eq!(TEACHING_RULES.lines().count(), 12);
+    }
+
+    #[tokio::test]
+    async fn a_row_picks_that_rows_kana() {
+        let rig = rig();
+        for (row, items) in [
+            ("k", "か (ka)\nき (ki)\nく (ku)\nけ (ke)\nこ (ko)"),
+            ("dakuten-s", "ざ (za)\nじ (ji)\nず (zu)\nぜ (ze)\nぞ (zo)"),
+            ("dakuten-h", "ば (ba)\nび (bi)\nぶ (bu)\nべ (be)\nぼ (bo)"),
+            ("n-solo", "ん (n)"),
+            ("w", "わ (wa)\nを (wo)"),
+        ] {
+            let out = rig
+                .ok(json!({"action": "start", "focus": "kana", "row": row}))
+                .await;
+            assert_eq!(out.split_once("Today:\n").unwrap().1, items, "{row}");
+            assert!(rig.plugin.note().unwrap().contains(&format!("row {row}")));
+        }
+        // The whole dakuten row is cut to eight.
+        let out = rig
+            .ok(json!({"action": "start", "focus": "kana", "row": "dakuten"}))
+            .await;
+        let items = out.split_once("Today:\n").unwrap().1;
+        assert_eq!(items.lines().count(), 8);
+        assert!(items.starts_with("が (ga)\nぎ (gi)"), "{items}");
+    }
+
+    #[tokio::test]
+    async fn a_bad_row_is_explained_and_a_row_needs_kana() {
+        let rig = rig();
+        let error = rig
+            .call(json!({"action": "start", "focus": "kana", "row": "q"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown row `q`"), "{error}");
+        for name in ROW_NAMES {
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        let error = rig
+            .call(json!({"action": "start", "focus": "words", "row": "k"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("only for focus kana"), "{error}");
+        assert!(!rig.plugin.shared().is_on());
+    }
+
+    #[tokio::test]
+    async fn due_reviews_come_first_then_the_rows_new_kana() {
+        let rig = rig();
+        for kana in ["あ", "い", "う", "え"] {
+            rig.ok(json!({"action": "result", "text": kana, "correct": true}))
+                .await;
+        }
+        // Not due on the day they were learned.
+        let out = rig
+            .ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+            .await;
+        assert!(
+            out.split_once("Today:\n").unwrap().1.starts_with("か (ka)"),
+            "{out}"
+        );
+        // Due the next day: at most three, then the row's own kana (eight in all).
+        rig.day.store(2, std::sync::atomic::Ordering::SeqCst);
+        let out = rig
+            .ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+            .await;
+        let items = out.split_once("Today:\n").unwrap().1;
+        assert_eq!(
+            items,
+            "あ (a)\nい (i)\nう (u)\nか (ka)\nき (ki)\nく (ku)\nけ (ke)\nこ (ko)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_row_that_is_fully_started_is_practised_as_review() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        for kana in ["か", "き", "く", "け", "こ"] {
+            rig.ok(json!({"action": "result", "text": kana, "correct": true}))
+                .await;
+        }
+        let out = rig
+            .ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+            .await;
+        let items = out.split_once("Today:\n").unwrap().1;
+        assert_eq!(items, "か (ka)\nき (ki)\nく (ku)\nけ (ke)\nこ (ko)");
+        // All of it is recall: nothing new to meet.
+        assert!(out.contains("5 to review today."), "{out}");
+    }
+
+    #[tokio::test]
+    async fn start_replaces_a_running_drill_and_a_dakuten_row_is_met_three_at_a_time() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        let out = rig
+            .ok(json!({"action": "start", "focus": "kana", "row": "dakuten"}))
+            .await;
+        assert!(
+            out.contains("8 new kana today. Two small marks at the top right make a softer, buzzing sound. 「か」 becomes 「が」."),
+            "{out}"
+        );
+        // Anything moves on from the rule, then the first pair.
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert!(
+            reply
+                .speech
+                .ends_with("「か」 with the marks is 「が」. Say 「が」."),
+            "{}",
+            reply.speech
+        );
+        play(&rig, &["が", "ぎ"]).await;
+        rig.fake.say("ぐ");
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert!(
+            reply.speech.contains("Now without my help"),
+            "recall follows the third: {}",
+            reply.speech
+        );
+        // Another start replaces the drill: it begins again.
+        rig.know_kana();
+        let out = rig.ok(json!({"action": "start", "focus": "phrases"})).await;
+        assert!(out.contains("Practice on (phrases)."), "{out}");
+        assert!(rig.plugin.note().unwrap().contains("(phrases)"));
+        assert!(!rig.plugin.note().unwrap().contains("が"));
+    }
+
+    #[tokio::test]
+    async fn stop_drill_clears_the_card_and_show_replaces_a_drill() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(rig.last_card().is_some());
+        rig.ok(json!({"action": "stop_drill"})).await;
+        assert_eq!(rig.cards.lock().unwrap().last(), Some(&None));
+        // No drill: stop_drill leaves a card the model put up.
+        rig.ok(json!({"action": "show", "text": "あ"})).await;
+        rig.ok(json!({"action": "stop_drill"})).await;
+        assert!(rig.last_card().is_some());
+        // show replaces a running drill.
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(rig.plugin.claims(&turn("Okay.")));
+        rig.ok(json!({"action": "show", "text": "か"})).await;
+        assert!(!rig.plugin.claims(&turn("Okay.")));
+        assert!(!rig.plugin.note().unwrap().contains("A drill runs"));
+    }
+
+    #[tokio::test]
+    async fn show_gives_the_shape_hint_of_a_kana_and_remembers_it() {
+        let rig = rig();
+        rig.know_kana();
+        let line = rig.ok(json!({"action": "show", "text": "め"})).await;
+        assert!(
+            line.contains(r#"Shape hint for 「め」: "an eye: me means eye""#),
+            "{line}"
+        );
+        let words = rig.ok(json!({"action": "show", "text": "あめ"})).await;
+        assert!(words.contains("Shape hints: 「あ」: a cross"), "{words}");
+        assert!(words.contains("「め」: an eye"), "{words}");
+        // Kanji and long text get none: the model must not invent one.
+        let rain = rig.ok(json!({"action": "show", "text": "雨"})).await;
+        assert!(!rain.contains("hint"), "{rain}");
+        let long = rig
+            .ok(json!({"action": "show", "text": "ありがとう"}))
+            .await;
+        assert!(!long.contains("hint"), "{long}");
+        // Off drill, the note names what was shown, with its hint.
+        rig.ok(json!({"action": "start", "focus": "conversation"}))
+            .await;
+        rig.ok(json!({"action": "show", "text": "め"})).await;
+        let note = rig.plugin.note().unwrap();
+        assert!(
+            note.contains(r#"Last shown: 「め」, shape hint: "an eye: me means eye"."#),
+            "{note}"
+        );
+        rig.ok(json!({"action": "show", "text": "雨"})).await;
+        assert!(rig.plugin.note().unwrap().contains("Last shown: 「雨」."));
+    }
+
+    #[tokio::test]
+    async fn after_a_set_more_starts_the_next_one_by_itself() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("か"));
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "dakuten"}))
+            .await;
+        // Not offered while the drill runs, or before one has ended.
+        assert!(!rig.plugin.shared().claims(&turn("More.")) || rig.plugin.shared().has_drill());
+        play(
+            &rig,
+            &[
+                // Rule, then K group (3 and 2), rule, then S group.
+                "か", "が", "ぎ", "ぐ", "ぐ", "ぎ", "が", "げ", "ご", "ご", "げ", "さ", "ざ", "じ",
+                "ず", "ず", "じ", "ざ",
+            ],
+        )
+        .await;
+        assert!(!rig.plugin.shared().has_drill(), "the set is over");
+        for text in ["More.", "Yes", "okay", "Continue", "Next set", "Keep going"] {
+            assert!(rig.plugin.claims(&turn(text)), "{text}");
+        }
+        assert!(!rig.plugin.claims(&turn("Why?")));
+        assert!(!rig.plugin.claims(&turn("Stop.")));
+        let reply = rig.plugin.answer(turn("More.")).await;
+        assert!(
+            reply.speech.contains("8 new kana today. Two small marks at the top right make a softer, buzzing sound. 「さ」 becomes 「ざ」."),
+            "the same row goes on: {}",
+            reply.speech
+        );
+        assert_eq!(reply.card.unwrap().title, "New rule");
+        assert!(rig.plugin.shared().has_drill());
+        // Once taken, "more" is nothing special again.
+        rig.ok(json!({"action": "stop_drill"})).await;
+        assert!(!rig.plugin.claims(&turn("More.")));
+    }
+
+    #[tokio::test]
+    async fn a_row_with_nothing_new_gives_way_to_the_next_unstarted_row() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("か"));
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+            .await;
+        play(
+            &rig,
+            &["か", "き", "く", "く", "き", "か", "け", "こ", "こ", "け"],
+        )
+        .await;
+        let reply = rig.plugin.answer(turn("Yes.")).await;
+        assert!(
+            reply.speech.contains("5 new kana today. New one: 「さ」."),
+            "{}",
+            reply.speech
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_or_a_tool_call_forgets_the_next_set() {
+        for call in [
+            json!({"action": "stop"}),
+            json!({"action": "stop_drill"}),
+            json!({"action": "show", "text": "あ"}),
+            json!({"action": "result", "text": "か", "correct": true}),
+        ] {
+            let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("か"));
+            rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+                .await;
+            play(
+                &rig,
+                &["か", "き", "く", "く", "き", "か", "け", "こ", "こ", "け"],
+            )
+            .await;
+            assert!(rig.plugin.claims(&turn("More.")), "{call}");
+            rig.ok(call.clone()).await;
+            assert!(!rig.plugin.claims(&turn("More.")), "{call}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_that_is_no_attempt_pauses_the_drill_and_start_resumes_it() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("ゃ"));
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert_eq!(reply.speech, "That didn't sound like 「あ」. Say 「あ」.");
+        assert!(
+            reply.heard.as_deref().unwrap().starts_with("heard: "),
+            "{:?}",
+            reply.heard
+        );
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert!(reply.speech.contains("pause"), "{}", reply.speech);
+        assert_eq!(reply.card.unwrap().title, "Paused");
+        // Nothing counted, the drill is off, and the model is told why.
+        assert!(!rig.plugin.shared().has_drill());
+        assert_eq!(rig.plugin.shared().entry("あ"), None);
+        let note = rig.plugin.note().unwrap();
+        assert!(
+            note.contains("paused because the learner seemed to be doing something else"),
+            "{note}"
+        );
+        assert!(!note.contains("A drill runs"), "{note}");
+        assert!(!rig.plugin.claims(&turn("Okay.")));
+        assert!(
+            !rig.plugin.claims(&turn("More.")),
+            "a paused drill is not a finished set"
+        );
+        // The next start of the same focus resumes it.
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(out.contains("We were on 「あ」. New one: 「あ」."), "{out}");
+        assert!(!out.contains("Today:"), "{out}");
+        assert!(rig.plugin.claims(&turn("Okay.")));
+        assert!(!rig.plugin.note().unwrap().contains("paused"));
+    }
+
+    #[tokio::test]
+    async fn a_one_word_command_that_sounds_like_the_kana_is_an_attempt() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        // "What." but the audio is right: it was the kana.
+        let reply = rig.plugin.answer(turn("What.")).await;
+        assert!(
+            reply.speech.contains("Next new one: 「い」."),
+            "{}",
+            reply.speech
+        );
+        // The audio is wrong for い: the command is run (say it again), nothing is graded.
+        rig.fake.say("え");
+        let reply = rig.plugin.answer(turn("What.")).await;
+        assert!(
+            reply.speech.starts_with("New one: 「い」."),
+            "{}",
+            reply.speech
+        );
+        assert_eq!(reply.heard, None);
+        let reply = rig.plugin.answer(turn("Next.")).await;
+        assert!(
+            reply.speech.contains("Next new one: 「う」."),
+            "{}",
+            reply.speech
+        );
+    }
+
+    #[tokio::test]
+    async fn a_miss_is_shown_as_heard_and_target_in_romaji() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("か"));
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "dakuten-k"}))
+            .await;
+        // The rule comes first: any reply moves on, nothing is graded.
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert_eq!(reply.heard, None);
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert_eq!(reply.heard.as_deref(), Some("heard: ka · target: ga"));
+        rig.fake.say("が");
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert_eq!(reply.heard, None);
+    }
+
+    /// A second plugin over the same data folder, as after a restart.
+    fn reopen(rig: &Rig, checker: crate::score::fake::Fake) -> Rig {
+        let day = Arc::new(std::sync::atomic::AtomicU32::new(
+            rig.day.load(std::sync::atomic::Ordering::SeqCst),
+        ));
+        let clock = Arc::clone(&day);
+        let fake = Arc::new(checker);
+        let cards = Arc::new(Mutex::new(Vec::new()));
+        let plugin = JapanesePlugin::from_parts(
+            Config::default(),
+            rig.dir.path().join("progress.json"),
+            CardSink::none(),
+            Arc::new(Fake),
+            Arc::clone(&fake) as Arc<dyn crate::score::Checker>,
+            move || {
+                let day = clock.load(std::sync::atomic::Ordering::SeqCst);
+                NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+            },
+        );
+        let tool = plugin.tools().remove(0);
+        Rig {
+            plugin,
+            tool,
+            cards,
+            dir: tempfile::tempdir().unwrap(),
+            fake,
+            day,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drill_cut_off_by_the_end_of_the_conversation_is_resumed_the_same_day() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        rig.plugin.answer(turn("Okay.")).await;
+        rig.plugin.session_ended();
+        assert!(!rig.plugin.shared().is_on(), "practice counts reset");
+        assert!(rig.dir.path().join("drill.json").is_file());
+
+        // The same day, same focus: where it stopped, even in a new run of the app.
+        let next = reopen(&rig, crate::score::fake::Fake::saying("い"));
+        let out = next.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(out.contains("We were on 「い」. New one: 「い」."), "{out}");
+        assert_eq!(
+            next.last_card().map(|c| c.title),
+            None,
+            "this rig has its own log"
+        );
+        assert!(next.plugin.claims(&turn("Okay.")));
+        assert!(
+            !rig.dir.path().join("drill.json").exists(),
+            "it is used up once picked up"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_saved_drill_is_not_resumed_on_another_day_or_for_another_focus() {
+        let make = || async {
+            let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+            rig.ok(json!({"action": "start", "focus": "kana"})).await;
+            rig.plugin.session_ended();
+            rig
+        };
+        // Another day: fresh.
+        let rig = make().await;
+        let next = reopen(&rig, crate::score::fake::Fake::saying("あ"));
+        next.day.store(2, std::sync::atomic::Ordering::SeqCst);
+        let out = next.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(!out.contains("We were on"), "{out}");
+        assert!(out.contains("5 new kana today."), "{out}");
+        // Another focus: fresh, and the old one is gone.
+        let rig = make().await;
+        rig.know_kana();
+        let out = rig.ok(json!({"action": "start", "focus": "phrases"})).await;
+        assert!(!out.contains("We were on"), "{out}");
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(!out.contains("We were on"), "{out}");
+        // Another row asked for: fresh.
+        let rig = make().await;
+        let out = rig
+            .ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+            .await;
+        assert!(!out.contains("We were on"), "{out}");
+        // An explicit stop forgets it.
+        let rig = make().await;
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        rig.ok(json!({"action": "stop"})).await;
+        rig.plugin.session_ended();
+        assert!(!rig.dir.path().join("drill.json").exists());
+    }
+
+    #[tokio::test]
+    async fn the_same_row_resumes_and_a_broken_file_is_ignored() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("か"));
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "dakuten-k"}))
+            .await;
+        rig.plugin.session_ended();
+        let out = rig
+            .ok(json!({"action": "start", "focus": "kana", "row": "dakuten-k"}))
+            .await;
+        assert!(out.contains("We were on 「が」."), "{out}");
+        assert!(rig.plugin.note().unwrap().contains("row dakuten-k"));
+        // With no row given, the saved one is kept.
+        rig.plugin.session_ended();
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(out.contains("We were on 「が」."), "{out}");
+        // A file that is not a drill is no drill.
+        rig.plugin.session_ended();
+        std::fs::write(rig.dir.path().join("drill.json"), "{ nope").unwrap();
+        let next = reopen(&rig, crate::score::fake::Fake::saying("か"));
+        std::fs::write(rig.dir.path().join("drill.json"), "{ nope").unwrap();
+        let out = next.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(!out.contains("We were on"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn practice_asks_for_a_long_follow_up_and_a_spoken_nudge() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        rig.know_kana();
+        rig.ok(json!({"action": "start", "focus": "conversation"}))
+            .await;
+        let policy = rig.plugin.listen_policy().unwrap();
+        assert_eq!(policy.audio_graded, None);
+        assert_eq!(policy.min_follow_up_secs, Some(30), "even without a drill");
+        assert_eq!(policy.nudge.as_deref(), Some("Take your time."));
+        // Every kana is known, so the drill is a review of one row.
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+            .await;
+        assert_eq!(
+            rig.plugin.listen_policy().unwrap().nudge.as_deref(),
+            Some("Take your time. Say \"I don't know\" if you're stuck.")
+        );
+        rig.ok(json!({"action": "stop"})).await;
+        assert_eq!(rig.plugin.listen_policy(), None);
+    }
+
+    #[tokio::test]
+    async fn a_stale_more_offer_does_not_claim_a_yes_meant_for_the_model() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("か"));
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+            .await;
+        play(
+            &rig,
+            &["か", "き", "く", "く", "き", "か", "け", "こ", "こ", "け"],
+        )
+        .await;
+        assert!(rig.plugin.claims(&turn("Yes.")));
+        // The learner said something else first; the model answered it.
+        rig.plugin.hear(&turn("Tell me about dakuten."));
+        assert!(!rig.plugin.claims(&turn("Yes.")));
+    }
+
+    #[tokio::test]
+    async fn show_during_a_drill_saves_it_and_says_so() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        assert!(TEACHING_RULES.contains("while a drill runs do not call show"));
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        rig.plugin.answer(turn("Okay.")).await;
+        let line = rig.ok(json!({"action": "show", "text": "か"})).await;
+        assert!(
+            line.contains("The running drill was stopped; japanese start resumes it."),
+            "{line}"
+        );
+        assert!(!rig.plugin.claims(&turn("Okay.")));
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(out.contains("We were on 「い」."), "{out}");
+        // With no drill running the line has no such sentence.
+        rig.ok(json!({"action": "stop_drill"})).await;
+        let line = rig.ok(json!({"action": "show", "text": "か"})).await;
+        assert!(!line.contains("running drill"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn show_forgets_a_pause_note() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("ゃ"));
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        rig.plugin.answer(turn("Okay.")).await;
+        rig.plugin.answer(turn("Okay.")).await;
+        assert!(rig.plugin.note().unwrap().contains("paused"));
+        rig.ok(json!({"action": "show", "text": "か"})).await;
+        assert!(!rig.plugin.note().unwrap().contains("paused"));
+    }
+
+    #[tokio::test]
+    async fn the_same_start_while_a_drill_runs_keeps_it_and_another_row_replaces_it() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        rig.plugin.answer(turn("Okay.")).await;
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(out.contains("We were on 「い」."), "{out}");
+        let out = rig
+            .ok(json!({"action": "start", "focus": "kana", "row": "vowels"}))
+            .await;
+        assert!(
+            out.contains("5 new kana today. New one: 「あ」."),
+            "a new row starts fresh: {out}"
+        );
+        let out = rig
+            .ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+            .await;
+        assert!(out.contains("New one: 「か」."), "{out}");
+        let out = rig
+            .ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+            .await;
+        assert!(out.contains("We were on 「か」."), "{out}");
+    }
+
+    #[tokio::test]
+    async fn only_a_turn_that_could_be_the_shown_item_is_graded() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("か"));
+        rig.know_kana();
+        rig.ok(json!({"action": "start", "focus": "conversation"}))
+            .await;
+        rig.ok(json!({"action": "show", "text": "が"})).await;
+        // Ordinary English is not an attempt: no "not right" note.
+        rig.plugin.hear(&turn("Yes, please explain the dots."));
+        assert!(!rig.plugin.note().unwrap().contains("recogniser checked"));
+        rig.plugin.hear(&turn("Why?"));
+        assert!(!rig.plugin.note().unwrap().contains("recogniser checked"));
+        rig.plugin.hear(&turn("Ka."));
+        assert!(rig.plugin.note().unwrap().contains("recogniser checked"));
+        // A word takes longer to say than the old flat limit.
+        rig.ok(json!({"action": "show", "text": "こんにちは"}))
+            .await;
+        rig.fake.say("こんにちわ");
+        let mut slow = turn("Konnichiwa.");
+        slow.audio = Arc::from(vec![0.0_f32; 16_000 * 4]);
+        rig.plugin.hear(&slow);
+        assert!(
+            rig.plugin.note().unwrap().contains("sounds right"),
+            "{}",
+            rig.plugin.note().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recall_miss_does_not_give_the_answer_away() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("き"));
+        for kana in ["か", "き", "く", "け", "こ"] {
+            rig.ok(json!({"action": "result", "text": kana, "correct": true}))
+                .await;
+        }
+        rig.day.store(2, std::sync::atomic::Ordering::SeqCst);
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+            .await;
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert_eq!(reply.heard.as_deref(), Some("heard: ki"));
+        // Once it is revealed the target is shown again.
+        rig.plugin.answer(turn("I don't know.")).await;
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert_eq!(reply.heard.as_deref(), Some("heard: ki · target: ka"));
+    }
+
+    #[tokio::test]
+    async fn a_length_or_pitch_slip_in_a_command_word_is_still_an_attempt() {
+        let config = Config {
+            new_per_day: 1,
+            ..Config::default()
+        };
+        let rig = rig_full(
+            config,
+            crate::score::fake::Fake::saying("こんにちわ"),
+            Arc::new(OnePhrase),
+        );
+        rig.know_kana();
+        rig.fake.sound_pitch(&[Some(-3.0), None, None, None]);
+        rig.ok(json!({"action": "start"})).await;
+        // "Next." with the right sounds but the wrong pitch: graded, not skipped.
+        let reply = rig.plugin.answer(turn("Next.")).await;
+        assert!(
+            reply.speech.starts_with("Sounds right. Pitch:"),
+            "{}",
+            reply.speech
+        );
+    }
+
+    #[tokio::test]
+    async fn a_drill_is_saved_after_every_step() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        rig.plugin.answer(turn("Okay.")).await;
+        assert!(rig.dir.path().join("drill.json").is_file());
+        // The app quit without ending the conversation: the next run picks it up.
+        let next = reopen(&rig, crate::score::fake::Fake::saying("い"));
+        let out = next.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(out.contains("We were on 「い」."), "{out}");
+        // A finished set leaves nothing saved.
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("か"));
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+            .await;
+        play(
+            &rig,
+            &["か", "き", "く", "く", "き", "か", "け", "こ", "こ", "け"],
+        )
+        .await;
+        assert!(!rig.dir.path().join("drill.json").exists());
+    }
+
+    #[tokio::test]
     async fn bad_calls_are_explained_to_the_model() {
         let rig = rig();
         for input in [
@@ -785,5 +1746,396 @@ mod tests {
                 "{input}: {error}"
             );
         }
+    }
+
+    /// Start every kana of the `s` row, so they can be reviewed.
+    async fn learn_s_row(rig: &Rig) {
+        for kana in ["さ", "し", "す", "せ", "そ"] {
+            rig.ok(json!({"action": "result", "text": kana, "correct": true}))
+                .await;
+        }
+    }
+
+    /// Review the `s` row, saying そ for す `slips` times before getting it right (a Japanese
+    /// transcript, so each one is graded), and everything else right. The set ends.
+    async fn review_s(rig: &Rig, slips: u32) -> emily_plugin::TurnReply {
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "s"}))
+            .await;
+        play(rig, &["さ", "し"]).await;
+        for _ in 0..slips {
+            rig.fake.say("そ");
+            rig.plugin.answer(turn("そ")).await;
+        }
+        play(rig, &["す", "せ"]).await;
+        rig.fake.say("そ");
+        rig.plugin.answer(turn("Okay.")).await
+    }
+
+    #[tokio::test]
+    async fn a_wrong_sound_is_logged_saved_and_told_to_the_model() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("さ"));
+        learn_s_row(&rig).await;
+        // Two slips in one drill count once: only a second drill makes it a habit.
+        review_s(&rig, 2).await;
+        assert!(!rig.plugin.shared().profile_line().contains("mixes up"));
+        let reply = review_s(&rig, 1).await;
+        assert!(
+            reply.speech.contains("That's the S row set"),
+            "{}",
+            reply.speech
+        );
+        let profile = rig.plugin.shared().profile_line();
+        assert_eq!(
+            profile,
+            "Learner: knows rows s; shapes before phrases; mixes up す/そ."
+        );
+        // The note and the start result carry the same short line.
+        // The note carries the line once after start (here: the first note), not every turn.
+        assert!(rig.plugin.note().is_none() || !rig.plugin.note().unwrap().contains("Learner:"));
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(out.contains(&profile), "{out}");
+        // The log is saved with the progress, and a profile file sits beside it.
+        let saved = std::fs::read_to_string(rig.dir.path().join("progress.json")).unwrap();
+        assert!(saved.contains("す>そ"), "{saved}");
+        let file = std::fs::read_to_string(rig.dir.path().join("profile.json")).unwrap();
+        let json: Value = serde_json::from_str(&file).unwrap();
+        assert_eq!(json["known_rows"], json!(["s"]));
+        assert_eq!(json["shapes_before_phrases"], json!(true));
+        assert_eq!(json["confusions"][0]["target"], json!("す"));
+        assert_eq!(json["confusions"][0]["count"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn a_confusion_seen_twice_gets_a_contrast_in_the_next_drill() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("さ"));
+        learn_s_row(&rig).await;
+        // One slip is not enough: the next drill is the five recalls.
+        review_s(&rig, 1).await;
+        assert!(!rig.plugin.shared().profile_line().contains("mixes up"));
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "s"}))
+            .await;
+        assert!(rig.plugin.note().unwrap().contains("step 1 of 5"));
+        // A second slip makes it two.
+        play(&rig, &["さ", "し"]).await;
+        rig.fake.say("そ");
+        rig.plugin.answer(turn("そ")).await;
+        play(&rig, &["す", "せ", "そ"]).await;
+        assert!(
+            rig.plugin
+                .shared()
+                .profile_line()
+                .contains("mixes up す/そ")
+        );
+        // Now one comparison follows the group.
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "s"}))
+            .await;
+        assert!(rig.plugin.note().unwrap().contains("step 1 of 6"));
+        play(&rig, &["さ", "し", "す", "せ"]).await;
+        rig.fake.say("そ");
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert!(
+            reply
+                .speech
+                .ends_with("A quick comparison. This is 「そ」, this is 「す」. Say 「す」."),
+            "{}",
+            reply.speech
+        );
+        let card = reply.card.unwrap();
+        assert_eq!(card.title, "Compare");
+        assert_eq!(card.hero.len(), 2);
+        // Said right: graded against す like practice, not recorded; the set ends.
+        rig.fake.say("す");
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert!(
+            reply.speech.contains("That's the S row set: 5 of 5 right."),
+            "{}",
+            reply.speech
+        );
+        // The contrast was passed: one mix-up is forgotten and the line fades.
+        assert!(!rig.plugin.shared().profile_line().contains("mixes up"));
+        assert!(
+            reply.speech.contains("Next: the T row. Say \"next\""),
+            "{}",
+            reply.speech
+        );
+    }
+
+    #[tokio::test]
+    async fn with_no_row_the_top_confusion_comes_before_the_next_new_row() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("さ"));
+        learn_s_row(&rig).await;
+        review_s(&rig, 1).await;
+        review_s(&rig, 1).await;
+        // Nothing is due today; the confused kana is brought back, then the next unstarted row
+        // (vowels come first in the pack, then k, ...).
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        let items = out.split_once("Today:\n").unwrap().1;
+        assert!(items.starts_with("す (su)\nあ (a)"), "{items}");
+        assert!(
+            rig.plugin.note().unwrap().contains("step 1 of 12"),
+            "{:?}",
+            rig.plugin.note()
+        );
+        rig.fake.say("す");
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert!(
+            reply.speech.contains("This is 「そ」, this is 「す」."),
+            "{}",
+            reply.speech
+        );
+    }
+
+    #[tokio::test]
+    async fn words_wait_for_kana_the_learner_can_read() {
+        let rig = rig();
+        for focus in ["words", "phrases", "conversation"] {
+            let out = rig.ok(json!({"action": "start", "focus": focus})).await;
+            assert!(out.starts_with("Practice not started"), "{out}");
+            assert!(out.contains("japanese start focus=kana"), "{out}");
+            assert!(!out.contains("Teaching rules:"), "{out}");
+            assert!(!rig.plugin.shared().is_on() && !rig.plugin.shared().has_drill());
+        }
+        // The kana drill still starts.
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(out.contains("Learner: no kana rows known yet"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn words_use_only_started_kana_and_the_ones_written_in_kana_come_first() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        // The vowels and the k and s rows.
+        for kana in "あいうえおかきくけこさしすせそ".chars() {
+            rig.ok(json!({"action": "result", "text": kana.to_string(), "correct": true}))
+                .await;
+        }
+        let known = rig.plugin.shared().known_kana();
+        let out = rig.ok(json!({"action": "start", "focus": "words"})).await;
+        let items = out.split_once("Today:\n").unwrap().1;
+        assert!(items.lines().count() > 0);
+        let mut seen_kanji = false;
+        for line in items.lines() {
+            let word = line.split(" (").next().unwrap().split(':').next().unwrap();
+            let reading = crate::content::pack().find(word).unwrap().reading.clone();
+            assert!(known.reads(&reading), "{line}");
+            // Words written in kana (あさ, いえ) never come after one with kanji.
+            let in_kana = known.reads(word);
+            assert!(!(seen_kanji && in_kana), "{items}");
+            seen_kanji |= !in_kana;
+        }
+        let first = items.lines().next().unwrap();
+        assert!(known.reads(first.split(" (").next().unwrap()), "{first}");
+    }
+
+    #[tokio::test]
+    async fn a_word_shown_tones_down_the_kana_not_started_yet() {
+        let rig = rig();
+        rig.ok(json!({"action": "result", "text": "あ", "correct": true}))
+            .await;
+        rig.ok(json!({"action": "show", "text": "あめ"})).await;
+        let card = rig.last_card().unwrap();
+        let tones: Vec<(&str, Tone)> = card.rows[0]
+            .iter()
+            .map(|s| (s.text.as_str(), s.tone))
+            .collect();
+        assert_eq!(tones, [("あ", Tone::Normal), ("め", Tone::Warn)]);
+        // With no kana known at all, nothing is toned down.
+        let rig = self::rig();
+        rig.ok(json!({"action": "show", "text": "あめ"})).await;
+        assert_eq!(rig.last_card().unwrap().rows[0][0].tone, Tone::Normal);
+    }
+
+    #[tokio::test]
+    async fn the_set_card_has_one_dot_per_kana_and_the_row_name() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("か"));
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "dakuten-k"}))
+            .await;
+        let card = rig.last_card().unwrap();
+        assert_eq!(card.dots, vec![Tone::Dim; 5]);
+        assert!(card.footer.unwrap().starts_with("K row \u{2192} G · 1 of "));
+        // The rule, then the first meeting: a pair, big.
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        let card = reply.card.unwrap();
+        assert_eq!(card.hero.len(), 2);
+        assert!(card.hero_arrow);
+    }
+
+    #[tokio::test]
+    async fn the_learner_preference_is_read_from_the_profile_file() {
+        let rig = rig();
+        std::fs::write(
+            rig.dir.path().join("profile.json"),
+            r#"{"known_rows":[],"shapes_before_phrases":false}"#,
+        )
+        .unwrap();
+        let again = reopen(&rig, crate::score::fake::Fake::default());
+        assert_eq!(
+            again.plugin.shared().profile_line(),
+            "Learner: no kana rows known yet."
+        );
+    }
+
+    /// Finish a review of the five kana of `dakuten-k` (all said right); returns the last reply.
+    async fn finish_dakuten_k(rig: &Rig) -> emily_plugin::TurnReply {
+        for kana in "がぎぐげご".chars() {
+            rig.ok(json!({"action": "result", "text": kana.to_string(), "correct": true}))
+                .await;
+        }
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "dakuten-k"}))
+            .await;
+        play(rig, &["が", "ぎ", "ぐ", "げ"]).await;
+        rig.fake.say("ご");
+        rig.plugin.answer(turn("Okay.")).await
+    }
+
+    #[tokio::test]
+    async fn next_starts_the_row_the_set_named_and_again_practises_the_same_row() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("が"));
+        // The learner knows あ to な only in the sense that the m row is not started: the next
+        // row in pack order would be み, む, め, も.
+        let last = finish_dakuten_k(&rig).await;
+        assert!(
+            last.speech.contains("Next: S to Z. Say \"next\""),
+            "{}",
+            last.speech
+        );
+        assert!(!last.speech.contains("more practice"), "{}", last.speech);
+        assert!(rig.plugin.claims(&turn("Next.")));
+        let reply = rig.plugin.answer(turn("Next.")).await;
+        assert!(
+            reply.speech.contains("「さ」 becomes 「ざ」"),
+            "{}",
+            reply.speech
+        );
+        // "Again" practises the same row, as review: nothing new.
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("が"));
+        finish_dakuten_k(&rig).await;
+        assert!(rig.plugin.claims(&turn("More practice.")));
+        let reply = rig.plugin.answer(turn("Again.")).await;
+        assert!(
+            reply.speech.starts_with("5 to review today."),
+            "{}",
+            reply.speech
+        );
+        assert!(!reply.speech.contains("new kana"), "{}", reply.speech);
+    }
+
+    #[tokio::test]
+    async fn a_rule_step_takes_an_acknowledgement_but_not_a_question_and_noise_repeats_it() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("が"));
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "dakuten-k"}))
+            .await;
+        assert!(rig.plugin.claims(&turn("I understand")));
+        assert!(rig.plugin.claims(&turn("Okay, got it")));
+        assert!(!rig.plugin.claims(&turn("Why does the mark change it?")));
+        // Silence or noise says the rule again, once.
+        let reply = rig.plugin.answer(turn("")).await;
+        assert!(
+            reply.speech.starts_with("Two small marks"),
+            "{}",
+            reply.speech
+        );
+        assert_eq!(reply.card.unwrap().title, "New rule");
+        let reply = rig.plugin.answer(turn("")).await;
+        assert!(
+            reply.speech.starts_with("Okay. 「か」 with the marks"),
+            "{}",
+            reply.speech
+        );
+        // An acknowledgement moves on at once.
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("が"));
+        rig.ok(json!({"action": "start", "focus": "kana", "row": "dakuten-k"}))
+            .await;
+        let reply = rig.plugin.answer(turn("I understand")).await;
+        assert!(
+            reply.speech.starts_with("Okay. 「か」 with the marks"),
+            "{}",
+            reply.speech
+        );
+    }
+
+    #[tokio::test]
+    async fn a_contrast_needs_both_kana_started_and_a_not_due_target_is_not_recorded() {
+        // そ is not started: すとそ are not compared.
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("す"));
+        for kana in ["さ", "し", "す", "せ"] {
+            rig.ok(json!({"action": "result", "text": kana, "correct": true}))
+                .await;
+        }
+        rig.plugin.shared().log_confusion("す", "そ");
+        rig.plugin.shared().log_confusion("す", "そ");
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        let items = out.split_once("Today:\n").unwrap().1;
+        assert!(!items.contains("す (su)"), "{items}");
+        // With そ started, す comes back for a contrast, though it is not due until tomorrow.
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("す"));
+        learn_s_row(&rig).await;
+        rig.plugin.shared().log_confusion("す", "そ");
+        rig.plugin.shared().log_confusion("す", "そ");
+        let before = rig.plugin.shared().entry("す").unwrap();
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(out.split_once("Today:\n").unwrap().1.starts_with("す (su)"));
+        let reply = rig.plugin.answer(turn("Okay.")).await;
+        assert!(
+            reply.speech.contains("This is 「そ」, this is 「す」."),
+            "{}",
+            reply.speech
+        );
+        // The box and the due day did not move early.
+        assert_eq!(rig.plugin.shared().entry("す").unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn the_preference_can_be_turned_off_and_then_words_need_no_kana() {
+        let rig = rig();
+        let held = rig.ok(json!({"action": "start", "focus": "words"})).await;
+        assert!(held.starts_with("Practice not started"), "{held}");
+        let missing = rig.call(json!({"action": "profile"})).await;
+        assert!(missing.is_err());
+        let saved = rig
+            .ok(json!({"action": "profile", "shapes_before_phrases": false}))
+            .await;
+        assert!(saved.starts_with("Saved."), "{saved}");
+        assert!(!saved.contains("shapes before phrases"), "{saved}");
+        let file = std::fs::read_to_string(rig.dir.path().join("profile.json")).unwrap();
+        assert!(file.contains("\"shapes_before_phrases\": false"), "{file}");
+        let out = rig.ok(json!({"action": "start", "focus": "words"})).await;
+        assert!(out.contains("Practice on (words)."), "{out}");
+        // And back on.
+        rig.ok(json!({"action": "profile", "shapes_before_phrases": true}))
+            .await;
+        rig.ok(json!({"action": "stop"})).await;
+        let out = rig.ok(json!({"action": "start", "focus": "words"})).await;
+        assert!(out.starts_with("Practice not started"), "{out}");
+        let wording = rig
+            .ok(json!({"action": "start", "focus": "conversation"}))
+            .await;
+        assert!(
+            wording.contains("enough words for conversation"),
+            "{wording}"
+        );
+    }
+
+    #[tokio::test]
+    async fn again_after_a_set_with_no_row_practises_the_same_kana() {
+        let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+        // あいう are started, so the set is え, お and the k row: two groups, so no row name.
+        for kana in ["あ", "い", "う"] {
+            rig.ok(json!({"action": "result", "text": kana, "correct": true}))
+                .await;
+        }
+        let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
+        assert!(out.contains("7 new kana today."), "{out}");
+        let mut reply = rig.plugin.answer(turn("Skip.")).await;
+        for _ in 0..13 {
+            reply = rig.plugin.answer(turn("Skip.")).await;
+        }
+        assert!(reply.speech.contains("That's the set"), "{}", reply.speech);
+        let again = rig.plugin.answer(turn("Again.")).await;
+        assert!(
+            again.speech.starts_with("7 new kana today."),
+            "{}",
+            again.speech
+        );
+        assert!(again.speech.contains("「え」"), "{}", again.speech);
     }
 }

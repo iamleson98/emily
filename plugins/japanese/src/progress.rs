@@ -38,6 +38,10 @@ pub struct Entry {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Progress {
     items: BTreeMap<String, Entry>,
+    /// Sounds mixed up with each other, keyed `target>heard` (the kana asked for, then the kana
+    /// that was heard), with how many times.
+    #[serde(default)]
+    confusions: BTreeMap<String, u32>,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -85,6 +89,22 @@ impl Progress {
         self.items.get(key)
     }
 
+    /// Mark `key` as learned long ago, far from due (tests that need kana the learner can read).
+    #[cfg(test)]
+    pub fn know_for_tests(&mut self, key: &str) {
+        let day = |y| NaiveDate::from_ymd_opt(y, 1, 1).unwrap_or_default();
+        self.items.insert(
+            key.to_owned(),
+            Entry {
+                level: 6,
+                due: day(2099),
+                first: day(2026),
+                correct: 1,
+                wrong: 0,
+            },
+        );
+    }
+
     /// Whether `key` was ever practised.
     pub fn started(&self, key: &str) -> bool {
         self.items.contains_key(key)
@@ -110,6 +130,57 @@ impl Progress {
         }
         let days = INTERVALS[usize::from(entry.level)];
         entry.due = today.checked_add_days(Days::new(days)).unwrap_or(today);
+    }
+
+    /// Count one confusion: `target` was asked for and `heard` was said. Does nothing when
+    /// either is empty or they are the same.
+    pub fn confuse(&mut self, target: &str, heard: &str) {
+        if target.is_empty() || heard.is_empty() || target == heard {
+            return;
+        }
+        *self
+            .confusions
+            .entry(format!("{target}>{heard}"))
+            .or_insert(0) += 1;
+    }
+
+    /// A contrast on this pair went well: forget one of the mix-ups, so the "mixes up" line and
+    /// the contrasts fade as the learner gets it right.
+    pub fn relieve(&mut self, target: &str, heard: &str) {
+        let key = format!("{target}>{heard}");
+        if let Some(n) = self.confusions.get_mut(&key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.confusions.remove(&key);
+            }
+        }
+    }
+
+    /// Whether `key` was practised before and is due on `today` (or earlier).
+    pub fn is_due(&self, key: &str, today: NaiveDate) -> bool {
+        self.items.get(key).is_some_and(|e| e.due <= today)
+    }
+
+    /// How often `target` was mixed up with `heard`.
+    pub fn confusion_count(&self, target: &str, heard: &str) -> u32 {
+        self.confusions
+            .get(&format!("{target}>{heard}"))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Every confusion as `(target, heard, count)`, the most frequent first (ties by kana).
+    pub fn confusions(&self) -> Vec<(String, String, u32)> {
+        let mut all: Vec<(String, String, u32)> = self
+            .confusions
+            .iter()
+            .filter_map(|(key, &n)| {
+                let (target, heard) = key.split_once('>')?;
+                Some((target.to_owned(), heard.to_owned(), n))
+            })
+            .collect();
+        all.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| (&a.0, &a.1).cmp(&(&b.0, &b.1))));
+        all
     }
 
     /// What to practise on `today` out of `universe` (the keys of one focus, in teaching
@@ -169,6 +240,42 @@ mod tests {
         assert_eq!(gaps, [1, 2, 4, 7, 15, 30, 30]);
         assert_eq!(p.get("水").unwrap().level, 6);
         assert_eq!(p.get("水").unwrap().correct, 7);
+    }
+
+    #[test]
+    fn confusions_are_counted_ordered_and_saved_with_the_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let mut p = Progress::load(&path);
+        p.confuse("だ", "た");
+        p.confuse("す", "そ");
+        p.confuse("だ", "た");
+        p.confuse("だ", "だ");
+        p.confuse("", "た");
+        assert_eq!(p.confusion_count("だ", "た"), 2);
+        assert_eq!(p.confusion_count("た", "だ"), 0);
+        // A passed contrast takes one off, and the entry goes at zero.
+        p.relieve("だ", "た");
+        assert_eq!(p.confusion_count("だ", "た"), 1);
+        p.relieve("だ", "た");
+        p.relieve("だ", "た");
+        assert_eq!(p.confusion_count("だ", "た"), 0);
+        assert_eq!(p.confusions().len(), 1);
+        p.confuse("だ", "た");
+        p.confuse("だ", "た");
+        assert_eq!(
+            p.confusions(),
+            [
+                ("だ".to_owned(), "た".to_owned(), 2),
+                ("す".to_owned(), "そ".to_owned(), 1)
+            ]
+        );
+        p.save().unwrap();
+        let back = Progress::load(&path);
+        assert_eq!(back.confusion_count("だ", "た"), 2);
+        // An old file without the log still loads.
+        std::fs::write(&path, r#"{"items":{}}"#).unwrap();
+        assert!(Progress::load(&path).confusions().is_empty());
     }
 
     #[test]

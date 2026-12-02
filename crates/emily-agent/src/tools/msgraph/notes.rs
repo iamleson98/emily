@@ -227,6 +227,12 @@ impl Tool for NotesSearch {
         true
     }
 
+    /// The user's own private text: what it says may not leave the machine unasked (see
+    /// [`Tool::egress`]).
+    fn source(&self) -> crate::tools::trust::Source {
+        crate::tools::trust::Source::Private
+    }
+
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let query = str_field(&input, "query")?;
         let g = Graph::connect(ctx).await?;
@@ -262,6 +268,12 @@ impl Tool for NotesRead {
 
     fn untrusted(&self) -> bool {
         true
+    }
+
+    /// The user's own private text: what it says may not leave the machine unasked (see
+    /// [`Tool::egress`]).
+    fn source(&self) -> crate::tools::trust::Source {
+        crate::tools::trust::Source::Private
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {

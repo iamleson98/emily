@@ -270,6 +270,8 @@ impl Orchestrator {
             return;
         }
         turn.flags.take_back.store(true, Ordering::SeqCst);
+        self.thinking_at = None;
+        self.earcon(emily_audio::Cue::StillListening);
         let job = turn.job;
         tracing::info!(
             speech_ms = found.speech_ms,
