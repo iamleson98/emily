@@ -114,7 +114,7 @@ fn host_of(url: &reqwest::Url) -> Result<Host, AgentError> {
 
 /// Resolve the URL's host and refuse it if any address is non-public. Returns the addresses to
 /// connect to (so the request cannot be re-resolved to something else) for host names.
-async fn resolve_public(
+pub(crate) async fn resolve_public(
     url: &reqwest::Url,
 ) -> Result<Option<(String, Vec<SocketAddr>)>, AgentError> {
     let host = match host_of(url)? {
@@ -159,9 +159,13 @@ fn looks_like_html(body: &[u8]) -> bool {
 
 /// One client per hop: no automatic redirects, and the host name pinned to the addresses that
 /// were just checked.
-fn hop_client(pinned: Option<(String, Vec<SocketAddr>)>) -> Result<reqwest::Client, AgentError> {
+pub(crate) fn hop_client(
+    pinned: Option<(String, Vec<SocketAddr>)>,
+) -> Result<reqwest::Client, AgentError> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        // Straight to the checked address: a proxy would connect to whatever it likes.
+        .no_proxy()
         .connect_timeout(Duration::from_secs(8));
     if let Some((host, addrs)) = pinned {
         builder = builder.resolve_to_addrs(&host, &addrs);

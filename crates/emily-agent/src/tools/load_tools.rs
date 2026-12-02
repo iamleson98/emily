@@ -39,9 +39,8 @@ impl Tool for LoadTools {
         ToolSpec {
             name: "load_tools".into(),
             description: format!(
-                "Add a group of tools for the rest of this conversation. Call it when the user \
-                 needs something only such a tool does, then use the tools in your next step. \
-                 Packs: {}.",
+                "Add a tool group for this conversation when the user needs something only its \
+                 tools do; use them in your next step. Packs: {}.",
                 pack_list(&self.packs)
             ),
             input_schema: json!({

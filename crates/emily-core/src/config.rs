@@ -1027,7 +1027,7 @@ pub struct PacksConfig {
     pub finance: PackMode,
     /// Notes, reminders, mail drafts, messages, contacts and calendar.
     pub apps: PackMode,
-    /// Computer care (disk use, clean-up, downloads); empty for now.
+    /// Computer care: disk use, clean-up, downloads, uninstalling apps (macOS only for now).
     pub computer: PackMode,
 }
 
@@ -1038,7 +1038,7 @@ impl Default for PacksConfig {
             files_admin: PackMode::OnDemand,
             finance: PackMode::OnDemand,
             apps: PackMode::OnDemand,
-            computer: PackMode::Always,
+            computer: PackMode::OnDemand,
         }
     }
 }
@@ -1273,8 +1273,7 @@ mod tests {
     #[test]
     fn tool_packs_default_and_parse() {
         let d = Config::default().tools.packs;
-        assert_eq!(d.mode("computer"), Some(PackMode::Always));
-        for on_demand in ["control", "files_admin", "finance", "apps"] {
+        for on_demand in ["control", "files_admin", "finance", "apps", "computer"] {
             assert_eq!(d.mode(on_demand), Some(PackMode::OnDemand), "{on_demand}");
         }
         assert_eq!(d.mode("nope"), None);

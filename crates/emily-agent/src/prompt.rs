@@ -277,6 +277,9 @@ the result before you report (read the file back), then name the exact files.\n"
         if has(tools, "delete_file") {
             p.push_str(TRASH_LINE);
         }
+        if has(tools, "cleanup") {
+            p.push_str(CARE_LINE);
+        }
         if has(tools, "edit_file") && has(tools, "search_files") {
             p.push_str(&code_work_section(tools));
         }
@@ -469,6 +472,12 @@ const EXCHANGE_LINE: &str =
 const TRASH_LINE: &str =
     "- delete_file moves to the Trash, and always asks the user first, with the size.\n";
 
+/// The `computer` pack guidance (shared by the prompt and the pack).
+const CARE_LINE: &str = "- For \"how much space\", call `disk_usage` and say its first sentence. Scan with `cleanup` only when\n  \
+asked to free space; clean only what the user agreed to. `cleanup`, `download` and `uninstall_app`\n  \
+always ask the user themselves: never ask first, never repeat the call. Install apps with\n  \
+`brew install --cask` in run_command.\n";
+
 /// How to act on the user's Mac and its apps, for the tools that are offered.
 fn mac_apps_section(tools: &[ToolSpec]) -> String {
     let mut p = format!(
@@ -535,7 +544,7 @@ text has no line breaks (press Return with a key action).\n",
 /// guidance the system prompt carries for these tools when the pack is always on. The system
 /// prompt itself never changes when a pack loads.
 pub(crate) fn pack_guidance(pack: &str, tools: &[ToolSpec]) -> String {
-    use crate::packs::{APPS, CONTROL, FILES_ADMIN, FINANCE};
+    use crate::packs::{APPS, COMPUTER, CONTROL, FILES_ADMIN, FINANCE};
     let mut p = String::new();
     match pack {
         CONTROL => {
@@ -548,6 +557,7 @@ pub(crate) fn pack_guidance(pack: &str, tools: &[ToolSpec]) -> String {
         }
         FINANCE if has(tools, "exchange_rate") => p.push_str(EXCHANGE_LINE),
         FILES_ADMIN if has(tools, "delete_file") => p.push_str(TRASH_LINE),
+        COMPUTER if has(tools, "cleanup") => p.push_str(CARE_LINE),
         _ => {}
     }
     p
@@ -1052,6 +1062,37 @@ mod tests {
         }
     }
 
+    /// The four computer care tools stay small: the pack is paid for only in conversations that
+    /// load it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_computer_pack_stays_within_its_budget() {
+        let cfg = Config::default();
+        let reg = full_registry(&cfg);
+        // On demand by default: not offered, but there.
+        assert!(reg.get("cleanup").is_none());
+        let specs = reg.pack_specs("computer");
+        let names: Vec<&str> = specs.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["disk_usage", "cleanup", "download", "uninstall_app"]
+        );
+        let chars = spec_chars(&specs);
+        assert!(chars <= 2_400, "computer pack: {chars}");
+        let guidance = pack_guidance("computer", &specs);
+        assert!(guidance.contains("disk_usage") && guidance.contains("brew install --cask"));
+        // The blurb names the tools, so the model can ask for the pack or call one directly.
+        assert!(crate::packs::blurb("computer").contains("uninstall_app"));
+        // Always on: the tools are offered from the start and the guidance is in the prompt.
+        let mut always = Config::default();
+        always.tools.packs.computer = emily_core::config::PackMode::Always;
+        let reg = full_registry(&always);
+        assert!(reg.get("cleanup").is_some());
+        let prompt = build(&always, &reg.core_specs(), Some(""));
+        assert!(prompt.contains("`disk_usage`"), "{prompt}");
+        assert!(prompt.len() < PROMPT_CHAR_BUDGET, "{}", prompt.len());
+    }
+
     #[test]
     fn the_prompt_stays_within_budget_with_every_pack_always_on() {
         use emily_core::config::PackMode;
@@ -1060,6 +1101,7 @@ mod tests {
         cfg.tools.packs.control = PackMode::Always;
         cfg.tools.packs.apps = PackMode::Always;
         cfg.tools.packs.finance = PackMode::Always;
+        cfg.tools.packs.computer = PackMode::Always;
         let specs = full_registry(&cfg).specs();
         let prompt = build(&cfg, &specs, Some(""));
         assert!(

@@ -80,6 +80,9 @@ pub(crate) struct UndoEntry {
     /// "edit", "write" ...
     pub what: &'static str,
     snapshot_bytes: u64,
+    /// Entries of one deed that is undone as a whole (an uninstall: the app and its leftovers).
+    /// `None`: the entry stands alone.
+    group: Option<u64>,
 }
 
 /// A file text saved before a change. Dropped without being recorded, it deletes its copy.
@@ -216,6 +219,7 @@ impl UndoJournal {
             label: label.to_owned(),
             what,
             snapshot_bytes: prior.size,
+            group: None,
         });
     }
 
@@ -229,6 +233,7 @@ impl UndoJournal {
             label: label.to_owned(),
             what: "move",
             snapshot_bytes: 0,
+            group: None,
         });
     }
 
@@ -240,7 +245,35 @@ impl UndoJournal {
             label: label.to_owned(),
             what: "delete",
             snapshot_bytes: 0,
+            group: None,
         });
+    }
+
+    /// Like [`UndoJournal::record_trash`], for what computer care moved to the Trash (an app and
+    /// its leftovers, Xcode archives). Their places (`/Applications`, `~/Library`) are off limits to the file tools, so
+    /// the undo of such an entry is checked by [`UndoRun::check`] in its own way.
+    pub(crate) fn record_care_trash(
+        &self,
+        path: &Path,
+        trashed: Option<PathBuf>,
+        label: &str,
+        group: u64,
+        what: &'static str,
+    ) {
+        self.push(UndoEntry {
+            id: 0,
+            kind: UndoKind::Trashed { trashed },
+            path: path.to_path_buf(),
+            label: label.to_owned(),
+            what,
+            snapshot_bytes: 0,
+            group: Some(group),
+        });
+    }
+
+    /// A number for entries that are undone together.
+    pub(crate) fn new_group(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn record_folders(&self, created: Vec<PathBuf>, label: &str) {
@@ -254,16 +287,29 @@ impl UndoJournal {
             label: label.to_owned(),
             what: "new folder",
             snapshot_bytes: 0,
+            group: None,
         });
     }
 
-    /// The newest `count` entries, newest first; only those that touch `path` when it is given.
+    /// The newest `count` changes, newest first; only those that touch `path` when it is given.
+    /// The entries of one deed (an uninstall) are one change: all of them come back, the first
+    /// one made (the app) last.
     pub(crate) fn latest(&self, path: Option<&Path>, count: usize) -> Vec<UndoEntry> {
-        self.lock()
+        let entries = self.lock();
+        let key = |e: &UndoEntry| e.group.unwrap_or(e.id);
+        let mut keys: Vec<u64> = Vec::new();
+        for e in entries.iter().rev() {
+            if keys.len() >= count {
+                break;
+            }
+            if path.is_none_or(|p| e.touches(p)) && !keys.contains(&key(e)) {
+                keys.push(key(e));
+            }
+        }
+        entries
             .iter()
             .rev()
-            .filter(|e| path.is_none_or(|p| e.touches(p)))
-            .take(count)
+            .filter(|e| keys.contains(&key(e)))
             .cloned()
             .collect()
     }
@@ -335,6 +381,16 @@ impl UndoRun {
     /// Check every path again under the file rules; returns whether they are all in the
     /// workspace.
     fn check(&self) -> Result<bool, AgentError> {
+        // Put back from the Trash into the place `uninstall_app` took it from: only that, and
+        // only when nothing is there now.
+        if self.entry.group.is_some() {
+            if self.entry.path.symlink_metadata().is_ok() {
+                return Err(err(
+                    "something exists at the old place now, so I did not put it back",
+                ));
+            }
+            return Ok(false);
+        }
         let mut inside = true;
         for (path, mode) in self.entry.plan() {
             let r = resolve_user_path(
@@ -466,10 +522,24 @@ fn undo_blocking(
                     }
                     std::fs::rename(t, &entry.path)
                         .map_err(|e| err(format!("could not put it back: {e}")))?;
-                    Ok(format!("put {label} back from the Trash"))
+                    // A launch agent is read when the user logs in.
+                    let again = if entry
+                        .path
+                        .components()
+                        .any(|c| c.as_os_str() == "LaunchAgents")
+                    {
+                        "; it starts again at next login"
+                    } else {
+                        ""
+                    };
+                    Ok(format!("put {label} back from the Trash{again}"))
                 }
-                // Nothing more can be done by code: say where it is, and drop the entry.
-                _ => Ok(format!(
+                // It was there once and is gone: the Trash was emptied, or it was put back.
+                Some(_) => Ok(format!(
+                    "I cannot put {label} back: it is no longer in the Trash where I put it"
+                )),
+                // Nothing more can be done by code: say where to look, and drop the entry.
+                None => Ok(format!(
                     "I could not put {label} back myself. It should still be in the Trash, \
                      named {name}: open the Trash and choose Put Back"
                 )),
@@ -698,6 +768,89 @@ mod tests {
         assert_eq!(j.latest(Some(Path::new("/h/b")), 5).len(), 1);
         assert_eq!(j.latest(Some(Path::new("/h/zzz")), 5).len(), 0);
         assert_eq!(j.latest(None, 1).len(), 1);
+    }
+
+    #[test]
+    fn the_entries_of_one_deed_come_back_together_the_first_one_last() {
+        let tmp = TempDir::new("undo-group");
+        let j = UndoJournal::new(tmp.path().join("undo"));
+        j.record_trash(Path::new("/h/older"), None, "older");
+        let group = j.new_group();
+        j.record_care_trash(Path::new("/A/Slack.app"), None, "Slack", group, "uninstall");
+        j.record_care_trash(
+            Path::new("/L/one"),
+            None,
+            "leftover one",
+            group,
+            "uninstall",
+        );
+        j.record_care_trash(
+            Path::new("/L/two"),
+            None,
+            "leftover two",
+            group,
+            "uninstall",
+        );
+        j.record_trash(Path::new("/h/newer"), None, "newer");
+        let labels =
+            |count| -> Vec<String> { j.latest(None, count).into_iter().map(|e| e.label).collect() };
+        assert_eq!(labels(1), ["newer"]);
+        // "Undo that" after the uninstall: the whole deed is one change, the app comes last.
+        assert_eq!(
+            labels(2),
+            ["newer", "leftover two", "leftover one", "Slack"]
+        );
+        assert_eq!(labels(3).len(), 5);
+        // Asking about one of its files finds the deed as a whole.
+        let only = j.latest(Some(Path::new("/L/one")), 1);
+        assert_eq!(only.len(), 3);
+        assert_eq!(only[2].label, "Slack");
+        // The groups of two deeds are told apart.
+        assert_ne!(group, j.new_group());
+    }
+
+    #[test]
+    fn an_item_that_left_the_trash_is_not_promised_to_be_there() {
+        use super::super::file_ops::FileEnv;
+        let tmp = TempDir::new("undo-emptied");
+        let root = tmp.path().canonicalize().unwrap();
+        let env = FileEnv::new(&root, &[], root.join("backups"));
+        let entry = |trashed: Option<PathBuf>| UndoEntry {
+            id: 1,
+            kind: UndoKind::Trashed { trashed },
+            path: root.join("Slack.app"),
+            label: "Slack".into(),
+            what: "uninstall",
+            snapshot_bytes: 0,
+            group: Some(1),
+        };
+        // It was put at a known place in the Trash, and that place is empty now.
+        let said = undo_blocking(&env, &entry(Some(root.join("Trash/gone"))), false).unwrap();
+        assert_eq!(
+            said,
+            "I cannot put Slack back: it is no longer in the Trash where I put it"
+        );
+        // Nobody knows where it went: say where to look.
+        let said = undo_blocking(&env, &entry(None), false).unwrap();
+        assert!(
+            said.contains("It should still be in the Trash, named Slack.app"),
+            "{said}"
+        );
+        // Still there: put back.
+        std::fs::create_dir_all(root.join("Trash/here")).unwrap();
+        let said = undo_blocking(&env, &entry(Some(root.join("Trash/here"))), false).unwrap();
+        assert_eq!(said, "put Slack back from the Trash");
+        assert!(root.join("Slack.app").exists());
+        // A launch agent is only read at login.
+        std::fs::create_dir_all(root.join("Trash/agent")).unwrap();
+        let mut agent = entry(Some(root.join("Trash/agent")));
+        agent.path = root.join("Library/LaunchAgents/x.plist");
+        agent.label = "Slack leftover LaunchAgents/x.plist".into();
+        let said = undo_blocking(&env, &agent, false).unwrap();
+        assert_eq!(
+            said,
+            "put Slack leftover LaunchAgents/x.plist back from the Trash; it starts again at next login"
+        );
     }
 
     #[test]

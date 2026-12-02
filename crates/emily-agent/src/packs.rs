@@ -30,7 +30,7 @@ pub const FILES_ADMIN: &str = "files_admin";
 pub const FINANCE: &str = "finance";
 /// Notes, reminders, mail drafts, messages, contacts and calendar.
 pub const APPS: &str = "apps";
-/// Computer care (disk use, clean-up, downloads). No tools yet.
+/// Computer care: disk use, clean-up, downloads, uninstalling apps (macOS only for now).
 pub const COMPUTER: &str = "computer";
 
 /// Every pack, in the order their tools are added to the tool list.
@@ -42,6 +42,7 @@ pub fn pack_of_tool(name: &str) -> Option<&'static str> {
         "media" | "volume" | "apps" | "appearance" | "clipboard_read" | "clipboard_write"
         | "shortcuts_list" | "shortcuts_run" | "screen_context" | "screen_read" | "open_url"
         | "screen_power" | "ui_look" | "ui_act" => CONTROL,
+        "disk_usage" | "cleanup" | "download" | "uninstall_app" => COMPUTER,
         "delete_file" | "move_file" | "make_folder" | "undo_change" | "make_pdf" => FILES_ADMIN,
         "stock_quote" | "exchange_rate" => FINANCE,
         "reminders_list" | "reminders" | "calendar_events" | "calendar_add" | "notes_search"
@@ -58,7 +59,7 @@ pub fn blurb(pack: &str) -> &'static str {
         FILES_ADMIN => "delete_file, move_file, make_folder, undo_change, make_pdf",
         FINANCE => "stocks, exchange rates",
         APPS => "reminders, calendar, notes, contacts, mail, messages",
-        COMPUTER => "disk space and clean-up",
+        COMPUTER => "disk_usage, cleanup, download, uninstall_app",
         _ => "",
     }
 }
