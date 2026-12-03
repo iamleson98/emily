@@ -167,7 +167,12 @@ pub fn install_for(exe: &Path) -> Result<()> {
     let plist_str = plist.to_string_lossy().into_owned();
     // Reload cleanly if an older copy is loaded; failure just means it was not loaded.
     let _ = launchctl(&["bootout", &domain, &plist_str]);
-    let out = launchctl(&["bootstrap", &domain, &plist_str])?;
+    let mut out = launchctl(&["bootstrap", &domain, &plist_str])?;
+    if !out.status.success() {
+        // `bootout` returns before the old job is gone; a bootstrap right after it can fail.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        out = launchctl(&["bootstrap", &domain, &plist_str])?;
+    }
     if !out.status.success() {
         bail!(
             "launchctl bootstrap failed: {}\nThe plist was written to {}; it will load at your next login.",
@@ -175,6 +180,10 @@ pub fn install_for(exe: &Path) -> Result<()> {
             plist.display()
         );
     }
+    // Loading normally starts it (RunAtLoad), but not always right after a reinstall: the old
+    // copy can still be exiting, and its clean exit is not restarted. Start it if it is not
+    // running (no `-k`: a running copy is left alone).
+    let _ = launchctl(&["kickstart", &format!("{domain}/{LABEL}")]);
     Ok(())
 }
 
