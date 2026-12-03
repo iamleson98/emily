@@ -1427,7 +1427,8 @@ mod tests {
             "{:?}",
             left.elapsed()
         );
-        assert!(!hub.is_open());
+        // The stream is shut down first, then the hub marks itself closed.
+        wait_for("hub closed", || !hub.is_open());
         assert_eq!((feeder.opens(), feeder.closes()), (1, 1));
         assert!(hub.preroll_since(left - Duration::from_secs(5)).is_empty());
     }
