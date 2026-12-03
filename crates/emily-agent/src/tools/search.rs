@@ -474,12 +474,21 @@ impl Tool for FindFiles {
     }
 }
 
-// The fixtures use unix symlinks and macOS folder names; the shared rules are tested on
-// Windows through platform_paths and file_ops.
-#[cfg(all(test, unix))]
+// Every system: the protected folder is `~/Library` on macOS and `~\AppData` on Windows.
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{TempDir, test_ctx};
+    use crate::testutil::{TempDir, make_link, skipped, test_ctx};
+    use crate::tools::platform_paths::{WINDOWS, canonicalize};
+
+    /// The protected folder in the home folder.
+    const LIB: &str = if WINDOWS { "AppData" } else { "Library" };
+    /// Emily's data folder, relative to the home folder.
+    const DATA_REL: &str = if WINDOWS {
+        "AppData/Roaming/emily"
+    } else {
+        "Library/Application Support/emily"
+    };
 
     struct Fx {
         _tmp: TempDir,
@@ -490,13 +499,10 @@ mod tests {
 
     fn fx() -> Fx {
         let tmp = TempDir::new("search");
-        let root = tmp.path().canonicalize().unwrap();
+        let root = canonicalize(tmp.path()).unwrap();
         let home = root.join("home");
         let ws = home.join("Documents").join("proj");
-        let data = home
-            .join("Library")
-            .join("Application Support")
-            .join("emily");
+        let data = DATA_REL.split('/').fold(home.clone(), |p, c| p.join(c));
         for d in [&ws, &data, &home.join("Desktop"), &home.join(".ssh")] {
             std::fs::create_dir_all(d).unwrap();
         }
@@ -625,31 +631,39 @@ mod tests {
         assert!(!out.contains("node_modules"), "{out}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn links_do_not_lead_out_and_protected_places_are_refused() {
+        const T: &str = "links_do_not_lead_out_and_protected_places_are_refused";
         let f = fx();
         put(&f.home, ".ssh/id_rsa", "needle\n");
-        put(
-            &f.home,
-            "Library/Application Support/emily/config.toml",
-            "needle\n",
-        );
+        put(&f.home, &format!("{DATA_REL}/config.toml"), "needle\n");
         put(&f.home, "Desktop/note.txt", "needle\n");
-        std::os::unix::fs::symlink(f.home.join(".ssh"), f.ws.join("sneaky")).unwrap();
-        std::os::unix::fs::symlink(f.home.join("Desktop/note.txt"), f.ws.join("note-link.txt"))
-            .unwrap();
+        let mut bad = vec![
+            "~/.ssh".to_owned(),
+            format!("~/{LIB}"),
+            format!("~/{DATA_REL}"),
+            "/etc".into(),
+            "../x".into(),
+        ];
+        if WINDOWS {
+            // A folder that exists, outside the home folder.
+            bad.push("C:\\Windows".into());
+        }
+        match make_link(&f.home.join(".ssh"), &f.ws.join("sneaky")) {
+            Ok(_) => bad.push("sneaky".into()),
+            Err(why) => skipped(T, &why),
+        }
+        // A link to a file needs a symlink (Windows has no junction for a file).
+        if let Err(why) = make_link(
+            &f.home.join("Desktop/note.txt"),
+            &f.ws.join("note-link.txt"),
+        ) {
+            skipped(T, &why);
+        }
         put(&f.ws, "own.txt", "needle\n");
         let out = search_with(&f, json!({"pattern": "needle"})).await.unwrap();
         assert!(out.starts_with("1 match "), "{out}");
-        for bad in [
-            "~/.ssh",
-            "~/Library",
-            "~/Library/Application Support/emily",
-            "/etc",
-            "../x",
-            "sneaky",
-        ] {
+        for bad in &bad {
             assert!(
                 search_with(&f, json!({"pattern": "needle", "path": bad}))
                     .await
@@ -672,7 +686,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            !out.contains(".ssh") && !out.contains("Library") && !out.contains("emily"),
+            !out.contains(".ssh") && !out.contains(LIB) && !out.contains("emily"),
             "{out}"
         );
         // A forbidden folder below an allowed one is skipped, not entered.

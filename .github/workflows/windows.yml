@@ -13,33 +13,166 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   CARGO_TARGET_DIR: C:\emily-target
   # Test folders outside %TEMP% (which is under ~\AppData, a place Emily's file tools refuse).
   EMILY_TEST_TMP: C:\emily-test-tmp
   RUST_BACKTRACE: "1"
+  # whisper.cpp for a fixed x86-64 level (AVX2, FMA, F16C, BMI2), not for this runner's
+  # processor. That excludes PCs without AVX2 (Intel before 2013, many Pentium/Celeron and
+  # Atom-class chips up to about 2021, AMD before about 2015): emily.exe checks at start
+  # (app/src/cpu.rs) and says so. whisper-rs-sys hands GGML_* variables to CMake and does
+  # not rebuild when they change: see the cache key.
+  GGML_NATIVE: "OFF"
+  GGML_SSE42: "ON"
+  GGML_AVX: "ON"
+  GGML_AVX2: "ON"
+  GGML_FMA: "ON"
+  GGML_F16C: "ON"
+  GGML_BMI2: "ON"
+  GGML_AVX512: "OFF"
 
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> C:\\emily-target"
+          # Bumped when the GGML_* flags change (the whisper.cpp build is cached otherwise).
+          key: ggml-portable-1
       # sherpa-rs-sys copies its DLLs into target\<profile>\deps, a folder the current cargo
       # layout no longer creates; without it the build script fails. See scripts/build-windows.ps1.
       - name: Prepare the target folders
         shell: pwsh
-        run: New-Item -ItemType Directory -Force C:\emily-target\debug\deps, C:\emily-target\debug\examples, C:\emily-test-tmp | Out-Null
+        run: New-Item -ItemType Directory -Force C:\emily-target\debug\deps, C:\emily-target\debug\examples, C:\emily-target\release\deps, C:\emily-test-tmp | Out-Null
       - name: Check (all errors at once)
-        run: cargo check --workspace --all-targets --keep-going
-      - name: Test
-        shell: pwsh
+        shell: bash
         run: |
+          set -o pipefail
+          mkdir -p /c/ci-log
+          cargo check --workspace --all-targets --keep-going 2>&1 | tee /c/ci-log/check.txt
+      # Clippy, the tests and the release build run even when an earlier step failed, so one
+      # push shows every kind of error at once (the job still fails).
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets --keep-going -- -D warnings 2>&1 | tee /c/ci-log/clippy.txt
+      - name: Test
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
           # The test programs find the shared speech DLLs through PATH.
-          $env:PATH = "C:\emily-target\debug;$env:PATH"
-          cargo test --workspace --no-fail-fast
+          export PATH="/c/emily-target/debug:$PATH"
+          # Tests note what they could not check here (and a few results) in this file.
+          export EMILY_CI_FACTS='C:\ci-log\facts.txt'
+          cargo test --workspace --no-fail-fast 2>&1 | tee /c/ci-log/test.txt
+      # A passing test can still have skipped a check (no Recycle Bin, no symlink right...):
+      # those notes are shown as one notice.
+      - name: Test facts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if [ -s /c/ci-log/facts.txt ]; then
+            echo "::notice title=Test facts::$(sort -u /c/ci-log/facts.txt | tr -d '\r' | paste -sd'|' - | sed 's/|/ || /g')"
+          else
+            echo "::notice title=Test facts::none recorded"
+          fi
+      # What the runner has (voices): shown as notices, since a skipped check passes quietly.
+      - name: Windows facts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          export PATH="/c/emily-target/debug:$PATH"
+          cargo test -p emily-tts --lib -- --nocapture onecore sapi_lists 2>&1 \
+            | grep "CI-FACT:" | sed 's/^.*CI-FACT: /::notice title=Windows voices::/' || true
+      # Release build: only it compiles gpui's shaders (fxc.exe) and links with LTO, so
+      # `cargo check` alone does not prove the shipped exe builds and starts.
+      - name: Release build
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release -p emily 2>&1 | tee /c/ci-log/release.txt
+      - name: Release exe starts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          export PATH="/c/emily-target/release:$PATH"
+          /c/emily-target/release/emily.exe --version 2>&1 | tee -a /c/ci-log/release.txt
+      # The shipped whisper.cpp must not be built for this runner's processor only.
+      - name: Release build CPU flags
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cache=$(ls -t $(find /c/emily-target/release/build -path "*whisper-rs-sys*" -name CMakeCache.txt) | head -1)
+          echo "CMake cache: $cache"
+          grep -E "^GGML_(NATIVE|AVX|AVX2|AVX512|FMA|F16C|BMI2):" "$cache" | tee /c/ci-log/flags.txt
+          echo "::notice title=whisper.cpp flags::$(tr '\n' ' ' < /c/ci-log/flags.txt)"
+          grep -q "^GGML_NATIVE:[A-Z]*=OFF" "$cache"
+          grep -q "^GGML_AVX512:[A-Z]*=OFF" "$cache"
+          grep -q "^GGML_AVX2:[A-Z]*=ON" "$cache"
+      # The shell for real: tray icon, hotkey, Settings opened and closed, the overlay shown,
+      # its window styles read back, hidden and shown again, leaving with status 0. No
+      # microphone, speaker, network or models; a scratch config and data folder. gpui logs
+      # "already borrowed" when a system call reaches it inside an update: that fails too.
+      - name: Smoke run
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p /c/emily-smoke/data
+          export PATH="/c/emily-target/release:$PATH"
+          export EMILY_CONFIG='C:\emily-smoke\config.toml'
+          export EMILY_DATA_DIR='C:\emily-smoke\data'
+          set +e
+          timeout 180 /c/emily-target/release/emily.exe run --smoke 120 \
+            --smoke-report 'C:\emily-smoke\report.json' > /c/ci-log/smoke.txt 2>&1
+          code=$?
+          set -e
+          echo "exit code $code" >> /c/ci-log/smoke.txt
+          tail -n 40 /c/ci-log/smoke.txt
+          python scripts/ci-smoke-check.py 'C:\emily-smoke\report.json' "$code" /c/ci-log/smoke.txt
+      # The smoke check refuses to run on real settings, and its watchdog ends a run that takes
+      # too long with status 3.
+      - name: Smoke guards
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          export PATH="/c/emily-target/release:$PATH"
+          before=$(ls -d "$APPDATA/emily" "$LOCALAPPDATA/emily" 2>/dev/null | sort || true)
+          set +e
+          env -u EMILY_CONFIG -u EMILY_DATA_DIR /c/emily-target/release/emily.exe run --smoke 30 \
+            --smoke-report 'C:\emily-refuse\report.json' > /c/ci-log/refuse.txt 2>&1
+          code=$?
+          set -e
+          cat /c/ci-log/refuse.txt
+          after=$(ls -d "$APPDATA/emily" "$LOCALAPPDATA/emily" 2>/dev/null | sort || true)
+          test "$code" -ne 0 || { echo "::error title=smoke guard::ran without EMILY_CONFIG"; exit 1; }
+          grep -q "EMILY_CONFIG" /c/ci-log/refuse.txt || { echo "::error title=smoke guard::no reason given"; exit 1; }
+          test ! -e /c/emily-refuse || { echo "::error title=smoke guard::wrote a report"; exit 1; }
+          test "$before" = "$after" || { echo "::error title=smoke guard::created $after"; exit 1; }
+          mkdir -p /c/emily-watchdog/data
+          set +e
+          EMILY_CONFIG='C:\emily-watchdog\config.toml' EMILY_DATA_DIR='C:\emily-watchdog\data' \
+            timeout 60 /c/emily-target/release/emily.exe run --smoke 1 \
+            --smoke-report 'C:\emily-watchdog\report.json' > /c/ci-log/watchdog.txt 2>&1
+          code=$?
+          set -e
+          test "$code" -eq 3 || { echo "::error title=smoke watchdog::exit code $code, not 3"; exit 1; }
+          python -c "import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r['timed_out'] else 1)" \
+            'C:\emily-watchdog\report.json' || { echo "::error title=smoke watchdog::report not timed_out"; exit 1; }
+          echo "::notice title=smoke guards::refused without EMILY_CONFIG, wrote nothing; watchdog ended a 1 s run with status 3"
+      # Job logs need a signed-in account to download; annotations are public. On failure,
+      # copy the errors into annotations so they can be read without logging in.
+      - name: Errors as annotations
+        if: failure()
+        shell: bash
+        run: python scripts/ci-annotate.py /c/ci-log/check.txt /c/ci-log/clippy.txt /c/ci-log/test.txt /c/ci-log/release.txt /c/ci-log/smoke.txt /c/ci-log/refuse.txt /c/ci-log/watchdog.txt

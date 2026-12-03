@@ -130,6 +130,9 @@ const SETTINGS_SOUND: &str = "Settings > System > Sound > Output";
 pub async fn run(ctx: &Ctx) -> Result<bool> {
     let mut all = Vec::new();
     println!("Emily doctor ({})\n", ctx.config_path.display());
+    // First: on a processor that is too old, chat and voice do not start at all.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    emit(check_cpu(&crate::cpu::missing_here()), &mut all);
 
     let cfg = match ctx.load_config() {
         Ok(cfg) => {
@@ -192,6 +195,23 @@ pub async fn run(ctx: &Ctx) -> Result<bool> {
         );
     }
     Ok(failed == 0)
+}
+
+/// Is the processor new enough for the speech engine (Windows on x86-64, see `cpu.rs`)?
+/// `missing` names the features it lacks.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+fn check_cpu(missing: &[&str]) -> Check {
+    match crate::cpu::message(missing) {
+        None => Check::pass(
+            "processor",
+            "has AVX2, FMA, F16C and BMI2 for the speech engine",
+        ),
+        Some(text) => Check::fail(
+            "processor",
+            text,
+            "Emily's chat and voice cannot run on this PC; they need a newer processor",
+        ),
+    }
 }
 
 /// The model/provider pairs the config uses, with the roles that share each provider.
@@ -897,6 +917,17 @@ mod tests {
         let mut cfg = Config::default();
         cfg.memory.auto_extract = false;
         assert_eq!(provider_roles(&cfg)[0].1, vec!["fast", "smart"]);
+    }
+
+    #[test]
+    fn an_old_processor_fails_the_processor_check_and_says_why() {
+        let ok = check_cpu(&[]);
+        assert_eq!(ok.status, Status::Pass);
+        let old = check_cpu(&["AVX2", "FMA"]);
+        assert_eq!(old.status, Status::Fail);
+        assert!(old.detail.contains("too old"), "{}", old.detail);
+        assert!(old.detail.ends_with("lacks: AVX2, FMA."), "{}", old.detail);
+        assert!(old.hint.is_some());
     }
 
     #[test]

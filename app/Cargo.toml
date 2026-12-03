@@ -60,10 +60,16 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSWindow",
 ] }
 
-# Windows: the "start at login" registry value, and closing the console window of the tray app.
+# Windows: the "start at login" registry value, closing the console window of the tray app,
+# the overlay window's styles and leaving the process at once.
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

@@ -5,6 +5,11 @@
 //! start and signal each other inside the sandbox, system folders and the project's toolchains
 //! can be read, only the workspace and a private temp folder can be written, and there is no
 //! network, no Apple events, no launch services, no keychain.
+//!
+//! Only macOS has a runner today ([`SandboxRunner`] refuses elsewhere), so on other systems the
+//! environment, profile and process code here is unused until the Windows sandbox lands
+//! (docs/plans/windows-parity.md, Batch 4).
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};

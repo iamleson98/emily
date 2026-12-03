@@ -5,7 +5,10 @@
 //! - Word (`.docx`): paragraphs, headings marked with `#`, list items with `-`, tables as
 //!   tab-separated rows. Headers, footers, footnotes and text boxes are not read; a note at the
 //!   end says so when the file has them.
-//! - `.doc`, `.rtf`, `.odt`: through macOS's `textutil` (no shell, with a time limit).
+//! - `.doc`, `.rtf`, `.odt`: on the Mac through `textutil` (no shell, with a time limit).
+//!   Elsewhere `.odt` (a zip with `content.xml`) and `.rtf` ([`super::rtf`]) are read by Emily's
+//!   own code; an old binary `.doc` cannot be read without Word, and the answer says to save it
+//!   as `.docx`.
 //! - Spreadsheets (`.xlsx`, `.xls`, `.ods`) and `.csv`: one `--- sheet Name (R rows × C cols) ---`
 //!   block per sheet, rows tab-separated. A formula whose value was not stored is shown as
 //!   `=FORMULA`; with `formulas: true` every formula is shown next to its value.
@@ -15,7 +18,6 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use calamine::{Data, Reader};
@@ -52,7 +54,8 @@ const NUMBER_DECIMALS: usize = 10;
 /// Empty rows between two rows that are shown as blank lines; more are counted.
 const EMPTY_ROWS_SHOWN: u32 = 20;
 /// How long `textutil` may take.
-const TEXTUTIL_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(target_os = "macos")]
+const TEXTUTIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const DOC_VIEW: LineView = LineView {
     tool: "read_doc",
@@ -173,7 +176,7 @@ impl Tool for ReadDoc {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let text = if kind == DocKind::Textutil {
-            textutil_text(&full).await?
+            other_text(full, &name).await?
         } else {
             tokio::task::spawn_blocking(move || match kind {
                 DocKind::Word => docx_text(&full),
@@ -645,11 +648,227 @@ async fn textutil_text(full: &Path) -> Result<String, AgentError> {
     Ok(String::from_utf8_lossy(&bytes).replace("\r\n", "\n"))
 }
 
+/// `.doc`, `.rtf` and `.odt` on the Mac: `textutil` reads all three.
+#[cfg(target_os = "macos")]
+async fn other_text(full: std::path::PathBuf, _name: &str) -> Result<String, AgentError> {
+    textutil_text(&full).await
+}
+
+/// `.rtf` and `.odt` elsewhere: Emily's own readers. An old binary `.doc` needs Word; a `.doc`
+/// that is really RTF or a `.docx` inside (Word saves those too) is read as what it is.
 #[cfg(not(target_os = "macos"))]
-async fn textutil_text(_full: &Path) -> Result<String, AgentError> {
-    Err(err(
-        "reading .doc, .rtf and .odt files is not available on this system (it needs macOS). Tell the user so.",
-    ))
+async fn other_text(full: std::path::PathBuf, name: &str) -> Result<String, AgentError> {
+    let (doc, odt) = (has_ext(name, &["doc"]), has_ext(name, &["odt"]));
+    tokio::task::spawn_blocking(move || {
+        if odt {
+            return odt_text(&full);
+        }
+        let bytes = std::fs::read(&full)?;
+        if bytes.starts_with(b"{\\rtf") {
+            return Ok(super::rtf::rtf_text(&bytes));
+        }
+        if doc {
+            return if bytes.starts_with(b"PK") {
+                docx_text(&full)
+            } else {
+                Err(err(OLD_DOC))
+            };
+        }
+        Err(err(
+            "that file is not an RTF document (it does not start with {\\rtf)",
+        ))
+    })
+    .await
+    .map_err(|e| err(format!("reading failed: {e}")))?
+}
+
+/// What `read_doc` says about an old Word `.doc` where there is no `textutil`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const OLD_DOC: &str = "this is an old Word file (.doc, from before 2007) and I cannot read that \
+                       format on this computer. Ask the user to open it in Word (or WordPad or \
+                       LibreOffice) and save it as .docx, then I can read it.";
+
+// ---------------------------------------------------------------------------------------------
+// OpenDocument text
+// ---------------------------------------------------------------------------------------------
+
+/// The text of an `.odt` (a zip with `content.xml`).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn odt_text(path: &Path) -> Result<String, AgentError> {
+    let mut zip = open_zip(path, "Writer document")?;
+    let xml = zip_text(&mut zip, "content.xml")
+        .ok_or_else(|| err("that file is not an OpenDocument text file (no content.xml)"))?;
+    odt_content_text(&xml)
+}
+
+/// The text of an OpenDocument `content.xml`: headings marked with `#`, list items with `-`,
+/// tables as tab-separated rows, footnotes and comments at the end, labelled. Deleted text kept
+/// for change tracking, picture titles and descriptions are not read.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn odt_content_text(xml: &str) -> Result<String, AgentError> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut out: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    // Open paragraphs (a text box inside a paragraph has its own): text and line prefix.
+    let mut paras: Vec<(String, String)> = Vec::new();
+    let (mut row, mut cell): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let (mut depth, mut tables, mut lists) = (0usize, 0usize, 0usize);
+    // Element depth at which a skipped part, or a note or comment, began.
+    let mut skip_at: Option<usize> = None;
+    let mut note_at: Option<(usize, &'static str)> = None;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| err(format!("the document is damaged: {e}")))?;
+        let empty = matches!(&event, Event::Empty(_));
+        match event {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) => {
+                if !empty {
+                    depth += 1;
+                }
+                if skip_at.is_some() {
+                    continue;
+                }
+                let local = e.local_name();
+                // Alt text (`svg:title`, `svg:desc`) and a comment's author and date
+                // (`dc:creator`, `dc:date`) are left out; the fields `text:title` and
+                // `text:date` are text of the document and stay.
+                let skipped = matches!(
+                    e.name().as_ref(),
+                    b"svg:desc" | b"svg:title" | b"dc:creator" | b"dc:date"
+                );
+                match local.as_ref() {
+                    _ if skipped => {
+                        if !empty {
+                            skip_at = Some(depth);
+                        }
+                    }
+                    b"tracked-changes" | b"note-citation" => {
+                        if !empty {
+                            skip_at = Some(depth);
+                        }
+                    }
+                    b"note" | b"annotation" if !empty && note_at.is_none() => {
+                        let label = if local.as_ref() == b"annotation" {
+                            "comment"
+                        } else if attr(&e, b"note-class").is_some_and(|c| c == "endnote") {
+                            "endnote"
+                        } else {
+                            "footnote"
+                        };
+                        note_at = Some((depth, label));
+                    }
+                    b"p" | b"h" if !empty => {
+                        let prefix = if local.as_ref() == b"h" {
+                            let level = attr(&e, b"outline-level")
+                                .and_then(|l| l.parse::<usize>().ok())
+                                .unwrap_or(1)
+                                .clamp(1, 6);
+                            format!("{} ", "#".repeat(level))
+                        } else if lists > 0 && paras.is_empty() && note_at.is_none() {
+                            "- ".to_owned()
+                        } else {
+                            String::new()
+                        };
+                        paras.push((String::new(), prefix));
+                    }
+                    b"s" => {
+                        let n = attr(&e, b"c")
+                            .and_then(|c| c.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .min(100);
+                        if let Some((text, _)) = paras.last_mut() {
+                            text.push_str(&" ".repeat(n));
+                        }
+                    }
+                    b"tab" => {
+                        if let Some((text, _)) = paras.last_mut() {
+                            text.push('\t');
+                        }
+                    }
+                    b"line-break" => {
+                        if let Some((text, _)) = paras.last_mut() {
+                            text.push('\n');
+                        }
+                    }
+                    b"list" if !empty => lists += 1,
+                    b"table" if !empty => tables += 1,
+                    b"table-row" if tables == 1 => row.clear(),
+                    // An empty cell has no end tag: it is a blank column now.
+                    b"table-cell" if tables == 1 && empty => row.push(String::new()),
+                    b"table-cell" if tables == 1 => cell.clear(),
+                    _ => {}
+                }
+            }
+            Event::End(e) => {
+                let at = depth;
+                depth = depth.saturating_sub(1);
+                if let Some(start) = skip_at {
+                    if at == start {
+                        skip_at = None;
+                    }
+                    continue;
+                }
+                if note_at.is_some_and(|(start, _)| at == start) {
+                    note_at = None;
+                    continue;
+                }
+                match e.local_name().as_ref() {
+                    b"p" | b"h" => {
+                        let Some((text, prefix)) = paras.pop() else {
+                            continue;
+                        };
+                        let text = text.trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if let Some((_, label)) = note_at {
+                            notes.push(format!("[{label}] {text}"));
+                        } else if tables > 0 {
+                            cell.push(text.to_owned());
+                        } else {
+                            out.push(format!("{prefix}{text}"));
+                        }
+                    }
+                    b"list" => lists = lists.saturating_sub(1),
+                    b"table-cell" if tables == 1 => row.push(cell.join(" ").replace('\t', " ")),
+                    b"table-row" if tables == 1 => out.push(row.join("\t")),
+                    b"table" => tables = tables.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            Event::Text(t) if skip_at.is_none() => {
+                if let Some((text, _)) = paras.last_mut() {
+                    let raw = t.decode().map_err(|e| err(format!("bad text: {e}")))?;
+                    push_collapsed(text, &raw);
+                }
+            }
+            Event::GeneralRef(r) if skip_at.is_none() => {
+                if let Some((text, _)) = paras.last_mut() {
+                    text.push_str(&entity(&r));
+                }
+            }
+            _ => {}
+        }
+    }
+    out.extend(notes);
+    Ok(out.join("\n"))
+}
+
+/// Append XML text the way OpenDocument shows it: each run of spaces, tabs and line ends is one
+/// space (`<text:s/>`, `<text:tab/>` and `<text:line-break/>` are the real ones).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn push_collapsed(text: &mut String, raw: &str) {
+    for c in raw.chars() {
+        if c.is_whitespace() {
+            if !text.ends_with(' ') {
+                text.push(' ');
+            }
+        } else {
+            text.push(c);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -938,6 +1157,7 @@ mod tests {
     use super::*;
     use crate::testutil::{TempDir, test_ctx};
     use std::io::Write;
+    use std::time::Duration;
 
     #[test]
     fn kinds_by_name() {
@@ -1193,6 +1413,103 @@ mod tests {
         );
         assert!(out.contains("… 1048573 empty rows\n\t\t\t\t\tz\n"), "{out}");
         assert!(out.contains("… 40 more columns not shown"), "{out}");
+    }
+
+    const ODT_CONTENT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <office:automatic-styles><style:style xmlns:style="s" style:name="P1"/></office:automatic-styles>
+  <office:body>
+    <office:text>
+      <text:tracked-changes><text:changed-region><text:deletion><text:p>deleted words</text:p></text:deletion></text:changed-region></text:tracked-changes>
+      <text:h text:outline-level="2">Plan &amp; notes</text:h>
+      <text:p>Hello   <text:span>big</text:span>
+        world<text:s text:c="3"/>end<text:tab/>tab<text:line-break/>next line</text:p>
+      <text:p>Footnote here<text:note text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>The note.</text:p></text:note-body></text:note>.</text:p>
+      <text:list><text:list-item><text:p>first</text:p></text:list-item><text:list-item><text:p>second</text:p></text:list-item></text:list>
+      <table:table><table:table-row><table:table-cell><text:p>a</text:p></table:table-cell><table:table-cell><text:p>b</text:p><text:p>b2</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell><text:p>c</text:p></table:table-cell><table:table-cell/></table:table-row></table:table>
+      <text:p><draw:frame><svg:title>Alt title</svg:title><draw:text-box><text:p>In a box</text:p></draw:text-box></draw:frame>Around</text:p>
+      <text:p><office:annotation><dc:creator>Ann</dc:creator><text:p>A comment</text:p></office:annotation>Commented &#x65E5;&#26412;</text:p>
+      <text:p text:style-name="P1"/>
+      <text:p>&#x00E9;t&#xE9; d&#39;or</text:p>
+    </office:text>
+  </office:body>
+</office:document-content>"#;
+
+    #[test]
+    fn odt_content_has_headings_lists_tables_and_notes_at_the_end() {
+        let text = odt_content_text(ODT_CONTENT).unwrap();
+        assert_eq!(
+            text,
+            "## Plan & notes\n\
+             Hello big world   end\ttab\nnext line\n\
+             Footnote here.\n\
+             - first\n\
+             - second\n\
+             a\tb b2\n\
+             c\t\n\
+             In a box\n\
+             Around\n\
+             Commented \u{65e5}\u{672c}\n\
+             \u{e9}t\u{e9} d'or\n\
+             [footnote] The note.\n\
+             [comment] A comment"
+        );
+        assert!(odt_content_text("<a><b></a>").is_err());
+    }
+
+    #[test]
+    fn odt_date_and_title_fields_are_text_but_alt_text_is_not() {
+        let xml = "<office:document-content><office:body><office:text>\
+            <text:p>Due <text:date>3 December</text:date> for <text:title>The plan</text:title></text:p>\
+            <text:p>Look<draw:frame><svg:title>alt</svg:title><svg:desc>more alt</svg:desc></draw:frame></text:p>\
+            </office:text></office:body></office:document-content>";
+        assert_eq!(
+            odt_content_text(xml).unwrap(),
+            "Due 3 December for The plan\nLook"
+        );
+    }
+
+    /// Where there is no `textutil`: `.odt` and `.rtf` by Emily's own readers, and an honest
+    /// answer for an old `.doc`.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn odt_rtf_and_old_doc_without_textutil() {
+        let tmp = TempDir::new("readdoc-other");
+        zip_file(
+            &tmp.path().join("a.odt"),
+            &[
+                ("mimetype", "application/vnd.oasis.opendocument.text"),
+                ("content.xml", ODT_CONTENT),
+            ],
+        );
+        zip_file(&tmp.path().join("empty.odt"), &[("mimetype", "x")]);
+        std::fs::write(tmp.path().join("not.odt"), "plain text").unwrap();
+        std::fs::write(
+            tmp.path().join("a.rtf"),
+            r"{\rtf1\ansi{\fonttbl{\f0 Arial;}} Hello \b world\b0 .\par Caf\'e9}",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("fake.rtf"), "not rtf").unwrap();
+        std::fs::write(tmp.path().join("old.doc"), b"\xD0\xCF\x11\xE0").unwrap();
+        std::fs::write(tmp.path().join("rtf.doc"), r"{\rtf1 Saved as RTF}").unwrap();
+        let ctx = test_ctx(tmp.path());
+        let read = |p: &'static str| ReadDoc(None).call(json!({"path": p}), &ctx);
+        let odt = read("a.odt").await.unwrap();
+        assert!(odt.starts_with("## Plan & notes\nHello big world"), "{odt}");
+        assert!(odt.contains("[footnote] The note."), "{odt}");
+        let e = read("empty.odt").await.unwrap_err().to_string();
+        assert!(e.contains("no content.xml"), "{e}");
+        let e = read("not.odt").await.unwrap_err().to_string();
+        assert!(e.contains("not a zip"), "{e}");
+        let rtf = read("a.rtf").await.unwrap();
+        assert!(rtf.contains("Hello world.\nCaf\u{e9}"), "{rtf}");
+        assert!(!rtf.contains("Arial"), "{rtf}");
+        let e = read("fake.rtf").await.unwrap_err().to_string();
+        assert!(e.contains("not an RTF"), "{e}");
+        let e = read("old.doc").await.unwrap_err().to_string();
+        assert!(e.contains("save it as .docx"), "{e}");
+        let rtf_doc = read("rtf.doc").await.unwrap();
+        assert!(rtf_doc.contains("Saved as RTF"), "{rtf_doc}");
     }
 
     /// Needs macOS (`textutil`); writes and reads an RTF file.

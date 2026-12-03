@@ -1,5 +1,7 @@
-//! The few ONNX Runtime calls the scorer needs, made through the runtime that is already linked
-//! into Emily: sherpa-onnx's static ONNX Runtime 1.17.1. No second runtime, no download.
+//! The few ONNX Runtime calls the scorer needs, made through the runtime Emily already has:
+//! sherpa-onnx's ONNX Runtime 1.17. On macOS it is linked in statically; on Windows it is the
+//! `onnxruntime.dll` next to `emily.exe` (sherpa-onnx's own copy), loaded by its full path and
+//! never unloaded. No second runtime, no download.
 //!
 //! The C API is a table of function pointers that only ever grows at the end, so a slot number
 //! never changes. The numbers below were counted from `onnxruntime_c_api.h` of v1.17.1
@@ -12,6 +14,7 @@ use std::ptr;
 
 use anyhow::{Context, Result, bail};
 // Keeps sherpa-onnx (and with it ONNX Runtime) on the link line.
+#[cfg(not(windows))]
 use sherpa_rs_sys as _;
 
 /// `ORT_API_VERSION` of ONNX Runtime 1.17.
@@ -56,9 +59,88 @@ struct ApiBase {
     get_version_string: unsafe extern "C" fn() -> *const c_char,
 }
 
+#[cfg(not(windows))]
 unsafe extern "C" {
     /// The runtime's entry point (in sherpa-onnx's static `libonnxruntime.a`).
     fn OrtGetApiBase() -> *const ApiBase;
+}
+
+/// The runtime's `ApiBase`, from the statically linked runtime.
+#[cfg(not(windows))]
+fn api_base() -> Result<*const ApiBase> {
+    // SAFETY: OrtGetApiBase has no preconditions and returns a static table.
+    Ok(unsafe { OrtGetApiBase() })
+}
+
+/// The runtime's file name on Windows.
+#[cfg(windows)]
+const RUNTIME_DLL: &str = "onnxruntime.dll";
+
+/// How many folders are searched for [`RUNTIME_DLL`], starting with the program's own. A
+/// shipped `emily.exe` has it right beside it, so only that folder is searched. A test
+/// program in `target\debug\build\<crate>\<hash>\out` finds the DLL the build put in
+/// `target\debug`, four folders up. Never the system's folders: Windows may carry an older ONNX
+/// Runtime of its own there.
+#[cfg(windows)]
+const SEARCHED_FOLDERS: usize = if cfg!(test) { 5 } else { 1 };
+
+/// Where to look for [`RUNTIME_DLL`]: the program's folder and `folders - 1` above it.
+#[cfg(windows)]
+fn runtime_candidates(exe: &Path, folders: usize) -> Vec<std::path::PathBuf> {
+    exe.ancestors()
+        .skip(1)
+        .take(folders)
+        .map(|dir| dir.join(RUNTIME_DLL))
+        .collect()
+}
+
+/// The runtime's `ApiBase`, from `onnxruntime.dll` next to the program. The library is loaded
+/// once and kept for the life of the process, so the table never dangles.
+#[cfg(windows)]
+fn api_base() -> Result<*const ApiBase> {
+    use std::sync::OnceLock;
+    static RUNTIME: OnceLock<std::result::Result<libloading::Library, String>> = OnceLock::new();
+    let library = RUNTIME
+        .get_or_init(|| {
+            let exe = std::env::current_exe().map_err(|e| format!("no program path: {e}"))?;
+            let path = runtime_candidates(&exe, SEARCHED_FOLDERS)
+                .into_iter()
+                .find(|p| p.is_file())
+                .ok_or_else(|| format!("{RUNTIME_DLL} is not next to {}", exe.display()))?;
+            // SAFETY: loading sherpa-onnx's own ONNX Runtime by its full path; its start-up
+            // code has no requirements of ours. It is never unloaded.
+            unsafe { libloading::Library::new(&path) }
+                .map_err(|e| format!("could not load {}: {e}", path.display()))
+        })
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("ONNX Runtime: {e}"))?;
+    // SAFETY: `OrtGetApiBase` is the runtime's exported entry point with exactly this
+    // signature (`onnxruntime_c_api.h`).
+    let get: libloading::Symbol<'_, unsafe extern "C" fn() -> *const ApiBase> =
+        unsafe { library.get(b"OrtGetApiBase\0") }
+            .context("onnxruntime.dll has no OrtGetApiBase")?;
+    // SAFETY: as above; no preconditions, returns a static table.
+    Ok(unsafe { get() })
+}
+
+/// The model path as `ORTCHAR_T*` wants it: UTF-8 on macOS, UTF-16 on Windows. Both end with
+/// a zero.
+#[cfg(not(windows))]
+fn model_path(path: &Path) -> Result<Vec<u8>> {
+    let c = CString::new(path.to_str().context("model path is not UTF-8")?)?;
+    Ok(c.into_bytes_with_nul())
+}
+
+/// The model path as `ORTCHAR_T*` wants it: UTF-8 on macOS, UTF-16 on Windows. Both end with
+/// a zero.
+#[cfg(windows)]
+fn model_path(path: &Path) -> Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        bail!("model path has a zero in it");
+    }
+    Ok(wide.into_iter().chain(std::iter::once(0)).collect())
 }
 
 /// The API table.
@@ -71,8 +153,7 @@ unsafe impl Sync for Api {}
 
 impl Api {
     fn get() -> Result<Self> {
-        // SAFETY: OrtGetApiBase has no preconditions and returns a static table.
-        let base = unsafe { OrtGetApiBase() };
+        let base = api_base()?;
         if base.is_null() {
             bail!("ONNX Runtime is missing");
         }
@@ -159,7 +240,7 @@ impl Session {
             input: CString::new(input)?,
             output: CString::new(output)?,
         };
-        let path_c = CString::new(path.to_str().context("model path is not UTF-8")?)?;
+        let path_c = model_path(path)?;
         let log_id = CString::new("emily-japanese")?;
         let mut options: *mut c_void = ptr::null_mut();
         // SAFETY: each call below is the C function in its documented slot, with valid
@@ -186,15 +267,16 @@ impl Session {
                 let arena: unsafe extern "C" fn(*mut c_void) -> Status =
                     api.f(DISABLE_CPU_MEM_ARENA);
                 api.check(arena(options))?;
+                // The path is `const ORTCHAR_T*`: char on macOS, wchar_t on Windows.
                 let create_session: unsafe extern "C" fn(
                     *const c_void,
-                    *const c_char,
+                    *const c_void,
                     *const c_void,
                     *mut *mut c_void,
                 ) -> Status = api.f(CREATE_SESSION);
                 api.check(create_session(
                     this.env,
-                    path_c.as_ptr(),
+                    path_c.as_ptr().cast(),
                     options,
                     &mut this.session,
                 ))?;
@@ -304,5 +386,103 @@ impl Drop for Session {
         self.api.release(RELEASE_MEMORY_INFO, self.memory);
         self.api.release(RELEASE_SESSION, self.session);
         self.api.release(RELEASE_ENV, self.env);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Protocol buffer helpers, enough to write a tiny ONNX model by hand.
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    fn int_field(field: u64, v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        varint(field << 3, &mut out);
+        varint(v, &mut out);
+        out
+    }
+
+    fn bytes_field(field: u64, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        varint((field << 3) | 2, &mut out);
+        varint(bytes.len() as u64, &mut out);
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    /// A float tensor value named `name`, shaped `[1, n]`.
+    fn value_info(name: &str) -> Vec<u8> {
+        let dims = [
+            bytes_field(1, &int_field(1, 1)),      // dim { dim_value: 1 }
+            bytes_field(1, &bytes_field(2, b"n")), // dim { dim_param: "n" }
+        ]
+        .concat();
+        let tensor = [int_field(1, 1), bytes_field(2, &dims)].concat(); // FLOAT, shape
+        let ty = bytes_field(1, &tensor); // tensor_type
+        [bytes_field(1, name.as_bytes()), bytes_field(2, &ty)].concat()
+    }
+
+    /// `logits = Identity(input_values)`: the scorer's input and output names, no weights.
+    fn identity_model() -> Vec<u8> {
+        let node = [
+            bytes_field(1, b"input_values"),
+            bytes_field(2, b"logits"),
+            bytes_field(4, b"Identity"),
+        ]
+        .concat();
+        let graph = [
+            bytes_field(1, &node),
+            bytes_field(2, b"tiny"),
+            bytes_field(11, &value_info("input_values")),
+            bytes_field(12, &value_info("logits")),
+        ]
+        .concat();
+        let opset = [bytes_field(1, b""), int_field(2, 13)].concat();
+        [
+            int_field(1, 7), // ir_version
+            bytes_field(7, &graph),
+            bytes_field(8, &opset),
+        ]
+        .concat()
+    }
+
+    /// Runs on every system, the Windows CI runner included: the runtime is found (on Windows
+    /// the DLL next to the test program), a model loads from a path with a space and a
+    /// non-ASCII letter, and a run gives the input back with its shape.
+    #[test]
+    fn the_runtime_runs_a_tiny_model() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("models ä");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let path = folder.join("identity.onnx");
+        std::fs::write(&path, identity_model()).expect("write");
+        let session = Session::load(&path, 1, "input_values", "logits").expect("load");
+        let mut input = vec![0.5_f32, -1.0, 2.0];
+        let (shape, values) = session.run(&mut input).expect("run");
+        assert_eq!(shape, [1, 3]);
+        assert_eq!(values, [0.5, -1.0, 2.0]);
+        // A missing file is an error, not a crash.
+        assert!(Session::load(&folder.join("none.onnx"), 1, "input_values", "logits").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_shipped_program_looks_for_the_runtime_beside_itself_only() {
+        // emily.exe: only its own folder.
+        assert_eq!(
+            runtime_candidates(Path::new(r"C:\Emily\emily.exe"), 1),
+            [Path::new(r"C:\Emily\onnxruntime.dll")]
+        );
+        // A test program also looks a few folders up, where the build put the DLL.
+        let c = runtime_candidates(Path::new(r"C:\t\debug\build\j\h\out\x.exe"), 5);
+        assert_eq!(c[0], Path::new(r"C:\t\debug\build\j\h\out\onnxruntime.dll"));
+        assert_eq!(c[4], Path::new(r"C:\t\debug\onnxruntime.dll"));
     }
 }

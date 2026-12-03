@@ -171,12 +171,14 @@ async fn search_files_finds_lines_and_lists_by_glob() {
         .unwrap();
     let mut lines: Vec<&str> = out.lines().collect();
     lines.sort();
+    // Paths are shown with the system's separator (`src\a.rs` on Windows).
+    let native = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
     assert_eq!(
         lines,
         [
-            "notes.md:1: alpha is first",
-            "src/a.rs:1: fn alpha() {}",
-            "src/b.py:1: def alpha():"
+            native("notes.md:1: alpha is first"),
+            native("src/a.rs:1: fn alpha() {}"),
+            native("src/b.py:1: def alpha():")
         ],
         "{out}"
     );
@@ -196,12 +198,12 @@ async fn search_files_finds_lines_and_lists_by_glob() {
         .call(json!({"glob": "*.py"}), &ctx)
         .await
         .unwrap();
-    assert_eq!(out, "src/b.py");
+    assert_eq!(out, native("src/b.py"));
     let out = SearchFiles
         .call(json!({"glob": "src/**/*.rs"}), &ctx)
         .await
         .unwrap();
-    assert_eq!(out, "src/a.rs");
+    assert_eq!(out, native("src/a.rs"));
     assert_eq!(
         SearchFiles
             .call(json!({"pattern": "zzzz"}), &ctx)

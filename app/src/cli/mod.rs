@@ -159,6 +159,13 @@ pub struct RunArgs {
     /// No menu-bar icon: hotkey only, logging to stderr.
     #[arg(long)]
     pub no_tray: bool,
+    /// For CI: check the shell (tray icon, hotkey, Settings, overlay) without the assistant and
+    /// leave within this many seconds. Needs `EMILY_CONFIG` and `EMILY_DATA_DIR`.
+    #[arg(long, hide = true, value_name = "SECONDS", requires = "smoke_report")]
+    pub smoke: Option<u64>,
+    /// Where `--smoke` writes its JSON report.
+    #[arg(long, hide = true, value_name = "PATH", requires = "smoke")]
+    pub smoke_report: Option<PathBuf>,
 }
 
 /// `--speak` flag shared by the text commands.
@@ -403,7 +410,11 @@ mod tests {
         let cli = parse(&[]);
         assert!(matches!(
             cli.resolved_command(),
-            Command::Run(RunArgs { no_tray: false })
+            Command::Run(RunArgs {
+                no_tray: false,
+                smoke: None,
+                ..
+            })
         ));
     }
 
@@ -412,7 +423,11 @@ mod tests {
         let cli = parse(&["run", "--no-tray"]);
         assert!(matches!(
             cli.resolved_command(),
-            Command::Run(RunArgs { no_tray: true })
+            Command::Run(RunArgs {
+                no_tray: true,
+                smoke: None,
+                ..
+            })
         ));
     }
 

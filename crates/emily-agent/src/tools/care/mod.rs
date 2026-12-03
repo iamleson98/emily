@@ -125,7 +125,10 @@ impl Care {
     }
 
     /// Move a path to the Trash; says where it went when that is known.
-    pub(crate) async fn trash(&self, path: &Path) -> Result<Option<PathBuf>, AgentError> {
+    pub(crate) async fn trash(
+        &self,
+        path: &Path,
+    ) -> Result<Option<super::undo::TrashPlace>, AgentError> {
         (self.trash)(path.to_path_buf()).await
     }
 
@@ -520,7 +523,7 @@ pub(super) mod testkit {
                 log.lock().unwrap().push(p.clone());
                 let to = bin.join(format!("{n}-{}", p.file_name().unwrap().to_string_lossy()));
                 std::fs::rename(&p, &to)?;
-                Ok(Some(to))
+                Ok(Some(crate::tools::undo::TrashPlace::Path(to)))
             })
         });
         let runner = FakeRunner::new(installed);

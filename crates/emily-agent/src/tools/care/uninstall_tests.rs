@@ -342,7 +342,7 @@ async fn an_uninstall_can_be_undone_with_undo_change() {
                 p.file_name().unwrap().to_string_lossy()
             ));
             std::fs::rename(&p, &to)?;
-            Ok(Some(to))
+            Ok(Some(crate::tools::undo::TrashPlace::Path(to)))
         })
     }));
     let care = Arc::new(Care {

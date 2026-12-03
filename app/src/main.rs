@@ -9,6 +9,7 @@ mod app_icon;
 mod assets;
 mod calibrate;
 mod cli;
+mod cpu;
 mod errors;
 mod eval;
 mod gui;
@@ -25,6 +26,7 @@ mod platform;
 mod plugins;
 mod runtime;
 mod shell;
+mod smoke;
 mod speak;
 #[cfg(test)]
 mod testkit;
@@ -40,7 +42,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 
-use cli::{Cli, Command, Ctx};
+use cli::{Cli, Command, Ctx, RunArgs};
 use logging::Sinks;
 
 /// How long to wait for background threads (a blocked stdin read, say) when exiting.
@@ -49,6 +51,8 @@ const RUNTIME_EXIT_GRACE: Duration = Duration::from_millis(500);
 /// Where each command's logs should go.
 fn sinks_for(command: &Command) -> Sinks {
     match command {
+        // The smoke check writes no log file (it must not touch the user's folders).
+        Command::Run(args) if args.smoke.is_some() => Sinks::ConsoleOnly,
         Command::Run(args) if args.no_tray => Sinks::FileAndStderr,
         Command::Run(_) | Command::Listen => Sinks::FileAndConsole,
         Command::Chat(_)
@@ -123,6 +127,11 @@ async fn run_async(command: Command, ctx: &Ctx) -> Result<ExitCode> {
 
 fn execute(command: Command, ctx: Ctx) -> Result<ExitCode> {
     match command {
+        Command::Run(RunArgs {
+            smoke: Some(seconds),
+            smoke_report: Some(report),
+            ..
+        }) => smoke::run(build_runtime()?, &ctx, seconds, report)?,
         Command::Run(args) => {
             let _only_one = match instance::claim(&instance::lock_path()?)? {
                 instance::Claim::Acquired(guard) => guard,
@@ -190,12 +199,41 @@ fn upgrade_from_old_name(command: &Command) -> Result<Option<Vec<emily_core::leg
     }
 }
 
+/// Commands that may run the speech engine (whisper.cpp), which needs a newer processor. The
+/// others (keys, settings, the login item, ...) work on any PC, so Emily can still be set up
+/// and removed there.
+fn needs_speech_engine(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Keys { .. }
+            | Command::Account { .. }
+            | Command::Models { .. }
+            | Command::Config { .. }
+            | Command::Memory { .. }
+            | Command::Usage { .. }
+            | Command::Plugins
+            | Command::Install(_)
+            | Command::IconSet { .. }
+            | Command::InstallLoginItem
+            | Command::UninstallLoginItem
+            // It runs no speech; it reports a processor that is too old (cpu.rs) itself.
+            | Command::Doctor
+    )
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse_from(launch_args());
     let command = cli.resolved_command();
     // Before anything reads the config or opens the log: carry an old installation over, unless
     // an older copy still has its folders open.
-    let (migrated, skipped) = match upgrade_from_old_name(&command) {
+    // The smoke check (CI) leaves an old installation alone.
+    let smoke = matches!(&command, Command::Run(args) if args.smoke.is_some());
+    let upgrade = if smoke {
+        Ok(Some(Vec::new()))
+    } else {
+        upgrade_from_old_name(&command)
+    };
+    let (migrated, skipped) = match upgrade {
         Ok(Some(outcomes)) => (outcomes, false),
         Ok(None) => (Vec::new(), true),
         Err(e) => {
@@ -204,6 +242,14 @@ fn main() -> ExitCode {
         }
     };
     let _log = logging::init(cli.verbose, sinks_for(&command));
+    // Before any speech code (only the log is open): a processor the speech engine cannot run
+    // on would stop Emily with "illegal instruction" and no explanation (Windows; see cpu.rs).
+    if needs_speech_engine(&command)
+        && let Some(text) = cpu::message(&cpu::missing_here())
+    {
+        cpu::explain(&text);
+        return ExitCode::FAILURE;
+    }
     emily_core::usage::init_default();
     for outcome in &migrated {
         if let Some(msg) = outcome.message() {
@@ -233,6 +279,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_commands_that_may_listen_or_speak_need_the_newer_processor() {
+        let cmd = |args: &[&str]| {
+            let mut full = vec!["emily"];
+            full.extend_from_slice(args);
+            Cli::try_parse_from(full).expect("parse").resolved_command()
+        };
+        assert!(needs_speech_engine(&cmd(&[])));
+        assert!(needs_speech_engine(&cmd(&["run"])));
+        assert!(needs_speech_engine(&cmd(&["listen"])));
+        assert!(!needs_speech_engine(&cmd(&["keys", "list"])));
+        assert!(!needs_speech_engine(&cmd(&["uninstall-login-item"])));
+        // The doctor must run on an old processor: it is what reports it.
+        assert!(!needs_speech_engine(&cmd(&["doctor"])));
+    }
+
+    #[test]
     fn commands_map_to_sensible_log_sinks() {
         let run = Cli::try_parse_from(["emily", "run", "--no-tray"])
             .expect("parse")
@@ -246,6 +308,15 @@ mod tests {
             .expect("parse")
             .resolved_command();
         assert_eq!(sinks_for(&keys), Sinks::ConsoleOnly);
+        let smoke =
+            Cli::try_parse_from(["emily", "run", "--smoke", "30", "--smoke-report", "r.json"])
+                .expect("parse")
+                .resolved_command();
+        assert_eq!(sinks_for(&smoke), Sinks::ConsoleOnly);
+        assert!(
+            Cli::try_parse_from(["emily", "run", "--smoke", "30"]).is_err(),
+            "the smoke check needs a report file"
+        );
         let default = Cli::try_parse_from(["emily"])
             .expect("parse")
             .resolved_command();

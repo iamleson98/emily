@@ -1,5 +1,6 @@
-//! The system voice: zero setup, decent quality. macOS uses `say`; Windows uses SAPI
-//! (`System.Speech`) through PowerShell.
+//! The system voice: zero setup, decent quality. macOS uses `say`; Windows uses its modern
+//! (OneCore) voices in the process, and SAPI (`System.Speech`) through PowerShell for a voice
+//! only SAPI has.
 
 use std::process::Command;
 
@@ -215,9 +216,20 @@ fn sapi_rate(speed: f32) -> i32 {
 
 #[cfg(windows)]
 impl SystemTts {
+    /// The OneCore voice when it is one (or for the default voice), else SAPI.
+    fn say(&self, text: &str) -> Result<Speech, TtsError> {
+        match crate::onecore::synthesize(self.voice.as_deref(), text, self.speed) {
+            Ok(Some(speech)) => return Ok(speech),
+            // Not a OneCore voice: SAPI may have it.
+            Ok(None) => {}
+            Err(e) => tracing::warn!("the Windows OneCore voice failed, trying SAPI: {e}"),
+        }
+        self.say_sapi(text)
+    }
+
     /// One SAPI run into a temporary file, decoded. The text goes in a file and the options in
     /// environment variables of a fixed script; nothing is spliced into the script.
-    fn say(&self, text: &str) -> Result<Speech, TtsError> {
+    fn say_sapi(&self, text: &str) -> Result<Speech, TtsError> {
         use std::os::windows::process::CommandExt;
         // CREATE_NO_WINDOW: no console window flashes up.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -331,6 +343,41 @@ mod tests {
         assert_eq!(dd + 2, strs.len());
         let no_voice = SystemTts::new(Some("  ".into()), 1.0).args(std::path::Path::new("o"), "hi");
         assert_ne!(no_voice[0], std::ffi::OsString::from("-v"));
+    }
+
+    /// Runs on the Windows CI runner: SAPI's list is well formed even when it is empty, and a
+    /// listed voice writes a WAV with sound in it (no speaker is involved).
+    #[cfg(windows)]
+    #[test]
+    fn sapi_lists_its_voices_and_one_writes_sound() {
+        let list = crate::routed::installed_sapi_voices();
+        println!(
+            "CI-FACT: SAPI voices ({}): {}",
+            list.len(),
+            list.iter()
+                .map(|v| format!("{} [{}]", v.name, v.locale))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for v in &list {
+            assert!(!v.name.is_empty());
+            assert!(!v.locale.contains('-'), "{v:?}");
+        }
+        let Some(first) = list.first() else {
+            println!("CI-FACT: SAPI speech not checked: no SAPI voice installed");
+            return;
+        };
+        let speech = SystemTts::new(Some(first.name.clone()), 1.0)
+            .say_sapi("Hello from Emily.")
+            .expect("SAPI speaks");
+        println!(
+            "CI-FACT: SAPI voice {} wrote {} samples",
+            first.name,
+            speech.samples.len()
+        );
+        assert_eq!(speech.sample_rate, 22_050);
+        assert!(speech.samples.len() > 4_000, "{}", speech.samples.len());
+        assert!(speech.samples.iter().any(|s| s.abs() > 0.01), "silent");
     }
 
     #[test]

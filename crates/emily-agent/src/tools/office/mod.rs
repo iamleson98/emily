@@ -12,6 +12,9 @@
 pub mod calc;
 pub mod docx;
 pub mod read;
+// Used by `read_doc` where there is no `textutil`; tested everywhere.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) mod rtf;
 pub mod theme;
 pub mod xlsx;
 
@@ -578,13 +581,14 @@ mod conversation_tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("already exists"), "{e}");
-        // Off limits stays off limits, and so does leaving the folder with `..`.
-        for bad in [
-            "~/Library/x.docx",
-            "~/.ssh/x.docx",
-            "../x.docx",
-            "/tmp/x.docx",
-        ] {
+        // Off limits stays off limits, and so does leaving the folder with `..`. (The system's
+        // own folder in the home folder is `~/Library` on macOS, `~/AppData` on Windows.)
+        let system_folder = if cfg!(windows) {
+            "~/AppData/x.docx"
+        } else {
+            "~/Library/x.docx"
+        };
+        for bad in [system_folder, "~/.ssh/x.docx", "../x.docx", "/tmp/x.docx"] {
             assert!(
                 MakeDocx(Some(f.ops.clone()))
                     .call(cv(bad), &ctx(&f, 5))

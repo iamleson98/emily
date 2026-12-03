@@ -300,6 +300,8 @@ pub struct Backend {
     downloading: Arc<AtomicBool>,
     /// The step the next Setup window should open at (from "Teach Emily my voice again").
     start_at: Mutex<Option<String>>,
+    /// The smoke check: the start-at-login state is neither read nor changed.
+    isolated: bool,
 }
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -324,7 +326,21 @@ impl Backend {
             microsoft_url: Arc::new(Mutex::new(None)),
             downloading: Arc::new(AtomicBool::new(false)),
             start_at: Mutex::new(None),
+            isolated: false,
         }
+    }
+
+    /// For the smoke check (`emily run --smoke`): leave the real start-at-login state alone
+    /// (it reads as off and cannot be changed).
+    #[must_use]
+    pub fn isolated(mut self) -> Self {
+        self.isolated = true;
+        self
+    }
+
+    /// Emily starts at login (always off for an isolated backend).
+    fn login_on(&self) -> bool {
+        !self.isolated && login_item::is_enabled()
     }
 
     /// At start-up: when Emily cannot work yet (no key, or models missing) and the user has
@@ -487,15 +503,9 @@ impl Backend {
     }
 
     fn open_link(&self, link: Link) {
-        let url = match link {
-            Link::MicrosoftDevice => locked(&self.microsoft_url).clone(),
-            other => other.fixed_url().map(str::to_owned),
-        };
-        match url {
-            Some(url) if url.starts_with("https://") => {
-                platform::open_detached(Path::new(&url), false);
-            }
-            _ => tracing::warn!("no page to open for {link:?}"),
+        match link_target(link, locked(&self.microsoft_url).as_deref()) {
+            Some(url) => platform::open_detached(Path::new(&url), false),
+            None => tracing::warn!("no page to open for {link:?}"),
         }
     }
 
@@ -523,7 +533,7 @@ impl Backend {
         let progress = self.progress();
         let facts = Facts {
             has_voice: Self::voice_saved(),
-            login_on: login_item::is_enabled(),
+            login_on: self.login_on(),
             signed_in: cfg!(windows)
                 && emily_agent::tools::msgraph::auth::saved_refresh_token()
                     .ok()
@@ -608,7 +618,7 @@ impl Backend {
             providers,
             search_keys,
             wake_phrase: crate::tray::title_case(&cfg.assistant.wake_phrase),
-            login_on: login_item::is_enabled(),
+            login_on: self.login_on(),
             has_voice: Self::voice_saved(),
             config_path: self.config_path.display().to_string(),
             windows: cfg!(windows),
@@ -862,6 +872,13 @@ impl Backend {
     // ----- login item, settings -----
 
     fn set_login(&self, emit: Emitter, on: bool) {
+        if self.isolated {
+            emit.send(GuiEvent::LoginResult {
+                outcome: Outcome::failure("Not changed in this check run."),
+                on: false,
+            });
+            return;
+        }
         self.rt.spawn_blocking(move || {
             let outcome = match login_item::set_enabled(on) {
                 Ok(()) => Outcome::done(),
@@ -931,6 +948,17 @@ fn plugin_infos(cfg: &Config) -> Vec<PluginInfo> {
                 .unwrap_or_default(),
         })
         .collect()
+}
+
+/// What to open for `link`: its fixed address, or the Microsoft sign-in page Emily was given
+/// (`microsoft`), which must be a web page.
+fn link_target(link: Link, microsoft: Option<&str>) -> Option<String> {
+    match link {
+        Link::MicrosoftDevice => microsoft
+            .filter(|url| url.starts_with("https://"))
+            .map(str::to_owned),
+        other => other.fixed_url().map(str::to_owned),
+    }
 }
 
 fn keystore_name() -> &'static str {
@@ -1490,6 +1518,24 @@ mod tests {
             Some("openai/gpt-oss-120b")
         );
         assert_eq!(test_model(&cfg, "xai"), None);
+    }
+
+    #[test]
+    fn links_open_their_fixed_page_and_only_a_web_sign_in_page() {
+        assert_eq!(
+            link_target(Link::MicrophoneSettings, None).as_deref(),
+            Some("ms-settings:privacy-microphone")
+        );
+        assert_eq!(
+            link_target(
+                Link::MicrosoftDevice,
+                Some("https://microsoft.com/devicelogin")
+            )
+            .as_deref(),
+            Some("https://microsoft.com/devicelogin")
+        );
+        assert_eq!(link_target(Link::MicrosoftDevice, Some("file:///x")), None);
+        assert_eq!(link_target(Link::MicrosoftDevice, None), None);
     }
 
     #[test]

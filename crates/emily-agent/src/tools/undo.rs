@@ -12,8 +12,8 @@
 //!   it since, the undo says so and does nothing.
 //! - Inside the workspace an undo happens at once. Anywhere else it is a change like any other:
 //!   it is staged and made after the user's yes (and goes through the same path checks).
-//! - A deleted file is put back from the Trash when its place there is known. Otherwise the
-//!   answer says it is in the Trash.
+//! - A deleted file is put back from the Trash (Windows: the Recycle Bin) when its place there
+//!   is known. Otherwise the answer says it is in the Trash, and never that it was put back.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use super::file_ops::{EDIT_LOCK, FileOps, Mode, change_file, resolve_user_path};
 use super::files::write_atomic;
+use super::platform_paths::{put_back_name, trash_name};
 use super::{Tool, ToolContext, opt_str_field};
 use crate::confirm::PendingAction;
 use crate::error::AgentError;
@@ -51,6 +52,18 @@ pub(crate) fn content_hash(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+/// Where a deleted file went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TrashPlace {
+    /// A real path to move it back from (macOS: its place in `~/.Trash`).
+    // Elsewhere only the tests' fake bins make one (computer care, which does too, is macOS only).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Path(PathBuf),
+    /// Windows and Linux: the id of its item in the bin (see [`super::recycle_bin`]).
+    #[cfg(not(target_os = "macos"))]
+    BinItem(std::ffi::OsString),
+}
+
 /// What changed, and what is needed to take it back.
 #[derive(Debug, Clone)]
 pub(crate) enum UndoKind {
@@ -63,7 +76,7 @@ pub(crate) enum UndoKind {
     /// A file or folder was moved from `from` to the entry's path.
     Moved { from: PathBuf },
     /// The entry's path was moved to the Trash; `trashed` is where it went, when known.
-    Trashed { trashed: Option<PathBuf> },
+    Trashed { trashed: Option<TrashPlace> },
     /// Folders were created (the entry's path is the deepest one); top first.
     Folders { created: Vec<PathBuf> },
 }
@@ -237,7 +250,7 @@ impl UndoJournal {
         });
     }
 
-    pub(crate) fn record_trash(&self, path: &Path, trashed: Option<PathBuf>, label: &str) {
+    pub(crate) fn record_trash(&self, path: &Path, trashed: Option<TrashPlace>, label: &str) {
         self.push(UndoEntry {
             id: 0,
             kind: UndoKind::Trashed { trashed },
@@ -252,10 +265,12 @@ impl UndoJournal {
     /// Like [`UndoJournal::record_trash`], for what computer care moved to the Trash (an app and
     /// its leftovers, Xcode archives). Their places (`/Applications`, `~/Library`) are off limits to the file tools, so
     /// the undo of such an entry is checked by [`UndoRun::check`] in its own way.
+    // Computer care is macOS only until Batch 3 of the Windows plan.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn record_care_trash(
         &self,
         path: &Path,
-        trashed: Option<PathBuf>,
+        trashed: Option<TrashPlace>,
         label: &str,
         group: u64,
         what: &'static str,
@@ -272,6 +287,7 @@ impl UndoJournal {
     }
 
     /// A number for entries that are undone together.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn new_group(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
@@ -515,8 +531,13 @@ fn undo_blocking(
                 .path
                 .file_name()
                 .map_or_else(|| label.clone(), |n| n.to_string_lossy().into_owned());
+            let bin = trash_name();
+            let look = format!(
+                "It should still be in the {bin}, named {name}: open the {bin} and choose {}",
+                put_back_name()
+            );
             match trashed {
-                Some(t) if t.symlink_metadata().is_ok() => {
+                Some(TrashPlace::Path(t)) if t.symlink_metadata().is_ok() => {
                     if let Some(parent) = entry.path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
@@ -532,16 +553,23 @@ fn undo_blocking(
                     } else {
                         ""
                     };
-                    Ok(format!("put {label} back from the Trash{again}"))
+                    Ok(format!("put {label} back from the {bin}{again}"))
                 }
                 // It was there once and is gone: the Trash was emptied, or it was put back.
-                Some(_) => Ok(format!(
-                    "I cannot put {label} back: it is no longer in the Trash where I put it"
+                Some(TrashPlace::Path(_)) => Ok(format!(
+                    "I cannot put {label} back: it is no longer in the {bin} where I put it"
                 )),
+                #[cfg(not(target_os = "macos"))]
+                Some(TrashPlace::BinItem(id)) => restore_from_bin(id, entry, &name),
                 // Nothing more can be done by code: say where to look, and drop the entry.
+                None if cfg!(target_os = "macos") => {
+                    Ok(format!("I could not put {label} back myself. {look}"))
+                }
+                // Outside macOS: it was never confirmed in the bin.
                 None => Ok(format!(
-                    "I could not put {label} back myself. It should still be in the Trash, \
-                     named {name}: open the Trash and choose Put Back"
+                    "I could not put {label} back myself: I could not confirm that it went to \
+                     the {bin}. If it is there, open the {bin} and choose {} on {name}",
+                    put_back_name()
                 )),
             }
         }
@@ -559,6 +587,39 @@ fn undo_blocking(
             }
             Ok(format!("removed the folder {label}, which I made"))
         }
+    }
+}
+
+/// Puts the bin item `id` back at the entry's path (Windows, Linux). Says it was put back
+/// only when the file is at its old place afterwards.
+#[cfg(not(target_os = "macos"))]
+fn restore_from_bin(
+    id: &std::ffi::OsString,
+    entry: &UndoEntry,
+    name: &str,
+) -> Result<String, AgentError> {
+    use super::recycle_bin::{Restore, restore};
+    let (label, bin) = (&entry.label, trash_name());
+    let look = format!(
+        "If it is still there, open the {bin} and choose {} on {name}",
+        put_back_name()
+    );
+    match restore(id, &entry.path) {
+        Ok(Restore::Done) if entry.path.symlink_metadata().is_ok() => {
+            Ok(format!("put {label} back from the {bin}"))
+        }
+        Ok(Restore::Done) => Err(err(format!(
+            "the {bin} did not put {label} back where it was. {look}"
+        ))),
+        Ok(Restore::NotInBin) => Ok(format!(
+            "I cannot put {label} back: I did not find it in the {bin} any more. {look}"
+        )),
+        Ok(Restore::Occupied) => Err(err(
+            "something exists at the old place now, so I did not put it back",
+        )),
+        Err(e) => Err(err(format!(
+            "I could not put {label} back from the {bin} ({e}). {look}"
+        ))),
     }
 }
 
@@ -633,6 +694,7 @@ impl Tool for UndoChange {
         }
         // Trust mode: reaching beyond the workspace needs no yes either (the originals are in
         // the journal and the Trash).
+        let from_bin = format!("put it back from the {}", trash_name());
         if all_inside || ctx.trust() == super::trust::Trust::On {
             let mut done = Vec::new();
             for run in runs {
@@ -652,7 +714,7 @@ impl Tool for UndoChange {
                     } => "put the earlier text back",
                     UndoKind::Content { before: None, .. } => "remove the file I created",
                     UndoKind::Moved { .. } => "move it back",
-                    UndoKind::Trashed { .. } => "put it back from the Trash",
+                    UndoKind::Trashed { .. } => from_bin.as_str(),
                     UndoKind::Folders { .. } => "remove the folder I made",
                 }
             );
@@ -813,11 +875,14 @@ mod tests {
     fn an_item_that_left_the_trash_is_not_promised_to_be_there() {
         use super::super::file_ops::FileEnv;
         let tmp = TempDir::new("undo-emptied");
-        let root = tmp.path().canonicalize().unwrap();
+        let root = super::super::platform_paths::canonicalize(tmp.path()).unwrap();
         let env = FileEnv::new(&root, &[], root.join("backups"));
+        let bin = trash_name();
         let entry = |trashed: Option<PathBuf>| UndoEntry {
             id: 1,
-            kind: UndoKind::Trashed { trashed },
+            kind: UndoKind::Trashed {
+                trashed: trashed.map(TrashPlace::Path),
+            },
             path: root.join("Slack.app"),
             label: "Slack".into(),
             what: "uninstall",
@@ -828,18 +893,20 @@ mod tests {
         let said = undo_blocking(&env, &entry(Some(root.join("Trash/gone"))), false).unwrap();
         assert_eq!(
             said,
-            "I cannot put Slack back: it is no longer in the Trash where I put it"
+            format!("I cannot put Slack back: it is no longer in the {bin} where I put it")
         );
         // Nobody knows where it went: say where to look.
         let said = undo_blocking(&env, &entry(None), false).unwrap();
-        assert!(
-            said.contains("It should still be in the Trash, named Slack.app"),
-            "{said}"
-        );
+        let look = if cfg!(target_os = "macos") {
+            format!("It should still be in the {bin}, named Slack.app")
+        } else {
+            format!("I could not confirm that it went to the {bin}")
+        };
+        assert!(said.contains(&look), "{said}");
         // Still there: put back.
         std::fs::create_dir_all(root.join("Trash/here")).unwrap();
         let said = undo_blocking(&env, &entry(Some(root.join("Trash/here"))), false).unwrap();
-        assert_eq!(said, "put Slack back from the Trash");
+        assert_eq!(said, format!("put Slack back from the {bin}"));
         assert!(root.join("Slack.app").exists());
         // A launch agent is only read at login.
         std::fs::create_dir_all(root.join("Trash/agent")).unwrap();
@@ -849,7 +916,9 @@ mod tests {
         let said = undo_blocking(&env, &agent, false).unwrap();
         assert_eq!(
             said,
-            "put Slack leftover LaunchAgents/x.plist back from the Trash; it starts again at next login"
+            format!(
+                "put Slack leftover LaunchAgents/x.plist back from the {bin}; it starts again at next login"
+            )
         );
     }
 

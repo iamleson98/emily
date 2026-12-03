@@ -159,6 +159,31 @@ impl Gui {
         }
     }
 
+    /// The window of `kind` is open.
+    pub fn is_open(&self, kind: GuiKind, cx: &mut App) -> bool {
+        match kind {
+            GuiKind::Settings => self.settings.as_ref().is_some_and(|w| w.is_open(cx)),
+            GuiKind::Setup => self.setup.as_ref().is_some_and(|w| w.is_open(cx)),
+        }
+    }
+
+    /// Close the window of `kind` from the program's side (the smoke test does).
+    pub fn close_window(&mut self, kind: GuiKind, cx: &mut App) {
+        match kind {
+            GuiKind::Settings => {
+                if let Some(window) = self.settings.take() {
+                    window.close(cx);
+                }
+            }
+            GuiKind::Setup => {
+                if let Some(window) = self.setup.take() {
+                    window.close(cx);
+                }
+            }
+        }
+        self.backend.window_closed();
+    }
+
     /// Hand an event from the background work to the window of `kind` (ignored when closed).
     pub fn deliver(&mut self, kind: GuiKind, event: GuiEvent, cx: &mut App) {
         match kind {

@@ -69,7 +69,9 @@ pub fn parse(args: &[String]) -> Result<Job, String> {
     Ok(job)
 }
 
-#[cfg(test)]
+// The helper only runs on macOS, and these command lines use Unix absolute paths (`/t/out.pdf`
+// is not absolute on Windows).
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

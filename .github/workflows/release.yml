@@ -86,13 +86,27 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: C:\emily-target
+      # whisper.cpp for a fixed x86-64 level (AVX2, FMA, F16C, BMI2), not for this runner's
+      # processor. That excludes PCs without AVX2 (Intel before 2013, many Pentium/Celeron and
+      # Atom-class chips up to about 2021, AMD before about 2015): emily.exe checks at start
+      # (app/src/cpu.rs) and says so. whisper-rs-sys hands GGML_* variables to CMake and does
+      # not rebuild when they change: see the cache key.
+      GGML_NATIVE: "OFF"
+      GGML_SSE42: "ON"
+      GGML_AVX: "ON"
+      GGML_AVX2: "ON"
+      GGML_FMA: "ON"
+      GGML_F16C: "ON"
+      GGML_BMI2: "ON"
+      GGML_AVX512: "OFF"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> C:\\emily-target"
-          key: release
+          # whisper-rs-sys does not rebuild when the GGML_* flags change: a new key does.
+          key: release-ggml-portable-1
       - name: Version
         id: version
         shell: pwsh
@@ -110,6 +124,15 @@ jobs:
           foreach ($p in 'debug', 'release') { foreach ($s in 'deps', 'examples') { New-Item -ItemType Directory -Force "C:\emily-target\$p\$s" | Out-Null } }
       - name: Build emily.exe
         run: cargo build --release -p emily
+      - name: Check the whisper.cpp CPU flags
+        shell: bash
+        run: |
+          cache=$(ls -t $(find /c/emily-target/release/build -path "*whisper-rs-sys*" -name CMakeCache.txt) | head -1)
+          echo "CMake cache: $cache"
+          grep -E "^GGML_(NATIVE|AVX2|AVX512):" "$cache"
+          grep -q "^GGML_NATIVE:[A-Z]*=OFF" "$cache"
+          grep -q "^GGML_AVX512:[A-Z]*=OFF" "$cache"
+          grep -q "^GGML_AVX2:[A-Z]*=ON" "$cache"
       - name: Stage the files (exe, speech DLLs, Visual C++ runtime)
         shell: pwsh
         run: |

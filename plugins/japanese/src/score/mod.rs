@@ -7,7 +7,6 @@
 
 pub mod ctc;
 pub mod length;
-#[cfg(not(windows))]
 mod ort;
 pub mod pitch;
 
@@ -50,7 +49,6 @@ const BLANK: &str = "[PAD]";
 /// Unload after this long unused.
 const IDLE: Duration = Duration::from_secs(300);
 /// Threads for one attempt (an attempt takes well under 100 ms).
-#[cfg(not(windows))]
 const THREADS: i32 = 4;
 /// Shortest audio worth scoring (0.2 s at 16 kHz).
 const MIN_SAMPLES: usize = 3_200;
@@ -69,7 +67,6 @@ pub trait Checker: Send + Sync {
 
 /// The loaded model.
 struct Model {
-    #[cfg(not(windows))]
     session: ort::Session,
     vocab: usize,
     blank: usize,
@@ -94,32 +91,20 @@ impl Model {
             })
             .collect();
         kana.sort_unstable();
-        #[cfg(not(windows))]
-        {
-            let started = std::time::Instant::now();
-            let session =
-                ort::Session::load(&dir.join(MODEL_FILE), THREADS, "input_values", "logits")?;
-            tracing::info!(
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "Japanese scorer loaded"
-            );
-            Ok(Self {
-                session,
-                vocab: size,
-                blank,
-                kana,
-            })
-        }
-        #[cfg(windows)]
-        {
-            // TODO(windows): sherpa-onnx links ONNX Runtime dynamically there; load it from the
-            // DLL instead.
-            let _ = (size, blank, kana);
-            anyhow::bail!("pronunciation scoring is not built for Windows yet")
-        }
+        let started = std::time::Instant::now();
+        let session = ort::Session::load(&dir.join(MODEL_FILE), THREADS, "input_values", "logits")?;
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Japanese scorer loaded"
+        );
+        Ok(Self {
+            session,
+            vocab: size,
+            blank,
+            kana,
+        })
     }
 
-    #[cfg(not(windows))]
     fn logprobs(&self, audio: &[f32]) -> Result<ctc::LogProbs> {
         let mut x = normalise(audio);
         let (shape, logits) = self.session.run(&mut x)?;
@@ -133,11 +118,6 @@ impl Model {
         Ok(ctc::LogProbs::from_logits(
             &logits, vocab, self.blank, &self.kana,
         ))
-    }
-
-    #[cfg(windows)]
-    fn logprobs(&self, _audio: &[f32]) -> Result<ctc::LogProbs> {
-        anyhow::bail!("pronunciation scoring is not built for Windows yet")
     }
 }
 
@@ -241,7 +221,7 @@ impl Checker for Scorer {
     }
 
     fn available(&self) -> bool {
-        !cfg!(windows) && self.dir.join(MODEL_FILE).is_file() && self.dir.join(VOCAB_FILE).is_file()
+        self.dir.join(MODEL_FILE).is_file() && self.dir.join(VOCAB_FILE).is_file()
     }
 }
 
