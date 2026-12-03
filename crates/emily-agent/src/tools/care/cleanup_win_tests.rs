@@ -160,7 +160,7 @@ async fn clean_asks_first_and_deletes_only_after_the_yes() {
     let out = tool(&fx)
         .call(
             json!({"action": "clean", "ids": ["user_temp", "crash_dumps", "browser_caches", "app_caches", "dev_caches", "old_logs"]}),
-            &ctx(&fx, 1),
+            &ctx(&fx, 0),
         )
         .await
         .unwrap();
@@ -264,7 +264,7 @@ async fn emptying_the_recycle_bin_says_it_cannot_be_undone_and_takes_only_what_w
     tool(&fx)
         .call(
             json!({"action": "clean", "ids": ["recycle_bin"]}),
-            &ctx(&fx, 1),
+            &ctx(&fx, 0),
         )
         .await
         .unwrap();
@@ -319,7 +319,7 @@ async fn old_downloads_go_to_the_recycle_bin_with_undo() {
     tool(&fx)
         .call(
             json!({"action": "clean", "ids": ["old_downloads"]}),
-            &ctx(&fx, 1),
+            &ctx(&fx, 0),
         )
         .await
         .unwrap();
@@ -425,7 +425,7 @@ async fn scoop_and_docker_run_their_own_commands_after_the_yes() {
     tool(&fx)
         .call(
             json!({"action": "clean", "ids": ["scoop", "docker"]}),
-            &ctx(&fx, 1),
+            &ctx(&fx, 0),
         )
         .await
         .unwrap();

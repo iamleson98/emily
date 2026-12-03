@@ -62,6 +62,8 @@ pub fn blurb(pack: &str) -> &'static str {
         FILES_ADMIN => "delete_file, move_file, make_folder, undo_change",
         OFFICE => "make_docx, make_xlsx, make_pdf: whole document, one call",
         FINANCE => "stocks, exchange rates",
+        // Windows has no Messages.
+        APPS if cfg!(windows) => "reminders, calendar, notes, contacts, mail",
         APPS => "reminders, calendar, notes, contacts, mail, messages",
         COMPUTER => "disk_usage, cleanup, download, uninstall_app",
         _ => "",

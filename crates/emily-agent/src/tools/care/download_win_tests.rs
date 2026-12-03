@@ -80,7 +80,7 @@ fn downloads(fx: &Fx) -> Vec<String> {
 /// Download `path` from the server after the user's yes.
 async fn fetch(fx: &Fx, addr: SocketAddr, path: &str) {
     let out = tool(fx)
-        .call(json!({"url": format!("http://{addr}{path}")}), &ctx(fx, 1))
+        .call(json!({"url": format!("http://{addr}{path}")}), &ctx(fx, 0))
         .await
         .unwrap();
     assert!(staged(&out), "{out}");
@@ -98,7 +98,7 @@ async fn a_download_asks_first_and_gets_the_mark_of_the_web() {
     let out = tool(&fx)
         .call(
             json!({"url": format!("http://{addr}/files/setup.exe?token=secret")}),
-            &ctx(&fx, 1),
+            &ctx(&fx, 0),
         )
         .await
         .unwrap();
@@ -176,7 +176,7 @@ async fn appdata_is_never_a_download_folder() {
     let err = tool(&fx)
         .call(
             json!({"url": format!("http://{addr}/a.bin"), "folder": "~/AppData/Roaming"}),
-            &ctx(&fx, 1),
+            &ctx(&fx, 0),
         )
         .await
         .unwrap_err();
@@ -184,7 +184,7 @@ async fn appdata_is_never_a_download_folder() {
     let err = tool(&fx)
         .call(
             json!({"url": format!("http://{addr}/a.bin"), "folder": "~\\AppData\\Local"}),
-            &ctx(&fx, 1),
+            &ctx(&fx, 0),
         )
         .await
         .unwrap_err();

@@ -394,7 +394,9 @@ pub(crate) fn care_tools(ops: &FileOps, jobs: JobRegistry) -> Vec<Arc<dyn Tool>>
 pub struct Drive {
     /// `D:\`.
     pub name: String,
+    /// Free bytes.
     pub free: u64,
+    /// All its bytes.
     pub total: u64,
 }
 

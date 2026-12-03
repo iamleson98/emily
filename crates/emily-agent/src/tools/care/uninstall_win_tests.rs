@@ -370,7 +370,7 @@ async fn removing_asks_first_runs_the_uninstaller_checks_it_is_gone_then_moves_l
     let (_, exe) = installed(&fx);
     uninstaller(&fx, &exe, 0, true);
     let out = tool(&fx)
-        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 1))
+        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 0))
         .await
         .unwrap();
     assert!(staged(&out), "{out}");
@@ -406,7 +406,7 @@ async fn an_uninstall_that_leaves_the_program_listed_touches_nothing_else() {
     // The uninstaller ends, but the program is still there (cancelled in its own window).
     uninstaller(&fx, &exe, 0, false);
     tool(&fx)
-        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 1))
+        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 0))
         .await
         .unwrap();
     let Resolution::Ran(said) = say(&fx, 1, "yes").await else {
@@ -427,7 +427,7 @@ async fn when_windows_wants_administrator_rights_nothing_is_raised() {
     let (_, exe) = installed(&fx);
     uninstaller(&fx, &exe, 740, false);
     tool(&fx)
-        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 1))
+        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 0))
         .await
         .unwrap();
     let Resolution::Ran(said) = say(&fx, 1, "yes").await else {
@@ -453,7 +453,7 @@ async fn a_program_installed_for_everyone_is_handed_to_settings() {
         ..tool(&fx)
     };
     let err = t
-        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 1))
+        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 0))
         .await
         .unwrap_err();
     assert!(
@@ -482,7 +482,7 @@ async fn a_running_program_or_unknown_processes_stop_it() {
         name: "tool.exe".into(),
     }]);
     let err = tool(&fx)
-        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 1))
+        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 0))
         .await
         .unwrap_err();
     assert!(
@@ -496,13 +496,13 @@ async fn a_running_program_or_unknown_processes_stop_it() {
     }]);
     assert!(
         tool(&fx)
-            .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 1))
+            .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 0))
             .await
             .is_err()
     );
     *fx.procs.lock().unwrap() = None;
     let err = tool(&fx)
-        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 1))
+        .call(json!({"action": "remove", "name": NAME}), &ctx(&fx, 0))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("so I will not go on"), "{err}");
@@ -522,7 +522,7 @@ async fn emily_and_a_sub_agent_are_refused() {
         &[],
     );
     let err = tool(&fx)
-        .call(json!({"action": "remove", "name": "Emily"}), &ctx(&fx, 1))
+        .call(json!({"action": "remove", "name": "Emily"}), &ctx(&fx, 0))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("That is me"), "{err}");
