@@ -6,6 +6,12 @@
 //! written to `<name>.emily-download`, never over an existing file, renamed when complete, marked as
 //! downloaded from the internet (quarantine) so macOS checks it before it runs, and never opened
 //! or run. A cancelled or failed transfer leaves no part file behind.
+//!
+//! Windows: the finished file gets the Mark of the Web (`Zone.Identifier`, the internet zone,
+//! with the address it came from) so SmartScreen and Office check it, and Emily's part files are
+//! marked with a stream of their own (see `mark_win`); a drive without streams still gets the
+//! file, and the answer says it could not be marked. File names a device would take (`CON`,
+//! `aux.zip`) or that end in a dot are made safe.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,6 +46,12 @@ const SPOKEN_NAME: usize = 60;
 /// Free space that must remain after the download.
 const SPACE_MARGIN: u64 = 1_000_000_000;
 const MAX_REDIRECTS: usize = 5;
+/// What Emily says she is to a server.
+const USER_AGENT: &str = if cfg!(windows) {
+    "Mozilla/5.0 (Windows NT 10.0) Emily/0.1"
+} else {
+    "Mozilla/5.0 (Macintosh) Emily/0.1"
+};
 /// Longest wait for the server to answer a request or send the next piece.
 const STALL: Duration = Duration::from_secs(60);
 /// Longest file name kept, in bytes.
@@ -99,7 +111,7 @@ async fn request(
         let mut headers = HeaderMap::new();
         headers.insert(
             reqwest::header::USER_AGENT,
-            HeaderValue::from_static("Mozilla/5.0 (Macintosh) Emily/0.1"),
+            HeaderValue::from_static(USER_AGENT),
         );
         // The size must be the file's own, not a compressed copy.
         headers.insert(
@@ -265,6 +277,8 @@ pub(super) fn clean_file_name(raw: &str) -> String {
         .map(|c| if matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
         .collect();
     let kept = kept.trim().trim_start_matches('.').trim().to_owned();
+    #[cfg(windows)]
+    let kept = windows_safe_name(kept);
     if kept.is_empty() {
         return "download".into();
     }
@@ -281,6 +295,33 @@ pub(super) fn clean_file_name(raw: &str) -> String {
         cut -= 1;
     }
     format!("{}{ext}", stem[..cut].trim_end())
+}
+
+/// Windows: no name a device would take (`CON`, `nul.txt`, `COM1.zip`): such a name gets a `_`
+/// in front; no dot or space at the end (Windows would drop it).
+#[cfg(any(windows, test))]
+fn windows_safe_name(name: String) -> String {
+    const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
+    let name = name.trim_end_matches(['.', ' ']).to_owned();
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_lowercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|rest| {
+            rest.chars().count() == 1
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '\u{b9}' | '\u{b2}' | '\u{b3}'))
+        })
+    };
+    if DEVICES.contains(&stem.as_str()) || numbered("com") || numbered("lpt") {
+        format!("_{name}")
+    } else {
+        name
+    }
 }
 
 /// `name`, or `name (2)`, `name (3)`... with the extension kept at the end.
@@ -314,6 +355,7 @@ impl Drop for PartFile {
 /// The ending of the file a download is written to until it is complete.
 const PART_SUFFIX: &str = ".emily-download";
 /// The extended attribute that marks a part file as Emily's.
+#[cfg(target_os = "macos")]
 const PART_MARK: &str = "ai.emily.partial";
 
 impl Transfer {
@@ -341,25 +383,76 @@ impl Transfer {
             if !(stale && ours) {
                 continue;
             }
-            let marked = self
-                .care
-                .exec(
-                    "xattr",
-                    &["-p", PART_MARK, &path.to_string_lossy()],
-                    Duration::from_secs(5),
-                )
-                .await
-                .is_ok_and(|out| out.ok);
-            if marked {
+            if self.is_marked_part(&path).await {
                 let _ = std::fs::remove_file(&path);
             }
         }
     }
 }
 
+impl Transfer {
+    /// Whether a part file carries Emily's mark (macOS: the extended attribute, read with
+    /// `xattr`; without it nothing can be checked, so nothing counts as hers).
+    #[cfg(target_os = "macos")]
+    async fn is_marked_part(&self, path: &Path) -> bool {
+        self.care
+            .exec(
+                "xattr",
+                &["-p", PART_MARK, &path.to_string_lossy()],
+                Duration::from_secs(5),
+            )
+            .await
+            .is_ok_and(|out| out.ok)
+    }
+
+    /// Whether a part file carries Emily's mark (Windows: her stream).
+    #[cfg(windows)]
+    async fn is_marked_part(&self, path: &Path) -> bool {
+        super::mark_win::is_part(path)
+    }
+
+    /// Mark a new part file as Emily's, so a later sweep knows it is.
+    #[cfg(target_os = "macos")]
+    async fn mark_part(&self, path: &Path) {
+        let _ = self
+            .care
+            .exec(
+                "xattr",
+                &["-w", PART_MARK, "1", &path.to_string_lossy()],
+                Duration::from_secs(5),
+            )
+            .await;
+    }
+
+    /// Mark a new part file as Emily's, so a later sweep knows it is.
+    #[cfg(windows)]
+    async fn mark_part(&self, path: &Path) {
+        super::mark_win::mark_part(path);
+    }
+
+    /// Mark the finished file as downloaded from the internet, and note where it came from.
+    /// Whether the mark is set.
+    #[cfg(target_os = "macos")]
+    async fn mark_downloaded(&self, path: &Path, from: &reqwest::Url) -> bool {
+        let marked = self.quarantine(path).await;
+        self.note_origin(path, from).await;
+        marked
+    }
+
+    /// Mark the finished file as downloaded from the internet (the Mark of the Web, which
+    /// names where it came from). Whether the mark is set.
+    #[cfg(windows)]
+    async fn mark_downloaded(&self, path: &Path, from: &reqwest::Url) -> bool {
+        // The file shares its streams with the part file it was linked from.
+        super::mark_win::unmark_part(path);
+        super::mark_win::mark_from_internet(path, from)
+    }
+}
+
 /// A binary property list holding an array with one string, which is how Finder keeps
 /// `kMDItemWhereFroms` (an XML one is not shown in Get Info). `None` for an address that is not
 /// plain ASCII or is too long for this small writer.
+#[cfg(target_os = "macos")]
 fn where_from_bplist(url: &str) -> Option<Vec<u8>> {
     let text = url.as_bytes();
     if !url.is_ascii() || text.len() > 60_000 {
@@ -491,14 +584,7 @@ impl Transfer {
             {
                 Ok(f) => {
                     // Mark it as Emily's, so a later sweep knows it is.
-                    let _ = self
-                        .care
-                        .exec(
-                            "xattr",
-                            &["-w", PART_MARK, "1", &path.to_string_lossy()],
-                            Duration::from_secs(5),
-                        )
-                        .await;
+                    self.mark_part(&path).await;
                     guard = Some(PartFile { path, armed: true });
                     file = Some(f);
                     break;
@@ -636,8 +722,7 @@ impl Transfer {
         // The part file has done its job: the link is the file now.
         std::fs::remove_file(&guard.path).ok();
         guard.armed = false;
-        let marked = self.quarantine(&final_path).await;
-        self.note_origin(&final_path, &final_url).await;
+        let marked = self.mark_downloaded(&final_path, &final_url).await;
         Ok((final_path, total, marked))
     }
 
@@ -656,6 +741,7 @@ impl Transfer {
 
     /// Record where the file came from (`kMDItemWhereFroms`, shown in Finder's Get Info). The
     /// address is kept without its query and fragment, which may hold a secret.
+    #[cfg(target_os = "macos")]
     async fn note_origin(&self, path: &Path, from: &reqwest::Url) {
         let mut shown = from.clone();
         shown.set_query(None);
@@ -677,6 +763,7 @@ impl Transfer {
     }
 
     /// Set `com.apple.quarantine`, so Gatekeeper checks the file before it first runs.
+    #[cfg(target_os = "macos")]
     async fn quarantine(&self, path: &Path) -> bool {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -742,8 +829,10 @@ impl Download {
             None => home.join("Downloads"),
             Some(text) => {
                 let rest = text.strip_prefix('~').unwrap_or(text);
-                if text.starts_with('/') {
+                if Path::new(text).is_absolute() {
                     PathBuf::from(text)
+                } else if cfg!(windows) {
+                    home.join(rest.trim_start_matches(['/', '\\']))
                 } else {
                     home.join(rest.trim_start_matches('/'))
                 }
@@ -755,7 +844,7 @@ impl Download {
         {
             return Err(AgentError::tool("that folder is not allowed"));
         }
-        let full = match wanted.canonicalize() {
+        let full = match crate::tools::platform_paths::canonicalize(&wanted) {
             Ok(full) => full,
             // The default folder is made when the download starts.
             Err(_) if folder.is_none() => return Ok(wanted),
@@ -772,10 +861,12 @@ impl Download {
                 "downloads can only go to a folder under your home folder",
             ));
         };
-        if protected_by_name(rel, false) || !full.is_dir() {
-            return Err(AgentError::tool(
-                "that folder is not allowed: not ~/Library, ~/Applications or a folder starting with a dot",
-            ));
+        if protected_by_name(rel, crate::tools::platform_paths::WINDOWS) || !full.is_dir() {
+            return Err(AgentError::tool(if cfg!(windows) {
+                "that folder is not allowed: not ~/AppData or a folder starting with a dot"
+            } else {
+                "that folder is not allowed: not ~/Library, ~/Applications or a folder starting with a dot"
+            }));
         }
         Ok(full)
     }
@@ -794,12 +885,17 @@ impl Tool for Download {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "download".into(),
-            description: "Download a file from an https link into ~/Downloads (or folder, under \
-                          ~). Always asks the user first with the name, size and source, then \
-                          runs in the background; never opens or runs the file. sha256: a \
-                          checksum the user gave, checked after. Installing an app: use brew \
-                          install --cask with run_command instead."
-                .into(),
+            description: format!(
+                "Download a file from an https link into ~/Downloads (or folder, under ~). \
+                 Always asks the user first with the name, size and source, then runs in the \
+                 background; never opens or runs the file. sha256: a checksum the user gave, \
+                 checked after. Installing an app: use {} with run_command instead.",
+                if cfg!(windows) {
+                    "winget install"
+                } else {
+                    "brew install --cask"
+                }
+            ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -913,9 +1009,7 @@ impl Tool for Download {
             if !existed {
                 std::fs::create_dir_all(&transfer.dir)?;
             }
-            let now = transfer
-                .dir
-                .canonicalize()
+            let now = crate::tools::platform_paths::canonicalize(&transfer.dir)
                 .map_err(|_| AgentError::tool("the download folder changed since I asked"))?;
             if now != transfer.dir || !now.starts_with(&home) {
                 return Err(AgentError::tool(
@@ -936,6 +1030,29 @@ impl Tool for Download {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "download_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "download_win_tests.rs"]
+mod win_tests;
+
+#[cfg(test)]
+mod name_tests {
+    use super::windows_safe_name;
+
+    #[test]
+    fn names_a_windows_device_would_take_are_made_safe() {
+        let safe = |n: &str| windows_safe_name(n.to_owned());
+        assert_eq!(safe("CON"), "_CON");
+        assert_eq!(safe("nul.txt"), "_nul.txt");
+        assert_eq!(safe("Aux.tar.gz"), "_Aux.tar.gz");
+        assert_eq!(safe("com1.zip"), "_com1.zip");
+        assert_eq!(safe("LPT9"), "_LPT9");
+        assert_eq!(safe("report.pdf."), "report.pdf");
+        assert_eq!(safe("console.zip"), "console.zip");
+        assert_eq!(safe("com10.zip"), "com10.zip");
+        assert_eq!(safe("setup.exe"), "setup.exe");
+    }
+}

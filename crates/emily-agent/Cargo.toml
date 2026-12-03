@@ -37,12 +37,15 @@ quick-xml.workspace = true
 encoding_rs.workspace = true
 codepage.workspace = true
 
-# Windows: real paths without the verbatim prefix, and the Recycle Bin.
+# Windows: real paths without the verbatim prefix; computer care reads the programs list from
+# the registry and a file's id and link count (`tools/care/meta_win.rs`).
 [target.'cfg(windows)'.dependencies]
 dunce.workspace = true
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
-# Computer care (`tools/care`, macOS only for now) checks downloads against a SHA-256.
-[target.'cfg(target_os = "macos")'.dependencies]
+# Computer care (`tools/care`, macOS and Windows) checks downloads against a SHA-256.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
 sha2.workspace = true
 
 # Windows, Linux: the Recycle Bin (Trash) and PDF text (macOS uses PDFKit).

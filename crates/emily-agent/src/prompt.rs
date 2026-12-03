@@ -504,10 +504,18 @@ const TRASH_LINE: &str =
     "- delete_file moves to the Trash, and always asks the user first, with the size.\n";
 
 /// The `computer` pack guidance (shared by the prompt and the pack).
+#[cfg(not(windows))]
 const CARE_LINE: &str = "- For \"how much space\", call `disk_usage` and say its first sentence. Scan with `cleanup` only when\n  \
 asked to free space; clean only what the user agreed to. `cleanup`, `download` and `uninstall_app`\n  \
 always ask the user themselves: never ask first, never repeat the call. Install apps with\n  \
 `brew install --cask` in run_command.\n";
+
+/// The `computer` pack guidance (shared by the prompt and the pack).
+#[cfg(windows)]
+const CARE_LINE: &str = "- For \"how much space\", call `disk_usage` and say its first sentence. Scan with `cleanup` only when\n  \
+asked to free space; clean only what the user agreed to. `cleanup`, `download` and `uninstall_app`\n  \
+always ask the user themselves: never ask first, never repeat the call. Install apps with\n  \
+`winget install` in run_command.\n";
 
 /// The document makers of the `office` pack.
 const DOCUMENT_MAKERS: &[&str] = &["make_docx", "make_xlsx", "make_pdf"];
@@ -1114,6 +1122,29 @@ mod tests {
             assert!(!specs.is_empty(), "{pack}");
             let chars = spec_chars(&specs);
             assert!(chars < PACK_CHAR_BUDGET, "{pack}: {chars}");
+        }
+    }
+
+    /// Windows: the same four tools, with winget as the way to install apps.
+    #[cfg(windows)]
+    #[test]
+    fn the_computer_pack_stays_within_its_budget_on_windows() {
+        let cfg = Config::default();
+        let reg = full_registry(&cfg);
+        assert!(reg.get("cleanup").is_none());
+        let specs = reg.pack_specs("computer");
+        let names: Vec<&str> = specs.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["disk_usage", "cleanup", "download", "uninstall_app"]
+        );
+        let chars = spec_chars(&specs);
+        assert!(chars <= 2_600, "computer pack: {chars}");
+        let guidance = pack_guidance("computer", &specs);
+        assert!(guidance.contains("disk_usage") && guidance.contains("winget install"));
+        assert!(!guidance.contains("brew"));
+        for spec in &specs {
+            assert!(!spec.description.contains("brew"), "{}", spec.name);
         }
     }
 

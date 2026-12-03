@@ -3,8 +3,12 @@
 //! next to it (or, for `target`, the folder carries Cargo's `CACHEDIR.TAG`); a virtual
 //! environment also needs its own `pyvenv.cfg` and a lock or requirements file beside it,
 //! because without one it cannot be rebuilt.
+//!
+//! Windows adds .NET's `obj` and `bin`: `obj` only with a project file (`.csproj`, `.fsproj`,
+//! `.vbproj`) beside it and NuGet's own `project.assets.json` inside it; `bin` only next to such
+//! an `obj`. Projects are also looked for in `~\source` (Visual Studio's folder), never in
+//! `~\AppData`.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -19,9 +23,21 @@ const MAX_ENTRIES: usize = 500_000;
 /// Most entries one project's newest file is searched in.
 const MAX_PROJECT_ENTRIES: usize = 200_000;
 /// Folders (below home) where projects usually live.
+#[cfg(not(windows))]
 const SEARCH_FOLDERS: [&str; 5] = ["Documents", "Developer", "Projects", "code", "src"];
+/// Folders (below home) where projects usually live; `source` holds Visual Studio's `repos`.
+#[cfg(windows)]
+const SEARCH_FOLDERS: [&str; 6] = [
+    "Documents",
+    "Developer",
+    "Projects",
+    "code",
+    "src",
+    "source",
+];
 /// Names that are build output: left out of "when was this project last touched", and never
 /// searched for projects.
+#[cfg(not(windows))]
 const BUILD_NAMES: [&str; 8] = [
     "node_modules",
     "target",
@@ -32,6 +48,23 @@ const BUILD_NAMES: [&str; 8] = [
     ".venv",
     "venv",
 ];
+/// Names that are build output: left out of "when was this project last touched", and never
+/// searched for projects (with .NET's `bin` and `obj` on Windows).
+#[cfg(windows)]
+const BUILD_NAMES: [&str; 10] = [
+    "node_modules",
+    "target",
+    ".next",
+    "Pods",
+    ".gradle",
+    "build",
+    ".venv",
+    "venv",
+    "bin",
+    "obj",
+];
+/// The folder below home that holds apps' own data, never searched.
+const APP_DATA: &str = if cfg!(windows) { "AppData" } else { "Library" };
 
 /// One build folder that may go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +98,7 @@ pub(super) fn search_roots(home: &Path, project: Option<&Path>) -> Vec<PathBuf> 
     wanted.extend(SEARCH_FOLDERS.iter().map(|f| home.join(f)));
     let mut roots: Vec<PathBuf> = Vec::new();
     for path in wanted {
-        let Ok(canonical) = path.canonicalize() else {
+        let Ok(canonical) = crate::tools::platform_paths::canonicalize(&path) else {
             continue;
         };
         let Ok(rel) = canonical.strip_prefix(home) else {
@@ -74,7 +107,7 @@ pub(super) fn search_roots(home: &Path, project: Option<&Path>) -> Vec<PathBuf> 
         let hidden = rel
             .components()
             .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
-        let in_library = rel.starts_with("Library");
+        let in_library = rel.starts_with(APP_DATA);
         if canonical.is_dir() && !rel.as_os_str().is_empty() && !hidden && !in_library {
             roots.push(canonical);
         }
@@ -165,6 +198,10 @@ fn verdict(project: &Path, name: &str) -> Verdict {
         // A folder called `build` is often checked-in source: only CMake's own cache or the
         // project's `.gitignore` proves it is output.
         "build" => is_file(&dir.join("CMakeCache.txt")) || gitignore_lists(project, "build"),
+        #[cfg(windows)]
+        "obj" => dotnet_obj(project),
+        #[cfg(windows)]
+        "bin" => dotnet_obj(project),
         ".venv" | "venv" => {
             if !is_file(&dir.join("pyvenv.cfg")) {
                 return Verdict::No;
@@ -184,14 +221,29 @@ fn verdict(project: &Path, name: &str) -> Verdict {
     }
 }
 
+/// Whether `project` is a .NET project whose `obj` folder NuGet made: a project file beside it
+/// and `obj\project.assets.json` inside it.
+#[cfg(windows)]
+fn dotnet_obj(project: &Path) -> bool {
+    let has_project_file = std::fs::read_dir(project).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            [".csproj", ".fsproj", ".vbproj"]
+                .iter()
+                .any(|ext| name.ends_with(ext))
+                && is_file(&e.path())
+        })
+    });
+    has_project_file && is_file(&project.join("obj").join("project.assets.json"))
+}
+
 /// The newest time a build folder, or anything directly in it, was modified or changed (a
 /// changed time cannot be set back). `None` when it cannot be read or the walk was stopped.
 fn build_touched(build: &Path, limit: &Limit) -> Option<SystemTime> {
     let mut newest = SystemTime::UNIX_EPOCH;
     let mut fold = |meta: &std::fs::Metadata| {
-        let changed =
-            SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(meta.ctime()).unwrap_or(0));
-        for t in [meta.modified().ok(), Some(changed)].into_iter().flatten() {
+        let changed = super::meta::changed(meta);
+        for t in [meta.modified().ok(), changed].into_iter().flatten() {
             newest = newest.max(t);
         }
     };
@@ -313,7 +365,7 @@ pub(super) fn find(roots: Vec<PathBuf>, idle: Duration, now: SystemTime, limit: 
     found
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
@@ -607,5 +659,104 @@ mod tests {
         assert_eq!(none, vec![home.join("Documents")]);
         let hidden = search_roots(&home, Some(&home.join(".hidden")));
         assert_eq!(hidden, vec![home.join("Documents")]);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::testutil::TempDir;
+    use std::time::Instant;
+
+    fn limit() -> Limit {
+        Limit {
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancel: Default::default(),
+        }
+    }
+
+    /// 200 days ahead: what the test creates now is old.
+    fn late() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(200 * 24 * 3600)
+    }
+
+    fn put(path: &Path, bytes: usize) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![1u8; bytes]).unwrap();
+    }
+
+    #[test]
+    fn dotnet_bin_and_obj_need_nugets_proof_and_appdata_is_never_searched() {
+        let tmp = TempDir::new("care-projects-win");
+        let home = crate::tools::platform_paths::canonicalize(tmp.path()).unwrap();
+        let repos = home.join("source").join("repos");
+        // A .NET project NuGet restored: obj holds project.assets.json.
+        put(&repos.join("App").join("App.csproj"), 10);
+        put(
+            &repos.join("App").join("obj").join("project.assets.json"),
+            1_000,
+        );
+        put(
+            &repos.join("App").join("bin").join("Debug").join("App.dll"),
+            50_000,
+        );
+        // A `bin` of scripts next to a project file, without NuGet's proof: kept.
+        put(&repos.join("Tools").join("Tools.csproj"), 10);
+        put(&repos.join("Tools").join("bin").join("deploy.ps1"), 50_000);
+        // A node project.
+        put(&repos.join("web").join("package.json"), 10);
+        put(
+            &repos
+                .join("web")
+                .join("node_modules")
+                .join("x")
+                .join("i.js"),
+            50_000,
+        );
+        // Projects in AppData are apps' own data.
+        put(
+            &home
+                .join("AppData")
+                .join("Local")
+                .join("p")
+                .join("package.json"),
+            10,
+        );
+        let roots = search_roots(&home, Some(&home.join("AppData").join("Local")));
+        assert_eq!(roots, vec![home.join("source")]);
+        let found = find(
+            roots,
+            Duration::from_secs(IDLE_DAYS * 24 * 3600),
+            late(),
+            &limit(),
+        );
+        let mut names: Vec<String> = found
+            .builds
+            .iter()
+            .map(|b| {
+                b.path
+                    .strip_prefix(&repos)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["App\\bin", "App\\obj", "web\\node_modules"]);
+        // Measured by file size.
+        let web = found
+            .builds
+            .iter()
+            .find(|b| b.path.ends_with("node_modules"))
+            .unwrap();
+        assert_eq!(web.bytes, 50_000);
+        // Something new in the project keeps everything (created now, clock now).
+        let now = find(
+            vec![home.join("source")],
+            Duration::from_secs(IDLE_DAYS * 24 * 3600),
+            SystemTime::now(),
+            &limit(),
+        );
+        assert!(now.builds.is_empty());
     }
 }

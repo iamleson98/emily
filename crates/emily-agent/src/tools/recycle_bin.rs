@@ -140,6 +140,42 @@ pub(crate) fn restore(id: &OsString, dest: &Path) -> Result<Restore, String> {
     })?
 }
 
+/// Everything in the bin: each item's id and, for a file, its size as the bin reports it
+/// (`None` for a folder, whose size the bin does not give).
+#[cfg(windows)]
+pub(crate) fn list_all() -> Result<Vec<(OsString, Option<u64>)>, String> {
+    on_own_thread(|| {
+        let items = trash::os_limited::list().map_err(|e| e.to_string())?;
+        Ok(items
+            .iter()
+            .map(|i| {
+                let size = trash::os_limited::metadata(i)
+                    .ok()
+                    .and_then(|m| m.size.size());
+                (i.id.clone(), size)
+            })
+            .collect())
+    })?
+}
+
+/// Removes for good the items of the bin whose ids are in `ids` and that are still there;
+/// nothing else. Returns how many were removed (computer care's `cleanup`, after the user's yes).
+#[cfg(windows)]
+pub(crate) fn purge_ids(ids: &[OsString]) -> Result<usize, String> {
+    let ids = ids.to_vec();
+    on_own_thread(move || {
+        let items = trash::os_limited::list().map_err(|e| e.to_string())?;
+        let chosen: Vec<_> = items.into_iter().filter(|i| ids.contains(&i.id)).collect();
+        let n = chosen.len();
+        if n == 0 {
+            return Ok(0);
+        }
+        trash::os_limited::purge_all(chosen)
+            .map(|()| n)
+            .map_err(|e| e.to_string())
+    })?
+}
+
 /// Removes the bin item `id` for good (tests clean up what they put in the bin; never used on
 /// anything else).
 #[cfg(all(test, windows))]

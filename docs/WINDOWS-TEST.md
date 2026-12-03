@@ -71,6 +71,25 @@ Make a test folder first: `mkdir $HOME\Documents\emily-test`, and put a small te
 | 4.8 | In Notepad: "type hello in Notepad" | she asks first, then types |
 | 4.9 | "Lock the screen" | it locks |
 
+### 4b. Computer care
+
+Say "load the computer tools" first if she does not find them.
+
+| Step | Say | Expect |
+|---|---|---|
+| 4b.1 | "How much space do I have?" | free space of C:, the biggest folders in your home folder (AppData as one line), other drives; compare with Explorer (Explorer shows space on the disk, Emily file sizes, so small differences are normal) |
+| 4b.2 | With OneDrive files set to "online only": "how much space do I have" | numbers come back; the files stay online only (their cloud icon does not change) |
+| 4b.3 | "What can you clean up?" | a list with sizes; nothing is removed |
+| 4b.4 | With Edge open: "clean the browser caches" | she leaves Edge's cache alone and says so; close Edge, try again: she asks first with the size, then cleans; your Edge tabs, history and logins are still there |
+| 4b.5 | "Clean old temporary files" | she asks first; afterwards check the size of `%LOCALAPPDATA%\Temp` |
+| 4b.6 | "Empty the Recycle Bin" | she says it cannot be undone and asks first |
+| 4b.7 | "Clean Windows update files" | she does not; she offers to open Storage Sense, and opens it after your yes |
+| 4b.8 | "Download <an https link to a small .exe installer>" | she asks with name, size and source; after yes the file is in Downloads; its Properties show "This file came from another computer"; starting it shows SmartScreen or the publisher check |
+| 4b.9 | "Uninstall <a small app installed for you only>" | she asks first (its own uninstaller, cannot be undone); afterwards it is gone from Settings, Apps; its AppData folders are in the Recycle Bin; "undo that" brings them back |
+| 4b.10 | "Uninstall <an app installed for everyone>" | she does not try; she offers to open Settings, Apps |
+| 4b.11 | Open an app, then "uninstall <that app>" | refused while it runs |
+| 4b.12 | "Uninstall <a Microsoft Store app>" | she says Settings, Apps removes it and offers to open it |
+
 ## 5. Microsoft account (optional)
 
 Follow "Microsoft account on Windows" in the README (register the app, set `client_id`,

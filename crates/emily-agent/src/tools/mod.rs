@@ -18,8 +18,8 @@ use timers::TimerRegistry;
 
 pub mod ask_expert;
 pub mod calculate;
-/// Computer care (disk use, clean-up, downloads, uninstalling apps): macOS only for now.
-#[cfg(target_os = "macos")]
+/// Computer care (disk use, clean-up, downloads, uninstalling apps): macOS and Windows.
+#[cfg(any(target_os = "macos", windows))]
 pub mod care;
 pub mod coding_agent;
 pub mod command_policy;
@@ -740,13 +740,12 @@ impl ToolRegistry {
                 pack_tools.register(&mut reg, Arc::new(office::xlsx::MakeXlsx(None)));
             }
             // Computer care shares the Trash and the undo journal of the file tools.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             if let Some(ops) = &ops {
                 for tool in care::care_tools(ops, jobs.clone()) {
                     pack_tools.register(&mut reg, tool);
                 }
             }
-            // TODO(windows): the computer care tools (disk use, clean-up, downloads, uninstall).
             if let Some(profile) = deep {
                 let mut profile = profile.clone();
                 profile.reasoning_effort = cfg.deep_work_effort();
@@ -1309,10 +1308,10 @@ mod tests {
                 == ["make_pdf", "make_docx", "make_xlsx"]
         ));
         assert!(reg.get("make_docx").is_some() && reg.get("make_xlsx").is_some());
-        // Computer care is on demand (macOS) or has no tools yet (elsewhere).
-        #[cfg(target_os = "macos")]
+        // Computer care is on demand (macOS, Windows) or has no tools (elsewhere).
+        #[cfg(any(target_os = "macos", windows))]
         assert!(matches!(reg.packs().load("computer"), Loaded::Now(s) if s.len() == 4));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         assert!(matches!(reg.packs().load("computer"), Loaded::Unavailable));
         assert!(matches!(reg.packs().load("bogus"), Loaded::Unknown));
         reg.reset_session();
@@ -1439,7 +1438,7 @@ mod tests {
             expected.push("open_url");
         }
         // A download reaches the network too.
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", windows)) {
             expected.push("download");
         }
         expected.sort();
@@ -1484,9 +1483,8 @@ mod tests {
         reg.packs().load("control");
         reg.packs().load("finance");
         reg.packs().load("computer");
-        // Windows has no iMessage and no Shortcuts tools (4 fewer); one more is load_tools. The
-        // four computer care tools are macOS only for now.
-        assert_eq!(reg.len(), if cfg!(windows) { 55 } else { 63 });
+        // Windows has no iMessage and no Shortcuts tools (4 fewer); one more is load_tools.
+        assert_eq!(reg.len(), if cfg!(windows) { 59 } else { 63 });
         for spec in reg.specs() {
             assert!(is_valid_tool_name(&spec.name), "{}", spec.name);
             assert!(

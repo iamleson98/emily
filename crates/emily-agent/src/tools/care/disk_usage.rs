@@ -2,6 +2,10 @@
 //! (as other actions) the largest files and duplicate files. Read-only. The slow part runs on a
 //! blocking thread with a 20 second limit that the user's cancel also stops; an answer that was
 //! measured completely is reused for ten minutes.
+//!
+//! Windows: sizes are file sizes (see [`super::meta`]); `~\AppData` is shown as one line and
+//! never looked into; the other drives are named with their free space; the report-only lines
+//! come from `report_win` (Windows' own files, which only Storage Sense should clean).
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +18,10 @@ use serde_json::{Value, json};
 
 use super::cleanup::scan_all;
 use super::files::{self, BIG_FILE, Big, DUPLICATE_MIN};
+#[cfg(target_os = "macos")]
 use super::report::report;
+#[cfg(windows)]
+use super::report_win::report;
 use super::walk::{Limit, Measured, allocated, measure_many, volume_of};
 use super::{Care, count_of, fit_lines};
 use crate::error::AgentError;
@@ -34,6 +41,35 @@ const SPOKEN: usize = 3;
 const NAMED_UNREADABLE: usize = 3;
 /// Groups of duplicates listed.
 const DUPLICATE_GROUPS: usize = 6;
+
+/// The words that differ between the systems.
+#[cfg(target_os = "macos")]
+mod words {
+    pub const SIZES: &str = "space on the disk";
+    pub const APP_DATA: &str = "Library";
+    pub const LAST_LINE: &str = "Free space is what is free right now; macOS may free more by itself. Copies that share space (clones) may be counted twice.";
+    pub const DUPLICATE_NOTE: &str = "Copies made with Finder's Duplicate can share space and free less. I only report: use delete_file to remove one.";
+    pub const NOT_LOCAL_ONE: &str = "1 iCloud file not on this Mac was not compared.";
+    pub const NOT_LOCAL_MANY: &str =
+        "files whose content is not stored on this Mac (such as iCloud files) were not compared.";
+    /// macOS asks before Emily may look in some folders.
+    pub const PROMPTS: bool = true;
+}
+
+/// The words that differ between the systems.
+#[cfg(windows)]
+mod words {
+    pub const SIZES: &str = "file sizes";
+    pub const APP_DATA: &str = "AppData";
+    pub const LAST_LINE: &str = "Free space is what is free right now. Files kept only in OneDrive's cloud count as nothing here and were not downloaded.";
+    pub const DUPLICATE_NOTE: &str =
+        "I only report: use delete_file to remove one (it goes to the Recycle Bin).";
+    pub const NOT_LOCAL_ONE: &str = "1 OneDrive file that is only online was not compared.";
+    pub const NOT_LOCAL_MANY: &str =
+        "files that are only online (OneDrive) were not compared, so nothing was downloaded.";
+    /// Windows does not ask before Emily looks in the user's own folders.
+    pub const PROMPTS: bool = false;
+}
 
 /// `disk_usage`.
 pub struct DiskUsage {
@@ -84,19 +120,32 @@ impl DiskUsage {
             return Ok(home.clone());
         };
         let rest = text.strip_prefix('~').unwrap_or(text);
-        let wanted = if text.starts_with('/') {
+        let wanted = if Path::new(text).is_absolute() {
             PathBuf::from(text)
+        } else if cfg!(windows) {
+            home.join(rest.trim_start_matches(['/', '\\']))
         } else {
             home.join(rest.trim_start_matches('/'))
         };
         if wanted.components().any(|c| c == Component::ParentDir) {
             return Err(AgentError::tool("that folder is outside your home folder"));
         }
-        let full = wanted
-            .canonicalize()
+        let full = crate::tools::platform_paths::canonicalize(&wanted)
             .map_err(|_| AgentError::tool("no such folder"))?;
         if !full.starts_with(home) {
             return Err(AgentError::tool("that folder is outside your home folder"));
+        }
+        // Windows: AppData is apps' own data, shown as one line and never listed inside.
+        #[cfg(windows)]
+        if full
+            .strip_prefix(home)
+            .ok()
+            .and_then(|rel| rel.components().next())
+            .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("AppData"))
+        {
+            return Err(AgentError::tool(
+                "AppData holds apps' own data; I show it only as one line of your home folder",
+            ));
         }
         if !full.is_dir() {
             return Err(AgentError::tool("that is a file, not a folder"));
@@ -303,8 +352,9 @@ impl DiskUsage {
                 names.push(format!("and {} more", unreadable.len() - NAMED_UNREADABLE));
             }
             lines.push(essential(format!(
-                "{} macOS would not let me read, not counted: {}",
+                "{} {} would not let me read, not counted: {}",
                 count_of(unreadable.len(), "folder", "folders"),
+                super::SYSTEM,
                 names.join(", ")
             )));
         }
@@ -314,7 +364,7 @@ impl DiskUsage {
                 self.limit.as_secs()
             )));
         }
-        if !self.told_prompts.swap(true, Ordering::Relaxed) {
+        if words::PROMPTS && !self.told_prompts.swap(true, Ordering::Relaxed) {
             lines.push(essential(
                 "macOS may ask permission to look in some folders; allow it for complete numbers.",
             ));
@@ -322,8 +372,9 @@ impl DiskUsage {
 
         if !rows.is_empty() {
             lines.push(optional(format!(
-                "Largest folders in {} (space on the disk):",
-                self.care.show(&dir)
+                "Largest folders in {} ({}):",
+                self.care.show(&dir),
+                words::SIZES
             )));
             for (i, (name, m)) in rows.iter().take(TOP).enumerate() {
                 lines.push(optional(format!(
@@ -353,19 +404,21 @@ impl DiskUsage {
                 "cleanup could free about {} for good{}: {}",
                 human_size(catalogue.total()),
                 if trash_only {
-                    " (old_downloads and xcode_archives only go to the Trash and free nothing until it is emptied)"
+                    super::cleanup::TRASH_ONLY_NOTE
                 } else {
                     ""
                 },
                 list.join(", ")
             )));
         }
+        #[cfg(windows)]
+        if dir == self.care.home {
+            lines.extend(self.other_drives().map(optional));
+        }
         if let Some(r) = &reported {
             lines.extend(r.lines.iter().map(|l| optional(l.clone())));
         }
-        lines.push(optional(
-            "Free space is what is free right now; macOS may free more by itself. Copies that share space (clones) may be counted twice.",
-        ));
+        lines.push(optional(words::LAST_LINE));
         Ok((assemble(lines, MAX_CHARS), partial))
     }
 
@@ -395,8 +448,9 @@ impl DiskUsage {
         let mut lines = Vec::new();
         if rows.is_empty() {
             lines.push(essential(format!(
-                "I found no files of {} or more under {shown}; Library and hidden folders are left out.",
-                human_size(self.big_file)
+                "I found no files of {} or more under {shown}; {} and hidden folders are left out.",
+                human_size(self.big_file),
+                words::APP_DATA
             )));
         } else {
             let paths: Vec<PathBuf> = rows.iter().map(|r| r.path.clone()).collect();
@@ -410,8 +464,9 @@ impl DiskUsage {
                 human_size(rows[0].bytes)
             )));
             lines.push(optional(format!(
-                "Largest files under {shown}, {} or more on the disk (Library and hidden folders left out):",
-                human_size(self.big_file)
+                "Largest files under {shown}, {} or more on the disk ({} and hidden folders left out):",
+                human_size(self.big_file),
+                words::APP_DATA
             )));
             for (i, (row, when)) in rows.iter().zip(dates).enumerate() {
                 lines.push(optional(format!(
@@ -422,9 +477,10 @@ impl DiskUsage {
                     last_used(row, when.first().copied().flatten())
                 )));
             }
-            lines.push(optional(
-                "To remove one, use delete_file: it goes to the Trash.",
-            ));
+            lines.push(optional(format!(
+                "To remove one, use delete_file: it goes to the {}.",
+                crate::tools::platform_paths::trash_name()
+            )));
         }
         self.finish_notes(&mut lines, &notes, partial);
         Ok((assemble(lines, MAX_CHARS), partial))
@@ -443,7 +499,7 @@ impl DiskUsage {
             Some(d) => vec![d],
             None => ["Downloads", "Documents", "Desktop"]
                 .iter()
-                .filter_map(|f| home.join(f).canonicalize().ok())
+                .filter_map(|f| crate::tools::platform_paths::canonicalize(&home.join(f)).ok())
                 .filter(|p| p.starts_with(&home) && p.is_dir())
                 .collect(),
         };
@@ -491,18 +547,13 @@ impl DiskUsage {
                     shown.join("; ")
                 )));
             }
-            lines.push(optional(
-                "Copies made with Finder's Duplicate can share space and free less. I only report: use delete_file to remove one.",
-            ));
+            lines.push(optional(words::DUPLICATE_NOTE));
         }
         if notes.not_local > 0 {
             lines.push(essential(if notes.not_local == 1 {
-                "1 iCloud file not on this Mac was not compared.".to_owned()
+                words::NOT_LOCAL_ONE.to_owned()
             } else {
-                format!(
-                    "{} files whose content is not stored on this Mac (such as iCloud files) were not compared.",
-                    notes.not_local
-                )
+                format!("{} {}", notes.not_local, words::NOT_LOCAL_MANY)
             }));
         }
         self.finish_notes(&mut lines, &notes, partial);
@@ -525,8 +576,9 @@ impl DiskUsage {
                 ));
             }
             lines.push(essential(format!(
-                "{} macOS would not let me read, not counted: {}",
+                "{} {} would not let me read, not counted: {}",
                 count_of(notes.unreadable.len(), "folder", "folders"),
+                super::SYSTEM,
                 names.join(", ")
             )));
         }
@@ -536,11 +588,34 @@ impl DiskUsage {
                 self.limit.as_secs()
             )));
         }
-        if !self.told_prompts.swap(true, Ordering::Relaxed) {
+        if words::PROMPTS && !self.told_prompts.swap(true, Ordering::Relaxed) {
             lines.push(essential(
                 "macOS may ask permission to look in some folders; allow it for complete results.",
             ));
         }
+    }
+}
+
+#[cfg(windows)]
+impl DiskUsage {
+    /// "Other drives: D:\ 120 gigabytes free of 500, ..." (the drive of the home folder left
+    /// out).
+    fn other_drives(&self) -> Option<String> {
+        let home_drive = self.care.home.components().next();
+        let drives: Vec<String> = (self.care.win.drives)()
+            .into_iter()
+            .filter(|d| {
+                let root = Path::new(&d.name);
+                d.total > 0
+                    && !home_drive.is_some_and(|h| {
+                        root.components()
+                            .next()
+                            .is_some_and(|r| r.as_os_str().eq_ignore_ascii_case(h.as_os_str()))
+                    })
+            })
+            .map(|d| format!("{} {}", d.name, free_of_total(d.free, d.total)))
+            .collect();
+        (!drives.is_empty()).then(|| format!("Other drives: {}.", drives.join(", ")))
     }
 }
 
@@ -635,6 +710,10 @@ impl Tool for DiskUsage {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "disk_usage_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "disk_usage_win_tests.rs"]
+mod win_tests;

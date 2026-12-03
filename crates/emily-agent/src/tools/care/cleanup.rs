@@ -6,10 +6,13 @@
 //! be undone. Every clean-up is staged ([`ToolContext::stage_always`]) with a question built by
 //! code that names each item and its size; after the yes the places are found and checked again
 //! and only what was in the question is touched.
+//!
+//! This file is the engine, shared by macOS and Windows. The list itself (ids, where each one
+//! looks, the words of the scan and of the question) is fixed per system: `catalogue_mac` and
+//! `catalogue_win`.
 
 use std::collections::HashSet;
 use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -27,14 +30,25 @@ use crate::tools::size::human_size;
 use crate::tools::trust::Source;
 use crate::tools::{Tool, ToolContext, str_field, summary_excerpt};
 
+#[cfg(target_os = "macos")]
+use super::catalogue_mac as catalogue;
+#[cfg(target_os = "macos")]
+use super::catalogue_mac::*;
+#[cfg(windows)]
+use super::catalogue_win as catalogue;
+#[cfg(windows)]
+use super::catalogue_win::*;
+/// What `disk_usage` says about the ids that only move things to the bin.
+pub(super) use catalogue::TRASH_ONLY_NOTE;
+
 /// Logs older than this are cleaned.
-const OLD_LOG_DAYS: u64 = 30;
+pub(super) const OLD_LOG_DAYS: u64 = 30;
 /// Downloads not opened for this long are offered.
-const OLD_DOWNLOAD_DAYS: u64 = 90;
+pub(super) const OLD_DOWNLOAD_DAYS: u64 = 90;
 /// Most files one `old_downloads` clean-up moves (the largest first).
 const MAX_TRASH_ITEMS: usize = 200;
 /// Most log files one scan keeps.
-const MAX_LOG_FILES: usize = 20_000;
+pub(super) const MAX_LOG_FILES: usize = 20_000;
 /// Time limit of a scan.
 pub(super) const SCAN_LIMIT: Duration = Duration::from_secs(20);
 /// Time limit of a clean-up.
@@ -43,112 +57,34 @@ const CLEAN_LIMIT: Duration = Duration::from_secs(10 * 60);
 const NAMED_DOWNLOADS: usize = 5;
 /// Time limit of a command run for the clean-up.
 const COMMAND_LIMIT: Duration = Duration::from_secs(5 * 60);
-/// Cache folders (not named like `com.vendor.App`) that are known to be plain caches.
-const CACHE_ALLOW: [&str; 9] = [
-    "google",
-    "firefox",
-    "homebrew",
-    "yarn",
-    "go-build",
-    "cocoapods",
-    "typescript",
-    "node-gyp",
-    "electron",
-];
-/// Cache folders another item looks after.
-const CACHE_COVERED: [&str; 3] = ["pip", "yarn", "go-build"];
 
 /// How an item is cleaned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     /// Rebuildable files, deleted for good.
     Delete,
     /// The user's own files, moved to the Trash.
     Trash,
-    /// Everything in the Trash, deleted for good.
+    /// Everything in the Trash, deleted for good (macOS: the entries of `~/.Trash`).
+    #[cfg_attr(windows, allow(dead_code))]
     EmptyTrash,
+    /// Windows: the items of the Recycle Bin that the question named, deleted for good.
+    #[cfg(windows)]
+    EmptyBin,
     /// A program does it (`brew`, `docker`, `xcrun`).
     Command,
 }
 
 /// One entry of the fixed list.
 #[derive(Debug)]
-struct Def {
-    id: &'static str,
+pub(super) struct Def {
+    pub(super) id: &'static str,
     /// What it is called in a sentence.
-    label: &'static str,
-    kind: Kind,
+    pub(super) label: &'static str,
+    pub(super) kind: Kind,
 }
 
-const CATALOGUE: [Def; 13] = [
-    Def {
-        id: "xcode_derived",
-        label: "Xcode build data",
-        kind: Kind::Delete,
-    },
-    Def {
-        id: "ios_device_support",
-        label: "iOS device support files",
-        kind: Kind::Delete,
-    },
-    Def {
-        id: "user_caches",
-        label: "app caches",
-        kind: Kind::Delete,
-    },
-    Def {
-        id: "dev_caches",
-        label: "developer caches",
-        kind: Kind::Delete,
-    },
-    Def {
-        id: "pnpm_store",
-        label: "the pnpm store",
-        kind: Kind::Command,
-    },
-    Def {
-        id: "project_builds",
-        label: "old project build folders",
-        kind: Kind::Delete,
-    },
-    Def {
-        id: "old_logs",
-        label: "old log files",
-        kind: Kind::Delete,
-    },
-    Def {
-        id: "brew",
-        label: "Homebrew leftovers",
-        kind: Kind::Command,
-    },
-    Def {
-        id: "docker",
-        label: "unused Docker data",
-        kind: Kind::Command,
-    },
-    Def {
-        id: "simulators",
-        label: "unavailable simulators",
-        kind: Kind::Command,
-    },
-    Def {
-        id: "old_downloads",
-        label: "old downloads",
-        kind: Kind::Trash,
-    },
-    Def {
-        id: "xcode_archives",
-        label: "Xcode archives",
-        kind: Kind::Trash,
-    },
-    Def {
-        id: "empty_trash",
-        label: "the Trash",
-        kind: Kind::EmptyTrash,
-    },
-];
-
-fn def_of(id: &str) -> Option<&'static Def> {
+pub(super) fn def_of(id: &str) -> Option<&'static Def> {
     CATALOGUE.iter().find(|d| d.id == id)
 }
 
@@ -166,28 +102,28 @@ pub(super) struct Target {
 /// What exists now for one id of the list.
 #[derive(Debug, Clone)]
 pub(super) struct Item {
-    def: &'static Def,
+    pub(super) def: &'static Def,
     /// Size on the disk; `None` when it cannot be known beforehand.
     pub bytes: Option<u64>,
     /// How many things there are (files, folders, simulators); 0 means nothing to clean.
     pub count: usize,
-    targets: Vec<Target>,
+    pub(super) targets: Vec<Target>,
     /// The canonical folders the targets must stay below.
-    roots: Vec<PathBuf>,
+    pub(super) roots: Vec<PathBuf>,
     /// Extra words for a scan ("largest: a.iso, ...").
-    detail: String,
+    pub(super) detail: String,
     /// Folders macOS would not let me read.
-    unreadable: Vec<PathBuf>,
+    pub(super) unreadable: Vec<PathBuf>,
     /// The measuring stopped early.
-    partial: bool,
+    pub(super) partial: bool,
     /// `bytes` is the most it could be (the real amount may be less).
-    upper_bound: bool,
+    pub(super) upper_bound: bool,
     /// For `project_builds`: how many projects the folders belong to.
-    projects: usize,
+    pub(super) projects: usize,
 }
 
 impl Item {
-    fn new(def: &'static Def) -> Self {
+    pub(super) fn new(def: &'static Def) -> Self {
         Self {
             def,
             bytes: None,
@@ -223,42 +159,7 @@ impl Item {
 
     /// One line of a scan.
     pub(super) fn scan_line(&self) -> String {
-        let size = self.size_text();
-        let what = match self.def.id {
-            "xcode_derived" => format!("Xcode build data, {size}; rebuilt on the next build"),
-            "ios_device_support" => {
-                format!("iOS device support files, {size}; downloaded again when needed")
-            }
-            "user_caches" => format!("app caches, {size}; apps rebuild them"),
-            "dev_caches" => format!(
-                "npm, pip, Yarn, uv, Go, Gradle and Cargo caches and simulator caches, {size}; downloaded again"
-            ),
-            "pnpm_store" => {
-                format!("pnpm store, {size}; `pnpm store prune` removes unused packages")
-            }
-            "project_builds" => format!(
-                "{} in {} not touched for {} days, {size}; rebuilt when you build the project again",
-                count_of(self.count, "build folder", "build folders"),
-                count_of(self.projects, "project", "projects"),
-                projects::IDLE_DAYS
-            ),
-            "old_logs" => format!("log files over {OLD_LOG_DAYS} days old, {size}"),
-            "brew" => format!("Homebrew old versions and downloads, {size}"),
-            "docker" => format!(
-                "dangling images and build cache (never volumes, containers or tagged images), {size}"
-            ),
-            "simulators" => format!("{} unavailable simulators, {size}", self.count),
-            "old_downloads" => format!(
-                "{} in Downloads not opened for {OLD_DOWNLOAD_DAYS} days, {size}, to the Trash",
-                count_of(self.count, "item", "items")
-            ),
-            "xcode_archives" => format!(
-                "{} in Xcode Archives, {size}, to the Trash",
-                count_of(self.count, "archive folder", "archive folders")
-            ),
-            _ => format!("the Trash, {size}; emptying it cannot be undone"),
-        };
-        let mut line = format!("{}: {what}", self.def.id);
+        let mut line = format!("{}: {}", self.def.id, catalogue::scan_text(self));
         if !self.detail.is_empty() {
             line.push_str(". ");
             line.push_str(&self.detail);
@@ -268,45 +169,7 @@ impl Item {
 
     /// The part of the confirmation question about this item.
     fn question_part(&self) -> String {
-        let size = self.size_text();
-        match self.def.id {
-            "xcode_derived" => {
-                format!("Clear Xcode build data, {size}; it is rebuilt on the next build")
-            }
-            "ios_device_support" => format!(
-                "Clear iOS device support files, {size}; they are downloaded again when you connect that device"
-            ),
-            "user_caches" => format!("Clear app caches, {size}; apps rebuild them as needed"),
-            "dev_caches" => format!(
-                "Clear developer caches for npm, pip, Yarn, uv, Go, Gradle, Cargo and the simulators, {size}; they are downloaded again when needed"
-            ),
-            "pnpm_store" => {
-                format!("Run pnpm store prune, {size}; it removes packages no project uses")
-            }
-            "project_builds" => format!(
-                "Delete {} (node_modules, target and the like) in {} you have not touched for {} days, {size}; they are rebuilt when you build the project again",
-                count_of(self.count, "build folder", "build folders"),
-                count_of(self.projects, "project", "projects"),
-                projects::IDLE_DAYS
-            ),
-            "old_logs" => format!("Delete log files older than {OLD_LOG_DAYS} days, {size}"),
-            "brew" => {
-                format!("Run Homebrew cleanup, {size}; it removes old versions and downloads")
-            }
-            "docker" => format!(
-                "Run Docker image prune and builder prune, {size}; they remove dangling images and build cache, never volumes, containers or tagged images"
-            ),
-            "simulators" => format!("Delete {} unavailable simulators, {size}", self.count),
-            "old_downloads" => format!(
-                "Move {} from Downloads that you have not opened for {OLD_DOWNLOAD_DAYS} days, {size}, to the Trash",
-                count_of(self.count, "item", "items")
-            ),
-            "xcode_archives" => format!(
-                "Move {} from Xcode Archives, {size}, to the Trash",
-                count_of(self.count, "archive folder", "archive folders")
-            ),
-            _ => format!("Empty the Trash, {size}, permanently; this cannot be undone"),
-        }
+        catalogue::question_text(self)
     }
 }
 
@@ -364,14 +227,19 @@ pub(super) async fn scan_all(care: &Care, limit: &Limit) -> Scan {
 
 /// The canonical folder `~/<rel>`: it exists, is a folder, and (after following any link) is
 /// still below the home folder.
-fn safe_root(home: &Path, rel: &str) -> Option<PathBuf> {
-    let canonical = home.join(rel).canonicalize().ok()?;
+pub(super) fn safe_root(home: &Path, rel: &str) -> Option<PathBuf> {
+    let canonical = canonical(&home.join(rel))?;
     (canonical.starts_with(home) && canonical != home && canonical.is_dir()).then_some(canonical)
+}
+
+/// The canonical form of a path (on Windows without the `\\?\` prefix, like the home folder).
+pub(super) fn canonical(path: &Path) -> Option<PathBuf> {
+    crate::tools::platform_paths::canonicalize(path).ok()
 }
 
 /// The entries of a folder that `keep` accepts. Links are left out. `Err` when the folder
 /// cannot be opened.
-fn children(
+pub(super) fn children(
     root: &Path,
     keep: &dyn Fn(&str, &Metadata) -> bool,
 ) -> Result<Vec<PathBuf>, std::io::Error> {
@@ -392,7 +260,7 @@ fn children(
 }
 
 /// Measure `paths` into an item.
-fn item_from_paths(
+pub(super) fn item_from_paths(
     def: &'static Def,
     roots: Vec<PathBuf>,
     paths: Vec<PathBuf>,
@@ -417,7 +285,9 @@ fn item_from_paths(
 }
 
 /// An item made of the entries of one folder under home that `keep` accepts.
-fn children_item(
+// Only the macOS list cleans whole folders of entries this way.
+#[cfg_attr(windows, allow(dead_code))]
+pub(super) fn children_item(
     home: &Path,
     def: &'static Def,
     rel: &str,
@@ -436,7 +306,7 @@ fn children_item(
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, AgentError> {
     tokio::task::spawn_blocking(work)
@@ -444,196 +314,8 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| AgentError::tool(format!("the scan failed: {e}")))
 }
 
-/// Look at one id: what exists now. `None` when it does not apply on this Mac.
-async fn discover(
-    care: &Care,
-    def: &'static Def,
-    limit: &Limit,
-) -> Result<Option<Item>, AgentError> {
-    let home = care.home.clone();
-    let lim = limit.clone();
-    match def.id {
-        "xcode_derived" => {
-            // Nothing to look at when the folder is not there.
-            if safe_root(&home, "Library/Developer/Xcode/DerivedData").is_none() {
-                return Ok(None);
-            }
-            // Xcode writes there while it runs.
-            if care
-                .running_apps()
-                .await?
-                .iter()
-                .any(|a| a.id.eq_ignore_ascii_case("com.apple.dt.Xcode"))
-            {
-                return Err(AgentError::tool(
-                    "Xcode is running, so I left its build data alone; it has to be quit first",
-                ));
-            }
-            blocking(move || {
-                children_item(
-                    &home,
-                    def,
-                    "Library/Developer/Xcode/DerivedData",
-                    &lim,
-                    &|_, _| true,
-                )
-            })
-            .await
-        }
-        "ios_device_support" => {
-            blocking(move || {
-                children_item(
-                    &home,
-                    def,
-                    "Library/Developer/Xcode/iOS DeviceSupport",
-                    &lim,
-                    &|_, _| true,
-                )
-            })
-            .await
-        }
-        "xcode_archives" => {
-            blocking(move || {
-                children_item(
-                    &home,
-                    def,
-                    "Library/Developer/Xcode/Archives",
-                    &lim,
-                    &|_, _| true,
-                )
-            })
-            .await
-        }
-        "empty_trash" => {
-            blocking(move || children_item(&home, def, ".Trash", &lim, &|_, _| true)).await
-        }
-        "user_caches" => user_caches(care, def, limit).await,
-        "dev_caches" => {
-            // A running Gradle daemon is using its cache. When that cannot be found out, the
-            // cache stays too.
-            let gradle_busy = match care
-                .exec("pgrep", &["-f", "GradleDaemon"], Duration::from_secs(5))
-                .await
-            {
-                Ok(out) => out.ok && !out.stdout.trim().is_empty(),
-                Err(_) => true,
-            };
-            blocking(move || dev_caches(&home, def, gradle_busy, &lim)).await
-        }
-        "project_builds" => {
-            let project = care.project.get();
-            let now = care.now();
-            blocking(move || project_builds(&home, project.as_deref(), now, def, &lim)).await
-        }
-        "pnpm_store" => pnpm_item(care, def, limit).await,
-        "old_logs" => {
-            let now = care.now();
-            blocking(move || old_logs(&home, now, def, &lim)).await
-        }
-        "old_downloads" => old_downloads(care, def, limit).await,
-        "brew" => brew_item(care, def).await,
-        "docker" => docker_item(care, def).await,
-        _ => simulators_item(care, def, limit).await,
-    }
-}
-
-async fn user_caches(
-    care: &Care,
-    def: &'static Def,
-    limit: &Limit,
-) -> Result<Option<Item>, AgentError> {
-    // Without knowing which apps run, no cache is touched.
-    let running = care.running_apps().await?;
-    let home = care.home.clone();
-    let lim = limit.clone();
-    blocking(move || {
-        children_item(&home, def, "Library/Caches", &lim, &|name, _| {
-            cache_is_offered(name, &running)
-        })
-    })
-    .await
-}
-
-/// Whether a name looks like `com.vendor.App`: at least three labels, the first a short
-/// lower-case top-level name.
-fn is_reverse_dns(name: &str) -> bool {
-    let labels: Vec<&str> = name.split('.').collect();
-    labels.len() >= 3
-        && labels.iter().all(|l| {
-            !l.is_empty()
-                && l.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        })
-        && (2..=4).contains(&labels[0].len())
-        && labels[0].chars().all(|c| c.is_ascii_lowercase())
-}
-
-/// Whether a child of `~/Library/Caches` is offered. Only caches that are surely caches: the
-/// folders of apps named like `com.vendor.App` (never Apple's or Emily's), and a short list of
-/// well-known ones. Everything else (macOS services such as CloudKit, tools that keep browsers
-/// or models there) is left alone, and so is the cache of an app that is running: a name counts
-/// as running when it is the app's name, its whole bundle identifier or any one label of it.
-fn cache_is_offered(name: &str, running: &[super::RunningApp]) -> bool {
-    let lower = name.to_lowercase();
-    if lower.starts_with("com.apple.")
-        || lower == super::EMILY_BUNDLE_ID
-        || lower.starts_with("dev.emily")
-        || lower == "emily"
-        || CACHE_COVERED.contains(&lower.as_str())
-    {
-        return false;
-    }
-    if !(is_reverse_dns(name) || CACHE_ALLOW.contains(&lower.as_str())) {
-        return false;
-    }
-    !running.iter().any(|app| {
-        let id = app.id.to_lowercase();
-        (!id.is_empty()
-            && (lower == id
-                || lower.starts_with(&format!("{id}."))
-                // The folder is named by the front of the identifier (`com.google`), or by one
-                // label of it.
-                || id.starts_with(&format!("{lower}."))
-                || id.split('.').any(|label| label == lower)))
-            || lower == app.name.to_lowercase()
-    })
-}
-
-fn dev_caches(home: &Path, def: &'static Def, gradle_busy: bool, limit: &Limit) -> Option<Item> {
-    let mut roots = Vec::new();
-    for rel in [
-        ".npm/_cacache",
-        "Library/Caches/pip",
-        "Library/Caches/Yarn",
-        "Library/Caches/go-build",
-        ".cache/uv",
-        ".gradle/caches",
-        ".cargo/registry/cache",
-        ".cargo/registry/src",
-        "Library/Developer/CoreSimulator/Caches",
-    ] {
-        if rel == ".gradle/caches" && gradle_busy {
-            continue;
-        }
-        if let Some(root) = safe_root(home, rel) {
-            roots.push(root);
-        }
-    }
-    if roots.is_empty() {
-        return None;
-    }
-    let mut item = item_from_paths(def, roots.clone(), roots.clone(), limit);
-    item.roots = roots;
-    if gradle_busy && safe_root(home, ".gradle/caches").is_some() {
-        item.detail =
-            "The Gradle cache is left alone: a Gradle daemon is running, or I could not check."
-                .into();
-    }
-    Some(item)
-}
-
 /// Build folders of projects that have not been touched for a while.
-fn project_builds(
+pub(super) fn project_builds(
     home: &Path,
     project: Option<&Path>,
     now: SystemTime,
@@ -703,54 +385,33 @@ fn project_builds(
     Some(item)
 }
 
-fn age_of(now: SystemTime, time: SystemTime) -> Duration {
+pub(super) fn age_of(now: SystemTime, time: SystemTime) -> Duration {
     now.duration_since(time).unwrap_or(Duration::ZERO)
 }
 
-fn days(n: u64) -> Duration {
+pub(super) fn days(n: u64) -> Duration {
     Duration::from_secs(n * 24 * 3600)
 }
 
-fn old_logs(home: &Path, now: SystemTime, def: &'static Def, limit: &Limit) -> Option<Item> {
-    let root = safe_root(home, "Library/Logs")?;
-    let mut item = Item::new(def);
-    item.roots = vec![root.clone()];
-    let mut stack = vec![root];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            item.unreadable.push(dir);
-            continue;
-        };
-        for entry in entries.flatten() {
-            if limit.hit() || item.targets.len() >= MAX_LOG_FILES {
-                item.partial = true;
-                break;
-            }
-            let Ok(meta) = entry.path().symlink_metadata() else {
-                continue;
-            };
-            if meta.is_dir() {
-                stack.push(entry.path());
-            } else if meta.is_file()
-                && meta
-                    .modified()
-                    .is_ok_and(|t| age_of(now, t) > days(OLD_LOG_DAYS))
-            {
-                item.targets.push(Target {
-                    path: entry.path(),
-                    bytes: super::walk::allocated(&meta),
-                });
-            }
-        }
+/// Windows: a file the system hides (`desktop.ini`, hidden or system attribute) is never
+/// offered. Elsewhere hidden files are told by their name.
+pub(super) fn hidden_by_system(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        /// `FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM`.
+        const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+        meta.file_attributes() & HIDDEN_OR_SYSTEM != 0
     }
-    item.targets.sort_by(|a, b| a.path.cmp(&b.path));
-    item.count = item.targets.len();
-    item.bytes = Some(item.targets.iter().map(|t| t.bytes).sum());
-    Some(item)
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 /// Names that are not finished or hidden downloads.
-fn is_download_in_progress(name: &str) -> bool {
+pub(super) fn is_download_in_progress(name: &str) -> bool {
     let lower = name.to_lowercase();
     name.starts_with('.')
         || [".part", ".download", ".crdownload", ".partial", ".tmp"]
@@ -760,18 +421,17 @@ fn is_download_in_progress(name: &str) -> bool {
 
 /// The newest time anything in `path` was changed or opened (for a folder: anything inside).
 /// `None` when the walk stopped early.
-fn last_touched(path: &Path, limit: &Limit) -> Option<SystemTime> {
+pub(super) fn last_touched(path: &Path, limit: &Limit) -> Option<SystemTime> {
     let mut newest = SystemTime::UNIX_EPOCH;
     let mut stack = vec![path.to_path_buf()];
     while let Some(p) = stack.pop() {
         let meta = p.symlink_metadata().ok()?;
-        let changed =
-            SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(meta.ctime()).unwrap_or(0));
+        let changed = super::meta::changed(&meta);
         for t in [
             meta.modified().ok(),
             meta.accessed().ok(),
             meta.created().ok(),
-            Some(changed),
+            changed,
         ]
         .into_iter()
         .flatten()
@@ -790,7 +450,7 @@ fn last_touched(path: &Path, limit: &Limit) -> Option<SystemTime> {
     Some(newest)
 }
 
-async fn old_downloads(
+pub(super) async fn old_downloads(
     care: &Care,
     def: &'static Def,
     limit: &Limit,
@@ -801,7 +461,10 @@ async fn old_downloads(
     let (r, lim, now) = (root.clone(), limit.clone(), care.now());
     // Step 1: nothing touched for 90 days, by the file system's own times.
     let candidates = blocking(move || {
-        children(&r, &|name, _| !is_download_in_progress(name)).map(|list| {
+        children(&r, &|name, meta| {
+            !is_download_in_progress(name) && !hidden_by_system(meta)
+        })
+        .map(|list| {
             list.into_iter()
                 .filter(|p| {
                     last_touched(p, &lim).is_some_and(|t| age_of(now, t) > days(OLD_DOWNLOAD_DAYS))
@@ -864,7 +527,7 @@ async fn drop_recently_opened(care: &Care, paths: Vec<PathBuf>, now: SystemTime)
 
 /// The pnpm store, when pnpm is installed: its size is measured, so what a prune frees can be
 /// told afterwards. Only measured, never deleted from here: pnpm does the pruning.
-async fn pnpm_item(
+pub(super) async fn pnpm_item(
     care: &Care,
     def: &'static Def,
     limit: &Limit,
@@ -883,7 +546,7 @@ async fn pnpm_item(
     // Only a place under home is measured.
     let store = path
         .filter(|p| p.is_absolute())
-        .and_then(|p| p.canonicalize().ok())
+        .and_then(|p| canonical(&p))
         .filter(|p| p.starts_with(&care.home) && p.is_dir());
     if let Some(store) = store {
         let lim = limit.clone();
@@ -902,33 +565,10 @@ async fn pnpm_item(
     Ok(Some(item))
 }
 
-async fn brew_item(care: &Care, def: &'static Def) -> Result<Option<Item>, AgentError> {
-    if !care.has("brew") {
-        return Ok(None);
-    }
-    let out = care
-        .exec("brew", &["cleanup", "-n", "-s"], Duration::from_secs(60))
-        .await?;
-    if !out.ok {
-        return Ok(None);
-    }
-    let mut item = Item::new(def);
-    if out.stdout.trim().is_empty() {
-        item.bytes = Some(0);
-        return Ok(Some(item));
-    }
-    item.count = 1;
-    item.bytes = brew_size(&out.stdout);
-    Ok(Some(item))
-}
-
-/// "==> This operation would free approximately 1.2GB of disk space."
-fn brew_size(text: &str) -> Option<u64> {
-    let rest = text.split("approximately ").nth(1)?;
-    parse_tool_size(rest.split_whitespace().next()?)
-}
-
-async fn docker_item(care: &Care, def: &'static Def) -> Result<Option<Item>, AgentError> {
+pub(super) async fn docker_item(
+    care: &Care,
+    def: &'static Def,
+) -> Result<Option<Item>, AgentError> {
     if !care.has("docker") {
         return Ok(None);
     }
@@ -958,7 +598,7 @@ async fn docker_item(care: &Care, def: &'static Def) -> Result<Option<Item>, Age
 
 /// The reclaimable size of images plus build cache in `docker system df` output
 /// (`Images<TAB>1.2GB (45%)`).
-fn docker_reclaimable(text: &str) -> Option<u64> {
+pub(super) fn docker_reclaimable(text: &str) -> Option<u64> {
     let mut total = 0u64;
     let mut seen = 0;
     for line in text.lines() {
@@ -971,88 +611,24 @@ fn docker_reclaimable(text: &str) -> Option<u64> {
     (seen == 2).then_some(total)
 }
 
-async fn simulators_item(
-    care: &Care,
-    def: &'static Def,
-    limit: &Limit,
-) -> Result<Option<Item>, AgentError> {
-    if !care.has("xcrun") || !care.has("xcode-select") {
-        return Ok(None);
-    }
-    // Without the command line tools `xcrun` would open an installer window: ask first.
-    match care
-        .exec("xcode-select", &["-p"], Duration::from_secs(5))
-        .await
-    {
-        Ok(out) if out.ok => {}
-        _ => return Ok(None),
-    }
-    let out = care
-        .exec(
-            "xcrun",
-            &["simctl", "list", "devices", "unavailable"],
-            Duration::from_secs(30),
-        )
-        .await?;
-    if !out.ok {
-        return Ok(None);
-    }
-    let ids = unavailable_simulators(&out.stdout);
-    if ids.is_empty() {
-        return Ok(None);
-    }
-    let devices = safe_root(&care.home, "Library/Developer/CoreSimulator/Devices");
-    let paths: Vec<PathBuf> = devices
-        .iter()
-        .flat_map(|d| ids.iter().map(|id| d.join(id)))
-        .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
-        .collect();
-    let lim = limit.clone();
-    let roots: Vec<PathBuf> = devices.into_iter().collect();
-    let mut item = blocking(move || item_from_paths(def, roots, paths, &lim)).await?;
-    item.count = ids.len();
-    Ok(Some(item))
-}
-
-/// The ids of the simulators `simctl list devices unavailable` names.
-fn unavailable_simulators(text: &str) -> Vec<String> {
-    #[allow(clippy::expect_used)] // a literal pattern, exercised by the tests
-    static UUID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    #[allow(clippy::expect_used)]
-    let re = UUID.get_or_init(|| {
-        regex::Regex::new(
-            r"\(([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\)",
-        )
-        .expect("static regex")
-    });
-    let mut ids: Vec<String> = text
-        .lines()
-        .filter(|l| l.to_lowercase().contains("unavailable"))
-        .filter_map(|l| re.captures(l).map(|c| c[1].to_owned()))
-        .collect();
-    ids.sort();
-    ids.dedup();
-    ids
-}
-
 // ---------------------------------------------------------------------------------------------
 // Doing it
 // ---------------------------------------------------------------------------------------------
 
 /// What one item's clean-up did.
 #[derive(Default)]
-struct Done {
-    freed: Option<u64>,
+pub(super) struct Done {
+    pub(super) freed: Option<u64>,
     /// Things that could not be removed.
-    failed: usize,
+    pub(super) failed: usize,
     /// Things left alone because they were not what the user was asked about any more.
-    changed: usize,
+    pub(super) changed: usize,
     /// For the Trash: how many things were moved.
-    moved: usize,
+    pub(super) moved: usize,
     /// Things removed (or moved); commands count as one.
-    removed: usize,
+    pub(super) removed: usize,
     /// The user cancelled before it was finished.
-    stopped: bool,
+    pub(super) stopped: bool,
 }
 
 /// Whether `target` may still be removed: it is there, is not a link, and sits where it did.
@@ -1065,13 +641,11 @@ fn target_ok(target: &Path, roots: &[PathBuf], home: &Path) -> bool {
     }
     if roots.iter().any(|r| r == target) {
         // A folder cleaned as a whole: it must still be itself and below home.
-        return target
-            .canonicalize()
-            .is_ok_and(|c| c == target && c.starts_with(home));
+        return canonical(target).is_some_and(|c| c == target && c.starts_with(home));
     }
     target
         .parent()
-        .and_then(|p| p.canonicalize().ok())
+        .and_then(canonical)
         .is_some_and(|parent| roots.iter().any(|r| parent.starts_with(r)))
 }
 
@@ -1135,11 +709,11 @@ async fn run_item(
                             .path
                             .file_name()
                             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                        if def.id == "xcode_archives" {
+                        if let Some(name) = catalogue::undo_label(def.id) {
                             care.journal().record_care_trash(
                                 &target.path,
                                 place,
-                                &format!("Xcode archive {label}"),
+                                &format!("{name} {label}"),
                                 group,
                                 "clean-up",
                             );
@@ -1155,10 +729,13 @@ async fn run_item(
             }
             Ok(done)
         }
+        #[cfg(windows)]
+        Kind::EmptyBin => catalogue::empty_bin(care, staged, &now).await,
         Kind::Delete | Kind::EmptyTrash => {
             if staged.targets.is_empty() && !staged.unreadable.is_empty() {
                 return Err(AgentError::tool(format!(
-                    "macOS would not let me open {}; nothing was removed",
+                    "{} would not let me open {}; nothing was removed",
+                    super::SYSTEM,
                     care.show(&staged.unreadable[0])
                 )));
             }
@@ -1208,23 +785,6 @@ async fn run_item(
     }
 }
 
-/// The programs an item runs, with the words that precede the size they print.
-fn commands_of(id: &str) -> Vec<(&'static str, &'static [&'static str], &'static str)> {
-    match id {
-        "brew" => vec![("brew", &["cleanup", "-s"], "freed approximately ")],
-        "docker" => vec![
-            (
-                "docker",
-                &["image", "prune", "-f"],
-                "Total reclaimed space: ",
-            ),
-            ("docker", &["builder", "prune", "-f"], "Total:"),
-        ],
-        "pnpm_store" => vec![("pnpm", &["store", "prune"], "")],
-        _ => vec![("xcrun", &["simctl", "delete", "unavailable"], "")],
-    }
-}
-
 async fn run_command_item(
     care: &Care,
     staged: &Item,
@@ -1245,8 +805,7 @@ async fn run_command_item(
         })
     };
     // Simulators and the pnpm store: the size freed is what their folders took before.
-    let simulators =
-        matches!(staged.def.id, "simulators" | "pnpm_store") && !now.targets.is_empty();
+    let simulators = catalogue::measured_by_folders(staged.def.id) && !now.targets.is_empty();
     let paths: Vec<PathBuf> = now.targets.iter().map(|t| t.path.clone()).collect();
     let before = if simulators {
         measure_targets(paths.clone()).await?
@@ -1332,10 +891,11 @@ fn describe_done(item: &Item, done: &Done) -> String {
     };
     let mut text = match (item.def.kind, done.freed) {
         (Kind::Trash, Some(b)) => format!(
-            "{} {} ({}) to the Trash{}",
+            "{} {} ({}) to the {}{}",
             if done.stopped { "moved only" } else { "moved" },
             count_of(done.moved, label_one(item), label_many(item)),
             human_size(b),
+            crate::tools::platform_paths::trash_name(),
             if done.stopped {
                 ", then stopped as asked"
             } else {
@@ -1358,22 +918,6 @@ fn describe_done(item: &Item, done: &Done) -> String {
         text.push_str(&format!(" ({})", notes.join("; ")));
     }
     text
-}
-
-fn label_one(item: &Item) -> &'static str {
-    if item.def.id == "xcode_archives" {
-        "Xcode archive folder"
-    } else {
-        "old download"
-    }
-}
-
-fn label_many(item: &Item) -> &'static str {
-    if item.def.id == "xcode_archives" {
-        "Xcode archive folders"
-    } else {
-        "old downloads"
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1418,9 +962,10 @@ impl Cleanup {
             )
         };
         if to_trash {
-            out.push_str(
-                " Items that go to the Trash free their space only after the Trash is emptied.",
-            );
+            let bin = crate::tools::platform_paths::trash_name();
+            out.push_str(&format!(
+                " Items that go to the {bin} free their space only after the {bin} is emptied."
+            ));
         }
         for item in &scan.items {
             out.push('\n');
@@ -1434,13 +979,18 @@ impl Cleanup {
                 .map(|p| self.care.show(p))
                 .collect();
             out.push_str(&format!(
-                "\n{} macOS would not let me read: {}",
+                "\n{} {} would not let me read: {}",
                 count_of(unreadable.len(), "folder", "folders"),
+                super::SYSTEM,
                 names.join(", ")
             ));
         }
         for note in &scan.notes {
             out.push_str(&format!("\nNot checked: {note}"));
+        }
+        if let Some(line) = catalogue::scan_footer() {
+            out.push('\n');
+            out.push_str(line);
         }
         Ok(fit_lines(&out, 1800))
     }
@@ -1480,8 +1030,9 @@ impl Cleanup {
             {
                 Ok(Some(item)) if item.count > 0 => items.push(item),
                 Ok(Some(item)) if !item.unreadable.is_empty() => skipped.push(format!(
-                    "{} (macOS would not let me open {})",
+                    "{} ({} would not let me open {})",
                     def.id,
+                    super::SYSTEM,
                     self.care.show(&item.unreadable[0])
                 )),
                 Ok(_) => skipped.push(format!("{} (nothing to clean)", def.id)),
@@ -1498,7 +1049,10 @@ impl Cleanup {
         }
         let mut parts: Vec<String> = items.iter().map(Item::question_part).collect();
         if items.iter().any(|i| i.def.kind != Kind::Trash) {
-            parts.push("This is deleted permanently, not moved to the Trash".into());
+            parts.push(format!(
+                "This is deleted permanently, not moved to the {}",
+                crate::tools::platform_paths::trash_name()
+            ));
         }
         let description = parts.join(". ");
         let care = Arc::clone(&self.care);
@@ -1553,19 +1107,11 @@ impl Tool for Cleanup {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "cleanup".into(),
-            description: format!(
-                "Free disk space from a fixed list. action scan: what can be cleaned, with sizes. \
-                 action clean with ids: asks the user first, then does it. Ids, rebuildable and \
-                 deleted for good: xcode_derived, ios_device_support, user_caches, dev_caches, \
-                 pnpm_store, project_builds (idle {} days), old_logs, brew, docker, simulators. \
-                 To the Trash: old_downloads (unused {OLD_DOWNLOAD_DAYS} days), xcode_archives. \
-                 empty_trash cannot be undone. Scan first; clean only what the user agreed to.",
-                projects::IDLE_DAYS
-            ),
+            description: catalogue::description(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["scan", "clean"]},
+                    "action": {"type": "string", "enum": catalogue::ACTIONS},
                     "ids": {"type": "array", "items": {"type": "string"}}
                 },
                 "required": ["action"],
@@ -1610,8 +1156,11 @@ impl Tool for Cleanup {
         match str_field(&input, "action")? {
             "scan" => self.scan(ctx).await,
             "clean" => self.clean(&input, ctx).await,
+            #[cfg(windows)]
+            "storage_sense" => catalogue::open_storage_sense(&self.care).await,
             other => Err(AgentError::tool(format!(
-                "action must be scan or clean, not \"{other}\""
+                "action must be {}, not \"{other}\"",
+                catalogue::ACTIONS.join(" or ")
             ))),
         }
     }
@@ -1623,6 +1172,6 @@ impl PartialEq for Def {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "cleanup_tests.rs"]
 mod tests;

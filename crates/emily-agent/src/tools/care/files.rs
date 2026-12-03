@@ -2,13 +2,16 @@
 //! for a file to be moved to the Trash with `delete_file`.
 //!
 //! Both walks skip links, other volumes, hidden folders and `~/Library` (the file tools cannot
-//! reach those places, so a file there could not be removed from here anyway).
+//! reach those places, so a file there could not be removed from here anyway). On Windows they
+//! skip `~\AppData` instead, and a file that is only in OneDrive's cloud is never opened.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::Metadata;
 use std::io::Read;
+#[cfg(target_os = "macos")]
 use std::os::macos::fs::MetadataExt as MacMetadataExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -50,8 +53,10 @@ pub(super) struct Notes {
 }
 
 /// `SF_DATALESS`: the file's content is not on this disk (`st_flags`).
+#[cfg(target_os = "macos")]
 const SF_DATALESS: u32 = 0x4000_0000;
 
+#[cfg(target_os = "macos")]
 fn flags_say_dataless(flags: u32) -> bool {
     flags & SF_DATALESS != 0
 }
@@ -59,8 +64,32 @@ fn flags_say_dataless(flags: u32) -> bool {
 /// Whether a file's content is not on this Mac: it has the dataless flag, or it claims a size
 /// but takes no space. Reading such a file could download it from iCloud. Decided from the
 /// file's metadata alone.
+#[cfg(target_os = "macos")]
 pub(super) fn is_dataless(meta: &Metadata) -> bool {
     flags_say_dataless(meta.st_flags()) || (meta.blocks() == 0 && meta.len() > 0)
+}
+
+/// Whether a file's content is not on this computer (a OneDrive file that is online only).
+/// Reading it would download it. Decided from the file's metadata alone.
+#[cfg(windows)]
+pub(super) fn is_dataless(meta: &Metadata) -> bool {
+    super::meta::not_local(meta)
+}
+
+/// Whether `path` is one more name of a file already in `seen` (hard links): its space is
+/// counted once. Windows asks for the file's id only here, for files big enough to list.
+fn another_name(path: &Path, meta: &Metadata, seen: &mut HashSet<(u64, u64)>) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        super::meta_win::file_id(path)
+            .is_some_and(|id| id.links > 1 && !seen.insert((id.volume, id.index)))
+    }
 }
 
 /// Visit every file below `root` that a report may name.
@@ -72,7 +101,7 @@ fn walk_files(
     mut visit: impl FnMut(&Path, &Metadata),
 ) {
     let volume = volume_of(root);
-    let library = home.join("Library");
+    let library = home.join(if cfg!(windows) { "AppData" } else { "Library" });
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -88,7 +117,9 @@ fn walk_files(
             let Ok(meta) = path.symlink_metadata() else {
                 continue;
             };
-            if meta.file_type().is_symlink() || volume.is_some_and(|v| meta.dev() != v) {
+            if meta.file_type().is_symlink()
+                || volume.is_some_and(|v| super::meta::volume(&meta) != Some(v))
+            {
                 continue;
             }
             if meta.is_dir() {
@@ -116,7 +147,7 @@ pub(super) fn largest_files(
     let mut linked: HashSet<(u64, u64)> = HashSet::new();
     walk_files(root, home, limit, &mut notes, |path, meta| {
         let bytes = allocated(meta);
-        if bytes < min || (meta.nlink() > 1 && !linked.insert((meta.dev(), meta.ino()))) {
+        if bytes < min || another_name(path, meta, &mut linked) {
             return;
         }
         heap.push(Reverse((bytes, path.to_path_buf(), meta.accessed().ok())));
@@ -215,7 +246,7 @@ fn duplicates_capped(
                 return;
             }
             // Two names of one file are not two copies.
-            if !seen_inodes.insert((meta.dev(), meta.ino())) {
+            if super::meta::file_key(path, meta).is_some_and(|key| !seen_inodes.insert(key)) {
                 return;
             }
             count += 1;
@@ -267,7 +298,7 @@ fn duplicates_capped(
     (groups, notes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::testutil::TempDir;

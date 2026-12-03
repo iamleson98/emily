@@ -1,10 +1,12 @@
 //! Measuring folders the way Finder's "Get Info" does: the space they take on the disk (blocks
 //! allocated), not the sum of file lengths. Links are never followed, and a walk can stay on
 //! one volume. A folder macOS refuses to open is named, never guessed.
+//!
+//! Windows: the sizes are file lengths, and a file that is only in the cloud counts as nothing
+//! and is never opened (see [`super::meta`]).
 
 use std::collections::HashSet;
 use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -48,9 +50,9 @@ impl Measured {
     }
 }
 
-/// Bytes a file or folder takes on the disk.
+/// Bytes a file or folder takes on the disk (Windows: its length; see [`super::meta`]).
 pub fn allocated(meta: &Metadata) -> u64 {
-    meta.blocks().saturating_mul(512)
+    super::meta::disk_bytes(meta)
 }
 
 /// Add up `path` and everything below it. Links count as themselves and are not entered. With
@@ -88,10 +90,10 @@ pub fn measure(path: &Path, volume: Option<u64>, limit: &Limit) -> Measured {
             let Ok(meta) = entry.path().symlink_metadata() else {
                 continue;
             };
-            if volume.is_some_and(|v| meta.dev() != v) {
+            if volume.is_some_and(|v| super::meta::volume(&meta) != Some(v)) {
                 continue;
             }
-            if meta.nlink() > 1 && !meta.is_dir() && !linked.insert((meta.dev(), meta.ino())) {
+            if super::meta::link_key(&entry.path(), &meta).is_some_and(|key| !linked.insert(key)) {
                 continue;
             }
             out.bytes += allocated(&meta);
@@ -127,10 +129,12 @@ pub fn measure_many(paths: &[PathBuf], volume: Option<u64>, limit: &Limit) -> Ve
 
 /// The volume (device number) of a path.
 pub fn volume_of(path: &Path) -> Option<u64> {
-    path.symlink_metadata().ok().map(|m| m.dev())
+    path.symlink_metadata()
+        .ok()
+        .and_then(|m| super::meta::volume(&m))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
@@ -204,5 +208,66 @@ mod tests {
             cancel: CancellationToken::new(),
         };
         assert!(measure(&root, None, &late).partial);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::testutil::{TempDir, make_link};
+    use std::time::Duration;
+
+    fn limit() -> Limit {
+        Limit {
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[test]
+    fn sizes_add_up_and_links_or_junctions_are_not_entered() {
+        let tmp = TempDir::new("care-walk-win");
+        let root = crate::tools::platform_paths::canonicalize(tmp.path()).unwrap();
+        let dir = root.join("d");
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![1u8; 300_000]).unwrap();
+        std::fs::write(dir.join("inner").join("b.bin"), vec![1u8; 200_000]).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("big.bin"), vec![1u8; 5_000_000]).unwrap();
+        make_link(&outside, &dir.join("link")).unwrap();
+        let got = measure(&dir, None, &limit());
+        assert!(!got.partial && got.unreadable.is_empty(), "{got:?}");
+        // File lengths on Windows: exactly the two files, never what the link leads to.
+        assert_eq!(got.bytes, 500_000);
+        let many = measure_many(&[dir.join("inner"), dir.clone()], None, &limit());
+        assert_eq!(many[0].bytes, 200_000);
+        assert_eq!(many[1].bytes, 500_000);
+    }
+
+    #[test]
+    fn a_file_with_two_names_in_node_modules_counts_once() {
+        let tmp = TempDir::new("care-walk-win-links");
+        let root = crate::tools::platform_paths::canonicalize(tmp.path()).unwrap();
+        let dir = root.join("web").join("node_modules");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.js"), vec![1u8; 100_000]).unwrap();
+        std::fs::hard_link(dir.join("a.js"), dir.join("b.js")).unwrap();
+        assert_eq!(measure(&dir, None, &limit()).bytes, 100_000);
+        // Elsewhere file ids are not asked for (to keep walks fast): both names count.
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("a.bin"), vec![1u8; 100_000]).unwrap();
+        std::fs::hard_link(plain.join("a.bin"), plain.join("b.bin")).unwrap();
+        assert_eq!(measure(&plain, None, &limit()).bytes, 200_000);
+    }
+
+    #[test]
+    fn a_cancelled_walk_says_it_is_partial() {
+        let tmp = TempDir::new("care-walk-win-cancel");
+        std::fs::write(tmp.path().join("a"), "1").unwrap();
+        let cancelled = limit();
+        cancelled.cancel.cancel();
+        assert!(measure(tmp.path(), None, &cancelled).partial);
     }
 }
