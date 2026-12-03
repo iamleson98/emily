@@ -12,6 +12,11 @@ use std::sync::Arc;
 
 /// Speech shorter than this is not scored (the score would be noise).
 pub const MIN_SCORED_MS: u32 = 700;
+/// A whole recording with less speech than this is never rejected by its final score: a
+/// one-syllable answer (a drill's "kya") scores anywhere from 0.1 to 0.8 for the same speaker,
+/// so a low score on it says nothing. Live windows (barge-in, cutting a video out mid-speech)
+/// are not affected.
+pub const MIN_REJECT_MS: u32 = 1400;
 /// Scores at or above this are the user.
 pub const ACCEPT_AT: f32 = 0.40;
 /// Scores below this are clearly someone else. Between the two the gate is unsure and the
