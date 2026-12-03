@@ -98,13 +98,6 @@ impl Progress {
         );
     }
 
-    /// The kana among `keys` that were practised, with how often each was answered wrong.
-    pub fn misses(&self, keys: &[&str]) -> Vec<(String, u32)> {
-        keys.iter()
-            .filter_map(|key| Some(((*key).to_owned(), self.items.get(*key)?.wrong)))
-            .collect()
-    }
-
     /// Every key that was ever practised.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.items.keys().map(String::as_str)

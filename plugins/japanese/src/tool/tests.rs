@@ -2563,6 +2563,8 @@ async fn a_taken_back_dispute_takes_the_tuning_back_too() {
 #[tokio::test]
 async fn the_voice_check_is_offered_once_after_the_second_dispute() {
     let rig = tuning_rig();
+    // か was mixed up with あ once before: with this drill's miss that is two, enough to ask about.
+    rig.plugin.shared().log_confusion("か", "あ");
     rig.fake.near("か", "あ", 5.5);
     rig.fake.near("き", "あ", 5.5);
     rig.fake.near("く", "あ", 5.5);
@@ -2576,7 +2578,7 @@ async fn the_voice_check_is_offered_once_after_the_second_dispute() {
     let second = rig.plugin.answer(turn("I said it right.")).await;
     assert!(
         second.speech.contains(
-            "I may be mishearing your voice. Want a one-minute voice check? I keep only numbers, never recordings."
+            "I may be mishearing your voice. Want a ninety-second voice check? I keep only numbers, never recordings."
         ),
         "{}",
         second.speech
@@ -2589,21 +2591,100 @@ async fn the_voice_check_is_offered_once_after_the_second_dispute() {
     assert!(!third.speech.contains("voice check"), "{}", third.speech);
 }
 
+/// Run a paired voice check on `target>rival`: the mix-up is logged twice first so there is a pair
+/// to ask about. Each round says the target with the rival `own` away, then the rival with the
+/// target `side` away. Returns what the last take answered.
+async fn paired_check(
+    rig: &Rig,
+    target: &str,
+    rival: &str,
+    own: [f64; 3],
+    side: [f64; 3],
+) -> String {
+    rig.plugin.shared().log_confusion(target, rival);
+    rig.plugin.shared().log_confusion(target, rival);
+    rig.ok(json!({"action": "tuning", "mode": "calibrate"}))
+        .await;
+    let mut last = String::new();
+    for (own, side) in own.into_iter().zip(side) {
+        rig.fake.near(target, rival, own);
+        rig.fake.say(target);
+        rig.plugin.answer(turn("Okay.")).await;
+        rig.fake.near(target, rival, side);
+        rig.fake.say(rival);
+        last = rig.plugin.answer(turn("Okay.")).await.speech;
+    }
+    last
+}
+
 #[tokio::test]
-async fn the_voice_check_asks_ungraded_takes_and_keeps_only_numbers() {
-    let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+async fn the_third_logged_mixup_of_a_listed_pair_offers_the_check_once_and_never_for_a_measured_one()
+ {
+    let rig = tuning_rig();
+    rig.plugin.shared().log_confusion("か", "あ");
+    rig.plugin.shared().log_confusion("か", "あ");
+    rig.fake.near("か", "あ", 20.0);
+    rig.fake.near("き", "あ", 20.0);
+    rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+        .await;
+    // The drill's own miss is the third: the habit is offered on that turn, once.
+    let miss = rig.plugin.answer(turn("か")).await;
+    assert!(miss.speech.contains("voice check?"), "{}", miss.speech);
+    rig.fake.say("き");
+    let other = rig.plugin.answer(turn("き")).await;
+    assert!(!other.speech.contains("voice check"), "{}", other.speech);
+    // A pair the scorer does not list a rival for, or one with one miss, is not offered.
+    let rig = tuning_rig();
+    rig.plugin.shared().log_confusion("か", "あ");
+    rig.plugin.shared().log_confusion("か", "じゅ");
+    rig.plugin.shared().log_confusion("か", "じゅ");
+    rig.fake.near("か", "じゅ", 20.0);
+    rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+        .await;
+    let miss = rig.plugin.answer(turn("か")).await;
+    assert!(!miss.speech.contains("voice check"), "{}", miss.speech);
+    // Once the pair is measured, more misses of it offer nothing.
+    let rig = tuning_rig();
+    paired_check(&rig, "か", "あ", [12.0, 14.0, 17.0], [30.0, 33.0, 38.0]).await;
+    rig.plugin.shared().log_confusion("か", "あ");
+    rig.fake.say("か");
+    rig.fake.near("か", "あ", 30.0);
+    rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+        .await;
+    let miss = rig.plugin.answer(turn("か")).await;
+    assert!(!miss.speech.contains("voice check"), "{}", miss.speech);
+    // The same for a pair the check found clear: it is settled, not offered in every practice.
+    let rig = tuning_rig();
+    let end = paired_check(&rig, "か", "あ", [0.0, 2.0, 3.0], [4.0, 6.0, 7.0]).await;
+    assert!(end.contains("sounds clear"), "{end}");
+    rig.plugin.shared().log_confusion("か", "あ");
+    rig.fake.say("か");
+    rig.fake.near("か", "あ", 30.0);
+    rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+        .await;
+    let miss = rig.plugin.answer(turn("か")).await;
+    assert!(miss.speech.contains("sounded like"), "{}", miss.speech);
+    assert!(!miss.speech.contains("voice check"), "{}", miss.speech);
+}
+
+#[tokio::test]
+async fn the_paired_voice_check_asks_both_kana_keeps_only_numbers_and_eases_the_pair() {
+    let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("か"));
     let file = rig.dir.path().join("tuning.json");
     let shared = rig.plugin.shared();
-    // が was started and missed once: three takes of it follow the vowels. Said right, but a
-    // bare あ comes 14 close; the vowel takes show あ is clearly itself.
-    shared.answer_for_tests("が", false);
-    rig.fake.near("が", "あ", 14.0);
-    rig.fake.near("あ", "が", -30.0);
+    // か is said right, but a bare あ comes 12-17 close; said あ, か sits 30-38 away: the two
+    // sounds are clearly apart.
+    shared.log_confusion("か", "あ");
+    shared.log_confusion("か", "あ");
     let out = rig
         .ok(json!({"action": "tuning", "mode": "calibrate"}))
         .await;
-    assert!(out.contains("Say each one after me. 「あ」."), "{out}");
+    assert!(out.contains("Say each one after me. 「か」."), "{out}");
     assert_eq!(rig.last_card().unwrap().title, "Voice check");
+    assert_eq!(
+        rig.last_card().unwrap().footer.as_deref(),
+        Some("1 of 6 \u{b7} not graded")
+    );
     assert!(rig.plugin.expects_short_answer());
     assert_eq!(rig.plugin.listen_policy().unwrap().audio_graded, Some(true));
     assert!(
@@ -2615,28 +2696,33 @@ async fn the_voice_check_asks_ungraded_takes_and_keeps_only_numbers() {
     // "stop" is for the model, the kana and "skip" are for the check.
     assert!(!rig.plugin.claims(&turn("Stop.")));
     let mut last = None;
-    for kana in [
-        "あ", "い", "う", "え", "お", "あ", "い", "う", "え", "お", "が", "が", "が",
-    ] {
-        rig.fake.say(kana);
+    for (own, side) in [(12.0, 30.0), (14.0, 33.0), (17.0, 38.0)] {
+        rig.fake.near("か", "あ", own);
+        rig.fake.say("か");
         assert!(rig.plugin.claims(&turn("Okay.")));
+        let said_ka = rig.plugin.answer(turn("Okay.")).await;
+        assert!(
+            said_ka.speech.starts_with("Got it. 「あ」."),
+            "{}",
+            said_ka.speech
+        );
+        rig.fake.near("か", "あ", side);
+        rig.fake.say("あ");
         last = Some(rig.plugin.answer(turn("Okay.")).await);
     }
     let end = last.unwrap().speech;
     assert!(
-        end.starts_with("Got it. Done. I'll go easier on 「が」."),
+        end.starts_with("Got it. Done. I'll go easier on 「か」."),
         "{end}"
     );
     assert!(!rig.plugin.expects_short_answer());
     assert_eq!(
         rig.ok(json!({"action": "tuning", "mode": "status"})).await,
-        "Voice tuning: 1 sound eased (が)."
+        "Voice tuning: 1 sound eased (か)."
     );
     assert_numbers_only(&file);
     // Nothing was graded or recorded.
-    let entry = shared.entry("が").unwrap();
-    assert_eq!((entry.correct, entry.wrong), (0, 1));
-    assert!(shared.entry("あ").is_none());
+    assert!(shared.entry("か").is_none() && shared.entry("あ").is_none());
     // Forgetting it takes the file with it, by words or by the tool.
     assert!(rig.plugin.claims(&turn("Reset my voice tuning.")));
     let reset = rig.plugin.answer(turn("Reset my voice tuning.")).await;
@@ -2648,14 +2734,77 @@ async fn the_voice_check_asks_ungraded_takes_and_keeps_only_numbers() {
 }
 
 #[tokio::test]
+async fn taking_back_the_last_take_of_a_check_takes_the_tuning_back_too() {
+    let rig = tuning_rig();
+    let file = rig.dir.path().join("tuning.json");
+    let end = paired_check(&rig, "か", "あ", [12.0, 14.0, 17.0], [30.0, 33.0, 38.0]).await;
+    assert!(end.contains("I'll go easier on 「か」"), "{end}");
+    assert!(file.exists());
+    rig.plugin.turn_taken_back();
+    assert_eq!(
+        rig.ok(json!({"action": "tuning", "mode": "status"})).await,
+        "Voice tuning: no sounds eased. A voice check is running."
+    );
+    assert!(!file.exists(), "an empty tuning leaves no file");
+}
+
+#[tokio::test]
+async fn a_voice_check_with_no_mixed_up_sound_says_so_and_keeps_the_drill() {
+    let rig = tuning_rig();
+    rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
+        .await;
+    let nothing = rig.plugin.answer(turn("voice check")).await;
+    assert_eq!(nothing.speech, "I have no mixed-up sounds to check yet.");
+    assert!(rig.plugin.shared().has_drill(), "the drill carries on");
+    let tool = rig
+        .call(json!({"action": "tuning", "mode": "calibrate"}))
+        .await;
+    assert!(tool.unwrap().contains("no mixed-up sounds"));
+}
+
+#[tokio::test]
+async fn sounds_that_overlap_are_taught_with_the_tip_on_the_first_miss() {
+    let rig = tuning_rig();
+    // The learner's careful と is 25-27 from ど, and their ど only 30-34: too close to ease.
+    let end = paired_check(&rig, "と", "ど", [25.0, 26.0, 27.0], [30.0, 32.0, 34.0]).await;
+    assert!(
+        end.contains(
+            "Your 「と」 sometimes sounds like 「ど」 to me, so we'll work on that. Tip: It's a soft sound"
+        ),
+        "{end}"
+    );
+    assert_eq!(
+        rig.ok(json!({"action": "tuning", "mode": "status"})).await,
+        "Voice tuning: 1 to practise (と)."
+    );
+    rig.ok(json!({"action": "start", "focus": "kana", "row": "t"}))
+        .await;
+    rig.fake.near("と", "ど", -5.0);
+    play(&rig, &["た", "ち", "つ", "つ", "ち", "た", "て", "と"]).await;
+    // Recall of と: a miss on the pair that is mixed carries the tip at once, and only once.
+    rig.fake.near("と", "ど", 20.0);
+    rig.fake.say("と");
+    let miss = rig.plugin.answer(turn("と")).await;
+    assert!(
+        miss.speech.contains("Not quite.") && miss.speech.contains("Tip: It's a soft sound"),
+        "{}",
+        miss.speech
+    );
+    let again = rig.plugin.answer(turn("と")).await;
+    assert!(!again.speech.contains("Tip:"), "{}", again.speech);
+}
+
+#[tokio::test]
 async fn a_voice_check_waits_for_the_drill_and_skips_what_it_cannot_hear() {
     let rig = tuning_rig();
+    rig.plugin.shared().log_confusion("か", "あ");
+    rig.plugin.shared().log_confusion("か", "あ");
     rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
         .await;
     assert!(rig.plugin.claims(&turn("Let's do a voice check")));
     let begin = rig.plugin.answer(turn("Let's do a voice check")).await;
     assert!(
-        begin.speech.starts_with("Say each one after me. 「あ」."),
+        begin.speech.starts_with("Say each one after me. 「か」."),
         "{}",
         begin.speech
     );
@@ -2663,15 +2812,15 @@ async fn a_voice_check_waits_for_the_drill_and_skips_what_it_cannot_hear() {
     // Silence twice: the take is left out. A command moves on.
     rig.fake.say("");
     let again = rig.plugin.answer(turn("Okay.")).await;
-    assert_eq!(again.speech, "I didn't catch that. 「あ」.");
+    assert_eq!(again.speech, "I didn't catch that. 「か」.");
     let next = rig.plugin.answer(turn("Okay.")).await;
     assert!(
-        next.speech.starts_with("I didn't catch that. 「い」."),
+        next.speech.starts_with("I didn't catch that. 「あ」."),
         "{}",
         next.speech
     );
     let skip = rig.plugin.answer(turn("Skip.")).await;
-    assert_eq!(skip.speech, "「う」.");
+    assert_eq!(skip.speech, "「か」.");
     // Stopping the check gives the drill back: it was only waiting.
     let stopped = rig.ok(json!({"action": "stop_drill"})).await;
     assert!(
@@ -2758,6 +2907,7 @@ async fn every_fixed_sentence_is_said_as_it_is_listed() {
 /// The voice check was offered after two disputes; returns the rig with the drill running.
 async fn offered() -> Rig {
     let rig = tuning_rig();
+    rig.plugin.shared().log_confusion("か", "あ");
     rig.fake.near("か", "あ", 5.5);
     rig.fake.near("き", "あ", 5.5);
     rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
@@ -2777,7 +2927,7 @@ async fn the_offer_is_accepted_with_a_yes_and_declined_with_no_thanks() {
     assert!(rig.plugin.claims(&turn("Yes.")));
     let yes = rig.plugin.answer(turn("Yes.")).await;
     assert!(
-        yes.speech.starts_with("Say each one after me. 「あ」."),
+        yes.speech.starts_with("Say each one after me. 「か」."),
         "{}",
         yes.speech
     );
@@ -2823,6 +2973,8 @@ async fn any_other_turn_ends_the_offer_and_the_note_to_the_model() {
 #[tokio::test]
 async fn stopping_the_voice_check_by_voice_gives_the_drill_back_and_negations_do_nothing() {
     let rig = tuning_rig();
+    rig.plugin.shared().log_confusion("か", "あ");
+    rig.plugin.shared().log_confusion("か", "あ");
     rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
         .await;
     rig.plugin.answer(turn("Let's do a voice check")).await;
@@ -2856,36 +3008,40 @@ async fn stopping_the_voice_check_by_voice_gives_the_drill_back_and_negations_do
 
 #[tokio::test]
 async fn a_taken_back_take_is_asked_again_and_a_reset_survives_the_end_of_a_check() {
-    let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
+    let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("か"));
     let file = rig.dir.path().join("tuning.json");
+    rig.plugin.shared().log_confusion("か", "あ");
+    rig.plugin.shared().log_confusion("か", "あ");
     rig.ok(json!({"action": "start", "focus": "kana"})).await;
     rig.plugin.answer(turn("voice check")).await;
-    rig.fake.say("あ");
-    let first = rig.plugin.answer(turn("あ")).await;
-    assert_eq!(first.speech, "Got it. 「い」.");
+    rig.fake.near("か", "あ", 12.0);
+    let first = rig.plugin.answer(turn("か")).await;
+    assert_eq!(first.speech, "Got it. 「あ」.");
     rig.plugin.turn_taken_back();
     let note = rig.plugin.note().unwrap();
-    assert!(note.contains("take 1 of 10"), "{note}");
+    assert!(note.contains("take 1 of 6"), "{note}");
     // Reset in the middle: the check re-prompts, and when it ends it writes nothing back.
-    rig.plugin.answer(turn("あ")).await;
+    rig.plugin.answer(turn("か")).await;
     let reset = rig.plugin.answer(turn("Reset my voice tuning.")).await;
     assert_eq!(
         reset.speech,
-        "Done, I've forgotten your voice tuning. 「い」."
+        "Done, I've forgotten your voice tuning. 「あ」."
     );
     let mut last = None;
-    for kana in ["い", "う", "え", "お", "あ", "い", "う", "え", "お"] {
+    for kana in ["あ", "か", "あ", "か", "あ"] {
         rig.fake.say(kana);
         last = Some(rig.plugin.answer(turn(kana)).await);
     }
-    assert!(last.unwrap().speech.contains("Done."));
-    // The takes made before the reset are gone, the later ones count.
-    assert!(!file.exists(), "a clear voice leaves no tuning behind");
+    // Too few takes are left after the reset to measure the pair.
+    assert!(last.unwrap().speech.contains("nothing changed"));
+    assert!(!file.exists(), "nothing is written back after a reset");
 }
 
 #[tokio::test]
 async fn a_check_with_nothing_heard_changes_nothing_and_says_so() {
     let rig = tuning_rig();
+    rig.plugin.shared().log_confusion("か", "あ");
+    rig.plugin.shared().log_confusion("か", "あ");
     rig.fake.near("か", "あ", 5.5);
     rig.ok(json!({"action": "start", "focus": "kana", "row": "k"}))
         .await;
@@ -2896,7 +3052,8 @@ async fn a_check_with_nothing_heard_changes_nothing_and_says_so() {
         .await;
     rig.fake.say("");
     let mut last = None;
-    for _ in 0..20 {
+    // Six takes, each asked twice.
+    for _ in 0..12 {
         last = Some(rig.plugin.answer(turn("あ")).await);
     }
     assert!(

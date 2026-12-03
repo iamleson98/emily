@@ -27,9 +27,11 @@
 //! - **Retry**: a recall that was missed is asked once more, without help, at the end of the drill.
 //!   Practice only: the miss is already recorded.
 //!
-//! A miss gets one more try with a precise hint; a second miss moves on. A recall whose kind has a
-//! cue ladder is helped first (its first sound or letter), then shown. The second miss of an item adds a short tip on how to make
-//! the sound. A result that was only just short of a miss is not counted: the learner is asked
+//! A miss gets one more try with a precise hint; a second miss moves on, and so does any miss of
+//! an item already missed [`ITEM_MISS_LIMIT`] times in the drill. A recall whose kind has a
+//! cue ladder is helped first (its first sound or letter), then shown. The second miss of an item
+//! adds a short tip on how to make the sound (the first, on a pair the voice check found mixed).
+//! A result that was only just short of a miss is not counted: the learner is asked
 //! once more. The learner can say "again", "slower", "skip", "I don't know" or "I said it right"
 //! at any time. Without a scorer the learner says whether they got each answer
 //! ([`Drill::listening`]).
@@ -174,6 +176,11 @@ const SHORT_MORAS: usize = 2;
 
 /// The most pairs "I said it right" may loosen the tuning of in one drill.
 pub const MAX_LOOSENED: usize = 3;
+
+/// An item missed this many times in one drill (across its steps) is not tried twice in a row
+/// any more: a practice miss moves on at once. Recall is still graded and recorded, and the one
+/// retry at the end of the drill stays, because a try after a break teaches the most.
+pub const ITEM_MISS_LIMIT: u32 = 3;
 
 /// The most contrast steps in one drill.
 pub const MAX_CONTRASTS: usize = 2;

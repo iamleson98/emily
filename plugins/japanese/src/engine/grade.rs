@@ -3,7 +3,7 @@
 use emily_plugin::{Card, Segment, Tone};
 
 use super::lines::PRAISE;
-use super::{Drill, DrillItem, LastMiss, MissKind, Stage, Step};
+use super::{Drill, DrillItem, ITEM_MISS_LIMIT, LastMiss, MissKind, Stage, Step};
 use crate::grading::speech::{
     at_punctuation, cue_hint, in_script, item_mora, mora_map, mora_text, pitch_hint, sound_hint,
 };
@@ -160,10 +160,16 @@ impl Drill {
             kana: check.target.clone(),
             ..item.clone()
         };
-        // The second miss of an item says how to make the sound, while it can try again.
-        let second = self.miss_counts.get(&item.key).copied().unwrap_or(0) >= 1
-            && !self.tipped.contains(&item.key);
-        let tip = second
+        // The second miss of an item says how to make the sound, while it can try again; the
+        // first, when the learner's own two sounds overlap and no amount of easing can help.
+        let mixed = match (fault, &check.picked) {
+            (Fault::Sound(said), Some(p)) => {
+                p.mixed && p.pair == crate::score::tune::pair_key(&check.target, said)
+            }
+            _ => false,
+        };
+        let earlier = self.miss_counts.get(&item.key).copied().unwrap_or(0) >= 1;
+        let tip = ((mixed || earlier) && !self.tipped.contains(&item.key))
             .then(|| tips::tip(&mora_text(&aim.kana, mora), fault))
             .flatten();
         let hint = sound_hint(&aim, self.to_copy(item, check), mora, fault, tip.as_deref());
@@ -367,7 +373,8 @@ impl Drill {
         step
     }
 
-    /// A miss. Practice: one more try with `hint` (and the mora `map`), then move on. A recall
+    /// A miss. Practice: one more try with `hint` (and the mora `map`), then move on; at once
+    /// when the item was already missed [`ITEM_MISS_LIMIT`] times in this drill. A recall
     /// whose kind shows the answer at once does; one with a cue ladder is first helped with a
     /// cue, then shown. `tip` is the tip for the second miss of the item, if there is one, and
     /// `lead` what is said first (what was heard, when it was English or another word).
@@ -382,16 +389,19 @@ impl Drill {
     ) -> Step {
         self.tries += 1;
         let stage = self.stage();
-        *self.miss_counts.entry(item.key.clone()).or_insert(0) += 1;
+        let missed = self.miss_counts.entry(item.key.clone()).or_insert(0);
+        *missed += 1;
+        // Practice gives one more try, unless the item was missed too often in this drill.
+        let again = practice && self.tries < 2 && *missed < ITEM_MISS_LIMIT;
         // A tip is only said where the learner can try again; the hint carries it already.
-        if tip.is_some() && (!practice || self.tries < 2) {
+        if tip.is_some() && (!practice || again) {
             self.tipped.push(item.key.clone());
         }
         let tip = tip.map_or_else(String::new, |t| format!(" Tip: {t}"));
         let key = item.key.clone();
         let said = self.said(item).to_owned();
         if practice {
-            if self.tries < 2 {
+            if again {
                 self.note_practice_miss(key, stage);
                 return self.say(hint, Some(map), None);
             }

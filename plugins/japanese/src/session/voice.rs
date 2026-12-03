@@ -1,13 +1,19 @@
 //! The voice check and the tuning to the learner's voice: "I said it right" eases a pair, a clean
-//! pass tightens it again, and a short check of twelve takes measures the voice.
+//! pass tightens it again, and a short paired check (see [`crate::voicecheck`]) measures the
+//! voice.
 
 use super::*;
+use crate::score::tune::pair_key;
+use crate::score::{Target, ctc};
+
+/// A mix-up logged this many times, with no voice check on its pair yet, offers the check.
+const OFFER_COUNT: u32 = 3;
 
 impl Shared {
     /// What a step means for the voice tuning: "I said it right" on a wrong sound eases that
     /// pair (once per pair, three pairs at most in a drill), a clean recall pass tightens it
-    /// again, and a drill that goes badly offers the voice check once. `speech` is the reply,
-    /// which may gain a sentence.
+    /// again, and a drill that goes badly, or a mix-up that keeps coming back, offers the voice
+    /// check once. `speech` is the reply, which may gain a sentence.
     pub(super) fn tune(
         &self,
         state: &mut State,
@@ -54,19 +60,56 @@ impl Shared {
                 self.save_tuning(state);
             }
         }
-        // The check is offered once, after the second dispute or the fifth miss of a drill.
+        // The check is offered once, when a pair that can be measured has not been, and the drill
+        // goes badly or the learner's habit is logged again.
         let struggling = state
             .drill
             .as_ref()
             .or(state.after.drill.as_ref())
             .is_some_and(Drill::struggling);
-        if struggling && !state.offered && self.checker.available() && !state.tuning.calibrated() {
-            state.offered = true;
-            state.offer_pending = true;
-            state.offer_open = true;
-            speech.push(' ');
-            speech.push_str(&voicecheck::OFFER.join(" "));
+        if state.offered || !self.checker.available() {
+            return;
         }
+        let open: Vec<_> = self
+            .voice_pairs(state)
+            .into_iter()
+            .filter(|(t, r, _)| !state.tuning.measured(t, r))
+            .collect();
+        let habit = step.confusion.as_ref().and_then(|(target, said)| {
+            let key = pair_key(target, said);
+            open.iter()
+                .find(|(t, r, n)| *n >= OFFER_COUNT && pair_key(t, r) == key)
+        });
+        let ((target, said, count), reason) = match (habit, open.first()) {
+            (Some(pair), _) => (pair, "habit"),
+            (None, Some(pair)) if struggling => (pair, "struggling"),
+            _ => return,
+        };
+        tracing::info!(
+            pair = %pair_key(target, said),
+            count,
+            reason,
+            "voice check offered"
+        );
+        state.offered = true;
+        state.offer_pending = true;
+        state.offer_open = true;
+        speech.push(' ');
+        speech.push_str(&voicecheck::OFFER.join(" "));
+    }
+
+    /// The pairs a voice check could measure now, as (target, said, count): wrong-sound mix-ups
+    /// of one-mora kana that the scorer lists a rival for, and that are not settled (not
+    /// measured, or measured and still mixed).
+    fn voice_pairs(&self, state: &State) -> Vec<(String, String, u32)> {
+        let one =
+            |kana: &str| self.table.is_kana(kana) && ctc::moras(&ctc::to_hiragana(kana)).len() == 1;
+        voicecheck::pick(&state.progress.confusions(), |target, said| {
+            one(target)
+                && one(said)
+                && ctc::lists(target, said)
+                && (!state.tuning.measured(target, said) || state.tuning.is_mixed(target, said))
+        })
     }
 
     /// Write the voice tuning, or say why not.
@@ -186,21 +229,25 @@ impl Shared {
         }
         let mut state = self.lock();
         state.undo = Some(Self::snapshot(&state));
-        let started: Vec<&str> = self
-            .table
-            .kana()
-            .map(|k| k.char.as_str())
-            .filter(|c| crate::score::ctc::moras(&crate::score::ctc::to_hiragana(c)).len() == 1)
-            .filter(|c| state.progress.started(c))
+        let pairs: Vec<(String, String)> = self
+            .voice_pairs(&state)
+            .into_iter()
+            .map(|(target, said, _)| (target, said))
             .collect();
-        let takes = voicecheck::plan(&state.progress.misses(&started));
+        let names: Vec<String> = pairs.iter().map(|(t, r)| pair_key(t, r)).collect();
+        let Some(check) = VoiceCheck::new(pairs) else {
+            return Err(voicecheck::NOTHING_TO_CHECK);
+        };
         let parked = state.drill.take().or_else(|| {
             // A voice check inside a voice check keeps the drill it was started from.
             state.voice.as_mut().and_then(VoiceCheck::take_parked)
         });
-        let Some(check) = VoiceCheck::new(takes, parked) else {
-            return Err("There is nothing to check yet.");
-        };
+        let check = check.parking(parked);
+        tracing::info!(
+            pairs = %names.join(" "),
+            takes = check.place().1,
+            "voice check started"
+        );
         state.focus.get_or_insert(Focus::Kana);
         state.undo = None;
         state.heard_note = None;
@@ -215,8 +262,15 @@ impl Shared {
     /// One turn of the voice check: a take is scored (numbers only, nothing is said about it),
     /// a command is run.
     pub(super) fn answer_voice(&self, turn: &TurnInput) -> TurnReply {
-        let item = match &self.lock().voice {
-            Some(voice) => self.voice_item(voice.current()),
+        let (item, targets) = match &self.lock().voice {
+            Some(voice) => (
+                self.voice_item(voice.current()),
+                voice
+                    .targets()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            ),
             None => return TurnReply::default(),
         };
         // "Next" and "pass" may be a kana (ね), but in a check they skip: no take is made of them.
@@ -225,8 +279,14 @@ impl Shared {
             other => other,
         };
         let attempt = matches!(heard, Heard::Attempt | Heard::Unsure);
-        let check = attempt
-            .then(|| self.checker.check(&turn.audio, &item.kana, None))
+        let checks = attempt
+            .then(|| {
+                let targets: Vec<Target> = targets
+                    .iter()
+                    .map(|kana| Target { kana, tones: None })
+                    .collect();
+                self.checker.check_each(&turn.audio, &targets)
+            })
             .flatten();
         let mut state = self.lock();
         state.undo = Some(Self::snapshot(&state));
@@ -240,11 +300,14 @@ impl Shared {
                 ("There's nothing to take back.".to_owned(), false)
             }
             Heard::Other => return TurnReply::default(),
-            _ => match check.filter(|c| !c.unrelated && !c.heard.is_empty()) {
-                Some(check) => {
+            _ => match checks.filter(|c| {
+                c.first()
+                    .is_some_and(|c| !c.unrelated && !c.heard.is_empty())
+            }) {
+                Some(checks) => {
                     tracing::info!(
                         kana = %item.kana,
-                        rivals = %check
+                        rivals = %checks[0]
                             .rivals
                             .iter()
                             .map(|(_, said, gain)| format!("{said}:{gain:.1}"))
@@ -252,7 +315,7 @@ impl Shared {
                             .join(" "),
                         "voice check take"
                     );
-                    (voicecheck::GOT_IT.to_owned(), voice.record(&check))
+                    (voicecheck::GOT_IT.to_owned(), voice.record(&checks))
                 }
                 None => match voice.unheard() {
                     None => (voicecheck::NOT_HEARD.to_owned(), false),

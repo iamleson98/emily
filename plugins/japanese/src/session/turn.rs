@@ -47,11 +47,12 @@ fn log_judged(item: &DrillItem, check: &Check, limits: &Limits, attempted: bool)
         Verdict::Pitch(_) => "pitch",
         Verdict::Unrelated => "unrelated",
     };
-    let (rival, raw, extra) = check.picked.as_ref().map_or(("", 0.0, 0.0), |p| {
+    let (rival, raw, extra, mixed) = check.picked.as_ref().map_or(("", 0.0, 0.0, false), |p| {
         (
             p.pair.split_once('>').map_or("", |(_, said)| said),
             p.raw,
             p.extra,
+            p.mixed,
         )
     });
     tracing::info!(
@@ -60,6 +61,7 @@ fn log_judged(item: &DrillItem, check: &Check, limits: &Limits, attempted: bool)
         raw_gain = (raw * 10.0).round() / 10.0,
         adjusted_gain = ((raw - extra) * 10.0).round() / 10.0,
         margin = limits.margin,
+        mixed,
         verdict,
         attempted,
         "attempt judged"

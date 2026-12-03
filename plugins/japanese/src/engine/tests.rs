@@ -1383,6 +1383,83 @@ fn the_second_miss_of_an_item_says_how_to_make_the_sound() {
     );
 }
 
+/// A miss of `target` heard as `spoken`, on a pair that tuning found mixed: the learner's own
+/// careful takes sit as close to the rival as the rival itself.
+fn mixed_miss(spoken: &str, target: &str) -> Check {
+    let mut check = said(spoken, target);
+    check.picked = Some(ctc::Picked {
+        pair: format!("{target}>{spoken}"),
+        raw: 20.0,
+        extra: 10.0,
+        mixed: true,
+    });
+    check
+}
+
+#[test]
+fn a_mixed_pair_says_its_tip_on_the_first_miss_and_only_once() {
+    let mut drill = Drill::new(pack_items("と", false), None).unwrap();
+    let step = drill.attempt(Some(&mixed_miss("ど", "と")), &normal());
+    assert!(
+        step.speech
+            .starts_with("Not quite. It's 「と」. Say it. Tip: It's a soft sound"),
+        "{}",
+        step.speech
+    );
+    // Said once only, on the practice that follows too.
+    let step = drill.attempt(Some(&mixed_miss("ど", "と")), &normal());
+    assert!(!step.speech.contains("Tip:"), "{}", step.speech);
+    // The same miss on a pair that is not mixed waits for the second one.
+    let mut drill = Drill::new(pack_items("と", false), None).unwrap();
+    let step = drill.attempt(Some(&said("ど", "と")), &normal());
+    assert!(!step.speech.contains("Tip:"), "{}", step.speech);
+    let step = drill.attempt(Some(&said("ど", "と")), &normal());
+    assert!(step.speech.contains("Tip:"), "{}", step.speech);
+}
+
+#[test]
+fn an_item_missed_three_times_gets_one_try_a_step_and_keeps_its_retry() {
+    // か: the recall is missed (the answer is shown, a retry is queued), then two practice misses.
+    let mut drill = Drill::new(pack_items("かき", false), None).unwrap();
+    let step = drill.attempt(Some(&said("え", "か")), &normal());
+    assert_eq!(step.record, Some(("か".into(), Grade::Again)));
+    assert_eq!(queue(&drill), ["かR", "きR", "かT"]);
+    let step = drill.attempt(Some(&said("え", "か")), &normal());
+    assert!(step.speech.starts_with("Close:"), "{}", step.speech);
+    let step = drill.attempt(Some(&said("え", "か")), &normal());
+    assert!(step.speech.contains("Let's move on"), "{}", step.speech);
+    assert_eq!(queue(&drill), ["かR", "きR", "かT"], "the retry stays");
+    drill.attempt(Some(&said("き", "き")), &normal());
+    assert_eq!(
+        (drill.current().key.as_str(), drill.stage()),
+        ("か", Stage::Retry)
+    );
+    // The retry comes after a break, and it is one try: a miss moves on at once.
+    let step = drill.attempt(Some(&said("え", "か")), &normal());
+    assert!(step.finished && step.record.is_none(), "{}", step.speech);
+    assert!(step.speech.contains("Let's move on"), "{}", step.speech);
+    assert!(
+        step.speech.contains("review 「か」 again soon"),
+        "{}",
+        step.speech
+    );
+    // Missed twice as a new kana, then in recall: still recorded and asked again at the end, and
+    // the practice after the answer is shown moves on at once.
+    let mut drill = Drill::new(pack_items("あ", true), None).unwrap();
+    drill.attempt(Some(&said("え", "あ")), &normal());
+    let step = drill.attempt(Some(&said("え", "あ")), &normal());
+    assert!(step.speech.contains("Let's move on"), "{}", step.speech);
+    assert_eq!(drill.stage(), Stage::Recall);
+    let step = drill.attempt(Some(&said("え", "あ")), &normal());
+    assert_eq!(step.record, Some(("あ".into(), Grade::Again)));
+    assert_eq!(queue(&drill), ["あM", "あR", "あT"]);
+    let step = drill.attempt(Some(&said("え", "あ")), &normal());
+    assert!(step.speech.contains("Let's move on"), "{}", step.speech);
+    assert_eq!(drill.stage(), Stage::Retry);
+    let step = drill.attempt(Some(&said("え", "あ")), &normal());
+    assert!(step.finished && step.record.is_none(), "{}", step.speech);
+}
+
 /// A check that said `spoken` right but where a wrong sound nearly won by `gain`.
 fn near(spoken: &str, target: &str, gain: f64) -> Check {
     let mut check = said(spoken, target);
@@ -1470,8 +1547,8 @@ fn i_said_it_right_after_a_hint_counts_the_attempt_or_the_practice() {
 fn i_said_it_right_still_works_after_the_miss_moved_on_even_at_the_end() {
     let mut drill = Drill::new(pack_items("あ", false), None).unwrap();
     drill.attempt(Some(&said("え", "あ")), &normal());
-    // Two practice misses move on to the retry, two more end the drill.
-    for _ in 0..4 {
+    // Two practice misses move on to the retry, and one more miss there ends the drill.
+    for _ in 0..3 {
         drill.attempt(Some(&said("え", "あ")), &normal());
     }
     assert_eq!(drill.at, drill.steps.len(), "the drill is over");

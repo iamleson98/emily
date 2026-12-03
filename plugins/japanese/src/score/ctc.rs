@@ -420,6 +420,15 @@ pub fn variants(kana: &[char]) -> Vec<Variant> {
     out
 }
 
+/// Whether [`variants`] lists `said` as a wrong sound for the one-mora `target`: only then is
+/// the rival's gain known on every take of the target.
+pub fn lists(target: &str, said: &str) -> bool {
+    let said: String = to_hiragana(said).iter().collect();
+    variants(&to_hiragana(target))
+        .iter()
+        .any(|v| v.fault == Fault::Sound(said.clone()))
+}
+
 /// Frame log probabilities over blank (column 0) and the model's kana (the other columns),
 /// normalised over those columns only.
 #[derive(Debug, Clone)]
@@ -672,6 +681,8 @@ pub struct Picked {
     pub raw: f64,
     /// What tuning took off it.
     pub extra: f64,
+    /// The learner's own takes of the target overlap this rival, so the sound is taught.
+    pub mixed: bool,
 }
 
 impl Check {
@@ -740,19 +751,17 @@ impl Check {
                 best = (*gain, Some(fault.clone()), None);
             }
         }
+        let picked = |said: &str, raw: f64| Picked {
+            pair: super::tune::pair_key(&self.target, said),
+            raw,
+            extra: tuning.extra(&self.target, said, margin),
+            mixed: tuning.is_mixed(&self.target, said),
+        };
         for (_, said, gain) in self.rivals.iter().filter(|r| r.0 == 0) {
-            let extra = tuning.extra(&self.target, said, margin);
-            let adjusted = gain - extra;
+            let candidate = picked(said, *gain);
+            let adjusted = gain - candidate.extra;
             if adjusted > best.0 {
-                best = (
-                    adjusted,
-                    Some(Fault::Sound(said.clone())),
-                    Some(Picked {
-                        pair: super::tune::pair_key(&self.target, said),
-                        raw: *gain,
-                        extra,
-                    }),
-                );
+                best = (adjusted, Some(Fault::Sound(said.clone())), Some(candidate));
             }
         }
         out.moras[0] = (best.0, best.1);
@@ -762,11 +771,7 @@ impl Check {
                 .iter()
                 .filter(|r| r.0 == 0)
                 .max_by(|a, b| a.2.total_cmp(&b.2))
-                .map(|(_, said, gain)| Picked {
-                    pair: super::tune::pair_key(&self.target, said),
-                    raw: *gain,
-                    extra: tuning.extra(&self.target, said, margin),
-                })
+                .map(|(_, said, gain)| picked(said, *gain))
         });
         out
     }
@@ -1363,6 +1368,63 @@ pub(crate) mod tests {
         // Longer targets and other kinds of fault are never touched.
         let word = check_of_word();
         assert_eq!(word.tuned(&tuning, 5.0), word);
+    }
+
+    #[test]
+    fn only_rivals_the_variants_list_have_a_known_gain_on_every_take() {
+        assert!(lists("み", "び") && lists("と", "ど") && lists("が", "あ"));
+        // Katakana are read as the kana they are.
+        assert!(lists("ミ", "ビ"));
+        // つ heard as じゅ or きゅ is only ever a heard rival.
+        assert!(!lists("つ", "じゅ") && !lists("つ", "きゅ"));
+    }
+
+    #[test]
+    fn a_take_is_flagged_just_past_the_placed_threshold() {
+        use crate::score::Tuning;
+        let mut tuning = Tuning::default();
+        for (own, side) in [(12.0, 30.0), (14.0, 33.0), (17.0, 38.0)] {
+            tuning.add_own("が", "あ", own);
+            tuning.add_rival_side("が", "あ", side);
+        }
+        // The extra is 18.5: a rival 23 ahead passes, 24 ahead does not.
+        let at = |gain: f64| {
+            let mut result = check(&speaking("あ"), &k("が"));
+            result.rivals = vec![(0, "あ".into(), gain)];
+            result.moras = vec![(gain, Some(Fault::Sound("あ".into())))];
+            result.tuned(&tuning, 5.0).passed(5.0)
+        };
+        assert!(at(23.0) && !at(24.0));
+    }
+
+    #[test]
+    fn tuned_says_whether_the_pair_is_mixed() {
+        use crate::score::Tuning;
+        let mut result = check(&speaking("ま"), &k("も"));
+        result.rivals = vec![(0, "ま".into(), 30.0)];
+        result.moras = vec![(30.0, Some(Fault::Sound("ま".into())))];
+        let plain = result.tuned(&Tuning::default(), 5.0);
+        assert_eq!(plain.picked.as_ref().map(|p| p.mixed), Some(false));
+        // The learner's careful も sits at 17-19 from ま, and their ま at 40-50: overlapping
+        // enough to be taught.
+        let mut tuning = Tuning::default();
+        for (own, side) in [(17.0, 40.0), (18.0, 45.0), (19.0, 50.0)] {
+            tuning.add_own("も", "ま", own);
+            tuning.add_rival_side("も", "ま", side);
+        }
+        let mixed = result.tuned(&tuning, 5.0);
+        let picked = mixed.picked.unwrap();
+        assert_eq!((picked.extra, picked.mixed), (12.0, true));
+        // The same pair on a clearly separable voice is eased and not mixed.
+        let mut apart = Tuning::default();
+        for (own, side) in [(8.0, 20.0), (10.0, 24.0), (11.0, 26.0)] {
+            apart.add_own("も", "ま", own);
+            apart.add_rival_side("も", "ま", side);
+        }
+        assert_eq!(
+            result.tuned(&apart, 5.0).picked.map(|p| p.mixed),
+            Some(false)
+        );
     }
 
     fn check_of_word() -> Check {

@@ -5,10 +5,11 @@
 //! り as い, ゆ as う, ず as じゅ, つ, the ら row, the glide of きゃ, ぱ against ば), then a tip
 //! for a whole row or kind of fault as a fallback. Japanese in 「」 is spoken by the Japanese voice.
 
+use crate::romaji;
 use crate::score::Fault;
 
 /// Tips for one target kana said as one other kana: (target, said, tip).
-const PAIRS: [(&str, &str, &str); 16] = [
+const PAIRS: [(&str, &str, &str); 19] = [
     (
         "が",
         "あ",
@@ -71,6 +72,17 @@ const PAIRS: [(&str, &str, &str); 16] = [
         "ほ",
         "Blow softly between your lips, like blowing out a candle, then a short \"oo\".",
     ),
+    (
+        "す",
+        "し",
+        "It's a plain S, like in \"sue\", then a short \"oo\". No \"sh\".",
+    ),
+    ("そ", "し", "It's a plain S, like in \"so\". No \"sh\"."),
+    (
+        "つ",
+        "ち",
+        "Say T and S together, like the ts in \"cats\", then a short \"oo\". No \"ch\".",
+    ),
     ("し", "ひ", "Say \"sh\", like in \"she\"."),
     (
         "ひ",
@@ -125,6 +137,9 @@ const P_ROW: &str = "ぱぴぷぺぽ";
 const B_ROW: &str = "ばびぶべぼ";
 const VOICED: &str = "がぎぐげござじずぜぞだぢづでど";
 const UNVOICED: &str = "かきくけこさしすせそたちつてと";
+/// The M and N rows, for the row tips.
+const M_ROW: &str = "まみむめも";
+const N_ROW: &str = "なにぬねの";
 
 /// The tip for the kana `target` said wrongly as `fault` says, if there is one.
 pub fn tip(target: &str, fault: &Fault) -> Option<String> {
@@ -148,7 +163,8 @@ pub fn tip(target: &str, fault: &Fault) -> Option<String> {
     Some(text)
 }
 
-/// The tip for the kana `target` heard as `said`: the exact pair, then voicing, then the kana.
+/// The tip for the kana `target` heard as `said`: the exact pair, then voicing, then the kana,
+/// then its row, then the vowel it should end on.
 fn sound_tip(target: &str, said: &str) -> Option<String> {
     let exact = PAIRS
         .iter()
@@ -162,7 +178,8 @@ fn sound_tip(target: &str, said: &str) -> Option<String> {
                 .find(|(t, _)| *t == target)
                 .map(|(_, tip)| (*tip).to_owned())
         })
-        .or_else(|| row_tip(target))
+        .or_else(|| row_tip(target, said))
+        .or_else(|| vowel_tip(target, said))
 }
 
 /// A tip for a mix-up between a sound and its voiced or breathy partner (か/が, ぱ/ば).
@@ -185,16 +202,45 @@ fn voicing_tip(target: &str, said: &str) -> Option<String> {
     None
 }
 
-/// A tip for a whole row of marked kana, when nothing finer is known.
-fn row_tip(target: &str) -> Option<String> {
+/// A tip for a whole row, when nothing finer is known. The M and N rows only speak when the
+/// wrong sound is outside the row (み heard as び).
+fn row_tip(target: &str, said: &str) -> Option<String> {
     let c = target.chars().next()?;
+    let outside = |row: &str| !said.chars().next().is_some_and(|s| row.contains(s));
     if G_ROW.contains(c) {
         return Some("Start with a soft G at the back of your throat.".to_owned());
     }
     if P_ROW.contains(c) {
         return Some("It's a P: a small puff of air.".to_owned());
     }
+    if M_ROW.contains(c) && outside(M_ROW) {
+        return Some("It's an M: close your lips and hum through your nose, then open.".to_owned());
+    }
+    if N_ROW.contains(c) && outside(N_ROW) {
+        return Some(
+            "It's an N: press your tongue behind your top teeth and hum through your nose."
+                .to_owned(),
+        );
+    }
     None
+}
+
+/// The last resort: the two sounds end on different vowels, so say how the target's vowel goes.
+fn vowel_tip(target: &str, said: &str) -> Option<String> {
+    let last = |text: &str| romaji::to_romaji(text).chars().last();
+    let vowel = last(target)?;
+    if last(said) == Some(vowel) {
+        return None;
+    }
+    let tip = match vowel {
+        'a' => "End with a wide open \"ah\", like in \"father\".",
+        'i' => "End with \"ee\", like in \"see\".",
+        'u' => "End with a short \"oo\", lips relaxed, not rounded.",
+        'e' => "End with \"eh\", like in \"bed\".",
+        'o' => "End with a short \"oh\", lips a little rounded.",
+        _ => return None,
+    };
+    Some(tip.to_owned())
 }
 
 #[cfg(test)]
@@ -242,7 +288,47 @@ mod tests {
         );
         assert!(tip("ー", &Fault::TooShort).unwrap().contains("two beats"));
         // A pair with nothing to say stays silent.
-        assert_eq!(tip("あ", &said("え")), None);
+        assert_eq!(tip("か", &said("さ")), None);
+    }
+
+    #[test]
+    fn the_s_and_ts_pairs_the_m_and_n_rows_and_the_vowels_have_a_tip() {
+        for (target, heard, word) in [
+            ("す", "し", "sue"),
+            ("そ", "し", "so"),
+            ("つ", "ち", "cats"),
+            // The M and N rows speak when the wrong sound is outside the row, not inside it.
+            ("み", "び", "hum"),
+            ("も", "ぬ", "hum"),
+            ("の", "ど", "hum"),
+            // The last resort: the vowel the target ends on.
+            ("か", "き", "father"),
+            ("さ", "す", "father"),
+            ("き", "か", "see"),
+            ("く", "け", "oo"),
+            ("て", "と", "bed"),
+            ("こ", "け", "oh"),
+            // Inside the row, only the vowel is different.
+            ("も", "ま", "oh"),
+        ] {
+            let tip = tip(target, &said(heard)).unwrap_or_default();
+            assert!(tip.contains(word), "{target}>{heard}: {tip}");
+        }
+        assert!(tip("な", &said("に")).is_none_or(|t| !t.contains("hum")));
+        assert!(tip("ま", &said("み")).is_none_or(|t| !t.contains("hum")));
+        // The eight pairs of the paired voice check all have a tip.
+        for (target, heard) in [
+            ("す", "し"),
+            ("そ", "し"),
+            ("つ", "ち"),
+            ("み", "び"),
+            ("と", "ど"),
+            ("が", "あ"),
+            ("た", "だ"),
+            ("の", "ど"),
+        ] {
+            assert!(tip(target, &said(heard)).is_some(), "{target}>{heard}");
+        }
     }
 
     #[test]
@@ -254,6 +340,12 @@ mod tests {
         for tip in all {
             assert!(tip.chars().count() <= 100, "{tip}");
             assert!(tip.ends_with('.'), "{tip}");
+            assert!(tip.is_ascii() || tip.contains('「'), "{tip}");
+        }
+        // The fallback tips too: every kana pair that has one keeps it short.
+        for (target, heard) in [("み", "び"), ("の", "ど"), ("か", "き"), ("こ", "け")] {
+            let tip = tip(target, &said(heard)).unwrap();
+            assert!(tip.chars().count() <= 100 && tip.is_ascii(), "{tip}");
         }
     }
 }

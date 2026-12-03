@@ -9,11 +9,17 @@
 //!
 //! - **`own`**: gains of the wrong sound over the target on voice-check takes of the target
 //!   (the learner said it right, and still the rival came this close);
-//! - **`rival_side`**: gains of the rival over the target on voice-check takes where the learner
-//!   was asked for the rival and passed. The extra stays below the smallest of them, so a
-//!   learner who really says the other sound is still caught;
+//! - **`rival_side`**: the same gain (the wrong sound over the target) on voice-check takes where
+//!   the learner was asked for the wrong sound itself: how far their real one sits from the
+//!   target. The extra stays below the smallest of them, so a learner who really says the other
+//!   sound is still caught;
 //! - **`bump`**: +2 for each "I said it right" on a miss of the pair (at most 6), taken back by
 //!   2 after five clean recall passes.
+//!
+//! With three takes on each side the two lists can also *place* the threshold between the
+//! learner's own two sounds, well above the old cap, when they are clearly apart (see
+//! [`Tuning::limit`]). When they overlap, the pair is *mixed*: the learner's careful takes of
+//! the target still look like the rival, so the sound is taught, not hidden.
 //!
 //! Only kana and numbers are kept. A missing file means no tuning at all.
 
@@ -28,8 +34,8 @@ use super::ctc;
 use crate::romaji;
 use crate::store;
 
-/// The file format.
-const VERSION: u32 = 1;
+/// The file format. Version 1 kept only passed takes in `rival_side`, which biased it.
+const VERSION: u32 = 2;
 /// The margin the extra is scaled by: strictness Normal.
 const BASE_MARGIN: f64 = 5.0;
 /// The most gains kept per list.
@@ -38,6 +44,22 @@ const KEEP: usize = 8;
 const OWN_MIN: usize = 3;
 /// Rival-side gains needed before they guard.
 const SIDE_MIN: usize = 2;
+/// Takes needed on each side before the two lists can place the threshold.
+pub const PAIRED_MIN: usize = 3;
+/// How many spreads the two sounds must be apart to be separable.
+const SEP_K: f64 = 2.0;
+/// The least spread, so three takes that happen to agree do not look perfectly steady.
+const SPREAD_FLOOR: f64 = 3.0;
+/// Where between the learner's two sounds the threshold sits at strictness Normal (0 = at their
+/// own, 1 = at the rival's), and the range strictness moves it in.
+const PLACE: f64 = 0.5;
+const PLACE_MIN: f64 = 0.3;
+const PLACE_MAX: f64 = 0.7;
+/// The most extra a separable pair may get when the rival keeps the target's vowel, and when
+/// the vowel changes or a yoon is flattened (a vowel heard as another vowel is worth teaching,
+/// not hiding).
+const PAIRED_CAP: f64 = 20.0;
+const PAIRED_VOWEL_CAP: f64 = 12.0;
 /// The most extra when the rival keeps the target's vowel (consonant drop, voicing, another
 /// consonant).
 const SAME_VOWEL_CAP: f64 = 10.0;
@@ -131,9 +153,9 @@ fn median(values: &[f64]) -> f64 {
     }
 }
 
-/// The most extra a pair may ever get: more when the wrong sound keeps the vowel of the target
-/// (が said as あ is a dropped consonant), little when the vowel changes or a yoon is flattened.
-fn cap_for(target: &str, said: &str) -> f64 {
+/// Whether the wrong sound keeps the vowel of the target (が said as あ is a dropped consonant;
+/// ず said as じゅ is another vowel).
+fn keeps_vowel(target: &str, said: &str) -> bool {
     let small = |s: &str| s.chars().any(|c| "ゃゅょぁぃぅぇぉ".contains(c));
     let vowel = |s: &str| {
         s.chars()
@@ -146,11 +168,46 @@ fn cap_for(target: &str, said: &str) -> f64 {
             })
             .and_then(ctc::vowel_of)
     };
-    if (small(target) && !small(said)) || vowel(target) != vowel(said) {
-        OTHER_VOWEL_CAP
-    } else {
-        SAME_VOWEL_CAP
+    !((small(target) && !small(said)) || vowel(target) != vowel(said))
+}
+
+/// The sum of squared distances of `values` from their mean.
+fn sum_squares(values: &[f64]) -> f64 {
+    let mean = values.iter().sum::<f64>() / values.len().max(1) as f64;
+    values.iter().map(|v| (v - mean).powi(2)).sum()
+}
+
+fn smallest(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+/// The extra from the paired rule: 0 unless the learner's two sounds are clearly apart, then the
+/// threshold sits a share of the way from their own highest gain to the rival's lowest (halfway
+/// at Normal, nearer their own at Strict, nearer the rival at Gentle), never above the cap and
+/// never within [`GUARD_SLACK`] of the rival.
+fn paired(pair: &Pair, target: &str, said: &str, margin: f64) -> f64 {
+    if pair.own.len() < PAIRED_MIN || pair.rival_side.len() < PAIRED_MIN {
+        return 0.0;
     }
+    let hi = pair.own.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let lo = smallest(&pair.rival_side);
+    let degrees = (pair.own.len() + pair.rival_side.len() - 2) as f64;
+    let spread = ((sum_squares(&pair.own) + sum_squares(&pair.rival_side)) / degrees)
+        .sqrt()
+        .max(SPREAD_FLOOR);
+    if lo - hi < SEP_K * spread {
+        return 0.0;
+    }
+    let place = (PLACE * margin / BASE_MARGIN).clamp(PLACE_MIN, PLACE_MAX);
+    let cap = if keeps_vowel(target, said) {
+        PAIRED_CAP
+    } else {
+        PAIRED_VOWEL_CAP
+    };
+    (hi + place * (lo - hi) - margin)
+        .min(cap)
+        .min(lo - GUARD_SLACK - margin)
+        .max(0.0)
 }
 
 fn round(x: f64) -> f64 {
@@ -166,10 +223,19 @@ fn push_kept(list: &mut Vec<f64>, gain: f64) {
 
 impl Tuning {
     /// Load `path` (see [`store::load`]): a bad file is kept as `<path>.bak` and tuning starts
-    /// empty.
+    /// empty. A file from before version 2 loses its gains (they came from passed takes only)
+    /// and keeps its bumps.
     pub fn load(path: &Path) -> Self {
         let mut tuning: Self = store::load(path, "tuning");
         tuning.path = Some(path.to_owned());
+        if tuning.version < VERSION {
+            for pair in tuning.pairs.values_mut() {
+                pair.own.clear();
+                pair.rival_side.clear();
+            }
+            tuning.version = VERSION;
+            tuning.prune();
+        }
         tuning
     }
 
@@ -193,11 +259,22 @@ impl Tuning {
         self.pairs.is_empty()
     }
 
-    /// Whether a voice check has measured anything (disputes alone do not count).
-    pub fn calibrated(&self) -> bool {
+    /// Whether a voice check has [`PAIRED_MIN`] takes on each side of this pair.
+    pub fn measured(&self, target: &str, said: &str) -> bool {
         self.pairs
-            .values()
-            .any(|p| !p.own.is_empty() || !p.rival_side.is_empty())
+            .get(&pair_key(target, said))
+            .is_some_and(|p| p.own.len() >= PAIRED_MIN && p.rival_side.len() >= PAIRED_MIN)
+    }
+
+    /// Whether the pair is measured and, after all tuning, one of the learner's own careful takes
+    /// of the target would still be flagged: the two sounds overlap, so it is taught instead.
+    pub fn is_mixed(&self, target: &str, said: &str) -> bool {
+        let Some(pair) = self.pairs.get(&pair_key(target, said)) else {
+            return false;
+        };
+        self.measured(target, said)
+            && pair.own.iter().copied().fold(0.0, f64::max)
+                > BASE_MARGIN + self.limit(target, said, BASE_MARGIN)
     }
 
     /// Forget everything (the file goes on the next save).
@@ -211,16 +288,23 @@ impl Tuning {
         self.pairs.get(key)
     }
 
-    /// The extra for a pair at strictness margin `margin`: what is wanted, `min(cap, cal +
-    /// bump)`, scaled by `margin / 5`, and then kept [`GUARD_SLACK`] below the learner's own
-    /// rival. The guard comes after the scaling, or a Gentle margin would push the extra past
-    /// it.
+    /// The extra for a pair at strictness margin `margin`: the better of two rules.
+    ///
+    /// The old rule: what is wanted, `min(cap, cal + bump)`, scaled by `margin / 5`, and then
+    /// kept [`GUARD_SLACK`] below the learner's own rival. The guard comes after the scaling, or
+    /// a Gentle margin would push the extra past it.
+    ///
+    /// The paired rule (see [`paired`]) needs three takes on each side.
     fn limit(&self, target: &str, said: &str, margin: f64) -> f64 {
         let Some(pair) = self.pairs.get(&pair_key(target, said)) else {
             return 0.0;
         };
         let scale = margin / BASE_MARGIN;
-        let cap = cap_for(target, said);
+        let cap = if keeps_vowel(target, said) {
+            SAME_VOWEL_CAP
+        } else {
+            OTHER_VOWEL_CAP
+        };
         let cal = if pair.own.len() >= OWN_MIN {
             (median(&pair.own) + 1.0 - BASE_MARGIN).clamp(0.0, cap)
         } else {
@@ -228,16 +312,11 @@ impl Tuning {
         };
         let wanted = (cal + f64::from(pair.bump)).min(cap) * scale;
         let guard = if pair.rival_side.len() >= SIDE_MIN {
-            let smallest = pair
-                .rival_side
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, f64::min);
-            (smallest - GUARD_SLACK - margin).max(0.0)
+            (smallest(&pair.rival_side) - GUARD_SLACK - margin).max(0.0)
         } else {
             UNGUARDED_CAP * scale
         };
-        wanted.min(guard)
+        wanted.min(guard).max(paired(pair, target, said, margin))
     }
 
     /// The extra margin for `target` said as `said` at strictness margin `margin`. 0 for a pair
@@ -296,25 +375,26 @@ impl Tuning {
         self.prune();
     }
 
-    /// Forget what the voice check measured (the bumps stay), before a new one is stored.
-    pub fn clear_voice_check(&mut self) {
-        for pair in self.pairs.values_mut() {
+    /// Forget what the voice check measured for one pair (its bump stays), before a new
+    /// measurement of it is stored.
+    pub fn clear_pair(&mut self, target: &str, said: &str) {
+        if let Some(pair) = self.pairs.get_mut(&pair_key(target, said)) {
             pair.own.clear();
             pair.rival_side.clear();
         }
         self.prune();
     }
 
-    /// A voice-check take of `target` that scored `gain` for the rival `said`.
+    /// A voice-check take of `target` that scored `gain` for the rival `said` over it.
     pub fn add_own(&mut self, target: &str, said: &str, gain: f64) {
         let pair = self.pairs.entry(pair_key(target, said)).or_default();
         push_kept(&mut pair.own, gain);
     }
 
-    /// A voice-check take where `asked` was the kana asked for and was passed: the rival `other`
-    /// would have been `gain` better than it, so `other>asked` may not be eased past that.
-    pub fn add_rival_side(&mut self, other: &str, asked: &str, gain: f64) {
-        let pair = self.pairs.entry(pair_key(other, asked)).or_default();
+    /// A voice-check take where `said` was the kana asked for: `gain` is how far it sat from
+    /// `target` (the gain of `said` over `target`), so `target>said` may not be eased past that.
+    pub fn add_rival_side(&mut self, target: &str, said: &str, gain: f64) {
+        let pair = self.pairs.entry(pair_key(target, said)).or_default();
         push_kept(&mut pair.rival_side, gain);
     }
 
@@ -323,23 +403,18 @@ impl Tuning {
         self.pairs.retain(|_, pair| !pair.is_empty());
     }
 
-    /// Whether the voice check measured enough to ease this pair (`wants`), whatever the guard
-    /// then allows.
-    fn wants(pair: &Pair) -> bool {
-        pair.own.len() >= OWN_MIN && median(&pair.own) + 1.0 - BASE_MARGIN > 0.0
-    }
-
-    /// Finish a voice check: a pair stays only if it is eased, has a bump, or is one the check
-    /// wanted to ease but could not (so the learner can be told). The rest of what it measured
-    /// only served to decide that.
+    /// Finish a voice check: a pair stays only if it is eased, has a bump, or was measured on
+    /// both sides (mixed, so the learner can be told; or clear, so it is not asked about again).
+    /// The rest of what it measured only served to decide that.
     pub fn finish_voice_check(&mut self) {
         let keep: Vec<String> = self
             .pairs
             .iter()
             .filter(|(key, pair)| {
                 pair.bump > 0
-                    || split(key).is_some_and(|(t, s)| self.limit(t, s, BASE_MARGIN) > 0.0)
-                    || (Self::wants(pair) && pair.rival_side.len() >= SIDE_MIN)
+                    || split(key).is_some_and(|(t, s)| {
+                        self.limit(t, s, BASE_MARGIN) > 0.0 || self.measured(t, s)
+                    })
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -347,63 +422,68 @@ impl Tuning {
         self.prune();
     }
 
-    /// The pairs that are eased, as (target, said), strongest first.
-    pub fn eased(&self) -> Vec<(String, String)> {
-        let mut found: Vec<(f64, String, String)> = self
-            .pairs
+    /// The pairs for which `keep(target, said, limit)` holds, with the limit at Normal: (limit,
+    /// target, said).
+    fn found(&self, keep: impl Fn(&str, &str, f64) -> bool) -> Vec<(f64, String, String)> {
+        self.pairs
             .keys()
             .filter_map(|key| {
                 let (t, s) = split(key)?;
                 let limit = self.limit(t, s, BASE_MARGIN);
-                (limit > 0.0).then(|| (limit, t.to_owned(), s.to_owned()))
-            })
-            .collect();
-        found.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        found.into_iter().map(|(_, t, s)| (t, s)).collect()
-    }
-
-    /// Pairs the learner's own takes ask to ease, but whose rival is too close to the target's
-    /// sound to ease safely, as (target, said).
-    pub fn unresolved(&self) -> Vec<(String, String)> {
-        self.pairs
-            .iter()
-            .filter_map(|(key, pair)| {
-                let (t, s) = split(key)?;
-                let wants = Self::wants(pair) && pair.rival_side.len() >= SIDE_MIN;
-                (wants && self.limit(t, s, BASE_MARGIN) <= 0.0)
-                    .then(|| (t.to_owned(), s.to_owned()))
+                keep(t, s, limit).then(|| (limit, t.to_owned(), s.to_owned()))
             })
             .collect()
     }
 
-    /// A line for the status: `2 sounds eased (が, た)` or `none`.
+    /// The pairs that are eased and not mixed, as (target, said), strongest first.
+    pub fn eased(&self) -> Vec<(String, String)> {
+        let mut found = self.found(|t, s, limit| limit > 0.0 && !self.is_mixed(t, s));
+        found.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        found.into_iter().map(|(_, t, s)| (t, s)).collect()
+    }
+
+    /// The mixed pairs, as (target, said): the learner's own careful takes of the target still
+    /// look like the rival.
+    pub fn mixed(&self) -> Vec<(String, String)> {
+        self.found(|t, s, _| self.is_mixed(t, s))
+            .into_iter()
+            .map(|(_, t, s)| (t, s))
+            .collect()
+    }
+
+    /// A line for the status: `1 sound eased (み); 1 to practise (と)` or `no sounds eased`.
     pub fn status(&self) -> String {
-        let eased = self.eased();
-        if eased.is_empty() {
+        let (eased, mixed) = (self.eased(), self.mixed());
+        let (eased, mixed) = (targets(&eased), targets(&mixed));
+        let mut parts = Vec::new();
+        if !eased.is_empty() {
+            let noun = if eased.len() == 1 { "sound" } else { "sounds" };
+            parts.push(format!("{} {noun} eased ({})", eased.len(), listed(&eased)));
+        }
+        if !mixed.is_empty() {
+            parts.push(format!("{} to practise ({})", mixed.len(), listed(&mixed)));
+        }
+        if parts.is_empty() {
             return "no sounds eased".to_owned();
         }
-        let mut targets: Vec<&str> = Vec::new();
-        for (t, _) in &eased {
-            if !targets.contains(&t.as_str()) {
-                targets.push(t);
-            }
-        }
-        format!(
-            "{} {} eased ({})",
-            targets.len(),
-            if targets.len() == 1 {
-                "sound"
-            } else {
-                "sounds"
-            },
-            targets
-                .iter()
-                .take(4)
-                .copied()
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
+        parts.join("; ")
     }
+}
+
+/// The targets of `pairs`, each once, in order.
+fn targets(pairs: &[(String, String)]) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for (t, _) in pairs {
+        if !out.contains(&t.as_str()) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// The first four of `kana`, joined: `が, た`.
+fn listed(kana: &[&str]) -> String {
+    kana.iter().take(4).copied().collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
@@ -429,7 +509,7 @@ mod tests {
         let t = Tuning::default();
         assert!(t.is_empty());
         assert_eq!(t.extra("が", "あ", 5.0), 0.0);
-        assert!(t.eased().is_empty() && t.unresolved().is_empty());
+        assert!(t.eased().is_empty() && t.mixed().is_empty());
         assert_eq!(t.status(), "no sounds eased");
     }
 
@@ -556,7 +636,7 @@ mod tests {
                 assert!(ok, "{key}.{field}");
             }
         }
-        assert_eq!(value["version"], 1);
+        assert_eq!(value["version"], 2);
         assert_eq!(Tuning::load(&path).pair("が>あ").unwrap().own, [11.0]);
         // The shortest file, and one from before a field existed, load.
         fs::write(&path, "{}").unwrap();
@@ -601,7 +681,7 @@ mod tests {
         t.finish_voice_check();
         assert_eq!(t.eased(), [("が".to_owned(), "あ".to_owned())]);
         assert_eq!(t.status(), "1 sound eased (が)");
-        t.clear_voice_check();
+        t.clear_pair("が", "あ");
         assert!(t.is_empty());
     }
 
@@ -621,5 +701,121 @@ mod tests {
         assert_eq!(skewed.extra("が", "あ", 5.0), 4.0);
         assert_eq!(median(&[1.0, 3.0]), 2.0);
         assert_eq!(median(&[]), 0.0);
+    }
+
+    /// The extra of a pair at `margin`, from its own takes and the rival's.
+    fn extra_of(pair: &str, own: &[f64], side: &[f64], margin: f64) -> f64 {
+        let (t, r) = pair.split_once('>').unwrap();
+        with(pair, own, side, 0).extra(t, r, margin)
+    }
+
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "{a} is not {b}");
+    }
+
+    #[test]
+    fn clearly_apart_sounds_put_the_threshold_between_them_above_the_old_cap() {
+        let (own, side) = ([12.0, 14.0, 17.0], [30.0, 33.0, 38.0]);
+        close(extra_of("が>あ", &own, &side, 5.0), 18.5);
+        close(extra_of("が>あ", &own, &side, 3.0), 17.9);
+        close(extra_of("が>あ", &own, &side, 7.0), 19.1);
+        // The cap is the ceiling at every strictness.
+        let (own, side) = ([10.0, 12.0, 13.0], [36.0, 40.0, 44.0]);
+        close(extra_of("が>あ", &own, &side, 5.0), 19.5);
+        close(extra_of("が>あ", &own, &side, 7.0), 20.0);
+        // A vowel change has a lower cap, and a gap that is wide enough.
+        close(
+            extra_of("も>ま", &[8.0, 10.0, 11.0], &[20.0, 24.0, 26.0], 5.0),
+            10.5,
+        );
+        close(
+            extra_of("も>ま", &[17.0, 18.0, 19.0], &[40.0, 45.0, 50.0], 5.0),
+            12.0,
+        );
+        // The guard still holds a pair below the learner's own rival.
+        close(
+            extra_of("が>あ", &[12.0, 14.0, 17.0], &[22.0, 40.0, 41.0], 5.0),
+            10.0,
+        );
+    }
+
+    #[test]
+    fn sounds_that_are_not_clearly_apart_keep_the_old_rule() {
+        // Too thin a gap: the old rule gives 4, and the pair is mixed.
+        let t = with("が>あ", &[6.0, 8.0, 18.0], &[22.0, 30.0, 35.0], 0);
+        close(t.extra("が", "あ", 5.0), 4.0);
+        assert!(t.is_mixed("が", "あ"));
+        // The rival overlaps the target: nothing, and mixed.
+        let t = with("が>あ", &[0.0, 0.0, 14.0], &[12.0, 20.0, 25.0], 0);
+        close(t.extra("が", "あ", 5.0), 0.0);
+        assert!(t.is_mixed("が", "あ"));
+        // Close together but all careful takes are inside the margin: not mixed.
+        let t = with("が>あ", &[6.0, 7.0, 8.0], &[11.0, 12.0, 13.0], 0);
+        close(t.extra("が", "あ", 5.0), 3.0);
+        assert!(!t.is_mixed("が", "あ"));
+        let t = with("が>あ", &[0.0, 2.0, 3.0], &[1.0, 4.0, 6.0], 0);
+        close(t.extra("が", "あ", 5.0), 0.0);
+        assert!(!t.is_mixed("が", "あ"));
+        // Steady takes do not look perfectly steady: the spread has a floor.
+        close(extra_of("が>あ", &[12.0; 3], &[17.0; 3], 5.0), 8.0);
+        // Two takes on a side are the old rule.
+        close(
+            extra_of("が>あ", &[12.0, 14.0, 17.0], &[30.0, 33.0], 5.0),
+            10.0,
+        );
+    }
+
+    #[test]
+    fn mixed_pairs_are_not_eased_are_kept_and_one_pair_clears_alone() {
+        let mut t = with("も>ま", &[17.0, 18.0, 19.0], &[40.0, 45.0, 50.0], 0);
+        t.pairs.insert(
+            "が>あ".to_owned(),
+            Pair {
+                own: vec![12.0, 14.0, 17.0],
+                rival_side: vec![30.0, 33.0, 38.0],
+                ..Pair::default()
+            },
+        );
+        assert!(t.measured("も", "ま") && !t.measured("が", "ざ"));
+        assert_eq!(t.eased(), [("が".to_owned(), "あ".to_owned())]);
+        assert_eq!(t.mixed(), [("も".to_owned(), "ま".to_owned())]);
+        assert_eq!(t.status(), "1 sound eased (が); 1 to practise (も)");
+        // A pair measured on both sides with nothing to ease or teach is kept too (it is
+        // settled); one side alone with nothing to ease is not.
+        for gain in [0.0, 2.0, 3.0] {
+            t.add_own("た", "だ", gain);
+            t.add_rival_side("た", "だ", gain + 4.0);
+            t.add_own("か", "が", gain);
+        }
+        t.finish_voice_check();
+        assert_eq!(t.pairs.len(), 3, "the measured ones are kept");
+        assert!(t.measured("た", "だ") && t.pair("か>が").is_none());
+        assert_eq!(t.status(), "1 sound eased (が); 1 to practise (も)");
+        t.clear_pair("も", "ま");
+        assert!(t.pair("も>ま").is_none());
+        assert_eq!(t.pair("が>あ").unwrap().own.len(), 3);
+        // Only the mixed ones: the status says what to practise.
+        let only = with("も>ま", &[17.0, 18.0, 19.0], &[40.0, 45.0, 50.0], 0);
+        assert_eq!(only.status(), "1 to practise (も)");
+    }
+
+    #[test]
+    fn a_version_1_file_loses_its_gains_and_keeps_its_bumps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tuning.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"pairs":{"が>あ":{"own":[11.0,12.0,13.0],"rival_side":[30.0,31.0],"bump":2,"clean":1},"ぎ>い":{"own":[9.0]}}}"#,
+        )
+        .unwrap();
+        let t = Tuning::load(&path);
+        let pair = t.pair("が>あ").unwrap();
+        assert!(pair.own.is_empty() && pair.rival_side.is_empty());
+        assert_eq!((pair.bump, pair.clean), (2, 1));
+        assert!(t.pair("ぎ>い").is_none(), "nothing left, nothing kept");
+        t.save().unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["version"], 2);
     }
 }
