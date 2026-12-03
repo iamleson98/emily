@@ -65,7 +65,7 @@ $n.BalloonTipText = $env:EMILY_NOTIFY_BODY; "
 }
 
 /// [`balloon_setup!`] as a constant, for the tests.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 const BALLOON_SETUP: &str = balloon_setup!();
 
 /// The fixed PowerShell script of the Windows notifier: a tray balloon (Windows 10/11 show it as

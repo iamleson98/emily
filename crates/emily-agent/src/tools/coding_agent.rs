@@ -194,30 +194,63 @@ async fn run_agent(
     // No console window; the tree is stopped with `taskkill /T`.
     #[cfg(windows)]
     cmd.creation_flags(super::CREATE_NO_WINDOW);
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => return AgentEnd::StartFailed(format!("could not start `{program}`: {e}")),
     };
     let pgid = child.id();
-    tokio::select! {
+    let stdout = child.stdout.take().map(|r| tokio::spawn(read_all(r)));
+    let stderr = child.stderr.take().map(|r| tokio::spawn(read_all(r)));
+    // `child` stays alive (only borrowed by `wait`) until the tree is stopped: on Windows
+    // `taskkill /T` finds the children through the living parent.
+    let ended = tokio::select! {
         biased;
-        _ = cancel.cancelled() => {
+        _ = cancel.cancelled() => None,
+        res = tokio::time::timeout(timeout, child.wait()) => Some(res),
+    };
+    let status = match ended {
+        None => {
             terminate_group(pgid);
-            AgentEnd::Cancelled
+            abort_readers([stdout, stderr]);
+            return AgentEnd::Cancelled;
         }
-        res = tokio::time::timeout(timeout, child.wait_with_output()) => match res {
-            Err(_) => {
-                terminate_group(pgid);
-                AgentEnd::TimedOut
-            }
-            Ok(Err(e)) => AgentEnd::StartFailed(format!("coding agent failed: {e}")),
-            Ok(Ok(out)) => AgentEnd::Exited {
-                success: out.status.success(),
-                status: out.status.to_string(),
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            },
-        },
+        Some(Err(_)) => {
+            terminate_group(pgid);
+            abort_readers([stdout, stderr]);
+            return AgentEnd::TimedOut;
+        }
+        Some(Ok(Err(e))) => {
+            abort_readers([stdout, stderr]);
+            return AgentEnd::StartFailed(format!("coding agent failed: {e}"));
+        }
+        Some(Ok(Ok(status))) => status,
+    };
+    let text = |reader: Option<tokio::task::JoinHandle<Vec<u8>>>| async move {
+        match reader {
+            Some(r) => String::from_utf8_lossy(&r.await.unwrap_or_default()).into_owned(),
+            None => String::new(),
+        }
+    };
+    AgentEnd::Exited {
+        success: status.success(),
+        status: status.to_string(),
+        stdout: text(stdout).await,
+        stderr: text(stderr).await,
+    }
+}
+
+/// Everything a pipe gives until it closes.
+async fn read_all(mut pipe: impl tokio::io::AsyncRead + Unpin) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let _ = pipe.read_to_end(&mut buf).await;
+    buf
+}
+
+/// Stop reading the output of a run that was stopped (a survivor could hold a pipe open).
+fn abort_readers(readers: [Option<tokio::task::JoinHandle<Vec<u8>>>; 2]) {
+    for r in readers.into_iter().flatten() {
+        r.abort();
     }
 }
 
@@ -1597,7 +1630,7 @@ mod tests {
         let ws = tmp.path().join("ws");
         repo(&ws, &[("a.txt", "x\n")]);
         let (tool, jobs) = agent(
-            &printer("I changed everything"),
+            &printer("finished"),
             Duration::from_secs(20),
             FakeRunner::exit(0, ""),
         );
@@ -1609,7 +1642,7 @@ mod tests {
             job.summary
         );
         // The task ("go") is the agent's last argument, so the printer says it too.
-        assert_eq!(job.detail.as_deref(), Some("I changed everything go"));
+        assert_eq!(job.detail.as_deref(), Some("finished go"));
     }
 
     /// Windows: a grandchild started by the agent dies with it, on a timeout and on a cancel

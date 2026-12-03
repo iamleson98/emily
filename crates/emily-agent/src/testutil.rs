@@ -229,8 +229,8 @@ pub(crate) fn sleeper() -> Vec<String> {
     }
 }
 
-/// A program that prints `text` and exits with status 0: `/bin/echo`; on Windows `cmd.exe`'s
-/// `echo`.
+/// A program that prints `text` (one word: `cmd.exe`'s `echo` would print the quotes around
+/// several) and exits with status 0: `/bin/echo`; on Windows `cmd.exe`'s `echo`.
 pub(crate) fn printer(text: &str) -> Vec<String> {
     #[cfg(unix)]
     {
