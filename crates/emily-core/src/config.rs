@@ -37,12 +37,115 @@ pub struct Config {
     pub assistant: AssistantConfig,
     /// Token usage reporting (`emily usage`).
     pub usage: UsageConfig,
+    /// Schedules and check-ins: when Emily may speak first.
+    pub proactive: ProactiveConfig,
     /// Microsoft account for the Windows calendar, contacts, mail drafts, reminders and notes.
     pub microsoft: MicrosoftConfig,
     /// Optional abilities, one `[plugins.<id>]` table each. Core only reads `enabled`; the rest
     /// of a table belongs to the plugin (see `emily-plugin`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins: BTreeMap<String, toml::Value>,
+}
+
+/// When Emily may start talking on her own: the schedules you set up and her check-ins.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProactiveConfig {
+    /// Emily may start check-ins herself (for example "you have Japanese reviews waiting").
+    /// Schedules you set up yourself always run. Default: on.
+    pub enabled: bool,
+    /// Hours when she stays quiet, as `"HH:MM-HH:MM"` (24-hour, local; it may cross midnight).
+    /// A schedule whose own time is inside these hours still speaks. `""` or `"off"` = no quiet
+    /// hours. Default: `"22:00-07:30"`.
+    pub quiet_hours: String,
+    /// Most tokens the AI may spend on scheduled `ask` runs in one day. Default: 60000.
+    pub daily_token_budget: u64,
+    /// Most check-ins she speaks in one day. Default: 3.
+    pub max_checkins_per_day: u32,
+    /// Which check-ins are allowed.
+    pub checkins: CheckinsConfig,
+}
+
+/// The check-ins Emily may start herself. You can also say "stop doing that" after one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CheckinsConfig {
+    /// Japanese reviews are waiting and none were practised today. Default: on.
+    pub tutor_due: bool,
+    /// The disk is nearly full. Default: on.
+    pub low_disk: bool,
+    /// A calendar event starts soon. Default: off.
+    pub calendar_soon: bool,
+}
+
+impl Default for CheckinsConfig {
+    fn default() -> Self {
+        Self {
+            tutor_due: true,
+            low_disk: true,
+            calendar_soon: false,
+        }
+    }
+}
+
+impl CheckinsConfig {
+    /// Whether the check-in called `kind` is allowed; unknown kinds are not.
+    pub fn allows(&self, kind: &str) -> bool {
+        match kind {
+            "tutor_due" => self.tutor_due,
+            "low_disk" => self.low_disk,
+            "calendar_soon" => self.calendar_soon,
+            _ => false,
+        }
+    }
+}
+
+/// The default quiet hours.
+pub const DEFAULT_QUIET_HOURS: &str = "22:00-07:30";
+
+impl Default for ProactiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            quiet_hours: DEFAULT_QUIET_HOURS.into(),
+            daily_token_budget: 60_000,
+            max_checkins_per_day: 3,
+            checkins: CheckinsConfig::default(),
+        }
+    }
+}
+
+impl ProactiveConfig {
+    /// The quiet hours as `(start, end)`; `None` when there are none. The text was checked by
+    /// [`Config::validate`], so a bad one yields `None` here.
+    pub fn quiet_window(&self) -> Option<(chrono::NaiveTime, chrono::NaiveTime)> {
+        parse_quiet_hours(&self.quiet_hours).ok().flatten()
+    }
+}
+
+/// Parse `"22:00-07:30"` (24-hour). `""` and `"off"` mean no quiet hours; so does a window whose
+/// start and end are the same.
+pub fn parse_quiet_hours(
+    text: &str,
+) -> Result<Option<(chrono::NaiveTime, chrono::NaiveTime)>, String> {
+    let text = text.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    let bad = || format!("proactive.quiet_hours `{text}` must look like \"22:00-07:30\" (24-hour)");
+    let (start, end) = text.split_once('-').ok_or_else(bad)?;
+    let time = |t: &str| chrono::NaiveTime::parse_from_str(t.trim(), "%H:%M").map_err(|_| bad());
+    let (start, end) = (time(start)?, time(end)?);
+    Ok((start != end).then_some((start, end)))
+}
+
+/// Whether `t` is inside the window (which may cross midnight: 22:00-07:30).
+pub fn in_quiet_window(window: Option<(chrono::NaiveTime, chrono::NaiveTime)>, t: chrono::NaiveTime) -> bool {
+    match window {
+        None => false,
+        Some((start, end)) if start < end => t >= start && t < end,
+        Some((start, end)) => t >= start || t < end,
+    }
 }
 
 /// The Microsoft account used by the Windows calendar, contacts, mail, reminders (Microsoft To
@@ -225,6 +328,12 @@ impl Config {
                     "usage.{key} must be a number of at least 0"
                 )));
             }
+        }
+        parse_quiet_hours(&self.proactive.quiet_hours).map_err(CoreError::Invalid)?;
+        if self.proactive.max_checkins_per_day > 20 {
+            return Err(CoreError::Invalid(
+                "proactive.max_checkins_per_day must be between 0 and 20".into(),
+            ));
         }
         let tenant = &self.microsoft.tenant;
         if tenant.is_empty()
@@ -999,6 +1108,9 @@ pub struct ToolsConfig {
     pub mac_apps: bool,
     /// Timers and alarms that Emily announces aloud.
     pub timers: bool,
+    /// `schedule`: repeating or later tasks and check-ins (offered as the on-demand `schedule`
+    /// pack). Needs the voice assistant.
+    pub schedules: bool,
     /// `browser`: Emily's own web browser window, for opening pages, filling forms and clicking
     /// (offered as the on-demand `web` pack). Needs Google Chrome (or another Chromium browser).
     pub browser: bool,
@@ -1049,6 +1161,8 @@ pub struct PacksConfig {
     pub computer: PackMode,
     /// Emily's own browser window: open pages, click, fill forms (asks before anything is sent).
     pub web: PackMode,
+    /// Recurring and later tasks, check-ins: add, change, stop.
+    pub schedule: PackMode,
 }
 
 impl Default for PacksConfig {
@@ -1061,6 +1175,7 @@ impl Default for PacksConfig {
             apps: PackMode::OnDemand,
             computer: PackMode::OnDemand,
             web: PackMode::OnDemand,
+            schedule: PackMode::OnDemand,
         }
     }
 }
@@ -1076,6 +1191,7 @@ impl PacksConfig {
             "apps" => self.apps,
             "computer" => self.computer,
             "web" => self.web,
+            "schedule" => self.schedule,
             _ => return None,
         })
     }
@@ -1106,6 +1222,7 @@ impl Default for ToolsConfig {
             run_command: CommandMode::Confirm,
             mac_apps: true,
             timers: true,
+            schedules: true,
             browser: true,
             calculator: true,
             exchange_rates: true,
@@ -1306,6 +1423,7 @@ mod tests {
             "apps",
             "computer",
             "web",
+            "schedule",
         ] {
             assert_eq!(d.mode(on_demand), Some(PackMode::OnDemand), "{on_demand}");
         }
@@ -1749,5 +1867,52 @@ finance = \"off\"\ncontrol = \"always\"",
         assert!(
             Config::from_toml("[[mcp.servers]]\nname = \"bad name\"\ncommand = \"npx\"").is_err()
         );
+    }
+
+    #[test]
+    fn proactive_defaults_and_parse() {
+        let d = Config::default().proactive;
+        assert!(d.enabled);
+        assert_eq!(d.quiet_hours, "22:00-07:30");
+        assert_eq!(d.daily_token_budget, 60_000);
+        assert_eq!(d.max_checkins_per_day, 3);
+        assert!(d.checkins.tutor_due && d.checkins.low_disk && !d.checkins.calendar_soon);
+        assert!(d.checkins.allows("low_disk") && !d.checkins.allows("calendar_soon"));
+        assert!(!d.checkins.allows("nope"));
+        assert!(Config::default().tools.schedules);
+        let cfg = Config::from_toml(
+            "[proactive]\nquiet_hours = \"23:15-06:00\"\n[proactive.checkins]\nlow_disk = false",
+        )
+        .unwrap();
+        assert!(cfg.proactive.checkins.tutor_due && !cfg.proactive.checkins.low_disk);
+        let again = Config::from_toml(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(again, cfg);
+    }
+
+    #[test]
+    fn quiet_hours_parse_cross_midnight_and_reject_junk() {
+        use chrono::NaiveTime;
+        let t = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        let window = Config::default().proactive.quiet_window();
+        assert_eq!(window, Some((t(22, 0), t(7, 30))));
+        assert!(in_quiet_window(window, t(23, 0)));
+        assert!(in_quiet_window(window, t(2, 0)));
+        assert!(in_quiet_window(window, t(7, 29)));
+        assert!(!in_quiet_window(window, t(7, 30)));
+        assert!(!in_quiet_window(window, t(12, 0)));
+        assert!(!in_quiet_window(window, t(21, 59)));
+        // A window inside one day.
+        let day = parse_quiet_hours("13:00-14:00").unwrap();
+        assert!(in_quiet_window(day, t(13, 30)) && !in_quiet_window(day, t(14, 0)));
+        for off in ["", "off", " OFF ", "08:00-08:00"] {
+            assert_eq!(parse_quiet_hours(off).unwrap(), None, "{off}");
+        }
+        assert!(!in_quiet_window(None, t(3, 0)));
+        for bad in ["22:00", "25:00-07:00", "nine-ten", "22:00-", "22:00 to 07:00"] {
+            assert!(parse_quiet_hours(bad).is_err(), "{bad}");
+            let toml = format!("[proactive]\nquiet_hours = \"{bad}\"");
+            assert!(Config::from_toml(&toml).is_err(), "{bad}");
+        }
+        assert!(Config::from_toml("[proactive]\nmax_checkins_per_day = 99").is_err());
     }
 }

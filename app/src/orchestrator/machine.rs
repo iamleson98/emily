@@ -571,7 +571,7 @@ pub fn announcement(title: &str, outcome: JobOutcome, summary: &str) -> Option<S
 
 /// `text` on one line, cut to whole sentences within `max` characters (or, when the first
 /// sentence is longer, to whole words), with [`MORE_IN_NOTIFICATION`] after a cut.
-fn brief(text: &str, max: usize) -> String {
+pub(crate) fn brief(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max {
         return flat;
@@ -797,6 +797,17 @@ impl Machine {
         if self.phase == Phase::Idle {
             self.speak_next_announcement(out);
         }
+    }
+
+    /// Standing by with nothing waiting to be said: the only moment Emily may start talking on
+    /// her own about something that is not urgent (a schedule, a check-in).
+    pub fn is_idle(&self) -> bool {
+        self.phase == Phase::Idle && self.announcements.is_empty()
+    }
+
+    /// Whether Emily is switched off (she then says nothing unprompted).
+    pub fn is_off(&self) -> bool {
+        self.policy.assistant == AssistantMode::Off
     }
 
     /// May an announcement be spoken now (Emily is on, so the user has not switched it off)?

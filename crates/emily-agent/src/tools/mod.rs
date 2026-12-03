@@ -14,6 +14,7 @@ use crate::confirm::{ConfirmRegistry, PendingAction};
 use crate::error::AgentError;
 use crate::jobs::JobRegistry;
 use crate::packs::{self, PackSet};
+use crate::schedule::ScheduleRegistry;
 use timers::TimerRegistry;
 
 pub mod ask_expert;
@@ -504,10 +505,32 @@ pub struct ToolRegistry {
     pub(crate) jobs: Option<JobRegistry>,
     /// The tool packs left out until `load_tools` asks for them (see [`crate::packs`]).
     packs: Arc<PackSet>,
+    /// The schedules behind the `schedule` tool, when it is registered: what Emily said on her
+    /// own is read from here for [`ToolRegistry::schedule_note`].
+    schedules: Option<ScheduleRegistry>,
+}
+
+/// The long-lived registries the tools share with the app: the background job, the timers and
+/// the schedules. The app owns them (they outlive a config reload) and hands the same ones to
+/// every registry it builds.
+#[derive(Clone, Default)]
+pub struct Registries {
+    /// The background job behind `deep_work`.
+    pub jobs: JobRegistry,
+    /// Timers and alarms.
+    pub timers: TimerRegistry,
+    /// Schedules and check-ins.
+    pub schedules: ScheduleRegistry,
 }
 
 #[cfg(test)]
 impl ToolRegistry {
+    /// This registry with schedules attached (as the `schedule` pack's registration does).
+    pub(crate) fn with_schedules(mut self, schedules: ScheduleRegistry) -> Self {
+        self.schedules = Some(schedules);
+        self
+    }
+
     /// A registry with these core tools, one on-demand pack called `pack` (offered with
     /// `load_tools`), and `off` as a pack switched off.
     pub(crate) fn with_test_pack(
@@ -536,9 +559,35 @@ impl ToolRegistry {
         self.jobs.as_ref().and_then(JobRegistry::turn_note)
     }
 
+    /// A note for the model's next message about what Emily just said on her own, and how to
+    /// stop it (see [`ScheduleRegistry::said_note`]); `None` without schedules or when there is
+    /// nothing to say.
+    pub fn schedule_note(&self) -> Option<String> {
+        self.schedules.as_ref().and_then(ScheduleRegistry::said_note)
+    }
+
     /// An empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A copy of this registry without the tools named in `deny`, in its core and in its packs,
+    /// with nothing loaded and no background job. For a run that nobody watches
+    /// (`schedule::runner`): it must not be able to change schedules, start jobs or drive the
+    /// screen.
+    pub fn restricted(&self, deny: &[&str]) -> Self {
+        let mut reg = Self::new();
+        reg.project = self.project.clone();
+        for (name, tool) in &self.tools {
+            if name != "load_tools" && !deny.contains(&name.as_str()) {
+                reg.tools.push((name.clone(), Arc::clone(tool)));
+            }
+        }
+        reg.packs = Arc::new(self.packs.without(deny));
+        if !reg.packs.on_demand_names().is_empty() {
+            reg.register(Arc::new(load_tools::LoadTools::new(Arc::clone(&reg.packs))));
+        }
+        reg
     }
 
     /// Add a tool, replacing any existing tool with the same name. Tools whose name is not a
@@ -688,6 +737,34 @@ impl ToolRegistry {
         jobs: JobRegistry,
         timers: TimerRegistry,
     ) -> Self {
+        Self::with_builtins_and_registries(
+            cfg,
+            smart,
+            memory,
+            log,
+            Registries {
+                jobs,
+                timers,
+                schedules: ScheduleRegistry::in_memory(),
+            },
+        )
+    }
+
+    /// Like [`ToolRegistry::with_builtins_and_jobs`], with every long-lived registry the app
+    /// keeps across reloads ([`Registries`]). The other constructors fill in the ones they do not
+    /// take with in-memory ones, whose tools are not offered.
+    pub fn with_builtins_and_registries(
+        cfg: &Config,
+        smart: Arc<dyn LlmProvider>,
+        memory: Option<Arc<MemoryStore>>,
+        log: Option<Arc<ConversationLog>>,
+        registries: Registries,
+    ) -> Self {
+        let Registries {
+            jobs,
+            timers,
+            schedules,
+        } = registries;
         let mut reg = Self::new();
         let mut pack_tools = PackBuilder::default();
         let smart_for_expert = Arc::clone(&smart);
@@ -777,6 +854,13 @@ impl ToolRegistry {
             for tool in timers::timer_tools(&timers) {
                 reg.register(tool);
             }
+        }
+        // Same rule for schedules: only a registry that is saved and listened to.
+        if cfg.tools.schedules && schedules.rings() {
+            for tool in crate::schedule::tool::schedule_tools(&schedules) {
+                pack_tools.register(&mut reg, tool);
+            }
+            reg.schedules = Some(schedules.clone());
         }
         if cfg.tools.system_status {
             reg.register(Arc::new(system_status::SystemStatus));
@@ -1091,6 +1175,27 @@ mod tests {
         async fn call(&self, _: serde_json::Value, _: &ToolContext) -> Result<String, AgentError> {
             Ok("ok".into())
         }
+    }
+
+    #[test]
+    fn a_restricted_registry_drops_denied_tools_from_the_core_and_the_packs() {
+        let core: Vec<Arc<dyn Tool>> = vec![Arc::new(Dummy("get_time")), Arc::new(Dummy("deep_work"))];
+        let pack: Vec<Arc<dyn Tool>> = vec![Arc::new(Dummy("ui_act")), Arc::new(Dummy("volume"))];
+        let reg = ToolRegistry::with_test_pack(core, "control", pack, "files_admin");
+        reg.packs().load("control");
+        assert!(reg.contains("ui_act"));
+        let small = reg.restricted(&["deep_work", "ui_act"]);
+        let names: Vec<String> = small.every_tool().iter().map(|t| t.spec().name).collect();
+        assert_eq!(names, ["get_time", "load_tools", "volume"]);
+        // Nothing is loaded in the copy, and the denied tool cannot be loaded either.
+        assert!(small.get_or_load("ui_act").is_none());
+        assert!(small.get_or_load("volume").is_some());
+        // `load_tools` lists only what is left; the original is untouched.
+        assert!(reg.contains("ui_act") && reg.contains("deep_work"));
+        // A pack with nothing left disappears, with its `load_tools` entry.
+        let bare = reg.restricted(&["ui_act", "volume", "load_tools"]);
+        assert!(bare.packs().on_demand_names().is_empty());
+        assert!(bare.get("load_tools").is_none());
     }
 
     #[test]

@@ -241,6 +241,11 @@ impl Plugin for JapanesePlugin {
         self.shared.note()
     }
 
+    /// "You have 7 Japanese reviews waiting": at least five due and none practised today.
+    fn check_in(&self) -> Option<emily_plugin::CheckIn> {
+        self.shared.check_in()
+    }
+
     /// A conversation that ends takes practice with it, but a drill that was running is kept
     /// for the next lesson the same day.
     fn session_ended(&self) {

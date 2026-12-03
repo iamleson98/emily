@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use emily_agent::{Agent, JobRegistry, TimerRegistry, Tool, ToolRegistry, mcp};
+use emily_agent::{
+    Agent, JobRegistry, ScheduleRegistry, ScheduleRunner, TimerRegistry, Tool, ToolRegistry, mcp,
+};
 use emily_audio::{MicHub, Player};
 use emily_core::Config;
 use emily_core::config::{LlmConfig, ProviderConfig, ProviderKind, TtsBackend};
@@ -479,6 +481,8 @@ pub struct Reuse {
     jobs: JobRegistry,
     /// Timers and alarms likewise keep running (and are not duplicated) across a reload.
     timers: TimerRegistry,
+    /// Schedules too: they are saved, and their one listener is the orchestrator.
+    schedules: ScheduleRegistry,
     /// The plugins stay as they are, with their state, while the `[plugins]` config is the same.
     plugins: Arc<PluginSet>,
     /// Always kept: the plugins' cards must keep reaching the UI.
@@ -511,6 +515,8 @@ struct AgentParts {
     mcp: Arc<McpSet>,
     providers: ProviderPool,
     tool_hints: Vec<String>,
+    /// Runs `ask` schedules; only with a registry that rings.
+    schedule_runner: Option<Arc<ScheduleRunner>>,
 }
 
 /// All long-lived components of a running app.
@@ -546,6 +552,10 @@ pub struct Runtime {
     pub jobs: JobRegistry,
     /// Active timers and alarms, shared with the tools; owned here for the same reason.
     pub timers: TimerRegistry,
+    /// Schedules and check-in bookkeeping, shared with the `schedule` tool.
+    pub schedules: ScheduleRegistry,
+    /// Runs `ask` schedules in the background (restricted tools, nothing staged ever runs).
+    pub schedule_runner: Option<Arc<ScheduleRunner>>,
     /// The enabled plugins (empty unless the config turns some on), shared by the agent's tools
     /// and the orchestrator's turn claiming.
     pub plugins: Arc<PluginSet>,
@@ -598,6 +608,9 @@ impl Runtime {
         let timers = old
             .map(|r| r.timers.clone())
             .unwrap_or_else(|| open_timers(&cfg, needs));
+        let schedules = old
+            .map(|r| r.schedules.clone())
+            .unwrap_or_else(|| open_schedules(&cfg, needs));
 
         let card_relay = old.map(|r| r.card_relay.clone()).unwrap_or_default();
         let (plugins, plugin_problems) = build_plugins(&cfg, needs, old, &card_relay);
@@ -652,8 +665,11 @@ impl Runtime {
                             needs,
                             old,
                             plan,
-                            jobs.clone(),
-                            timers.clone(),
+                            emily_agent::Registries {
+                                jobs: jobs.clone(),
+                                timers: timers.clone(),
+                                schedules: schedules.clone(),
+                            },
                             &plugins,
                         )
                         .await,
@@ -701,7 +717,7 @@ impl Runtime {
             .profile(&cfg.llm.fast_profile)
             .map(|p| p.provider.clone())
             .unwrap_or_default();
-        let (agent, fast, memory, log, consolidator, mcp, providers, tool_hints) = match agent {
+        let (agent, fast, memory, log, consolidator, mcp, providers, tool_hints, schedule_runner) = match agent {
             Some(Ok(parts)) => (
                 Some(Arc::new(Mutex::new(parts.agent))),
                 Some(parts.fast),
@@ -711,6 +727,7 @@ impl Runtime {
                 Some(parts.mcp),
                 parts.providers,
                 parts.tool_hints,
+                parts.schedule_runner,
             ),
             Some(Err(p)) => {
                 problems.push(p);
@@ -723,6 +740,7 @@ impl Runtime {
                     None,
                     ProviderPool::default(),
                     Vec::new(),
+                    None,
                 )
             }
             None => (
@@ -734,6 +752,7 @@ impl Runtime {
                 None,
                 ProviderPool::default(),
                 Vec::new(),
+                None,
             ),
         };
         for p in &problems {
@@ -755,6 +774,8 @@ impl Runtime {
             problems,
             jobs,
             timers,
+            schedules,
+            schedule_runner,
             plugins,
             card_relay,
             providers,
@@ -779,6 +800,7 @@ impl Runtime {
             providers: self.providers.clone(),
             jobs: self.jobs.clone(),
             timers: self.timers.clone(),
+            schedules: self.schedules.clone(),
             plugins: Arc::clone(&self.plugins),
             card_relay: self.card_relay.clone(),
         }
@@ -1096,6 +1118,18 @@ fn open_timers(cfg: &Config, needs: Needs) -> TimerRegistry {
     TimerRegistry::in_memory()
 }
 
+/// The schedule registry. Like the timers: only the voice assistant keeps schedules on disk and
+/// fires them; a one-shot command or a test keeps them in memory, where nothing is offered.
+fn open_schedules(cfg: &Config, needs: Needs) -> ScheduleRegistry {
+    if cfg.tools.schedules
+        && needs.mic
+        && let Some(path) = ScheduleRegistry::default_path()
+    {
+        return ScheduleRegistry::open(path);
+    }
+    ScheduleRegistry::in_memory()
+}
+
 /// The plugins the config enables, built once and kept across reloads that do not change
 /// `[plugins]`. Only a run with an agent needs them. A plugin that cannot be built is a
 /// warning, not a failure: the other plugins and Emily still start.
@@ -1133,10 +1167,10 @@ async fn build_agent(
     needs: Needs,
     old: Option<&Reuse>,
     plan: Option<Plan>,
-    jobs: JobRegistry,
-    timers: TimerRegistry,
+    registries: emily_agent::Registries,
     plugins: &Arc<PluginSet>,
 ) -> Result<AgentParts, Problem> {
+    let rings = registries.schedules.rings();
     let keep = |pick: fn(&Plan) -> bool| plan.as_ref().is_some_and(pick);
     let fast_profile = cfg.llm.profile(&cfg.llm.fast_profile).map_err(|e| {
         Problem::blocking("language model", e.to_string(), errors::say(Msg::Generic))
@@ -1172,14 +1206,23 @@ async fn build_agent(
         Some(r) if keep(|p| p.memory) => (r.memory.clone(), r.log.clone()),
         _ => open_memory(cfg).await,
     };
-    let mut tools = ToolRegistry::with_builtins_jobs_and_timers(
-        cfg,
-        smart,
-        memory.clone(),
-        log.clone(),
-        jobs,
-        timers,
-    );
+    let mut tools =
+        ToolRegistry::with_builtins_and_registries(cfg, smart, memory.clone(), log.clone(), registries);
+    // `ask` schedules run on the fast profile with the *built-in* tools minus the ones nobody
+    // watching may use (see `emily_agent::schedule::runner`). Taken before MCP servers and
+    // plugins add theirs: nothing third-party may act in a run nobody watches.
+    let schedule_runner = if rings {
+        match ScheduleRunner::new(cfg, Arc::clone(&fast), &tools) {
+            Ok(runner) => Some(Arc::new(runner)),
+            Err(e) => {
+                tracing::warn!("scheduled ask runs are off: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mcp = match old.and_then(|r| r.mcp.clone()) {
         Some(set) if keep(|p| p.mcp) => {
             for tool in &set.tools {
@@ -1207,7 +1250,6 @@ async fn build_agent(
         tools.register(tool);
     }
     let hints = tool_hints(&tools);
-
     let consolidator =
         match (&memory, wants_consolidation(cfg, needs)) {
             (Some(store), true) => cfg.llm.profile(&cfg.memory.extract_profile).ok().and_then(
@@ -1250,6 +1292,7 @@ async fn build_agent(
         mcp,
         providers: providers.into_pool(),
         tool_hints: hints,
+        schedule_runner,
     })
 }
 

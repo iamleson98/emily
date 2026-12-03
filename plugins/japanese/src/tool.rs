@@ -2771,4 +2771,36 @@ mod tests {
         let next = rig.plugin.answer(turn("Next.")).await;
         assert!(!next.speech.contains("to review today."), "{}", next.speech);
     }
+
+    #[test]
+    fn the_tutor_checks_in_only_when_five_reviews_are_due_and_none_were_done_today() {
+        let r = rig();
+        assert_eq!(r.plugin.check_in(), None, "nothing is due yet");
+        let shared = r.plugin.shared();
+        // Day 1: five words answered, due again tomorrow (box 1 is one day).
+        for key in ["a", "b", "c", "d", "e"] {
+            shared.answer_for_tests(key, false);
+        }
+        assert_eq!(r.plugin.check_in(), None, "practised today");
+        r.day.store(2, std::sync::atomic::Ordering::SeqCst);
+        let check = r.plugin.check_in().expect("five are due on day 2");
+        assert_eq!(check.kind, "tutor_due");
+        assert_eq!(
+            check.text,
+            "You have 5 Japanese reviews waiting. Want a quick practice?"
+        );
+        assert!(check.text.is_ascii(), "English only");
+        // Practising one of them today ends the check-in for the day.
+        shared.answer_for_tests("a", true);
+        assert_eq!(r.plugin.check_in(), None);
+        // Fewer than five due: nothing.
+        r.day.store(9, std::sync::atomic::Ordering::SeqCst);
+        let r2 = rig();
+        r2.day.store(1, std::sync::atomic::Ordering::SeqCst);
+        for key in ["a", "b", "c", "d"] {
+            r2.plugin.shared().answer_for_tests(key, false);
+        }
+        r2.day.store(3, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(r2.plugin.check_in(), None);
+    }
 }

@@ -8,6 +8,7 @@
 mod app_icon;
 mod assets;
 mod calibrate;
+mod checkins;
 mod cli;
 mod errors;
 mod eval;
@@ -22,6 +23,7 @@ mod orchestrator;
 mod overlay;
 mod phrases;
 mod platform;
+mod presence;
 mod plugins;
 mod runtime;
 mod shell;

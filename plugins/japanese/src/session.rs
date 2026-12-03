@@ -268,6 +268,9 @@ pub struct Shared {
     state: Mutex<State>,
 }
 
+/// Reviews that must be due before the tutor suggests practice on its own.
+pub const CHECK_IN_MIN_DUE: usize = 5;
+
 impl Shared {
     /// Build the shared state. `today` is the clock (injected so tests are deterministic).
     pub fn new(
@@ -1412,6 +1415,32 @@ impl Shared {
     #[cfg(test)]
     pub(crate) fn entry(&self, key: &str) -> Option<crate::progress::Entry> {
         self.lock().progress.get(key).cloned()
+    }
+
+    /// Record an answer as if it had been given today (tests).
+    #[cfg(test)]
+    pub(crate) fn answer_for_tests(&self, key: &str, correct: bool) {
+        let today = (self.today)();
+        self.lock().progress.record(key, correct, today);
+    }
+
+    /// Something worth saying unprompted: enough reviews are due, none were practised today and
+    /// no practice is on. Fixed English text, so it costs nothing. The app decides whether it is
+    /// spoken (quiet hours, the daily limit, the user's mute).
+    pub fn check_in(&self) -> Option<emily_plugin::CheckIn> {
+        let state = self.lock();
+        if state.focus.is_some() {
+            return None;
+        }
+        let today = (self.today)();
+        let due = state.progress.due_count(today);
+        if due < CHECK_IN_MIN_DUE || state.progress.practised_on(today) {
+            return None;
+        }
+        Some(emily_plugin::CheckIn {
+            kind: "tutor_due",
+            text: format!("You have {due} Japanese reviews waiting. Want a quick practice?"),
+        })
     }
 
     /// The note for the model's next message while practice is on.

@@ -8,6 +8,7 @@
 //! - [`Plugin::claims`] / [`Plugin::answer`]: answer an understood user turn without the model;
 //! - [`Plugin::turn_taken_back`]: undo a claimed turn the user carried on after;
 //! - [`Plugin::note`]: a short note in the model's next user message;
+//! - [`Plugin::check_in`]: something worth saying unprompted (the app decides whether to);
 //! - [`Plugin::listen_policy`]: how Emily listens while the plugin is active;
 //! - [`CardSink`] (in [`PluginContext`]): a card shown in the overlay.
 //!
@@ -77,8 +78,25 @@ pub trait Plugin: Send + Sync {
         None
     }
 
+    /// Something the plugin would like Emily to say on her own, such as "reviews are waiting".
+    /// Cheap and synchronous; called now and then while Emily is idle. It only says there is
+    /// something: whether, when and how often it is spoken is the app's rule (quiet hours,
+    /// daily limits, the user's mute). `None` = nothing to say.
+    fn check_in(&self) -> Option<CheckIn> {
+        None
+    }
+
     /// The conversation ended: reset per-conversation state.
     fn session_ended(&self) {}
+}
+
+/// Something a plugin would like Emily to say unprompted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckIn {
+    /// Which check-in this is (`tutor_due`): the kind the user can mute and the config can allow.
+    pub kind: &'static str,
+    /// What to say, in plain English.
+    pub text: String,
 }
 
 /// An understood user turn, as offered to [`Plugin::claims`].

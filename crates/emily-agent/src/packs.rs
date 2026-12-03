@@ -37,8 +37,11 @@ pub const COMPUTER: &str = "computer";
 /// Emily's own browser window: open pages, click, fill forms.
 pub const WEB: &str = "web";
 
+/// Recurring and later tasks, check-ins: add, change, stop.
+pub const SCHEDULE: &str = "schedule";
+
 /// Every pack, in the order their tools are added to the tool list.
-pub const PACK_NAMES: [&str; 7] = [
+pub const PACK_NAMES: [&str; 8] = [
     COMPUTER,
     FILES_ADMIN,
     OFFICE,
@@ -46,6 +49,7 @@ pub const PACK_NAMES: [&str; 7] = [
     APPS,
     FINANCE,
     WEB,
+    SCHEDULE,
 ];
 
 /// The pack a tool belongs to; `None` for a core tool.
@@ -59,6 +63,7 @@ pub fn pack_of_tool(name: &str) -> Option<&'static str> {
         "make_docx" | "make_xlsx" | "make_pdf" => OFFICE,
         "stock_quote" | "exchange_rate" => FINANCE,
         "browser" => WEB,
+        "schedule" => SCHEDULE,
         "reminders_list" | "reminders" | "calendar_events" | "calendar_add" | "notes_search"
         | "notes_read" | "notes_create" | "contacts_find" | "mail_draft" | "send_message"
         | "messages_read" => APPS,
@@ -76,6 +81,7 @@ pub fn blurb(pack: &str) -> &'static str {
         APPS => "reminders, calendar, notes, contacts, mail, messages",
         COMPUTER => "disk_usage, cleanup, download, uninstall_app",
         WEB => "browser: pages, forms, clicks",
+        SCHEDULE => "repeating tasks, check-ins",
         _ => "",
     }
 }
@@ -121,6 +127,33 @@ pub struct PackSet {
 }
 
 impl PackSet {
+    /// The same packs without the tools named in `deny` (a pack left with none is dropped), and
+    /// with nothing loaded. For a registry of a background run that must not have them.
+    pub(crate) fn without(&self, deny: &[&str]) -> PackSet {
+        let on_demand = self
+            .on_demand
+            .iter()
+            .filter_map(|e| {
+                let tools: Vec<(String, Arc<dyn Tool>)> = e
+                    .tools
+                    .iter()
+                    .filter(|(name, _)| !deny.contains(&name.as_str()))
+                    .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
+                    .collect();
+                (!tools.is_empty()).then_some(Entry {
+                    name: e.name,
+                    tools,
+                })
+            })
+            .collect();
+        PackSet {
+            on_demand,
+            always: self.always.clone(),
+            off: self.off.clone(),
+            loaded: Mutex::new(Vec::new()),
+        }
+    }
+
     /// Add the tools of an on-demand pack.
     pub(crate) fn add_on_demand(&mut self, name: &'static str, tools: Vec<Arc<dyn Tool>>) {
         let tools = tools.into_iter().map(|t| (t.spec().name, t)).collect();

@@ -236,6 +236,16 @@ impl ConfirmRegistry {
         }
     }
 
+    /// Take everything staged, dropping the actions without running them, and return what they
+    /// would have done. A background run that cannot ask the user (`schedule::runner`) uses a
+    /// registry of its own and reads it this way: nothing staged there can ever execute.
+    pub fn take_descriptions(&self) -> Vec<String> {
+        self.lock()
+            .take()
+            .map(|b| b.actions.into_iter().map(|a| a.description).collect())
+            .unwrap_or_default()
+    }
+
     /// Whether something was staged by turn `user_turn`.
     pub fn staged_in(&self, user_turn: u64) -> bool {
         self.lock()

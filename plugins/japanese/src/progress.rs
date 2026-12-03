@@ -186,6 +186,20 @@ impl Progress {
         self.items.get(key).is_some_and(|e| e.due <= today)
     }
 
+    /// How many words were practised before and are due on `today` (or earlier).
+    pub fn due_count(&self, today: NaiveDate) -> usize {
+        self.items.values().filter(|e| e.due <= today).count()
+    }
+
+    /// Whether any word was answered on `day`. An answer sets `due` to the day plus the box's
+    /// interval, so the day of the last answer is `due` minus that interval.
+    pub fn practised_on(&self, day: NaiveDate) -> bool {
+        self.items.values().any(|e| {
+            let days = INTERVALS[usize::from(e.level).min(INTERVALS.len() - 1)];
+            e.level >= 1 && e.due.checked_sub_days(Days::new(days)) == Some(day)
+        })
+    }
+
     /// How often `target` was mixed up with `heard`.
     pub fn confusion_count(&self, target: &str, heard: &str) -> u32 {
         self.confusions

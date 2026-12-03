@@ -312,8 +312,8 @@ impl TimerRegistry {
         }
         if ahead > MAX_AHEAD {
             return Err(
-                "Too far ahead: timers and alarms go up to 7 days. For later, use the Reminders \
-                 app if a reminders tool exists."
+                "Too far ahead: timers and alarms go up to 7 days. For later or repeating, use \
+                 the `schedule` tools (or the Reminders app) if they exist."
                     .into(),
             );
         }
@@ -686,8 +686,8 @@ impl Tool for SetTimer {
         ToolSpec {
             name: "set_timer".into(),
             description: "Set a countdown timer (duration_secs) or an alarm at a clock time (at). \
-                Emily announces it aloud when it rings. For today only, up to 7 days; for \
-                reminders days ahead use the Reminders app if a reminders tool exists."
+                Emily announces it aloud when it rings. Up to 7 days; repeating or later: \
+                load `schedule`."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -729,7 +729,7 @@ impl Tool for SetTimer {
                     .ok_or_else(|| AgentError::tool("`duration_secs` must be a positive number"))?;
                 if secs > MAX_AHEAD.as_secs_f64() {
                     return Err(AgentError::tool(
-                        "too far ahead: timers go up to 7 days (use the Reminders app for later)",
+                        "too far ahead: timers go up to 7 days (load the `schedule` tools for later)",
                     ));
                 }
                 let d = Duration::from_millis((secs * 1000.0).round() as u64);

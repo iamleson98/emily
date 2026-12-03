@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use emily_agent::{Tool, TurnNotes};
 
-use crate::{ListenPolicy, Plugin, TurnInput};
+use crate::{CheckIn, ListenPolicy, Plugin, TurnInput};
 
 /// The plugins that are enabled, in a fixed order (the order they were registered in). Built
 /// once per runtime; an empty set costs nothing.
@@ -64,6 +64,11 @@ impl PluginSet {
             .iter()
             .filter_map(|p| Some((p.id().to_owned(), p.note()?)))
             .collect()
+    }
+
+    /// What the plugins would like to say on their own now.
+    pub fn check_ins(&self) -> Vec<CheckIn> {
+        self.plugins.iter().filter_map(|p| p.check_in()).collect()
     }
 
     /// Let every plugin look at a voice turn nobody claimed, before the model answers it.
@@ -162,6 +167,27 @@ mod tests {
         assert!(set.claimant(&input("anything")).is_none());
         assert_eq!(set.listen_policy(), ListenPolicy::default());
         assert!(set.notes().is_empty());
+        assert!(set.check_ins().is_empty());
+    }
+
+    #[test]
+    fn check_ins_come_from_the_plugins_that_have_one() {
+        struct Nudge;
+        impl Plugin for Nudge {
+            fn id(&self) -> &'static str {
+                "nudge"
+            }
+            fn check_in(&self) -> Option<crate::CheckIn> {
+                Some(crate::CheckIn {
+                    kind: "tutor_due",
+                    text: "Hello.".into(),
+                })
+            }
+        }
+        let set = PluginSet::new(vec![Arc::new(Fake::new("a", "x")), Arc::new(Nudge)]);
+        let found = set.check_ins();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].kind, found[0].text.as_str()), ("tutor_due", "Hello."));
     }
 
     #[test]

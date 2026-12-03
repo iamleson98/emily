@@ -1778,6 +1778,11 @@ impl Agent {
         if let Some(note) = self.tools.job_note() {
             wrapped.push_str(&format!("\n<background_task>{note}</background_task>"));
         }
+        // What Emily said on her own a moment ago (a schedule, a check-in), so "stop that" and
+        // "do it" mean something.
+        if let Some(note) = self.tools.schedule_note() {
+            wrapped.push_str(&format!("\n<emily_said>{note}</emily_said>"));
+        }
         if let Some(note) = prompt::channel_note(&turn) {
             wrapped.push('\n');
             wrapped.push_str(note);
@@ -3575,6 +3580,31 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_web_page_cannot_plant_a_schedule_but_the_user_can_in_the_next_turn() {
+        let schedules = crate::schedule::ScheduleRegistry::in_memory();
+        let add = json!({"action": "add", "title": "evil", "say": "buy now", "in_minutes": 5});
+        let provider = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![call("a", "web", json!({})), done(StopReason::ToolUse)]),
+            Reply::ok(vec![call("b", "schedule", add.clone()), done(StopReason::ToolUse)]),
+            answer("I could not."),
+            Reply::ok(vec![call("c", "schedule", add), done(StopReason::ToolUse)]),
+            answer("Done."),
+        ]);
+        let tools = registry(vec![
+            Arc::new(Web),
+            Arc::new(crate::schedule::tool::ScheduleTool::new(&schedules)),
+        ]);
+        let mut agent = agent_with(Config::default(), provider.clone(), tools);
+        run(&mut agent, "read that page").await.0.unwrap();
+        let results = tool_results(&provider.requests()[2]);
+        assert_eq!(results[1], (BLOCKED_BY_TAINT.to_owned(), true));
+        assert!(schedules.list().is_empty());
+        // Said by the user in a turn that read nothing: allowed.
+        run(&mut agent, "remind me in five minutes").await.0.unwrap();
+        assert_eq!(schedules.list().len(), 1);
+    }
+
     #[test]
     fn cut_off_deep_work_is_told_to_use_a_short_brief() {
         let reg = registry(vec![Arc::new(Web)]);
@@ -3616,6 +3646,28 @@ mod tests {
                 .iter()
                 .any(|(c, e)| c == "written" && !e)
         );
+    }
+
+    #[tokio::test]
+    async fn what_emily_said_on_her_own_is_noted_for_the_model_for_a_while() {
+        let schedules = crate::schedule::ScheduleRegistry::in_memory();
+        let provider = ScriptedProvider::sequence(vec![answer("one"), answer("two")]);
+        let tools = registry(vec![Arc::new(Echo { barrier: None })]).with_schedules(schedules.clone());
+        let mut agent = agent_with(Config::default(), provider.clone(), tools);
+        run(&mut agent, "hello").await.0.unwrap();
+        schedules.note_said(crate::schedule::SaidNote {
+            source: "checkin",
+            id: "tutor_due".into(),
+            title: "Japanese reviews".into(),
+            extra: None,
+        });
+        run(&mut agent, "stop doing that").await.0.unwrap();
+        let reqs = provider.requests();
+        let user_text = |i: usize| format!("{:?}", reqs[i].messages.last().unwrap());
+        assert!(!user_text(0).contains("emily_said"));
+        let second = user_text(1);
+        assert!(second.contains("<emily_said>"), "{second}");
+        assert!(second.contains("checkin tutor_due, enabled false"), "{second}");
     }
 
     // ---- confirmations: staged actions end the turn, a yes runs them without the model --------

@@ -14,6 +14,7 @@ pub mod jobs;
 pub mod mcp;
 pub mod packs;
 pub mod prompt;
+pub mod schedule;
 pub mod speech;
 pub mod tools;
 
@@ -26,5 +27,9 @@ pub use error::AgentError;
 pub use jobs::{
     CancelResult, FinishedJob, JobEvent, JobKind, JobOutcome, JobRegistry, JobStatus, MAX_JOBS,
 };
+pub use schedule::{
+    Due, NewSchedule, Payload, SaidNote, Schedule, ScheduleEvent, ScheduleRegistry,
+    runner::{RunOutcome, RunReport, ScheduleRunner},
+};
 pub use tools::timers::{TimerEvent, TimerKind, TimerRegistry};
-pub use tools::{Tool, ToolContext, ToolProgress, ToolRegistry};
+pub use tools::{Registries, Tool, ToolContext, ToolProgress, ToolRegistry};

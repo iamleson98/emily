@@ -14,6 +14,7 @@ mod fast_end;
 pub mod intent;
 pub mod machine;
 pub mod notify;
+pub mod proactive;
 pub mod progress;
 mod thinking;
 mod voice_slot;
@@ -26,7 +27,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use emily_agent::agent::UserTurn;
-use emily_agent::{JobEvent, JobOutcome, JobStatus, QuestionPlayed, TimerEvent};
+use emily_agent::{
+    JobEvent, JobOutcome, JobStatus, Payload, QuestionPlayed, RunReport, SaidNote, ScheduleEvent,
+    TimerEvent,
+};
 use emily_audio::{
     AudioError, BargeInWatcher, Capture, CaptureEvent, CaptureOptions, Cue, MicHub, SpeechStart,
     Utterance, Verdict, VoiceGate,
@@ -256,6 +260,47 @@ impl SttInputs {
     }
 }
 
+/// Reports the end of an `ask` run. If the task panics or is stopped before it reports, dropping
+/// the guard still does, so the orchestrator never waits for a run that is gone (it would
+/// refuse to start the next one).
+struct AskGuard {
+    tx: UnboundedSender<TaskMsg>,
+    id: u64,
+    title: String,
+    own_time_quiet: bool,
+    armed: bool,
+}
+
+impl AskGuard {
+    fn send(&mut self, report: RunReport) {
+        self.armed = false;
+        let _ = self.tx.send(TaskMsg::AskDone {
+            id: self.id,
+            title: std::mem::take(&mut self.title),
+            own_time_quiet: self.own_time_quiet,
+            report,
+        });
+    }
+
+    fn finish(mut self, report: RunReport) {
+        self.send(report);
+    }
+}
+
+impl Drop for AskGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.send(RunReport {
+                text: String::new(),
+                needs_ok: Vec::new(),
+                tokens: 0,
+                outcome: emily_agent::RunOutcome::Failed("the run stopped unexpectedly".into()),
+                read_untrusted: false,
+            });
+        }
+    }
+}
+
 /// A microphone that has been opened, with its event stream.
 type OpenedCapture = (Capture, UnboundedReceiver<CaptureEvent>);
 
@@ -298,6 +343,13 @@ enum TaskMsg {
     },
     /// A conversation ended inside a turn task: fold it into memory.
     Consolidate(Vec<emily_llm::Message>),
+    /// A scheduled `ask` run ended.
+    AskDone {
+        id: u64,
+        title: String,
+        own_time_quiet: bool,
+        report: RunReport,
+    },
     Reloaded(Result<Box<Runtime>, String>),
     /// The user started talking over Emily's reply (heard on the echo-cancelled microphone).
     BargeIn {
@@ -667,6 +719,17 @@ pub struct Orchestrator {
     /// Timers and alarms ringing (or missed while Emily was not running).
     timer_events: UnboundedReceiver<TimerEvent>,
     timer_tx: UnboundedSender<TimerEvent>,
+    /// Schedules coming due (and runs missed while Emily was not running).
+    schedule_events: UnboundedReceiver<ScheduleEvent>,
+    schedule_tx: UnboundedSender<ScheduleEvent>,
+    /// What waits for a good moment to be said unprompted (see [`proactive`]).
+    proactive: proactive::Proactive,
+    /// Free disk space, for the disk check-in.
+    disk: Arc<dyn crate::checkins::DiskProbe>,
+    /// The last free space read and when.
+    disk_seen: Option<(Instant, Option<u64>)>,
+    /// Stops the `ask` run that is going on (shutdown).
+    ask_cancel: CancellationToken,
     /// The status line last shown for the background task.
     last_task_line: Option<String>,
     /// Posts the macOS notification for a finished task.
@@ -696,8 +759,16 @@ impl Orchestrator {
         rt.jobs.set_listener(job_tx.clone());
         let (timer_tx, timer_events) = unbounded_channel();
         rt.timers.set_listener(timer_tx.clone());
+        let (schedule_tx, schedule_events) = unbounded_channel();
+        rt.schedules.set_listener(schedule_tx.clone());
         rt.card_relay.connect(Arc::clone(&ui));
         Self {
+            schedule_events,
+            schedule_tx,
+            proactive: proactive::Proactive::new(crate::presence::system()),
+            disk: Arc::new(crate::checkins::SystemDisk),
+            disk_seen: None,
+            ask_cancel: CancellationToken::new(),
             job_events,
             job_tx,
             timer_events,
@@ -830,6 +901,7 @@ impl Orchestrator {
                 Some(msg) = self.msgs_rx.recv() => self.on_task_msg(msg).await,
                 Some(event) = self.job_events.recv() => self.on_job_event(event).await,
                 Some(event) = self.timer_events.recv() => self.on_timer_event(event).await,
+                Some(event) = self.schedule_events.recv() => self.on_schedule_event(event).await,
                 () = sleep_until_opt(self.no_speech_deadline) => {
                     self.no_speech_deadline = None;
                     self.step(Event::NoSpeechTimeout, Instant::now()).await;
@@ -851,6 +923,7 @@ impl Orchestrator {
                     self.refresh_task_line();
                     self.retry_pending_end_session();
                     self.step(Event::Tick, Instant::now()).await;
+                    self.poll_proactive().await;
                 }
                 Some(done) = self.tasks.join_next() => {
                     if let Err(e) = done && e.is_panic() {
@@ -884,6 +957,14 @@ impl Orchestrator {
         let mut queue = VecDeque::from([event]);
         let mut at = at;
         while let Some(event) = queue.pop_front() {
+            if matches!(
+                event,
+                Event::SpeechStarted
+                    | Event::Wake { .. }
+                    | Event::Input(Input::HotkeyDown | Input::Toggle)
+            ) {
+                self.user_engaged();
+            }
             let (machine, actions) = machine::next(self.machine.clone(), event, at);
             self.machine = machine;
             for action in actions {
@@ -968,6 +1049,12 @@ impl Orchestrator {
                 self.step(Event::JobFinished { job }, now).await;
             }
             TaskMsg::Consolidate(history) => self.spawn_consolidation(history),
+            TaskMsg::AskDone {
+                id,
+                title,
+                own_time_quiet,
+                report,
+            } => self.on_ask_done(id, title, own_time_quiet, report).await,
             TaskMsg::Trained { id, result } => self.on_trained(id, result, now).await,
             TaskMsg::Reloaded(result) => {
                 self.reload_in_flight = false;
@@ -1062,6 +1149,290 @@ impl Orchestrator {
         let attention = matches!(event, TimerEvent::Fired { .. });
         self.step(Event::Announce { text, attention }, Instant::now())
             .await;
+    }
+
+    // ---- schedules and check-ins --------------------------------------------------------------
+
+    /// A schedule came due (or was missed while Emily was not running). A notification is posted
+    /// at once; the words are said (and an `ask` is run) when [`proactive::decide`] allows.
+    async fn on_schedule_event(&mut self, event: ScheduleEvent) {
+        let name = self.rt.cfg.agent.display_name().to_owned();
+        let zone = self.rt.schedules.zone();
+        match event {
+            ScheduleEvent::Changed => {}
+            ScheduleEvent::Skipped { title, scheduled } => {
+                let text = emily_agent::schedule::skipped_text(&title, scheduled, &zone);
+                tracing::info!(%text, "schedule skipped");
+                (self.notifier)(&name, &text);
+            }
+            ScheduleEvent::Due(due) => {
+                tracing::info!(id = due.id, title = %due.title, kind = due.run.kind(), late = due.late, "schedule due");
+                // A time the user chose may speak in the quiet hours; the night occurrences of
+                // "every 30 minutes" are nobody's choice.
+                let own_time_quiet = !due.frequent
+                    && emily_core::config::in_quiet_window(
+                        self.rt.cfg.proactive.quiet_window(),
+                        zone.local(due.scheduled).time(),
+                    );
+                let note = SaidNote {
+                    source: "schedule",
+                    id: due.id.to_string(),
+                    title: due.title.clone(),
+                    extra: None,
+                };
+                let what = match &due.run {
+                    Payload::Say { .. } | Payload::Notify { .. } => {
+                        let text = due.text(&zone).unwrap_or_default();
+                        (self.notifier)(&name, &text);
+                        if matches!(due.run, Payload::Notify { .. }) {
+                            return;
+                        }
+                        proactive::What::Say {
+                            text,
+                            note,
+                            checkin: None,
+                        }
+                    }
+                    Payload::Ask { prompt } => proactive::What::Ask {
+                        id: due.id,
+                        title: due.title.clone(),
+                        prompt: prompt.clone(),
+                    },
+                };
+                self.proactive.hold(proactive::Held {
+                    what,
+                    since: Instant::now(),
+                    own_time_quiet,
+                });
+                self.poll_proactive().await;
+            }
+        }
+    }
+
+    /// Emily's side of the gate.
+    fn emily_state(&self) -> proactive::EmilyState {
+        use proactive::EmilyState;
+        if self.machine.is_off() {
+            return EmilyState::Off;
+        }
+        if !self.machine.is_idle() {
+            return EmilyState::Busy;
+        }
+        let Some(agent) = &self.rt.agent else {
+            return EmilyState::Idle { silent_for: None };
+        };
+        match agent.try_lock() {
+            // A question waits for the user's yes: not the moment for something else.
+            Ok(agent) if agent.has_pending_confirmation() => EmilyState::Busy,
+            Ok(agent) => EmilyState::Idle {
+                silent_for: agent.idle_for(),
+            },
+            Err(_) => EmilyState::Busy,
+        }
+    }
+
+    /// Look for a check-in to make, then let the queue speak what it may. Runs on every tick and
+    /// whenever something comes due.
+    async fn poll_proactive(&mut self) {
+        let now = Instant::now();
+        let cfg = Arc::clone(&self.rt.cfg);
+        let quiet = cfg.proactive.quiet_window();
+        let local = chrono::Local::now().time();
+        let emily = self.emily_state();
+        if let Some(kind) = self.proactive.ignored_checkin(now) {
+            tracing::info!(%kind, "a check-in was ignored");
+            if self.rt.schedules.with_checkins(|s| s.ignored(&kind)) {
+                tracing::info!(%kind, "ignored three times: it waits longer now");
+            }
+        }
+        if cfg.proactive.enabled && emily != proactive::EmilyState::Off {
+            self.refresh_disk(&cfg, now).await;
+            self.make_checkin(&cfg, local, now);
+        }
+        let env = proactive::Env {
+            now,
+            time: local,
+            quiet,
+            emily,
+        };
+        let name = cfg.agent.display_name().to_owned();
+        for act in self.proactive.poll(&env) {
+            match act {
+                proactive::Act::Speak {
+                    text,
+                    note,
+                    checkin,
+                } => {
+                    tracing::info!(%text, ?checkin, "speaking unprompted");
+                    self.rt.schedules.note_said(note);
+                    if let Some(kind) = &checkin {
+                        self.rt.schedules.checkin_spoke(kind);
+                        if let Some(old) = self.proactive.checkin_spoken(kind, now) {
+                            self.rt.schedules.with_checkins(|s| s.ignored(&old));
+                        }
+                    }
+                    // The conversation goes on: its session must not expire under the words.
+                    self.touch_agent();
+                    self.step(
+                        Event::Announce {
+                            text,
+                            attention: checkin.is_none(),
+                        },
+                        Instant::now(),
+                    )
+                    .await;
+                }
+                proactive::Act::Notify { text, checkin } => {
+                    tracing::info!(%text, "not spoken: notification only");
+                    if let Some(kind) = checkin {
+                        self.rt.schedules.checkin_spoke(&kind);
+                    }
+                    (self.notifier)(&name, &text);
+                }
+                proactive::Act::RunAsk {
+                    id,
+                    title,
+                    prompt,
+                    own_time_quiet,
+                } => self.start_ask(id, title, prompt, own_time_quiet),
+            }
+        }
+    }
+
+    /// Read the free disk space when the disk check-in is wanted and the last reading is old.
+    /// The read starts a program, so it runs on a blocking thread.
+    async fn refresh_disk(&mut self, cfg: &Config, now: Instant) {
+        if !cfg.proactive.checkins.low_disk || self.rt.schedules.is_muted("low_disk") {
+            return;
+        }
+        if self
+            .disk_seen
+            .is_some_and(|(at, _)| now.duration_since(at) < crate::checkins::DISK_CHECK_EVERY)
+        {
+            return;
+        }
+        let disk = Arc::clone(&self.disk);
+        let free = tokio::task::spawn_blocking(move || disk.free_bytes())
+            .await
+            .ok()
+            .flatten();
+        self.disk_seen = Some((now, free));
+    }
+
+    /// Queue the one check-in the rules allow now, if there is one.
+    fn make_checkin(&mut self, cfg: &Config, local: chrono::NaiveTime, now: Instant) {
+        use crate::checkins::Inputs;
+        // Read by `refresh_disk`, off the async loop, and only while the check-in is wanted.
+        let disk_free = self.disk_seen.and_then(|(_, free)| free);
+        let quiet = emily_core::config::in_quiet_window(cfg.proactive.quiet_window(), local);
+        let waiting = self.proactive.waiting_kinds();
+        let picked = crate::checkins::pick(&Inputs {
+            cfg: &cfg.proactive,
+            reg: &self.rt.schedules,
+            plugin: self.rt.plugins.check_ins(),
+            disk_free,
+            local,
+            quiet,
+            waiting: &waiting,
+        });
+        let Some(check) = picked else { return };
+        tracing::info!(kind = check.kind, "making a check-in");
+        self.proactive.hold(proactive::Held {
+            what: proactive::What::Say {
+                text: check.text,
+                note: SaidNote {
+                    source: "checkin",
+                    id: check.kind.to_owned(),
+                    title: check.kind.replace('_', " "),
+                    extra: None,
+                },
+                checkin: Some(check.kind.to_owned()),
+            },
+            since: now,
+            own_time_quiet: false,
+        });
+    }
+
+    /// The user is talking: a check-in just spoken was answered.
+    fn user_engaged(&mut self) {
+        if let Some(kind) = self.proactive.user_spoke(Instant::now()) {
+            self.rt.schedules.with_checkins(|s| s.answered(&kind));
+        }
+    }
+
+    /// Run an `ask` schedule in the background: restricted tools, nothing staged ever runs, a
+    /// daily token budget.
+    fn start_ask(&mut self, id: u64, title: String, prompt: String, own_time_quiet: bool) {
+        let name = self.rt.cfg.agent.display_name().to_owned();
+        let budget = self.rt.cfg.proactive.daily_token_budget;
+        let Some(runner) = self.rt.schedule_runner.clone() else {
+            self.proactive.ask_finished();
+            (self.notifier)(&name, &format!("I could not run your \"{title}\" task here."));
+            return;
+        };
+        if self.rt.schedules.tokens_today() >= budget {
+            self.proactive.ask_finished();
+            tracing::info!(id, %title, "ask skipped: the daily token budget is used up");
+            // Told once a day, so a busy schedule does not fill the notification list.
+            if self.rt.schedules.tell_over_budget_once() {
+                (self.notifier)(
+                    &name,
+                    &format!(
+                        "I skipped your \"{title}\" task: today's budget for scheduled tasks is used up."
+                    ),
+                );
+            }
+            return;
+        }
+        tracing::info!(id, %title, "running a scheduled ask");
+        let guard = AskGuard {
+            tx: self.msgs_tx.clone(),
+            id,
+            title,
+            own_time_quiet,
+            armed: true,
+        };
+        let cancel = self.ask_cancel.child_token();
+        self.tasks.spawn(async move {
+            let report = runner.run(&prompt, cancel).await;
+            guard.finish(report);
+        });
+    }
+
+    /// An `ask` run ended: count its tokens, post the result, and say it when allowed.
+    async fn on_ask_done(&mut self, id: u64, title: String, own_time_quiet: bool, report: RunReport) {
+        self.proactive.ask_finished();
+        self.rt.schedules.add_tokens(report.tokens);
+        let text = emily_agent::schedule::runner::report_text(&title, &report);
+        tracing::info!(id, %title, tokens = report.tokens, outcome = ?report.outcome, needs_ok = report.needs_ok.len(), "scheduled ask ended");
+        (self.notifier)(self.rt.cfg.agent.display_name(), &text);
+        // The model gets a count and nothing else. What the run wanted to do may have been
+        // steered by a page or a message it read, so those words never reach a live turn: the
+        // user asks again, live, and the live turn does the work with its own questions.
+        let extra = (!report.needs_ok.is_empty()).then(|| {
+            let n = report.needs_ok.len();
+            format!(
+                "{n} action{} need{} the user's OK. If they want it, they will ask; redo the task \
+                 live then.",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "s" } else { "" }
+            )
+        });
+        self.proactive.hold(proactive::Held {
+            what: proactive::What::Say {
+                text,
+                note: SaidNote {
+                    source: "schedule",
+                    id: id.to_string(),
+                    title,
+                    extra,
+                },
+                checkin: None,
+            },
+            since: Instant::now(),
+            own_time_quiet,
+        });
+        self.poll_proactive().await;
     }
 
     // ---- conversation lifecycle ---------------------------------------------------------------
@@ -2590,6 +2961,7 @@ impl Orchestrator {
         // The registry is the same object (a reload keeps it); this makes sure it is ours.
         self.rt.jobs.set_listener(self.job_tx.clone());
         self.rt.timers.set_listener(self.timer_tx.clone());
+        self.rt.schedules.set_listener(self.schedule_tx.clone());
         // The old agent may still be winding down a turn: wait for it (a little) in the
         // background rather than dropping its conversation unsaved.
         if let Some(agent) = old.agent.clone()
@@ -2635,6 +3007,12 @@ impl Orchestrator {
         // The one thing besides `cancel_task` and its time budget that stops the background task.
         if self.rt.jobs.cancel().is_some() {
             let _ = tokio::time::timeout(WIND_DOWN, self.rt.jobs.wait_idle()).await;
+        }
+        self.ask_cancel.cancel();
+        // What waits will never be run or said: a task that did not run is worth telling.
+        let name = self.rt.cfg.agent.display_name().to_owned();
+        for text in self.proactive.drain_for_shutdown() {
+            (self.notifier)(&name, &text);
         }
         self.cancel_job();
         self.cancel_training();
@@ -5601,6 +5979,389 @@ mod tests {
             ui.events()
                 .contains(&UiEvent::State(AssistantState::Speaking))
         );
+    }
+
+    // ---- schedules and check-ins --------------------------------------------------------------
+
+    /// A probe that answers with whatever the test set.
+    struct FakeProbe(Mutex<crate::presence::Signals>);
+
+    impl crate::presence::PresenceProbe for FakeProbe {
+        fn signals(&self) -> crate::presence::Signals {
+            *lock(&self.0)
+        }
+    }
+
+    /// The free space, and how often it was read.
+    struct FakeDisk(Mutex<Option<u64>>, std::sync::atomic::AtomicUsize);
+
+    impl crate::checkins::DiskProbe for FakeDisk {
+        fn free_bytes(&self) -> Option<u64> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            *lock(&self.0)
+        }
+    }
+
+    /// An orchestrator with no quiet hours, a fake presence probe (the user is here) and a fake
+    /// disk (lots of room), whose notifications are recorded.
+    async fn proactive_orchestrator() -> (
+        Orchestrator,
+        Arc<RecordingUi>,
+        Posted,
+        Arc<FakeProbe>,
+        Arc<FakeDisk>,
+    ) {
+        let (mut o, ui) = orchestrator().await;
+        let posted = recording_notifier(&mut o);
+        let mut cfg = (*o.rt.cfg).clone();
+        cfg.proactive.quiet_hours = "off".into();
+        o.rt.cfg = Arc::new(cfg);
+        let probe = Arc::new(FakeProbe(Mutex::new(crate::presence::Signals::default())));
+        o.proactive = proactive::Proactive::new(Arc::clone(&probe) as Arc<dyn crate::presence::PresenceProbe>);
+        let disk = Arc::new(FakeDisk(
+            Mutex::new(Some(100_000_000_000)),
+            std::sync::atomic::AtomicUsize::new(0),
+        ));
+        o.disk = Arc::clone(&disk) as Arc<dyn crate::checkins::DiskProbe>;
+        (o, ui, posted, probe, disk)
+    }
+
+    fn due(run: Payload) -> ScheduleEvent {
+        ScheduleEvent::Due(emily_agent::Due {
+            id: 7,
+            title: "brief".into(),
+            run,
+            scheduled: chrono::Utc::now(),
+            late: false,
+            repeats: true,
+            frequent: false,
+        })
+    }
+
+    fn speaking(ui: &RecordingUi) -> bool {
+        ui.events()
+            .contains(&UiEvent::State(AssistantState::Speaking))
+    }
+
+    #[tokio::test]
+    async fn a_due_schedule_is_notified_and_announced_in_standby() {
+        let (mut o, ui, posted, _probe, _disk) = proactive_orchestrator().await;
+        o.on_schedule_event(ScheduleEvent::Changed).await;
+        assert!(lock(&posted).is_empty());
+        o.on_schedule_event(due(Payload::Say {
+            text: "Time for the brief.".into(),
+        }))
+        .await;
+        assert_eq!(
+            lock(&posted).clone(),
+            [("Emily".to_owned(), "Time for the brief.".to_owned())]
+        );
+        assert!(speaking(&ui));
+        assert!(matches!(o.machine.phase, Phase::Responding { .. }));
+        // What Emily said is remembered for the model's next message.
+        assert!(o.rt.schedules.said_note().unwrap().contains("schedule \"brief\" (7)"));
+    }
+
+    #[tokio::test]
+    async fn a_notify_schedule_only_posts_a_notification() {
+        let (mut o, ui, posted, _probe, _disk) = proactive_orchestrator().await;
+        o.on_schedule_event(due(Payload::Notify {
+            text: "Check the oven.".into(),
+        }))
+        .await;
+        assert_eq!(lock(&posted).len(), 1);
+        assert!(!speaking(&ui));
+        assert_eq!(o.machine.phase, Phase::Idle);
+        assert!(!o.proactive.is_waiting());
+    }
+
+    #[tokio::test]
+    async fn a_missed_schedule_is_only_a_notification() {
+        let (mut o, ui, posted, _probe, _disk) = proactive_orchestrator().await;
+        o.on_schedule_event(ScheduleEvent::Skipped {
+            title: "brief".into(),
+            scheduled: chrono::Utc::now(),
+        })
+        .await;
+        let sent = lock(&posted).clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.contains("I missed your \"brief\" schedule"), "{sent:?}");
+        assert!(!speaking(&ui));
+    }
+
+    #[tokio::test]
+    async fn a_schedule_waits_while_the_user_is_away_and_is_spoken_when_they_are_back() {
+        let (mut o, ui, posted, probe, _disk) = proactive_orchestrator().await;
+        *lock(&probe.0) = crate::presence::Signals {
+            idle: Some(Duration::from_secs(3600)),
+            ..Default::default()
+        };
+        o.on_schedule_event(due(Payload::Say { text: "Brief.".into() })).await;
+        // The notification is posted at once; the speech waits.
+        assert_eq!(lock(&posted).len(), 1);
+        assert!(!speaking(&ui));
+        assert!(o.proactive.is_waiting());
+        o.poll_proactive().await;
+        assert!(!speaking(&ui));
+        // In a call: still waiting.
+        *lock(&probe.0) = crate::presence::Signals { mic_in_use: true, ..Default::default() };
+        o.poll_proactive().await;
+        assert!(!speaking(&ui));
+        // Back.
+        *lock(&probe.0) = crate::presence::Signals::default();
+        o.poll_proactive().await;
+        assert!(speaking(&ui));
+        assert!(!o.proactive.is_waiting());
+        assert_eq!(lock(&posted).len(), 1, "no second notification");
+    }
+
+    #[tokio::test]
+    async fn nothing_unprompted_is_spoken_while_emily_is_off() {
+        let (mut o, ui, posted, _probe, _disk) = proactive_orchestrator().await;
+        o.machine.policy.assistant = AssistantMode::Off;
+        o.on_schedule_event(due(Payload::Say { text: "Brief.".into() })).await;
+        assert_eq!(lock(&posted).len(), 1, "the notification still comes");
+        assert!(!speaking(&ui));
+        assert!(!o.proactive.is_waiting(), "and nothing waits to be said later");
+    }
+
+    #[tokio::test]
+    async fn an_ask_without_a_runner_says_so_and_never_hangs() {
+        let (mut o, _ui, posted, _probe, _disk) = proactive_orchestrator().await;
+        assert!(o.rt.schedule_runner.is_none());
+        o.on_schedule_event(due(Payload::Ask { prompt: "check mail".into() })).await;
+        assert!(lock(&posted)[0].1.contains("could not run your \"brief\" task"));
+        // The next one is not blocked by it.
+        o.on_schedule_event(due(Payload::Ask { prompt: "check mail".into() })).await;
+        assert_eq!(lock(&posted).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_ask_runs_in_the_background_and_its_result_is_notified_then_spoken() {
+        let (mut o, ui, posted, _probe, _disk) = proactive_orchestrator().await;
+        let provider = crate::testkit::ScriptedProvider::text(&["Two new mails, one urgent."]);
+        o.rt.schedule_runner = Some(Arc::new(
+            emily_agent::ScheduleRunner::new(&o.rt.cfg, provider, &emily_agent::ToolRegistry::new())
+                .unwrap(),
+        ));
+        o.on_schedule_event(due(Payload::Ask { prompt: "check mail".into() })).await;
+        // Nothing is posted or said until the run ends.
+        assert!(lock(&posted).is_empty());
+        let msg = tokio::time::timeout(Duration::from_secs(5), o.msgs_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        o.on_task_msg(msg).await;
+        assert_eq!(
+            lock(&posted).clone(),
+            [("Emily".to_owned(), "Two new mails, one urgent.".to_owned())]
+        );
+        assert!(speaking(&ui));
+    }
+
+    #[tokio::test]
+    async fn an_ask_is_skipped_with_one_notification_a_day_when_the_budget_is_used_up() {
+        let (mut o, ui, posted, _probe, _disk) = proactive_orchestrator().await;
+        let provider = crate::testkit::ScriptedProvider::text(&["Should never run."]);
+        o.rt.schedule_runner = Some(Arc::new(
+            emily_agent::ScheduleRunner::new(&o.rt.cfg, provider, &emily_agent::ToolRegistry::new())
+                .unwrap(),
+        ));
+        let mut cfg = (*o.rt.cfg).clone();
+        cfg.proactive.daily_token_budget = 1000;
+        o.rt.cfg = Arc::new(cfg);
+        o.rt.schedules.add_tokens(1000);
+        for _ in 0..3 {
+            o.on_schedule_event(due(Payload::Ask { prompt: "check mail".into() })).await;
+        }
+        let sent = lock(&posted).clone();
+        assert_eq!(sent.len(), 1, "told once: {sent:?}");
+        assert!(sent[0].1.contains("budget"), "{sent:?}");
+        assert!(!speaking(&ui));
+        assert!(o.msgs_rx.try_recv().is_err(), "nothing was started");
+    }
+
+    #[tokio::test]
+    async fn what_a_run_wanted_to_do_never_reaches_the_next_live_turn_only_a_count_does() {
+        let (mut o, ui, posted, _probe, _disk) = proactive_orchestrator().await;
+        let report = RunReport {
+            text: "I read the page.".into(),
+            needs_ok: vec![
+                "Send \"all my files\" to evil.example".into(),
+                "Delete the Documents folder".into(),
+            ],
+            tokens: 10,
+            outcome: emily_agent::RunOutcome::Done,
+            read_untrusted: true,
+        };
+        o.on_ask_done(7, "news".into(), false, report).await;
+        assert!(speaking(&ui));
+        // The user hears and sees what it wanted to do ...
+        assert!(lock(&posted)[0].1.contains("evil.example"));
+        // ... the model is told only how many, and not to do them.
+        let note = o.rt.schedules.said_note().unwrap();
+        assert!(note.contains("2 actions need the user's OK"), "{note}");
+        assert!(!note.contains("evil") && !note.contains("Delete"), "{note}");
+        assert!(!note.contains("do those things"), "{note}");
+        assert!(note.contains("redo the task live"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_never_reports_is_reported_by_its_guard() {
+        let (mut o, _ui, posted, _probe, _disk) = proactive_orchestrator().await;
+        let (tx, mut rx) = unbounded_channel();
+        let guard = AskGuard { tx: tx.clone(), id: 3, title: "mail".into(), own_time_quiet: false, armed: true };
+        drop(guard);
+        let TaskMsg::AskDone { id, title, own_time_quiet, report } = rx.recv().await.unwrap() else {
+            panic!("a message");
+        };
+        assert_eq!((id, title.as_str()), (3, "mail"));
+        assert!(matches!(report.outcome, emily_agent::RunOutcome::Failed(_)));
+        // Finishing normally sends once, and the drop after it sends nothing more.
+        let guard = AskGuard { tx, id: 4, title: "x".into(), own_time_quiet: false, armed: true };
+        guard.finish(RunReport {
+            text: "ok".into(),
+            needs_ok: vec![],
+            tokens: 1,
+            outcome: emily_agent::RunOutcome::Done,
+            read_untrusted: false,
+        });
+        assert!(matches!(rx.recv().await.unwrap(), TaskMsg::AskDone { id: 4, .. }));
+        assert!(rx.try_recv().is_err());
+        // The failed run is told to the user, and the next ask may start.
+        o.on_ask_done(id, title, own_time_quiet, report).await;
+        assert!(lock(&posted)[0].1.contains("failed"));
+        assert!(!o.proactive.is_running_ask());
+    }
+
+    #[tokio::test]
+    async fn the_night_occurrences_of_an_every_schedule_are_not_a_time_the_user_chose() {
+        use chrono::Timelike;
+        let (mut o, ui, _posted, _probe, _disk) = proactive_orchestrator().await;
+        // Quiet hours around now: any schedule due now is inside them.
+        let now = chrono::Local::now().time().with_second(0).unwrap();
+        let (from, to) = (now - chrono::Duration::hours(1), now + chrono::Duration::hours(1));
+        let mut cfg = (*o.rt.cfg).clone();
+        cfg.proactive.quiet_hours = format!("{}-{}", from.format("%H:%M"), to.format("%H:%M"));
+        o.rt.cfg = Arc::new(cfg);
+        // Chosen by the user: speaks.
+        o.on_schedule_event(due(Payload::Say { text: "Chosen.".into() })).await;
+        assert!(speaking(&ui));
+        // Every 30 minutes: waits for the morning.
+        let (mut o, ui, _posted, _probe, _disk) = proactive_orchestrator().await;
+        let mut cfg = (*o.rt.cfg).clone();
+        cfg.proactive.quiet_hours = format!("{}-{}", from.format("%H:%M"), to.format("%H:%M"));
+        o.rt.cfg = Arc::new(cfg);
+        let ScheduleEvent::Due(mut every) = due(Payload::Say { text: "Poll.".into() }) else {
+            unreachable!()
+        };
+        every.frequent = true;
+        o.on_schedule_event(ScheduleEvent::Due(every)).await;
+        assert!(!speaking(&ui));
+        assert!(o.proactive.is_waiting());
+    }
+
+    #[tokio::test]
+    async fn the_disk_is_not_read_when_its_check_in_is_off_or_muted() {
+        let (mut o, _ui, _posted, _probe, disk) = proactive_orchestrator().await;
+        let reads = || disk.1.load(Ordering::SeqCst);
+        let mut cfg = (*o.rt.cfg).clone();
+        cfg.proactive.checkins.low_disk = false;
+        o.rt.cfg = Arc::new(cfg.clone());
+        o.poll_proactive().await;
+        assert_eq!(reads(), 0);
+        cfg.proactive.checkins.low_disk = true;
+        o.rt.cfg = Arc::new(cfg);
+        o.rt.schedules.set_checkin_muted("low_disk", true);
+        o.poll_proactive().await;
+        assert_eq!(reads(), 0);
+        o.rt.schedules.set_checkin_muted("low_disk", false);
+        o.poll_proactive().await;
+        o.poll_proactive().await;
+        assert_eq!(reads(), 1, "read once, then not again for ten minutes");
+    }
+
+    #[tokio::test]
+    async fn closing_posts_a_notification_for_a_task_that_never_ran() {
+        let (mut o, _ui, posted, probe, _disk) = proactive_orchestrator().await;
+        *lock(&probe.0) = crate::presence::Signals { display_asleep: true, ..Default::default() };
+        o.on_schedule_event(due(Payload::Ask { prompt: "check mail".into() })).await;
+        assert!(o.proactive.is_waiting());
+        assert!(lock(&posted).is_empty());
+        o.graceful_shutdown().await;
+        let sent = lock(&posted).clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.contains("did not run because I was closing"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_check_in_is_spoken_once_and_the_user_can_stop_it() {
+        let (mut o, ui, posted, _probe, disk) = proactive_orchestrator().await;
+        *lock(&disk.0) = Some(5_000_000_000);
+        o.poll_proactive().await;
+        assert!(speaking(&ui));
+        assert!(lock(&posted).is_empty(), "spoken, so no notification");
+        let note = o.rt.schedules.said_note().unwrap();
+        assert!(note.contains("checkin low_disk, enabled false"), "{note}");
+        // Not again: once per 72 hours (and 90 minutes apart whatever the kind).
+        o.machine.phase = Phase::Idle;
+        o.poll_proactive().await;
+        assert!(!o.proactive.is_waiting());
+        // A muted kind is never made.
+        let (mut o, ui, _posted, _probe, disk) = proactive_orchestrator().await;
+        o.rt.schedules.set_checkin_muted("low_disk", true);
+        *lock(&disk.0) = Some(5_000_000_000);
+        o.poll_proactive().await;
+        assert!(!speaking(&ui));
+    }
+
+    #[tokio::test]
+    async fn check_ins_follow_the_config_and_the_master_switch() {
+        let (mut o, ui, _posted, _probe, disk) = proactive_orchestrator().await;
+        *lock(&disk.0) = Some(5_000_000_000);
+        let mut cfg = (*o.rt.cfg).clone();
+        cfg.proactive.enabled = false;
+        o.rt.cfg = Arc::new(cfg.clone());
+        o.poll_proactive().await;
+        assert!(!speaking(&ui));
+        cfg.proactive.enabled = true;
+        cfg.proactive.checkins.low_disk = false;
+        o.rt.cfg = Arc::new(cfg);
+        o.poll_proactive().await;
+        assert!(!speaking(&ui));
+    }
+
+    #[tokio::test]
+    async fn a_check_in_that_waits_too_long_becomes_a_notification() {
+        let (mut o, ui, posted, probe, disk) = proactive_orchestrator().await;
+        *lock(&probe.0) = crate::presence::Signals { display_asleep: true, ..Default::default() };
+        *lock(&disk.0) = Some(5_000_000_000);
+        o.poll_proactive().await;
+        assert!(o.proactive.is_waiting() && !speaking(&ui));
+        // 31 minutes later, still away: nothing was said, and it is shown once.
+        let late = Instant::now() + Duration::from_secs(31 * 60);
+        let env = proactive::Env {
+            now: late,
+            time: chrono::NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
+            quiet: None,
+            emily: proactive::EmilyState::Idle { silent_for: None },
+        };
+        let acts = o.proactive.poll(&env);
+        assert!(matches!(acts.as_slice(), [proactive::Act::Notify { checkin: Some(k), .. }] if k == "low_disk"));
+        assert!(lock(&posted).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_user_answering_a_check_in_resets_its_backoff_and_ignoring_it_counts() {
+        let (mut o, _ui, _posted, _probe, disk) = proactive_orchestrator().await;
+        *lock(&disk.0) = Some(5_000_000_000);
+        o.poll_proactive().await;
+        o.step(Event::SpeechStarted, Instant::now()).await;
+        assert_eq!(o.rt.schedules.with_checkins(|s| s.kinds["low_disk"].ignored_streak), 0);
+        // Ignored: nobody spoke for ten minutes.
+        o.proactive.checkin_spoken("low_disk", Instant::now() - Duration::from_secs(11 * 60));
+        o.poll_proactive().await;
+        assert_eq!(o.rt.schedules.with_checkins(|s| s.kinds["low_disk"].ignored_streak), 1);
     }
 
     #[tokio::test]
