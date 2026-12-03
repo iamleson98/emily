@@ -132,3 +132,10 @@ Clicked [6] "Search". Now: example.com/results — "Results"
 1. **MVP:** launch, CDP, open/look/read/click/type/submit/back/scroll/close, the policy, staging, the pack and tests.
 2. `select`, cross-origin frames, a cookie-banner helper, and the download hand-off.
 3. A Windows check, and an optional WebKit-helper engine behind `PageDriver` for Macs without Chromium.
+
+## Known trade-offs (phase 1, after the security review)
+- **Mock keychain kept.** The browser starts with `--use-mock-keychain --password-store=basic`. Without them Chrome would use the real "Chrome Safe Storage" Keychain item and could pop a Keychain prompt at the user, which cannot be checked from a test run. The cost: cookies in Emily's own profile are not encrypted with the user's Keychain key, so any program of the same user that reads `browser-profile` can read them. Emily's profile holds only what the user signs in to in her window. To revisit: start without the two flags and see whether a prompt appears on a clean Mac.
+- **Debugging port.** `--remote-debugging-port=0` binds to 127.0.0.1 only, but any program of the same user can connect to it while the window is open. `--remote-debugging-pipe` would avoid that; it needs a second transport in the CDP client (not done). On start, a browser left on Emily's profile by a crashed run is ended (only processes whose command line holds exactly her `--user-data-dir`), never taken over.
+- **Sending is stopped in the browser.** Every Document request that is not a plain GET is failed unless the user said yes to the very step that caused it. XHR/fetch posts from scripts are not intercepted (that would break most sites).
+- **Confirm dialogs.** A `confirm()` the page raises is answered no and reported, even after the user's yes to the click; the user said yes to the click, not to a second question.
+- **DNS rebinding.** A page whose server address turns out private is stopped (`Network.responseReceived`), but the request itself was already sent.

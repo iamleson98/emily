@@ -17,6 +17,7 @@ use crate::packs::{self, PackSet};
 use timers::TimerRegistry;
 
 pub mod ask_expert;
+pub mod browser;
 pub mod calculate;
 /// Computer care (disk use, clean-up, downloads, uninstalling apps): macOS only for now.
 #[cfg(target_os = "macos")]
@@ -624,6 +625,10 @@ impl ToolRegistry {
         for (_, tool) in &self.tools {
             tool.reset_session();
         }
+        // The tools of on-demand packs keep state too (the browser window).
+        for tool in self.packs.every_tool() {
+            tool.reset_session();
+        }
     }
 
     /// Number of tools on offer (see [`ToolRegistry::specs`]).
@@ -775,6 +780,11 @@ impl ToolRegistry {
         }
         if cfg.tools.system_status {
             reg.register(Arc::new(system_status::SystemStatus));
+        }
+        if cfg.tools.browser {
+            for tool in browser::tools() {
+                pack_tools.register(&mut reg, tool);
+            }
         }
         #[cfg(target_os = "macos")]
         if cfg.tools.mac_apps {
@@ -1063,6 +1073,37 @@ mod tests {
         assert_eq!(out.matches("</untrusted_content>").count(), 1);
     }
 
+    /// Counts how often the session was reset.
+    struct CountsResets(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl Tool for CountsResets {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "counts".into(),
+                description: "d".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }
+        }
+        fn reset_session(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        async fn call(&self, _: serde_json::Value, _: &ToolContext) -> Result<String, AgentError> {
+            Ok("ok".into())
+        }
+    }
+
+    #[test]
+    fn reset_session_reaches_the_tools_of_on_demand_packs() {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let core = Arc::new(CountsResets(Arc::clone(&n))) as Arc<dyn Tool>;
+        let pack = Arc::new(CountsResets(Arc::clone(&n))) as Arc<dyn Tool>;
+        let reg = ToolRegistry::with_test_pack(vec![core], "web", vec![pack], "files_admin");
+        // The pack was never loaded: its tool still hears the reset (it may hold a window).
+        reg.reset_session();
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn tool_flags_default_to_false() {
         assert!(!Dummy("x").untrusted());
@@ -1127,6 +1168,7 @@ mod tests {
             "reminders",
             "media",
             "ui_act",
+            "browser",
         ] {
             assert!(!default.iter().any(|n| n == left_out), "{left_out}");
         }
@@ -1141,12 +1183,13 @@ mod tests {
         all.tools.packs.apps = PackMode::Always;
         all.tools.packs.finance = PackMode::Always;
         all.tools.packs.computer = PackMode::Always;
+        all.tools.packs.web = PackMode::Always;
         let names = builtin_names(&all);
         assert!(
             !names.contains(&"load_tools".to_string()),
             "nothing to load"
         );
-        for finance in ["exchange_rate", "stock_quote"] {
+        for finance in ["exchange_rate", "stock_quote", "browser"] {
             assert!(names.contains(&finance.to_string()), "{finance}");
         }
         #[cfg(any(target_os = "macos", windows))]
@@ -1180,6 +1223,7 @@ mod tests {
         cfg.tools.system_status = false;
         cfg.tools.run_command = CommandMode::Off;
         cfg.tools.mac_apps = false;
+        cfg.tools.browser = false;
         cfg.tools.calculator = false;
         cfg.tools.exchange_rates = false;
         cfg.tools.web_search = SearchProvider::Brave;
@@ -1349,6 +1393,7 @@ mod tests {
         cfg.tools.packs.apps = PackMode::Off;
         cfg.tools.packs.finance = PackMode::Off;
         cfg.tools.packs.computer = PackMode::Off;
+        cfg.tools.packs.web = PackMode::Off;
         cfg.tools.packs.files_admin = PackMode::Always;
         cfg.tools.packs.office = PackMode::Always;
         assert!(build(&cfg).get("load_tools").is_none());

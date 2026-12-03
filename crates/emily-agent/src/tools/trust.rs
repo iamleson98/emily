@@ -165,7 +165,11 @@ pub(crate) fn add_reason(text: &str, reason: &str) -> String {
 /// A short, speakable reason for asking, from the tools whose output was read this turn.
 pub(crate) fn taint_reason(sources: &[String]) -> String {
     let first = sources.first().map_or("", String::as_str);
-    let what = if first.contains("web") || first.contains("fetch") || first.contains("search") {
+    let what = if first.contains("web")
+        || first.contains("fetch")
+        || first.contains("search")
+        || first == "browser"
+    {
         "a web page"
     } else if first.contains("mail") {
         "an email"

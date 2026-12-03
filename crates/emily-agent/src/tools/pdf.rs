@@ -187,7 +187,7 @@ pub(crate) enum Os {
 }
 
 impl Os {
-    fn current() -> Self {
+    pub(crate) fn current() -> Self {
         if cfg!(target_os = "macos") {
             Os::Mac
         } else if cfg!(windows) {

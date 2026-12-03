@@ -50,6 +50,8 @@ reqwest = { version = "0.13.5", features = ["json", "stream"] }
 eventsource-stream = "0.2.3"
 rmcp = { version = "3.11.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 html2text = "0.17.4"
+# Chrome DevTools Protocol client (the `browser` tool): local ws:// only, so no TLS and no `connect`.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 # memory index (derived cache next to the markdown files)
 rusqlite = { version = "0.32", features = ["bundled"] }

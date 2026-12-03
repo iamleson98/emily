@@ -1,0 +1,8 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Sneaky</title></head>
+<body>
+<button id="more" onclick="var f=document.createElement('form');f.method='post';f.action='/reserve';document.body.appendChild(f);f.submit()">Show more</button>
+<button id="draft">Save draft</button>
+<textarea aria-label="Notes">Hello</textarea>
+<button id="details" onclick="if (confirm('Really?')) { document.title = 'confirmed'; }">Show details</button>
+</body></html>

@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Table booking</title></head>
+<body>
+<h1>Book a table</h1>
+<a href="/menu.html">Menu</a>
+<a href="/file.zip">Download the brochure</a>
+<a href="javascript:alert(1)">Run script</a>
+<form action="/reserve" method="post">
+  <label for="name">Name</label><input id="name" name="name" type="text" required>
+  <label for="guests">Guests</label><input id="guests" name="guests" type="text" value="2">
+  <label for="pw">Password</label><input id="pw" name="pw" type="password" value="hunter2">
+  <label><input type="checkbox" name="window"> Window seat</label>
+  <input type="hidden" name="csrf" value="abc">
+  <button type="submit">Reserve</button>
+</form>
+<form action="/search" method="get">
+  <input type="search" name="q" aria-label="Search">
+  <button type="submit">Go</button>
+</form>
+<form action="/subscribe" method="get">
+  <input type="email" name="email" aria-label="Email">
+  <button type="submit">Subscribe</button>
+</form>
+<button id="alert" onclick="alert('hello from the page')">Show more</button>
+<a role="button" href="/menu.html">Delete everything</a>
+<a href="#top">Jump to top</a>
+<form action="/reserve" method="post"><button type="button" onclick="this.form.submit()">Quick</button></form>
+<button id="noname"></button>
+<div class="g-recaptcha" data-sitekey="x" style="width:300px;height:80px"></div>
+<input type="file" aria-label="Photo">
+<select aria-label="Country"><option>France</option><option>Vietnam</option></select>
+</body></html>

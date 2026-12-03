@@ -999,6 +999,9 @@ pub struct ToolsConfig {
     pub mac_apps: bool,
     /// Timers and alarms that Emily announces aloud.
     pub timers: bool,
+    /// `browser`: Emily's own web browser window, for opening pages, filling forms and clicking
+    /// (offered as the on-demand `web` pack). Needs Google Chrome (or another Chromium browser).
+    pub browser: bool,
     /// Exact arithmetic and unit conversion.
     pub calculator: bool,
     /// Currency exchange rates (open.er-api.com, free, no key).
@@ -1044,6 +1047,8 @@ pub struct PacksConfig {
     pub apps: PackMode,
     /// Computer care: disk use, clean-up, downloads, uninstalling apps (macOS only for now).
     pub computer: PackMode,
+    /// Emily's own browser window: open pages, click, fill forms (asks before anything is sent).
+    pub web: PackMode,
 }
 
 impl Default for PacksConfig {
@@ -1055,6 +1060,7 @@ impl Default for PacksConfig {
             finance: PackMode::OnDemand,
             apps: PackMode::OnDemand,
             computer: PackMode::OnDemand,
+            web: PackMode::OnDemand,
         }
     }
 }
@@ -1069,6 +1075,7 @@ impl PacksConfig {
             "finance" => self.finance,
             "apps" => self.apps,
             "computer" => self.computer,
+            "web" => self.web,
             _ => return None,
         })
     }
@@ -1099,6 +1106,7 @@ impl Default for ToolsConfig {
             run_command: CommandMode::Confirm,
             mac_apps: true,
             timers: true,
+            browser: true,
             calculator: true,
             exchange_rates: true,
             deep_work_effort: None,
@@ -1297,6 +1305,7 @@ mod tests {
             "finance",
             "apps",
             "computer",
+            "web",
         ] {
             assert_eq!(d.mode(on_demand), Some(PackMode::OnDemand), "{on_demand}");
         }

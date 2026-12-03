@@ -35,6 +35,7 @@ pulldown-cmark.workspace = true
 zip.workspace = true
 quick-xml.workspace = true
 sha2.workspace = true
+tokio-tungstenite.workspace = true
 
 # Windows: real paths without the verbatim prefix, and the Recycle Bin.
 [target.'cfg(windows)'.dependencies]
