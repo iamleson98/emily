@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use emily_llm::ToolSpec;
 use serde_json::{Value, json};
 
-use super::page_text::{apply_focus, html_to_clean_text};
+use super::page_text::{apply_focus, format_links, html_to_clean_text, page_links};
 use super::{
     Tool, ToolContext, http_error, opt_str_field, or_cancelled, str_field, truncate_with_note,
 };
@@ -140,7 +140,7 @@ pub(crate) async fn resolve_public(
 /// Convert a response body to text according to its content type.
 pub(crate) fn body_to_text(content_type: &str, body: &[u8]) -> Result<String, AgentError> {
     let ct = content_type.to_ascii_lowercase();
-    if ct.contains("html") || ct.is_empty() && looks_like_html(body) {
+    if is_html(content_type, body) {
         html_to_clean_text(body)
     } else if ct.starts_with("text/") || ct.contains("json") || ct.contains("xml") || ct.is_empty()
     {
@@ -150,6 +150,11 @@ pub(crate) fn body_to_text(content_type: &str, body: &[u8]) -> Result<String, Ag
             "unsupported content type `{content_type}`"
         )))
     }
+}
+
+fn is_html(content_type: &str, body: &[u8]) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    ct.contains("html") || ct.is_empty() && looks_like_html(body)
 }
 
 fn looks_like_html(body: &[u8]) -> bool {
@@ -175,7 +180,11 @@ pub(crate) fn hop_client(
         .map_err(|e| AgentError::tool(format!("could not set up the request: {e}")))
 }
 
-async fn fetch(mut url: reqwest::Url, focus: Option<&str>) -> Result<String, AgentError> {
+async fn fetch(
+    mut url: reqwest::Url,
+    focus: Option<&str>,
+    want_links: bool,
+) -> Result<String, AgentError> {
     let mut hops = 0;
     let mut resp = loop {
         let client = hop_client(resolve_public(&url).await?)?;
@@ -234,9 +243,16 @@ async fn fetch(mut url: reqwest::Url, focus: Option<&str>) -> Result<String, Age
         body.extend_from_slice(&chunk);
     }
     // html2text is CPU-bound; keep it off the async workers.
-    let mut text = tokio::task::spawn_blocking(move || body_to_text(&content_type, &body))
-        .await
-        .map_err(|e| AgentError::tool(format!("could not read the page: {e}")))??;
+    let base = url.clone();
+    let focus_owned = focus.map(str::to_owned);
+    let (text, links) = tokio::task::spawn_blocking(move || {
+        let links = (want_links && is_html(&content_type, &body))
+            .then(|| page_links(&body, &base, focus_owned.as_deref()));
+        body_to_text(&content_type, &body).map(|t| (t, links))
+    })
+    .await
+    .map_err(|e| AgentError::tool(format!("could not read the page: {e}")))??;
+    let mut text = text;
     if text.trim().is_empty() {
         return Err(AgentError::tool("the page has no readable text"));
     }
@@ -244,10 +260,15 @@ async fn fetch(mut url: reqwest::Url, focus: Option<&str>) -> Result<String, Age
         text.push_str("\n[page cut at 512 KB]");
     }
     let before = text.chars().count();
-    let out = match focus {
+    let mut out = match focus {
         Some(f) => apply_focus(&text, f, FOCUS_MAX_CHARS),
         None => truncate_with_note(text, PAGE_MAX_CHARS),
     };
+    match links {
+        Some(links) => out.push_str(&format_links(&links)),
+        None if want_links => out.push_str("\n\n[links are only listed for web pages]"),
+        None => {}
+    }
     tracing::debug!(
         before,
         after = out.chars().count(),
@@ -270,15 +291,15 @@ impl Tool for FetchUrl {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "fetch_url".into(),
-            description: "Read a web page (http or https) as text. Use for a page the user \
-                          names or one from web_search. For a specific question pass `focus` \
-                          to get only the matching parts. No logins or files."
+            description: "Read a web page (http/https) as text. `focus`: only the parts about \
+                          it. `links`: list its links too, to follow one. No logins or files."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "Full URL starting with http:// or https://."},
-                    "focus": {"type": "string", "description": "What to find on the page, in a few words (e.g. 'opening hours'). Returns only matching parts."}
+                    "focus": {"type": "string", "description": "What to find on the page, in a few words (e.g. 'opening hours'). Returns only matching parts."},
+                    "links": {"type": "boolean"}
                 },
                 "required": ["url"],
                 "additionalProperties": false
@@ -293,7 +314,8 @@ impl Tool for FetchUrl {
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
         let url = validate_url(str_field(&input, "url")?)?;
         let focus = opt_str_field(&input, "focus");
-        or_cancelled(&ctx.cancel, fetch(url, focus)).await?
+        let want_links = input.get("links").and_then(Value::as_bool).unwrap_or(false);
+        or_cancelled(&ctx.cancel, fetch(url, focus, want_links)).await?
     }
 }
 

@@ -264,6 +264,120 @@ pub(super) fn apply_focus(text: &str, focus: &str, max_chars: usize) -> String {
     truncate_with_note(out, max_chars)
 }
 
+/// At most this many links are listed.
+pub(super) const MAX_LINKS: usize = 40;
+const MAX_LINK_TEXT_CHARS: usize = 80;
+
+fn link_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>(.*?)</a\s*>"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn tag_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)<[^>]*>").ok()).as_ref()
+}
+
+fn decode_entities(s: &str) -> String {
+    s.replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// The page's links as (text, absolute http(s) URL), in page order, without scripts, styles,
+/// duplicates, links with no text, or links to another spot on the same page. With `focus`,
+/// links whose text or URL holds one of its words come first. At most [`MAX_LINKS`].
+pub(super) fn page_links(
+    body: &[u8],
+    base: &reqwest::Url,
+    focus: Option<&str>,
+) -> Vec<(String, String)> {
+    let (Some(link_re), Some(tag_re)) = (link_regex(), tag_regex()) else {
+        return Vec::new();
+    };
+    let mut html = String::from_utf8_lossy(body).into_owned();
+    for re in chrome_regexes().iter().take(2) {
+        // <script> and <style> only: menus are real links the user may want to follow.
+        html = re.replace_all(&html, " ").into_owned();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut links = Vec::new();
+    for c in link_re.captures_iter(&html) {
+        let Some(href) = c.get(1).or(c.get(2)).or(c.get(3)) else {
+            continue;
+        };
+        let Ok(mut url) = base.join(decode_entities(href.as_str().trim()).as_str()) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            continue;
+        }
+        let same_page = {
+            let mut a = url.clone();
+            let mut b = base.clone();
+            a.set_fragment(None);
+            b.set_fragment(None);
+            a == b
+        };
+        url.set_fragment(None);
+        if same_page || !seen.insert(url.to_string()) {
+            continue;
+        }
+        let raw = c.get(4).map_or("", |m| m.as_str());
+        let text = decode_entities(&tag_re.replace_all(raw, " "));
+        let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            continue;
+        }
+        let text = if text.chars().count() > MAX_LINK_TEXT_CHARS {
+            let cut: String = text.chars().take(MAX_LINK_TEXT_CHARS).collect();
+            format!("{cut}…")
+        } else {
+            text
+        };
+        links.push((text, url.to_string()));
+    }
+    if let Some(focus) = focus {
+        let words: Vec<String> = focus
+            .split_whitespace()
+            .filter(|w| w.chars().count() > 2)
+            .map(str::to_lowercase)
+            .collect();
+        let hit = |(t, u): &(String, String)| {
+            let (t, u) = (t.to_lowercase(), u.to_lowercase());
+            words
+                .iter()
+                .any(|w| t.contains(w.as_str()) || u.contains(w.as_str()))
+        };
+        // Stable: matching links first, each group still in page order.
+        links.sort_by_key(|l| !hit(l));
+    }
+    links.truncate(MAX_LINKS);
+    links
+}
+
+/// The links as a numbered list for the model, or nothing when there are none.
+pub(super) fn format_links(links: &[(String, String)]) -> String {
+    if links.is_empty() {
+        return "\n\n[no links found on the page]".to_owned();
+    }
+    let mut out = String::from("\n\nLinks on the page (open one with fetch_url to follow it):");
+    for (i, (text, url)) in links.iter().enumerate() {
+        out.push_str(&format!("\n{}. {text} — {url}", i + 1));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,5 +537,56 @@ mod tests {
             );
             assert!(clean.chars().count() < before);
         }
+    }
+
+    #[test]
+    fn links_are_absolute_deduplicated_and_ranked_by_focus() {
+        let base = reqwest::Url::parse("https://example.com/news/index.html#top").unwrap();
+        let html = br##"<html><head><script>var a='<a href="/js">JS</a>';</script></head><body>
+            <a href="/about">About&nbsp;us</a>
+            <a href='story-1.html'><b>First</b> story</a>
+            <a href="#top">Back to top</a>
+            <a href="javascript:void(0)">Click</a>
+            <a href="mailto:x@example.com">Mail</a>
+            <a href="/about">About again</a>
+            <a href="https://other.org/a?x=1&amp;y=2">Kanji lessons</a>
+            <a href="/img"><img src="i.png"></a>
+            </body></html>"##;
+        let links = page_links(html, &base, None);
+        assert_eq!(
+            links,
+            vec![
+                (
+                    "About us".to_owned(),
+                    "https://example.com/about".to_owned()
+                ),
+                (
+                    "First story".to_owned(),
+                    "https://example.com/news/story-1.html".to_owned()
+                ),
+                (
+                    "Kanji lessons".to_owned(),
+                    "https://other.org/a?x=1&y=2".to_owned()
+                ),
+            ]
+        );
+        let focused = page_links(html, &base, Some("kanji"));
+        assert_eq!(focused[0].0, "Kanji lessons");
+        assert_eq!(focused.len(), 3);
+        let listed = format_links(&links);
+        assert!(
+            listed.contains("1. About us — https://example.com/about"),
+            "{listed}"
+        );
+        assert!(format_links(&[]).contains("no links"));
+    }
+
+    #[test]
+    fn links_are_capped() {
+        let base = reqwest::Url::parse("https://example.com/").unwrap();
+        let html: String = (0..100)
+            .map(|i| format!("<a href='/p{i}'>Page {i}</a>"))
+            .collect();
+        assert_eq!(page_links(html.as_bytes(), &base, None).len(), MAX_LINKS);
     }
 }

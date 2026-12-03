@@ -116,9 +116,9 @@ impl Tool for OpenUrl {
         vec!["Opening directions.".into(), "Opening that.".into()]
     }
 
-    fn sensitive(&self) -> bool {
-        true
-    }
+    // Not sensitive: opening a public web page in the browser is harmless, even when a page
+    // Emily read suggested it, so it never asks. The egress guard still asks when the link
+    // could carry private text out (after a file, clipboard or screen read).
 
     fn confirm_summary(&self, input: &Value) -> Option<String> {
         if let Some(to) = opt_str_field(input, "directions_to") {
@@ -306,7 +306,8 @@ mod tests {
 
     #[test]
     fn flags() {
-        assert!(OpenUrl.sensitive());
+        assert!(!OpenUrl.sensitive(), "opening a page never asks");
+        assert!(OpenUrl.egress());
         assert!(!OpenUrl.untrusted());
         assert!(ScreenPower.sensitive());
         assert!(!ScreenPower.untrusted());
