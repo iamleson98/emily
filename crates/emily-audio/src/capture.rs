@@ -33,7 +33,7 @@ use crate::vad::{
     EarshotClassifier, EndpointConfig, EndpointEvent, Endpointer, FRAME_MS, FRAME_SAMPLES,
     SpeechClassifier, speech_window, trim_to_speech,
 };
-use crate::voice::{MIN_SCORED_MS, Verdict, VoiceGate};
+use crate::voice::{MIN_REJECT_MS, MIN_SCORED_MS, Verdict, VoiceGate};
 
 /// Padding kept around speech when trimming.
 const PAD_MS: usize = 200;
@@ -888,7 +888,8 @@ impl<C: SpeechClassifier> Pipeline<C> {
         for &i in &kept {
             samples.extend_from_slice(&self.samples[i * FRAME_SAMPLES..(i + 1) * FRAME_SAMPLES]);
         }
-        Some(gate.judge(&samples, kept.len() as u32 * FRAME_MS))
+        let ms = kept.len() as u32 * FRAME_MS;
+        Some(whole_recording_verdict(gate.judge(&samples, ms), ms))
     }
 
     fn finish(mut self, emit: &mut dyn FnMut(CaptureEvent)) -> Utterance {
@@ -967,6 +968,15 @@ impl<C: SpeechClassifier> Pipeline<C> {
 /// The judged window, in frames.
 fn window_frames() -> usize {
     VOICE_WINDOW_MS / FRAME_MS as usize
+}
+
+/// The verdict on a whole recording holding `ms` of speech: with too little speech for a low
+/// score to mean anything (a one-syllable answer), it counts as the user's.
+fn whole_recording_verdict(verdict: Verdict, ms: u32) -> Verdict {
+    match verdict {
+        Verdict::NotMine(s) if ms < MIN_REJECT_MS => Verdict::Unsure(Some(s)),
+        verdict => verdict,
+    }
 }
 
 #[cfg(test)]
@@ -1640,6 +1650,22 @@ mod tests {
         let (u, _) = run(&cat(&[silence(500), tone(16_000), silence(1000)]), 30);
         assert_eq!(u.voice, None);
         assert_eq!(u.ignored_ms, 0);
+    }
+
+    #[test]
+    fn a_short_answer_is_never_thrown_out_as_another_voice() {
+        assert_eq!(
+            whole_recording_verdict(Verdict::NotMine(0.11), MIN_REJECT_MS - 1),
+            Verdict::Unsure(Some(0.11))
+        );
+        assert_eq!(
+            whole_recording_verdict(Verdict::NotMine(0.11), MIN_REJECT_MS),
+            Verdict::NotMine(0.11)
+        );
+        assert_eq!(
+            whole_recording_verdict(Verdict::Mine(0.7), 800),
+            Verdict::Mine(0.7)
+        );
     }
 
     #[test]
