@@ -37,9 +37,8 @@ pub fn measure(kana: &[char], frames: &[(usize, usize)]) -> Vec<Option<Measured>
     if n < MIN_MORAS || frames.len() != n {
         return out;
     }
-    let len = |i: usize| (frames[i].1 - frames[i].0.min(frames[i].1)) as f64;
-    let inner = if n >= TRIM_EDGES_FROM { 1..n - 1 } else { 0..n };
-    let typical = median(inner.map(len).collect());
+    let len = |i: usize| frame_count(frames, i);
+    let typical = typical_frames(frames);
     if typical <= 0.0 {
         return out;
     }
@@ -56,6 +55,20 @@ pub fn measure(kana: &[char], frames: &[(usize, usize)]) -> Vec<Option<Measured>
     out
 }
 
+/// How many frames mora `i` of `frames` lasts.
+pub(super) fn frame_count(frames: &[(usize, usize)], i: usize) -> f64 {
+    (frames[i].1 - frames[i].0.min(frames[i].1)) as f64
+}
+
+/// The typical mora of an attempt, in frames: the median length, with the first and last mora
+/// left out of a long one.
+pub(super) fn typical_frames(frames: &[(usize, usize)]) -> f64 {
+    let n = frames.len();
+    let inner = if n >= TRIM_EDGES_FROM { 1..n - 1 } else { 0..n };
+    median(inner.map(|i| frame_count(frames, i)).collect())
+}
+
+/// The middle value (the mean of the two middle ones for an even count; 0 for none).
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     match values.len() {

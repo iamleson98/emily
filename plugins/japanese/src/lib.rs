@@ -315,13 +315,13 @@ mod tests {
         assert!(format!("{error:#}").contains("volume"));
     }
 
-    #[test]
-    fn without_the_scoring_model_no_turn_is_claimed() {
+    #[tokio::test]
+    async fn without_the_scoring_model_nothing_is_graded_by_ear() {
         let dir = tempfile::tempdir().unwrap();
         let plugin = JapanesePlugin::new(context("", dir.path())).unwrap();
         plugin.shared().start(session::Focus::Kana, None, None);
         let policy = plugin.listen_policy().unwrap();
-        assert_eq!(policy.audio_graded, None, "no drill without the scorer");
+        assert_eq!(policy.audio_graded, None, "the audio is not the answer");
         for term in [
             "Kanji",
             "Hiragana",
@@ -339,7 +339,10 @@ mod tests {
             confidence: Some(0.9),
             audio: Arc::from(vec![0.0; 8_000]),
         };
-        assert!(!plugin.claims(&turn));
+        // The drill still runs, on the learner's word: it claims the turn and shows the answer.
+        assert!(plugin.claims(&turn));
+        let spoken = plugin.answer(turn).await.speech;
+        assert!(spoken.contains("I can't check repeats by ear"), "{spoken}");
     }
 
     /// Needs the Phase 0 download in `~/Library/Caches/emily-phase0/voicevox` (macOS arm64).

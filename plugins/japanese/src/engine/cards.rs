@@ -26,6 +26,9 @@ impl Drill {
         if item.is_note() {
             return self.note_card(item);
         }
+        if self.stage() == Stage::Contrast {
+            return self.pair_card(item);
+        }
         let stage = self.stage();
         let recall = self.recalling();
         let spec = item.kind.spec();
@@ -36,11 +39,7 @@ impl Drill {
         };
         let mut rows = Vec::new();
         if recall {
-            rows.push(match spec.cue {
-                Cue::English => vec![plain(item.meaning.as_deref().unwrap_or("?"), Tone::Normal)],
-                Cue::TextWithReading => self.word_text(item, true),
-                Cue::Text => self.word_text(item, false),
-            });
+            rows.extend(self.cue_rows(item, spec.cue));
         } else {
             rows.push(self.word_text(item, true));
             rows.push(vec![plain(&item.romaji, Tone::Dim)]);
@@ -62,6 +61,42 @@ impl Drill {
         }
     }
 
+    /// The card of two words side by side, the one to say last and in the accent colour.
+    fn pair_card(&self, item: &DrillItem) -> Card {
+        let word = |word: &DrillItem, tone| Segment {
+            text: word.written().to_owned(),
+            ruby: (word.written() != word.kana).then(|| word.kana.clone()),
+            tone,
+        };
+        let rows = self
+            .partner()
+            .map(|other| vec![word(other, Tone::Normal)])
+            .into_iter()
+            .chain([vec![word(item, Tone::Accent)]])
+            .collect();
+        Card {
+            title: "Compare".to_owned(),
+            rows,
+            footer: Some(self.footer_line()),
+            ..Card::default()
+        }
+    }
+
+    /// What the card shows of `item` while the answer is hidden (see [`Cue`]).
+    fn cue_rows(&self, item: &DrillItem, cue: Cue) -> Vec<Vec<Segment>> {
+        let meaning = item.meaning.as_deref().unwrap_or("?");
+        match cue {
+            Cue::English => vec![vec![plain(meaning, Tone::Normal)]],
+            Cue::TextWithReading => vec![self.word_text(item, true)],
+            Cue::Text => vec![self.word_text(item, false)],
+            Cue::Blank => vec![
+                vec![plain(&item.text, Tone::Normal)],
+                vec![plain(meaning, Tone::Dim)],
+            ],
+            Cue::Hidden => vec![vec![plain("Listen to me, then answer.", Tone::Dim)]],
+        }
+    }
+
     /// The card of a teaching line about a kanji: the kanji big, the line under it.
     fn note_card(&self, item: &DrillItem) -> Card {
         Card {
@@ -77,9 +112,10 @@ impl Drill {
     /// kana in the warning tone; with kanji the reading goes above it when `reading` is set.
     pub(super) fn word_text(&self, item: &DrillItem, reading: bool) -> Vec<Segment> {
         let known = self.known.as_ref().filter(|k| !k.is_empty());
-        if let Some(known) = known.filter(|_| item.text == item.kana) {
+        let written = item.written();
+        if let Some(known) = known.filter(|_| written == item.kana) {
             return known
-                .runs(&item.text)
+                .runs(written)
                 .into_iter()
                 .map(|(text, unknown)| {
                     plain(&text, if unknown { Tone::Warn } else { Tone::Normal })
@@ -87,8 +123,8 @@ impl Drill {
                 .collect();
         }
         vec![Segment {
-            text: item.text.clone(),
-            ruby: (reading && item.text != item.kana).then(|| item.kana.clone()),
+            text: written.to_owned(),
+            ruby: (reading && written != item.kana).then(|| item.kana.clone()),
             tone: Tone::Normal,
         }]
     }
@@ -251,7 +287,7 @@ impl Drill {
                     Tone::Good
                 };
                 vec![
-                    plain(&item.text, tone),
+                    plain(item.written(), tone),
                     plain(
                         &format!("  {}", item.meaning.as_deref().unwrap_or(&item.romaji)),
                         Tone::Dim,

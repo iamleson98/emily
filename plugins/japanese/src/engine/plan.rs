@@ -1,7 +1,6 @@
 //! The order of the steps of a drill.
 
 use super::{DrillItem, MAX_CONTRASTS, Stage};
-use crate::items::Kind;
 use crate::kana::rows;
 
 /// How many new kana are met before they are recalled.
@@ -28,7 +27,8 @@ pub(super) fn family(item: &DrillItem) -> Option<String> {
 ///   mixes two families and starts with that family's note. After a group, one contrast step for
 ///   a kana in it that `confusions` asks for, up to [`MAX_CONTRASTS`] in all.
 /// - Other new items are taken [`WORD_GROUP`] at a time: each is repeated, then each is
-///   recalled. A note starts a group of its own: it comes first, then the words it is about.
+///   recalled, then one contrast step for a word that `confusions` asks for. A note starts a
+///   group of its own: it comes first, then the words it is about.
 pub(super) fn plan(items: &[DrillItem], confusions: &[(String, DrillItem)]) -> Planned {
     let asked = |i: &usize| !items[*i].is_note();
     let (new, review): (Vec<usize>, Vec<usize>) =
@@ -42,7 +42,7 @@ pub(super) fn plan(items: &[DrillItem], confusions: &[(String, DrillItem)]) -> P
     let (new_kana, new_other): (Vec<usize>, Vec<usize>) =
         new.into_iter().partition(|&i| items[i].is_kana());
     plan_kana(&mut plan, items, &new_kana, confusions);
-    plan_words(&mut plan, items, &new_other);
+    plan_words(&mut plan, items, &new_other, confusions);
     plan
 }
 
@@ -74,8 +74,14 @@ fn plan_kana(
 }
 
 /// New words (and notes): groups of [`WORD_GROUP`] different texts, repeated then recalled. The
-/// same text asked in two kinds is repeated once.
-fn plan_words(plan: &mut Planned, items: &[DrillItem], new: &[usize]) {
+/// same text asked in two kinds is repeated once. After a group, a side-by-side step for a word in
+/// it that `confusions` asks for.
+fn plan_words(
+    plan: &mut Planned,
+    items: &[DrillItem],
+    new: &[usize],
+    confusions: &[(String, DrillItem)],
+) {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut texts: Vec<&str> = Vec::new();
     for &i in new {
@@ -98,7 +104,7 @@ fn plan_words(plan: &mut Planned, items: &[DrillItem], new: &[usize]) {
         for &i in &group {
             if items[i].is_note() {
                 plan.steps.push((i, Stage::Note));
-            } else if !said.contains(&items[i].text.as_str()) {
+            } else if items[i].kind.spec().repeats && !said.contains(&items[i].text.as_str()) {
                 said.push(&items[i].text);
                 plan.steps.push((i, Stage::Repeat));
             }
@@ -110,18 +116,10 @@ fn plan_words(plan: &mut Planned, items: &[DrillItem], new: &[usize]) {
             .copied()
             .filter(|&i| !items[i].is_note())
             .collect();
-        asked.sort_by_key(|&i| recall_rank(items[i].kind));
+        asked.sort_by_key(|&i| items[i].kind.spec().rank);
         plan.steps
             .extend(asked.into_iter().map(|i| (i, Stage::Recall)));
-    }
-}
-
-/// Where a kind comes among the recalls of one group: meaning, reading, saying.
-fn recall_rank(kind: Kind) -> u8 {
-    match kind {
-        Kind::Mean => 0,
-        Kind::Read => 1,
-        Kind::Say => 2,
+        contrast_after(plan, items, &group, confusions);
     }
 }
 

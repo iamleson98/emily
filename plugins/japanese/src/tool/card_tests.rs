@@ -455,3 +455,111 @@ async fn after_a_drill_of_cards_more_goes_to_the_model_which_is_told_to_send_mor
     // It is said once.
     assert!(!rig.plugin.note().unwrap().contains("The drill ended"));
 }
+
+#[tokio::test]
+async fn a_cloze_is_answered_with_its_word_and_comes_back_in_the_review() {
+    let rig = rig_saying("りんご");
+    let out = rig
+        .ok(drill(json!([{
+            "t": "私は＿を食べます", "r": "わたしはりんごをたべます",
+            "fill": "りんご", "en": "I eat an apple"
+        }])))
+        .await;
+    assert!(
+        out.contains("1 new word today. Fill in the blank. It means \"I eat an apple\"."),
+        "{out}"
+    );
+    // The whole sentence is not the answer; only the word, which the scorer hears in the same run.
+    rig.fake.say("わたしはりんごをたべます");
+    let reply = rig.plugin.answer(turn("Okay.")).await;
+    assert!(
+        reply.speech.starts_with("Just the missing word."),
+        "{}",
+        reply.speech
+    );
+    assert_eq!(reply.card.unwrap().title, "Fill the blank");
+    rig.fake.say("りんご");
+    let reply = rig.plugin.answer(turn("Okay.")).await;
+    assert!(reply.speech.contains("1 of 1 right"), "{}", reply.speech);
+    assert!(rig.plugin.shared().entry("c|私は＿を食べます").is_some());
+    // The next day it is due, and the review asks it again from the deck alone.
+    rig.day.store(2, std::sync::atomic::Ordering::SeqCst);
+    let out = rig.ok(json!({"action": "start", "focus": "review"})).await;
+    assert!(
+        out.contains("1 to review today. Fill in the blank. It means \"I eat an apple\"."),
+        "{out}"
+    );
+    assert!(!out.contains("going by the reading I was given"), "{out}");
+}
+
+#[tokio::test]
+async fn a_conjugation_card_makes_the_forms_the_dictionary_confirms() {
+    let rig = rig_saying("たべる");
+    let out = rig
+        .ok(drill(json!([
+            {"t": "食べる", "en": "eat", "g": "ichidan", "forms": "masu,ta"},
+            {"t": "行く", "en": "go", "g": "godan", "forms": "te"},
+        ])))
+        .await;
+    assert!(
+        out.contains("「行って」 left out: the dictionary does not read it いって"),
+        "{out}"
+    );
+    let deck = std::fs::read_to_string(rig.dir.path().join("deck.json")).unwrap();
+    for kept in ["食べます", "食べた", "\"行く\""] {
+        assert!(deck.contains(kept), "{kept}: {deck}");
+    }
+    assert!(
+        !deck.contains("食べて") && !deck.contains("行って"),
+        "{deck}"
+    );
+    assert!(out.contains("4 new words today."), "{out}");
+}
+
+#[tokio::test]
+async fn a_word_it_is_mixed_up_with_is_heard_beside_it_after_the_lesson() {
+    let rig = rig_saying("おばあさん");
+    rig.ok(drill(
+        json!([{"t": "おばあさん", "en": "grandmother", "vs": "おばさん"}]),
+    ))
+    .await;
+    rig.plugin.answer(turn("Obaasan.")).await;
+    let reply = rig.plugin.answer(turn("Obaasan.")).await;
+    assert!(
+        reply
+            .speech
+            .contains("This is 「おばさん」, this is 「おばあさん」. Say 「おばあさん」."),
+        "{}",
+        reply.speech
+    );
+    assert_eq!(reply.card.unwrap().title, "Compare");
+    let reply = rig.plugin.answer(turn("Obaasan.")).await;
+    assert!(reply.speech.contains("1 of 1 right"), "{}", reply.speech);
+}
+
+#[tokio::test]
+async fn a_word_said_for_another_word_of_the_deck_is_logged_as_a_mix_up() {
+    let rig = rig_saying("おじさん");
+    rig.ok(drill(json!([
+        {"t": "おばさん", "en": "aunt"},
+        {"t": "おじさん", "en": "uncle"},
+    ])))
+    .await;
+    // Asked for おばさん twice, the learner says おじさん each time: logged once for the drill.
+    rig.plugin.answer(turn("Ojisan.")).await;
+    assert_eq!(
+        rig.plugin.shared().confusion_count("おばさん", "おじさん"),
+        1
+    );
+    rig.plugin.answer(turn("Ojisan.")).await;
+    assert_eq!(
+        rig.plugin.shared().confusion_count("おばさん", "おじさん"),
+        1
+    );
+    // Saying the right word logs nothing.
+    rig.plugin.answer(turn("Ojisan.")).await;
+    assert_eq!(
+        rig.plugin.shared().confusion_count("おじさん", "おばさん"),
+        0
+    );
+}

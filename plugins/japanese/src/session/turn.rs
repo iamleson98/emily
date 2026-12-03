@@ -66,17 +66,24 @@ fn log_judged(item: &DrillItem, check: &Check, limits: &Limits, attempted: bool)
     );
 }
 
+/// The word of the deck that `check` heard instead of `item`: the audio sounds like it and not like
+/// anything that is right for the item. `None` for a kana, and for any other sound.
+fn word_heard(deck: &Deck, item: &DrillItem, check: &Check) -> Option<String> {
+    let right = |kana: &str| verify::same_sound(kana, &check.heard);
+    if item.is_kana() || item.targets().iter().any(|t| right(t.kana)) {
+        return None;
+    }
+    deck.iter()
+        .find(|d| d.text != item.text && right(&d.kana))
+        .map(|d| d.text.clone())
+}
+
 /// The longest turn that can ask for "more" after a set.
 const MAX_MORE_SECS: f32 = 3.0;
 
 /// What to show as the user's words for a missed attempt: `heard: ka · target: ga`. Only a wrong
 /// sound, a wrong length or audio that was no attempt: a right attempt keeps the transcript.
-fn miss_line(
-    check: &Check,
-    item: &DrillItem,
-    limits: &Limits,
-    hide_target: bool,
-) -> Option<String> {
+fn miss_line(check: &Check, limits: &Limits, hide_target: bool) -> Option<String> {
     if check.heard.is_empty()
         || !matches!(
             check.verdict(limits),
@@ -86,7 +93,7 @@ fn miss_line(
         return None;
     }
     let heard = romaji::to_romaji(&check.heard);
-    let target = romaji::to_romaji(&item.kana);
+    let target = romaji::to_romaji(&check.target);
     // A recall has not shown the answer yet: do not give it away.
     (!heard.trim().is_empty()).then(|| {
         if hide_target {
@@ -212,7 +219,7 @@ impl Shared {
     /// Score the audio of an attempt (no lock is held: the scorer may load), tuned to the
     /// learner's voice when it is a kana.
     fn score_turn(&self, turn: &TurnInput, routed: &Routed, limits: &Limits) -> Option<Check> {
-        let check = self.score(&turn.audio, &routed.item, limits)?;
+        let check = self.score(&turn.audio, routed, limits)?;
         Some(match &routed.tuning {
             Some(tuning) => check.tuned(tuning, limits.margin),
             None => check,
@@ -241,9 +248,13 @@ impl Shared {
         }
         // How things were before this turn, to put back if it is taken back.
         state.undo = Some(Self::snapshot(&state));
+        let mixed = check
+            .as_ref()
+            .and_then(|check| word_heard(&state.deck, &item, check));
         let Some(drill) = state.drill.as_mut() else {
             return TurnReply::default();
         };
+        drill.mixed_with(mixed.clone());
         // A one-word command that may be a kana is an attempt if it sounded right.
         let sounds_right = check
             .as_ref()
@@ -271,12 +282,25 @@ impl Shared {
             (_, Heard::Unsure) => (drill.unsure(check.as_ref(), limits), true),
             _ => (drill.attempt(check.as_ref(), limits), true),
         };
+        // Another word said for this one, in an attempt that was not right: logged once a drill.
+        let mixup = mixed
+            .filter(|_| {
+                attempted
+                    && check
+                        .as_ref()
+                        .is_some_and(|c| c.verdict(limits) != Verdict::Fine)
+            })
+            .filter(|_| drill.first_mixup(&item.text));
         let heard_line = check
             .as_ref()
             .filter(|_| attempted)
-            .and_then(|c| miss_line(c, &item, limits, hide_target));
+            .and_then(|c| miss_line(c, limits, hide_target));
         if let Some(check) = &check {
             log_judged(&item, check, limits, attempted);
+        }
+        if let Some(said) = mixup {
+            state.progress.confuse(&item.text, &said);
+            self.persist(&state);
         }
         if step.finished {
             self.finish_drill(&mut state, step.paused);
@@ -294,23 +318,11 @@ impl Shared {
         }
     }
 
-    /// Score an attempt at `item` against the reading that was taught and, when that is not
-    /// right and the voice's dictionary has another, against that one too (accepted, not taught).
-    fn score(&self, audio: &[f32], item: &DrillItem, limits: &Limits) -> Option<Check> {
-        let first = self
-            .checker
-            .check(audio, &item.kana, item.tones.as_deref())?;
-        let Some(alt) = item
-            .alt
-            .as_deref()
-            .filter(|_| first.verdict(limits) != Verdict::Fine)
-        else {
-            return Some(first);
-        };
-        match self.checker.check(audio, alt, None) {
-            Some(second) if second.verdict(limits) == Verdict::Fine => Some(second),
-            _ => Some(first),
-        }
+    /// Score an attempt at `item` against every sound that is right for it (see
+    /// [`DrillItem::targets`]) in one run of the model.
+    fn score(&self, audio: &[f32], routed: &Routed, limits: &Limits) -> Option<Check> {
+        let targets = routed.item.targets();
+        self.checker.check_any(audio, &targets, limits)
     }
 
     /// Save what a step of the drill found: a result (taking the last miss back first when the

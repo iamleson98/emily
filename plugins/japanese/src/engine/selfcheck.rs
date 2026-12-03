@@ -1,18 +1,20 @@
 //! A drill with nothing to listen with (no scoring model): the learner says it, the answer is
 //! shown, and they say whether they got it. Nobody checked it, so a right answer is recorded as
-//! Hard at best. English answers are still graded on the transcript.
+//! Hard at best. English answers are still graded on the transcript. A step that is only copied
+//! (a new kana, a repeat, a comparison) says once that it cannot be checked by ear.
 
 use super::{Drill, Stage, Step};
 use crate::srs::schedule::Grade;
 
 impl Drill {
-    /// This drill cannot hear the learner: see [`Drill::self_check`].
-    pub fn without_scorer(mut self) -> Self {
-        self.unscored = true;
+    /// Whether this drill can listen to the learner. One that cannot relies on their own word
+    /// (see [`Drill::self_check`]).
+    pub fn listening(mut self, listens: bool) -> Self {
+        self.unscored = !listens;
         self
     }
 
-    /// Whether the drill relies on the learner's own word (see [`Drill::without_scorer`]).
+    /// Whether the drill relies on the learner's own word (see [`Drill::listening`]).
     pub fn is_unscored(&self) -> bool {
         self.unscored
     }
@@ -24,7 +26,12 @@ impl Drill {
         self.turns += 1;
         let item = self.current().clone();
         if !matches!(self.stage(), Stage::Recall) {
-            return self.advance("Okay.".to_owned(), None);
+            let lead = if std::mem::replace(&mut self.unchecked_told, true) {
+                "Okay."
+            } else {
+                "Okay. I can't check repeats by ear, so I only listen."
+            };
+            return self.advance(lead.to_owned(), None);
         }
         if !self.reported {
             self.reported = true;

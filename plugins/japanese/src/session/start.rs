@@ -90,14 +90,14 @@ impl Shared {
                 ..Started::default()
             };
         }
-        // With the scorer, kana and the review run as a drill that grades by listening; without
-        // it the review runs on the learner's own word.
-        let listens = self.checker.available();
-        if !items.is_empty() && (listens || focus == Focus::Review) {
-            state.drill = match focus {
+        // Kana and the review run as a drill: graded by listening with the scorer, on the
+        // learner's own word without it.
+        if !items.is_empty() {
+            let drill = match focus {
                 Focus::Kana => self.kana_drill(&state, &items, row),
                 _ => self.review_drill(&mut state, &items),
             };
+            state.drill = drill.map(|drill| self.listening(drill));
             self.checker.prewarm();
         }
         self.save_profile(&state);
@@ -146,7 +146,7 @@ impl Shared {
             item.fresh = !state.progress.started(&item.key);
         }
         let curriculum = self.curriculum(state);
-        let confusions = curriculum.contrast_candidates(items);
+        let confusions = curriculum.contrast_candidates(&drill_items);
         let set = curriculum.set_name(row, &drill_items);
         let known = KnownKana::from_progress(&state.progress, self.table);
         // A kana brought back only for a contrast, and not due, must not move its box.
@@ -183,16 +183,21 @@ impl Shared {
             drill_items.push(drill_item);
         }
         self.save_deck(state);
-        Drill::new(drill_items, self.credit())
-            .map(|drill| self.unless_heard(drill.knowing(known).unverified(unverified)))
+        let confusions = self.curriculum(state).contrast_candidates(&drill_items);
+        Drill::new(drill_items, self.credit()).map(|drill| {
+            drill
+                .knowing(known)
+                .planned(None, confusions)
+                .unverified(unverified)
+        })
     }
 
     /// Check the reading of a deck item again with the voice, and take its pitch. A reading the
     /// voice would give another way is kept as the item's `alt`; the taught reading is never
     /// rewritten. Returns whether the reading is confirmed.
     pub(super) fn recheck(&self, state: &mut State, item: &mut DrillItem) -> bool {
-        let Ok(checked) = verify::verify(self.analyzer.as_ref(), &item.text, Some(&item.kana))
-        else {
+        let written = item.written();
+        let Ok(checked) = verify::verify(self.analyzer.as_ref(), written, Some(&item.kana)) else {
             return false;
         };
         if item.kind.spec().pitch {
@@ -232,12 +237,15 @@ impl Shared {
         self.save_deck(state);
         self.begin(state, focus, None);
         self.clear_saved(state);
+        let mut pairs = dealt.pairs.clone();
+        pairs.extend(self.curriculum(state).contrast_candidates(&dealt.items));
         state.drill = Drill::new(dealt.items.clone(), self.credit()).map(|drill| {
             let drill = drill
                 .knowing(known)
+                .planned(None, pairs)
                 .unverified(dealt.unverified.clone())
                 .practising(dealt.practice.clone());
-            self.unless_heard(drill)
+            self.listening(drill)
         });
         self.checker.prewarm();
         self.save_profile(state);
@@ -281,14 +289,14 @@ impl Shared {
                         == Some(sc)
                 })
         });
-        if !fits || !self.checker.available() {
+        if !fits {
             return false;
         }
         let Some(saved) = state.saved.take() else {
             return false;
         };
         self.forget_saved_file();
-        let mut drill = saved.drill;
+        let mut drill = self.listening(saved.drill);
         drill.rewind();
         state.scope.script = saved
             .row
@@ -349,12 +357,9 @@ impl Shared {
         review::due_items(&state.progress, &state.deck, self.table, (self.today)())
     }
 
-    /// `drill`, set to rely on the learner's own word when nothing can listen.
-    pub(super) fn unless_heard(&self, drill: Drill) -> Drill {
-        if self.checker.available() {
-            drill
-        } else {
-            drill.without_scorer()
-        }
+    /// `drill`, set to rely on the learner's own word when nothing can listen (and to listen
+    /// when something can: a drill saved without the scorer may be picked up with it).
+    pub(super) fn listening(&self, drill: Drill) -> Drill {
+        drill.listening(self.checker.available())
     }
 }

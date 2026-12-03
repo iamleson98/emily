@@ -176,37 +176,6 @@ impl Shared {
         }
     }
 
-    /// Record how an attempt at `text` went by hand, for a learner the plugin cannot listen to
-    /// (no scoring model). Only a kana or an item in the deck can be recorded, and a right answer
-    /// counts as Hard at best: nobody checked it. Returns the next item that is due, if any.
-    pub fn record(&self, text: &str, correct: bool) -> Result<Option<Item>, String> {
-        if self.checker.available() {
-            return Err(
-                "The drill grades every attempt by itself: do not call result. Start a \
-                        drill with start or drill."
-                    .to_owned(),
-            );
-        }
-        let mut state = self.lock();
-        let key = if self.table.is_kana(text) {
-            text.to_owned()
-        } else if state.deck.get(text).is_some() {
-            facet_key(Kind::Say, text)
-        } else {
-            return Err(format!(
-                "「{text}」 is not a kana or an item the learner was taught: teach it first with \
-                 drill, which checks its reading."
-            ));
-        };
-        state.undo = None;
-        state.after.next = None;
-        state.after.kept = None;
-        state.after.pending = false;
-        let grade = if correct { Grade::Hard } else { Grade::Again };
-        self.note_result(&mut state, &key, grade);
-        Ok(self.due_items(&state).into_iter().next())
-    }
-
     /// Something worth saying unprompted: enough reviews are due, none were practised today and
     /// no practice is on. Fixed English text, so it costs nothing. The app decides whether it is
     /// spoken (quiet hours, the daily limit, the user's mute).

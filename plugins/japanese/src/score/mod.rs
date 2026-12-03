@@ -6,6 +6,7 @@
 //! five idle minutes. The scoring itself is in [`ctc`].
 
 pub mod ctc;
+pub mod fluency;
 pub mod length;
 #[cfg(not(windows))]
 mod ort;
@@ -57,16 +58,62 @@ const THREADS: i32 = 4;
 /// Shortest audio worth scoring (0.2 s at 16 kHz).
 const MIN_SAMPLES: usize = 3_200;
 
+/// One reading the learner may have said, with the pitch to check when it is the taught one.
+#[derive(Debug, Clone, Copy)]
+pub struct Target<'a> {
+    /// The reading in kana.
+    pub kana: &'a str,
+    /// The word's expected high/low pattern, one per mora, when its pitch should be checked.
+    pub tones: Option<&'a [bool]>,
+}
+
 /// Something that can check an attempt at a target (the real model, or a fake in tests).
 pub trait Checker: Send + Sync {
-    /// Check `audio` (16 kHz mono) as an attempt at `kana`. `tones` is the word's expected
-    /// high/low pattern, one per mora, when its pitch should be checked. `None` = no scorer or
-    /// no usable audio.
-    fn check(&self, audio: &[f32], kana: &str, tones: Option<&[bool]>) -> Option<Check>;
+    /// Check `audio` (16 kHz mono) as an attempt at each of `targets`, from one run of the model:
+    /// one [`Check`] per target, in order. `None` = no scorer or no usable audio.
+    fn check_each(&self, audio: &[f32], targets: &[Target<'_>]) -> Option<Vec<Check>>;
+
+    /// Check `audio` as an attempt at `kana`. `tones` is the word's expected high/low pattern, one
+    /// per mora, when its pitch should be checked.
+    fn check(&self, audio: &[f32], kana: &str, tones: Option<&[bool]>) -> Option<Check> {
+        self.check_each(audio, &[Target { kana, tones }])?.pop()
+    }
+
+    /// Check `audio` as an attempt at any one of `targets` (the taught reading, the voice's other
+    /// one, the filler of a cloze): the model runs once, and [`best_of`] picks the check to judge by.
+    fn check_any(&self, audio: &[f32], targets: &[Target<'_>], limits: &Limits) -> Option<Check> {
+        best_of(self.check_each(audio, targets)?, limits)
+    }
+
     /// Start loading the model in the background.
     fn prewarm(&self) {}
     /// Whether this checker can score at all (the model is installed).
     fn available(&self) -> bool;
+}
+
+/// The check to judge an attempt by when it may have been at any of several targets: the first
+/// that is fine; else the first that was an attempt at its target at all, so the hint is about
+/// the target the learner was going for; else the first.
+pub fn best_of(checks: Vec<Check>, limits: &Limits) -> Option<Check> {
+    let fine = checks
+        .iter()
+        .position(|check| check.verdict(limits) == Verdict::Fine);
+    let tried = checks.iter().position(|check| !check.unrelated);
+    checks.into_iter().nth(fine.or(tried).unwrap_or(0))
+}
+
+/// One check per target, from the frame probabilities of one run of the model.
+fn check_targets(lp: &ctc::LogProbs, audio: &[f32], targets: &[Target<'_>]) -> Vec<Check> {
+    targets
+        .iter()
+        .map(|target| {
+            let mut check = ctc::check(lp, &ctc::to_hiragana(target.kana));
+            check.pitch = target
+                .tones
+                .and_then(|tones| pitch::measure(audio, &check.spans, tones));
+            check
+        })
+        .collect()
 }
 
 /// The loaded model.
@@ -196,12 +243,11 @@ impl Scorer {
 }
 
 impl Checker for Scorer {
-    fn check(&self, audio: &[f32], kana: &str, tones: Option<&[bool]>) -> Option<Check> {
-        if !self.available() || audio.len() < MIN_SAMPLES {
-            return None;
-        }
-        let target = ctc::to_hiragana(kana);
-        if target.is_empty() {
+    fn check_each(&self, audio: &[f32], targets: &[Target<'_>]) -> Option<Vec<Check>> {
+        if !self.available()
+            || audio.len() < MIN_SAMPLES
+            || targets.iter().any(|t| ctc::to_hiragana(t.kana).is_empty())
+        {
             return None;
         }
         let model = match self.model.get() {
@@ -219,21 +265,19 @@ impl Checker for Scorer {
                 return None;
             }
         };
-        let mut result = ctc::check(&lp, &target);
-        let pitch_started = std::time::Instant::now();
-        result.pitch = tones.and_then(|t| pitch::measure(audio, &result.spans, t));
-        let pitch_ms = pitch_started.elapsed().as_millis() as u64;
-        tracing::info!(
-            target = kana,
-            heard = %result.heard,
-            worst = result.moras.iter().map(|m| m.0).fold(0.0, f64::max),
-            length_ratio = result.worst_ratio().map(|r| (r * 100.0).round() / 100.0),
-            pitch = %pitch_summary(&result),
-            pitch_ms,
-            ms = started.elapsed().as_millis() as u64,
-            "attempt scored"
-        );
-        Some(result)
+        let checks = check_targets(&lp, audio, targets);
+        for (target, result) in targets.iter().zip(&checks) {
+            tracing::info!(
+                target = target.kana,
+                heard = %result.heard,
+                worst = result.moras.iter().map(|m| m.0).fold(0.0, f64::max),
+                length_ratio = result.worst_ratio().map(|r| (r * 100.0).round() / 100.0),
+                pitch = %pitch_summary(result),
+                ms = started.elapsed().as_millis() as u64,
+                "attempt scored"
+            );
+        }
+        Some(checks)
     }
 
     fn prewarm(&self) {
@@ -252,7 +296,7 @@ impl Checker for Scorer {
 pub(crate) mod fake {
     use std::sync::Mutex;
 
-    use super::{Check, Checker, ctc};
+    use super::{Check, Checker, Target, ctc};
 
     /// The fake checker.
     #[derive(Default)]
@@ -294,10 +338,9 @@ pub(crate) mod fake {
         pub fn sound_pitch(&self, steps: &[Option<f32>]) {
             *self.pitch.lock().unwrap() = Some(steps.to_vec());
         }
-    }
 
-    impl Checker for Fake {
-        fn check(&self, _audio: &[f32], kana: &str, tones: Option<&[bool]>) -> Option<Check> {
+        /// What an attempt at `kana` sounds like, as the scorer would give it.
+        fn one(&self, kana: &str, tones: Option<&[bool]>) -> Option<Check> {
             let said = self.said.lock().unwrap().clone()?;
             let mut check = ctc::check(&ctc::tests::speaking(&said), &ctc::to_hiragana(kana));
             let near = self.near.lock().unwrap().clone();
@@ -321,6 +364,12 @@ pub(crate) mod fake {
                 });
             }
             Some(check)
+        }
+    }
+
+    impl Checker for Fake {
+        fn check_each(&self, _audio: &[f32], targets: &[Target<'_>]) -> Option<Vec<Check>> {
+            targets.iter().map(|t| self.one(t.kana, t.tones)).collect()
         }
         fn available(&self) -> bool {
             self.said.lock().unwrap().is_some()
@@ -347,6 +396,47 @@ mod tests {
         let scorer = Scorer::new(dir.path());
         assert!(!scorer.available());
         assert_eq!(scorer.check(&[0.1; 16_000], "あ", None), None);
+    }
+
+    fn target(kana: &str) -> Target<'_> {
+        Target { kana, tones: None }
+    }
+
+    #[test]
+    fn one_run_gives_a_check_per_target_the_same_as_checking_each_alone() {
+        let lp = ctc::tests::speaking("りんご");
+        let targets = [target("りんご"), target("わたしはりんごをたべます")];
+        let checks = check_targets(&lp, &[], &targets);
+        assert_eq!(checks.len(), 2);
+        for (target, check) in targets.iter().zip(&checks) {
+            assert_eq!(*check, ctc::check(&lp, &ctc::to_hiragana(target.kana)));
+        }
+    }
+
+    #[test]
+    fn the_best_check_is_the_fine_one_else_the_one_that_was_an_attempt() {
+        let limits = crate::config::Strictness::Normal.limits();
+        let filler = || target("りんご");
+        let whole = || target("わたしはりんごをたべます");
+        // The filler said alone, or the whole sentence: whichever way round the targets are.
+        let said_filler = ctc::tests::speaking("りんご");
+        for targets in [[filler(), whole()], [whole(), filler()]] {
+            let best = best_of(check_targets(&said_filler, &[], &targets), &limits).unwrap();
+            assert_eq!(best.target, "りんご");
+        }
+        // The whole sentence said: it is the fine one, and so is the filler heard inside it.
+        let said_whole = ctc::tests::speaking("わたしはりんごをたべます");
+        let best = best_of(
+            check_targets(&said_whole, &[], &[whole(), filler()]),
+            &limits,
+        );
+        assert_eq!(best.unwrap().target, "わたしはりんごをたべます");
+        // A wrong filler is not fine for either; the hint is about the filler it was an attempt at.
+        let wrong = ctc::tests::speaking("りんぐ");
+        let best = best_of(check_targets(&wrong, &[], &[whole(), filler()]), &limits).unwrap();
+        assert_eq!(best.target, "りんご");
+        assert_ne!(best.verdict(&limits), Verdict::Fine);
+        assert_eq!(best_of(Vec::new(), &limits), None);
     }
 
     /// Needs the model in `~/Library/Application Support/emily/models/ja-scorer` and a WAV of

@@ -973,6 +973,19 @@ pub(crate) mod tests {
         speaking_timed(&parts)
     }
 
+    /// `target` heard as `spoken` at a human pace (8 frames, 160 ms, a mora), with `stretch` more
+    /// frames held after one mora: (mora, frames).
+    pub(crate) fn paced(target: &str, spoken: &str, stretch: Option<(usize, usize)>) -> Check {
+        let mut check = check(&speaking(spoken), &to_hiragana(target));
+        let mut shift = 0;
+        for (i, span) in check.spans.iter_mut().enumerate() {
+            let extra = stretch.filter(|s| s.0 == i).map_or(0, |s| s.1);
+            *span = (span.0 * 2 + shift, span.1 * 2 + shift + extra);
+            shift += extra;
+        }
+        check
+    }
+
     /// Like [`speaking`], with each char held for its own number of frames.
     pub(crate) fn speaking_timed(parts: &[(char, usize)]) -> LogProbs {
         let alphabet: Vec<(char, usize)> = ALPHABET

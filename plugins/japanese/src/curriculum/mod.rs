@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 use chrono::NaiveDate;
 
-use crate::engine::DrillItem;
-use crate::items::{DeckItem, Kind, facet_key};
+use crate::engine::{Blank, DrillItem};
+use crate::items::{Deck, DeckItem, Kind, Trust, facet_key};
 use crate::kana::rows::{self, Script};
 use crate::kana::{Kana, Table};
 use crate::profile::NOTABLE;
@@ -15,6 +15,7 @@ use crate::romaji;
 use crate::srs::Progress;
 
 pub mod cards;
+pub mod grammar;
 pub mod kanji;
 pub mod review;
 
@@ -87,6 +88,7 @@ pub fn kana_item(k: &Kana) -> Item {
 
 /// An item of the deck practised as `kind`. `fresh` is set when the learner has not started it.
 pub fn deck_item(kind: Kind, item: &DeckItem, fresh: bool) -> Item {
+    let blank = item.fill.clone().zip(item.filled());
     Item {
         drill: DrillItem {
             key: facet_key(kind, &item.text),
@@ -99,6 +101,7 @@ pub fn deck_item(kind: Kind, item: &DeckItem, fresh: bool) -> Item {
             kind,
             answers: item.en.clone(),
             alt: item.alt.clone(),
+            blank: blank.map(|(fill, filled)| Blank { filled, fill }),
             ..DrillItem::default()
         },
     }
@@ -122,6 +125,8 @@ pub struct Scope {
 pub struct Curriculum<'a> {
     /// What the learner has done so far.
     pub progress: &'a Progress,
+    /// The words the learner was taught.
+    pub deck: &'a Deck,
     /// The kana table.
     pub table: &'static Table,
     /// Today.
@@ -201,22 +206,28 @@ impl Curriculum<'_> {
     }
 
     /// The confusions a drill over `items` may answer with a contrast step: mixed up at least
-    /// [`NOTABLE`] times, a pair worth comparing, the kana asked for is in the drill. Most
-    /// frequent first, each with the kana it was mixed up with.
-    pub fn contrast_candidates(&self, items: &[Item]) -> Vec<(String, DrillItem)> {
+    /// [`NOTABLE`] times, and the kana or word asked for is in the drill. For kana a pair worth
+    /// comparing (see [`rows::worth_contrast`]) of kana that were both started; for words
+    /// another word of the deck. Most frequent first, each with what it was mixed up with.
+    pub fn contrast_candidates(&self, items: &[DrillItem]) -> Vec<(String, DrillItem)> {
         self.progress
             .confusions()
             .into_iter()
-            .filter(|(target, heard, count)| {
-                *count >= NOTABLE
-                    && rows::worth_contrast(target, heard, *count)
-                    && self.progress.started(target)
-                    && self.progress.started(heard)
-                    && items.iter().any(|i| i.key == *target)
-            })
-            .filter_map(|(target, heard, _)| {
-                let other = self.table.kana().find(|k| k.char == heard)?;
-                Some((target, kana_item(other).drill))
+            .filter(|(_, _, count)| *count >= NOTABLE)
+            .filter_map(|(target, heard, count)| {
+                let asked = items.iter().find(|i| i.text == target)?;
+                let other = if asked.is_kana() {
+                    let worth = rows::worth_contrast(&target, &heard, count)
+                        && self.progress.started(&target)
+                        && self.progress.started(&heard);
+                    let kana = self.table.kana().find(|k| k.char == heard);
+                    kana.filter(|_| worth).map(|k| kana_item(k).drill)
+                } else {
+                    let word = self.deck.get(&heard);
+                    let word = word.filter(|w| w.trust == Trust::Verified);
+                    word.map(|w| deck_item(Kind::Say, w, false).drill)
+                };
+                Some((asked.key.clone(), other?))
             })
             .collect()
     }
@@ -351,5 +362,87 @@ impl Curriculum<'_> {
             .filter_map(|key| all.iter().find(|k| k.char == *key).copied())
             .map(kana_item)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kana;
+
+    fn put(deck: &mut Deck, text: &str, kana: &str) {
+        deck.put(DeckItem {
+            text: text.to_owned(),
+            kana: kana.to_owned(),
+            en: vec![format!("meaning of {text}")],
+            kinds: vec![Kind::Say],
+            trust: Trust::Verified,
+            ..DeckItem::default()
+        });
+    }
+
+    fn asked(texts: &[&str]) -> Vec<DrillItem> {
+        texts
+            .iter()
+            .map(|text| DrillItem {
+                key: (*text).to_owned(),
+                text: (*text).to_owned(),
+                kana: (*text).to_owned(),
+                ..DrillItem::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_word_mixed_up_often_enough_is_paired_with_the_other_word_of_the_deck() {
+        let mut deck = Deck::default();
+        put(&mut deck, "おばさん", "おばさん");
+        put(&mut deck, "おばあさん", "おばあさん");
+        let mut progress = Progress::default();
+        progress.confuse("おばあさん", "おばさん");
+        let scope = Scope::default();
+        let curriculum = Curriculum {
+            progress: &progress,
+            deck: &deck,
+            table: kana::table(),
+            today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            new_per_day: 5,
+            scope: &scope,
+        };
+        let items = asked(&["おばあさん"]);
+        // Once is not a habit.
+        assert!(curriculum.contrast_candidates(&items).is_empty());
+        let mut progress = progress.clone();
+        progress.confuse("おばあさん", "おばさん");
+        let curriculum = Curriculum {
+            progress: &progress,
+            ..curriculum
+        };
+        let found = curriculum.contrast_candidates(&items);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "おばあさん");
+        assert_eq!(found[0].1.text, "おばさん");
+        // Only when the word asked for is in the drill, and the other is one the deck has.
+        assert!(curriculum.contrast_candidates(&asked(&["ほん"])).is_empty());
+        let mut progress = progress.clone();
+        progress.confuse("ほん", "ぼん");
+        progress.confuse("ほん", "ぼん");
+        let curriculum = Curriculum {
+            progress: &progress,
+            ..curriculum
+        };
+        assert!(curriculum.contrast_candidates(&asked(&["ほん"])).is_empty());
+        // A word whose reading nothing confirmed is not put beside another to be said.
+        let mut deck = deck.clone();
+        deck.put(DeckItem {
+            trust: Trust::Unverified,
+            ..deck.get("おばさん").unwrap().clone()
+        });
+        let curriculum = Curriculum {
+            deck: &deck,
+            progress: &progress,
+            ..curriculum
+        };
+        assert!(curriculum.contrast_candidates(&items).is_empty());
     }
 }

@@ -171,6 +171,14 @@ KANJIDIC2/KRADFILE (EDRDG, CC BY-SA) are optional: an `Option<&KanjiDict>` loade
   - the self-check path.
 - **Phase 3:** optional KANJIDIC/KRADFILE, multi-phrase pitch, counters.
 
+### Phase 2, as built (2026-12-03)
+- **`Checker::check_each` / `check_any`:** the model runs once and every target is scored from the same frame probabilities. `check_any` takes `Target { kana, tones }` entries and the `Limits`, and `best_of` picks the check to judge by: the first that is fine, else the first that was an attempt at its target, else the first. The taught reading, the voice's other reading (`alt`) and a cloze's word and sentence all go through it.
+- **`cloze` (`c|`) and `listen` (`l|`)** are table rows. A cloze's deck text keeps its `＿`, with the word (`fill`) and the reading of the filled sentence; the filled sentence and the word are verified, and the sentence must contain the word's sound. `listen` is `alone` like `mean`: recorded only without another kind on the card.
+- **`echo` is the Repeat step.** It gets the fluency advice (`score/fluency.rs`: one pause after a mora held 3x longer than the typical one and 0.3 s longer, judged only on 6+ moras and when the free decode found 70% of the moras and the speed is human). Said once, practice only, silent when unsure.
+- **Word `pair`** is the Contrast step on words: the model sends `vs`, or a word said for another word of the deck is logged (`a>b` in the confusions) and, from the second time, heard side by side.
+- **Conjugations** (`curriculum/grammar.rs`): `g` and `forms` on a card; every form is made by rule from the text and from its reading, and kept only when the voice's dictionary reads the text as the rule says.
+- **Self-check everywhere:** kana lessons run as drills without the scorer too; repeats say once that they cannot be checked by ear.
+
 ## Tests
 All tests use synthetic data, a fake checker and analyzer, and tempdirs. No recordings and no user data.
 - Verify: agree, conflict, unverified, は/わ, and the pack-error words.

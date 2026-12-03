@@ -119,7 +119,6 @@ fn the_schema_is_one_small_tool() {
             "stop_drill",
             "show",
             "drill",
-            "result",
             "profile",
             "tuning"
         ])
@@ -170,8 +169,11 @@ async fn start_returns_the_rules_and_turns_the_policy_on_and_the_model_plans_the
         out.contains("japanese drill") && !out.contains("Today:"),
         "{out}"
     );
-    assert!(out.contains("「」") && out.contains("call japanese result only then"));
-    assert!(out.contains("row=") && out.contains("dakuten-k"), "{out}");
+    assert!(out.contains("「」") && out.contains("cloze: t has ＿ and fill is its word"));
+    assert!(
+        out.contains("row=") && out.contains("rows: see the schema"),
+        "{out}"
+    );
     let policy = rig.plugin.listen_policy().unwrap();
     assert_eq!(policy.languages, Some(vec!["en".into(), "ja".into()]));
     assert_eq!(policy.min_end_silence_ms, Some(1200));
@@ -228,6 +230,7 @@ async fn kana_focus_teaches_the_first_row_then_the_next() {
     let out = rig.ok(json!({"action": "start", "focus": "kana"})).await;
     let items = out.split_once("Today:\n").unwrap().1;
     assert_eq!(items, "あ (a)\nい (i)\nう (u)\nえ (e)\nお (o)");
+    rig.ok(json!({"action": "stop_drill"})).await;
     for kana in ["あ", "い", "う", "え", "お"] {
         rig.plugin.shared().answer_for_tests(kana, true);
     }
@@ -238,6 +241,7 @@ async fn kana_focus_teaches_the_first_row_then_the_next() {
         "{same_day}"
     );
     // The next day: the five are due again, and five more new ones are allowed (cut to fit).
+    rig.ok(json!({"action": "stop_drill"})).await;
     rig.day.store(2, std::sync::atomic::Ordering::SeqCst);
     let next = rig.ok(json!({"action": "start", "focus": "kana"})).await;
     let items = next.split_once("Today:\n").unwrap().1;
@@ -258,10 +262,8 @@ async fn stop_turns_practice_off_and_summarises() {
         &[("こんにちは", "Hello"), ("こんばんは", "Good evening")],
     )
     .await;
-    rig.ok(json!({"action": "result", "text": "こんにちは", "correct": true}))
-        .await;
-    rig.ok(json!({"action": "result", "text": "こんばんは", "correct": false}))
-        .await;
+    rig.plugin.shared().count_for_tests("こんにちは", true);
+    rig.plugin.shared().count_for_tests("こんばんは", false);
     let summary = rig.ok(json!({"action": "stop"})).await;
     assert_eq!(
         summary,
@@ -326,36 +328,11 @@ async fn show_without_the_voice_says_nothing_about_pitch_and_a_taught_word_shows
 }
 
 #[tokio::test]
-async fn results_by_hand_need_no_scorer_count_hard_at_best_and_name_the_next_due_one() {
-    let rig = rig();
-    rig.know_kana();
-    teach(&rig, &[("あか", "red"), ("あお", "blue")]).await;
-    rig.plugin.shared().answer_for_tests("あか", true);
-    rig.plugin.shared().answer_for_tests("あお", true);
-    rig.day.store(2, std::sync::atomic::Ordering::SeqCst);
-    let next = rig
-        .ok(json!({"action": "result", "text": "あか", "correct": true}))
-        .await;
-    assert_eq!(next, "Next: あお: blue");
-    rig.ok(json!({"action": "result", "text": "あお", "correct": false}))
-        .await;
-    let wrong = rig.plugin.shared().entry("あお").unwrap();
-    assert_eq!(wrong.wrong, 1);
-    let right = rig.plugin.shared().entry("あか").unwrap();
-    assert_eq!(right.correct, 2);
-    let saved = std::fs::read_to_string(rig.dir.path().join("progress.json")).unwrap();
-    assert!(saved.contains("あか") && saved.contains("あお"));
-}
-
-#[tokio::test]
-async fn with_nothing_due_a_result_says_that_is_all_and_a_review_says_nothing_is_due() {
+async fn with_nothing_due_a_review_says_nothing_is_due() {
     let rig = rig();
     rig.know_kana();
     teach(&rig, &[("こんにちは", "Hello")]).await;
-    let done = rig
-        .ok(json!({"action": "result", "text": "こんにちは", "correct": true}))
-        .await;
-    assert_eq!(done, "That's all for today.");
+    rig.plugin.shared().count_for_tests("こんにちは", true);
     let again = rig.ok(json!({"action": "start", "focus": "review"})).await;
     assert!(again.contains("Nothing is due"), "{again}");
 }
@@ -371,16 +348,13 @@ async fn the_note_tracks_the_session() {
             "Japanese practice on (words). Today: 0 done, 0 correct. Learner: knows rows vowels\u{2013}yoon; shapes before phrases."
         )
     );
-    rig.ok(json!({"action": "result", "text": "こんにちは", "correct": true}))
-        .await;
-    rig.ok(json!({"action": "result", "text": "ぬぬ", "correct": false}))
-        .await;
+    rig.plugin.shared().count_for_tests("こんにちは", true);
+    rig.plugin.shared().count_for_tests("ぬぬ", false);
     assert_eq!(
         rig.plugin.note().as_deref(),
         Some("Japanese practice on (words). Today: 2 done, 1 correct; weak: ぬぬ.")
     );
-    rig.ok(json!({"action": "result", "text": "ぬぬ", "correct": true}))
-        .await;
+    rig.plugin.shared().count_for_tests("ぬぬ", true);
     assert_eq!(
         rig.plugin.note().as_deref(),
         Some("Japanese practice on (words). Today: 3 done, 2 correct.")
@@ -737,7 +711,7 @@ fn the_rules_are_short_numbered_and_say_the_stable_things() {
         "call japanese stop",
         "call japanese drill cards=",
         "japanese start focus=review",
-        "A card is {t, r, en, k, hint, tag}",
+        "A card is {t, r, en, k, hint, tag, fill, vs, g, forms}",
     ] {
         assert!(TEACHING_RULES.contains(phrase), "{phrase}");
     }
@@ -805,6 +779,7 @@ async fn due_reviews_come_first_then_the_rows_new_kana() {
         "{out}"
     );
     // Due the next day: at most three, then the row's own kana (eight in all).
+    rig.ok(json!({"action": "stop_drill"})).await;
     rig.day.store(2, std::sync::atomic::Ordering::SeqCst);
     let out = rig
         .ok(json!({"action": "start", "focus": "kana", "row": "k"}))
@@ -1429,12 +1404,12 @@ async fn bad_calls_are_explained_to_the_model() {
         json!({"action": "show"}),
         json!({"action": "show", "text": "  "}),
         json!({"action": "lookup"}),
-        json!({"action": "result", "text": "水"}),
-        json!({"action": "result", "correct": true}),
+        // The model records nothing by hand: the drill does.
+        json!({"action": "result", "text": "水", "correct": true}),
     ] {
         let error = rig.call(input.clone()).await.unwrap_err().to_string();
         assert!(
-            error.contains("action") || error.contains("`text`") || error.contains("`correct`"),
+            error.contains("action") || error.contains("`text`"),
             "{input}: {error}"
         );
     }
@@ -1611,8 +1586,7 @@ async fn cards_wait_for_kana_the_learner_can_read() {
 #[tokio::test]
 async fn a_word_shown_tones_down_the_kana_not_started_yet() {
     let rig = rig();
-    rig.ok(json!({"action": "result", "text": "あ", "correct": true}))
-        .await;
+    rig.plugin.shared().answer_for_tests("あ", true);
     rig.ok(json!({"action": "show", "text": "あめ"})).await;
     let card = rig.last_card().unwrap();
     let tones: Vec<(&str, Tone)> = card.rows[0]
@@ -2182,39 +2156,6 @@ async fn a_second_start_after_nothing_new_starts_the_review() {
     assert!(rig.plugin.shared().has_drill());
     // The note after the first start did not say something else.
     assert!(!out.contains("do not call start"), "{out}");
-}
-
-#[tokio::test]
-async fn the_model_cannot_record_results_while_a_drill_grades_by_itself() {
-    let rig = rig_scoring(Config::default(), crate::score::fake::Fake::saying("あ"));
-    rig.ok(json!({"action": "start", "focus": "kana"})).await;
-    let error = rig
-        .call(json!({"action": "result", "text": "あ", "correct": true}))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("do not call result"), "{error}");
-    assert_eq!(rig.plugin.shared().entry("あ"), None);
-    // With the scorer the drill grades everything, drill or no drill.
-    rig.ok(json!({"action": "stop_drill"})).await;
-    assert!(
-        rig.call(json!({"action": "result", "text": "あ", "correct": true}))
-            .await
-            .is_err()
-    );
-    // Without it a kana or a taught item can be recorded by hand, Hard at best; nothing else.
-    let rig = super::tests::rig();
-    rig.ok(json!({"action": "result", "text": "あ", "correct": true}))
-        .await;
-    let entry = rig.plugin.shared().entry("あ").unwrap();
-    assert!((entry.s - 1.18385).abs() < 1e-3, "{}", entry.s);
-    let error = rig
-        .call(json!({"action": "result", "text": "水", "correct": true}))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("teach it first with drill"), "{error}");
-    assert_eq!(rig.plugin.shared().entry("水"), None);
 }
 
 #[tokio::test]

@@ -26,7 +26,7 @@ use crate::heard::{
     more_request, offer_answer, says_it_was_right, self_report, voice_request,
 };
 use crate::items::parse::Draft;
-use crate::items::{Deck, Kind, Trust, facet_key, migrate, verify};
+use crate::items::{Deck, Trust, migrate, verify};
 use crate::kana::Table;
 use crate::kana::rows::Script;
 use crate::profile::{KnownKana, Profile, Taught};
@@ -333,6 +333,7 @@ impl Shared {
     fn curriculum<'a>(&'a self, state: &'a State) -> Curriculum<'a> {
         Curriculum {
             progress: &state.progress,
+            deck: &state.deck,
             table: self.table,
             today: (self.today)(),
             new_per_day: self.config.new_per_day as usize,
@@ -551,6 +552,19 @@ impl Shared {
     #[cfg(test)]
     pub(crate) fn entry(&self, key: &str) -> Option<crate::srs::Entry> {
         self.lock().progress.get(key).cloned()
+    }
+
+    /// How often `target` was mixed up with `heard` (tests).
+    #[cfg(test)]
+    pub(crate) fn confusion_count(&self, target: &str, heard: &str) -> u32 {
+        self.lock().progress.confusion_count(target, heard)
+    }
+
+    /// Count an answer the way the drill does, Hard when right (tests).
+    #[cfg(test)]
+    pub(crate) fn count_for_tests(&self, key: &str, correct: bool) {
+        let grade = if correct { Grade::Hard } else { Grade::Again };
+        self.note_result(&mut self.lock(), key, grade);
     }
 
     /// Record an answer as if it had been given today (tests).

@@ -75,6 +75,22 @@ pub fn verify(analyzer: &dyn Analyzer, text: &str, given: Option<&str>) -> Resul
     })
 }
 
+/// Whether the voice's dictionary reads `text` as `kana` (by sound, see [`same_sound`]): a reading
+/// worked out by rule is only used when the dictionary agrees with it.
+pub fn confirms(analyzer: &dyn Analyzer, text: &str, kana: &str) -> bool {
+    analyzer
+        .analyze(text)
+        .ok()
+        .filter(|found| !found.phrases.is_empty())
+        .is_some_and(|found| same_sound(&voiced_reading(&found), kana))
+}
+
+/// Whether the reading `whole` has the sounds of `part` in it (the word of a blank in its
+/// sentence).
+pub fn contains_sound(whole: &str, part: &str) -> bool {
+    sound(whole).contains(&sound(part))
+}
+
 /// "食べる: reading set to たべる", when the model gave another one.
 fn replaced(text: &str, given: Option<&str>, found: &str) -> Option<String> {
     given

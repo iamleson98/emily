@@ -57,16 +57,41 @@ pub fn sound_hint(
 /// The hint after the first miss of a word recall: its first sound. A one-sound word would be given
 /// away by that, so it gets the first letter of its romaji instead ("It starts with M").
 pub fn word_hint(item: &DrillItem) -> String {
-    let chars = ctc::to_hiragana(&item.kana);
-    if ctc::moras(&chars).len() > 1 {
-        return format!("It starts with 「{}」.", item_mora(item, 0));
+    let kana = item.cue_kana();
+    if ctc::moras(&ctc::to_hiragana(kana)).len() > 1 {
+        return format!(
+            "It starts with 「{}」.",
+            in_script(item, &mora_text(kana, 0))
+        );
     }
-    match item.romaji.chars().next() {
+    match romaji::to_romaji(kana).chars().next() {
         Some(c) if !"aiueo".contains(c) => {
             format!("It starts with the letter {}.", c.to_ascii_uppercase())
         }
         _ => "It's only a vowel sound.".to_owned(),
     }
+}
+
+/// Whether the written sentence has a comma or a full stop where the learner stopped after mora
+/// `after` of `kana` (its reading), give or take a mora. The place is worked out by share, a kana
+/// weighing one mora and a kanji two: a written text with kanji does not have a character for
+/// each mora.
+pub fn at_punctuation(written: &str, kana: &str, after: usize) -> bool {
+    let moras = ctc::moras(&ctc::to_hiragana(kana)).len();
+    let weight = |c: char| match c {
+        '、' | '。' | ',' | '.' => 0,
+        'ぁ'..='ヿ' => 1,
+        _ => 2,
+    };
+    let total: usize = written.chars().map(weight).sum();
+    let mut before = 0;
+    for c in written.chars() {
+        if weight(c) == 0 && (before * moras / total.max(1)).abs_diff(after + 1) <= 1 {
+            return true;
+        }
+        before += weight(c);
+    }
+    false
 }
 
 /// The cue after the first miss of a recall: the first sound, or for an English answer the first
@@ -126,5 +151,28 @@ pub fn slow(kana: &str) -> String {
         kana.to_owned()
     } else {
         parts.join("、")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_at_a_comma_is_where_the_written_sentence_has_one() {
+        // 12 moras; the comma comes after わたしは (4 moras) in 私は、りんごを食べます.
+        let kana = "わたしはりんごをたべます";
+        let written = "わたしは、りんごをたべます";
+        assert!(at_punctuation(written, kana, 3));
+        assert!(
+            at_punctuation(written, kana, 2),
+            "a mora either side counts"
+        );
+        assert!(!at_punctuation(written, kana, 5));
+        assert!(!at_punctuation(written, kana, 8));
+        assert!(!at_punctuation("わたしはりんごをたべます", kana, 3));
+        // Kanji have no mora each: the share places it.
+        assert!(at_punctuation("私は、りんごを食べます。", kana, 3));
+        assert!(!at_punctuation("", kana, 3));
     }
 }

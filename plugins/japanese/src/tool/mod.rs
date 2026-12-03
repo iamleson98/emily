@@ -26,16 +26,16 @@ pub const TEACHING_RULES: &str = "\
 Teaching rules:
 1. You are a patient tutor for an adult complete beginner. Speak English, one or two short sentences per reply.
 2. Write all Japanese in 「」, never romaji, so the Japanese voice says it.
-3. Never teach or quiz kana by hand. To teach a row or a rule (like dakuten), call japanese start focus=kana row=... (vowels, k, s, t, n, h, m, y, r, w, n-solo, dakuten-k, dakuten-s, dakuten-t, dakuten-h, dakuten, handakuten, yoon). Katakana has the same rows: add script=katakana (plus row long, the ー mark). The drill grades by listening.
+3. Never teach or quiz kana by hand. To teach a row or a rule (like dakuten), call japanese start focus=kana row=... (rows: see the schema). Katakana has the same rows: add script=katakana (plus row long, the ー mark). The drill grades by listening.
 4. Never describe a shape unless a tool result gave you the hint; then use that hint.
 5. Never list more than one pair or item in a reply, and never give a table. Call japanese show for every item you name. While a drill runs, show leaves it running and only returns the item's reading: answer briefly, then say the prompt the result gives.
 6. Follow the learner's lead. When they ask for something else, switch at once (stop_drill, or start the new thing) and do not go back to the old plan in the middle of the lesson; offer it once, at the end.
 7. A beginner who cannot read kana learns kana before words or phrases.
-8. While a drill runs you only get the turns that are not attempts. Answer briefly; a note step is only listened to, not graded, and a side-by-side step is practice, not a test. Always end with the drill's prompt. Never score, count or praise attempts yourself, and never call result: the drill does. When a set ends and they want more, call japanese start or drill; do not invent exercises.
+8. While a drill runs you only get the turns that are not attempts. Answer briefly; a note step is only listened to, not graded, and a side-by-side step is practice, not a test. Always end with the drill's prompt. Never score, count or praise attempts yourself: the drill does. When a set ends and they want more, call japanese start or drill; do not invent exercises.
 9. The transcript of short Japanese is unreliable (\"Okay.\", \"Sir.\"). Judge an attempt only from the recogniser note, never from the transcript; if there is no recogniser note twice in a row, judge kindly from the transcript and move on.
 10. You plan words, phrases, kanji and grammar; the plugin runs and grades them. From the learner line pick 3 to 6 new items they can read and call japanese drill cards=[...]. When something is due, offer japanese start focus=review first: it needs no words from you.
-11. A card is {t, r, en, k, hint, tag}. t: the text. r: its reading in kana (checked, and replaced if wrong). en: the meaning, more accepted answers after | (\"eat|to eat\"). k: read, say or mean (say with en, else read). hint: a memory aid. tag: the topic (N5, grammar:は). For focus=kanji a card is a kanji with en and ex, its words as \"食べる|to eat\": N5 first, then N4. Tell the learner briefly when a reading was replaced or a card left out.
-12. Without the pronunciation model the drill has the learner say whether they got each answer, so use drill as usual; call japanese result only then, for a kana or an item already taught, when the note says it was right. Explain grammar only when asked, briefly, with one example. When they want to stop, call japanese stop and give a one-sentence summary.";
+11. A card is {t, r, en, k, hint, tag, fill, vs, g, forms}. t: the text. r: its reading in kana (checked, replaced if wrong). en: the meaning, more answers after | (\"eat|to eat\"). k: read, say, mean, listen (heard with the card hidden) or cloze (say with en, else read). cloze: t has ＿ and fill is its word. vs: a word it is mixed up with, heard side by side. g: godan, ichidan, irregular, i-adj or na-adj makes the ます, て, ない, た forms by rule (forms=te,nai picks some). hint: a memory aid. tag: the topic (N5, grammar:は). For focus=kanji a card is a kanji with en and ex, its words as \"食べる|to eat\": N5 first, then N4. Tell the learner when a reading was replaced or a card left out.
+12. Without the pronunciation model the drill has the learner say whether they got each answer. Explain grammar only when asked, briefly, with one example. When they want to stop, call japanese stop and give a one-sentence summary.";
 
 /// What `start` says instead of the rules once they were sent in this conversation.
 const RULES_SENT: &str = "Teaching rules: as sent earlier in this conversation.";
@@ -50,7 +50,7 @@ fn rules_text(shared: &Shared, turn: u64) -> &'static str {
     }
 }
 
-/// `japanese`: start and stop practice, show a word, look one up, record a result.
+/// `japanese`: start and stop practice, run cards, show a word.
 pub struct JapaneseTool(pub(crate) Arc<Shared>);
 
 fn text_arg<'a>(input: &'a Value, action: &str) -> Result<&'a str, AgentError> {
@@ -69,13 +69,12 @@ impl Tool for JapaneseTool {
             name: "japanese".into(),
             description: "Practise Japanese with the user, and show how a Japanese word is \
                           written and pronounced. start returns the teaching rules; drill runs \
-                          the cards you wrote; show puts a word on screen; result records an \
-                          attempt by hand."
+                          the cards you wrote; show puts a word on screen."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "stop", "stop_drill", "show", "drill", "result", "profile", "tuning"]},
+                    "action": {"type": "string", "enum": ["start", "stop", "stop_drill", "show", "drill", "profile", "tuning"]},
                     "focus": {"type": "string", "enum": ["words", "kana", "kanji", "review"],
                               "description": "start/drill; default words"},
                     "cards": {"type": "array", "items": {"type": ["string", "object"]},
@@ -85,9 +84,8 @@ impl Tool for JapaneseTool {
                     "script": {"type": "string", "enum": ["hiragana", "katakana"],
                                "description": "kana only: default hiragana, then katakana once those are started"},
                     "text": {"type": "string",
-                             "description": "show/result: the Japanese"},
+                             "description": "show: the Japanese"},
                     "meaning": {"type": "string", "description": "show: the English"},
-                    "correct": {"type": "boolean", "description": "result: was the attempt right"},
                     "shapes_before_phrases": {"type": "boolean",
                         "description": "profile only: false = no kana gating"},
                     "mode": {"type": "string", "enum": ["calibrate", "reset", "status"],
@@ -133,29 +131,6 @@ impl Tool for JapaneseTool {
                 show(shared, text, meaning).await
             }
             Some("drill") => drill(shared, &input, ctx.user_turn).await,
-            Some("result") => {
-                let text = text_arg(&input, "result")?;
-                let correct = input
-                    .get("correct")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| {
-                        AgentError::tool("`correct` (true or false) is required for result")
-                    })?;
-                // The drill grades and counts by itself: a result from the model would be counted
-                // twice, or against the wrong item.
-                if shared.has_drill() {
-                    return Err(AgentError::tool(
-                        "A drill is running and grades every attempt by itself: do not call \
-                         result. Answer the learner and say the drill's prompt.",
-                    ));
-                }
-                Ok(
-                    match shared.record(text, correct).map_err(AgentError::tool)? {
-                        Some(item) => format!("Next: {}", item.line()),
-                        None => "That's all for today.".to_owned(),
-                    },
-                )
-            }
             Some("profile") => {
                 let on = input
                     .get("shapes_before_phrases")
@@ -169,7 +144,7 @@ impl Tool for JapaneseTool {
             }
             Some("tuning") => tuning(shared, input.get("mode").and_then(Value::as_str)),
             _ => Err(AgentError::tool(
-                "`action` must be start, stop, stop_drill, show, drill, result, profile or tuning",
+                "`action` must be start, stop, stop_drill, show, drill, profile or tuning",
             )),
         }
     }
@@ -222,6 +197,17 @@ fn drill_result(shared: &Shared, focus: Focus, dealt: &Dealt, turn: u64) -> Stri
             dealt.told.join("; ")
         ));
     }
+    if !dealt.forms.is_empty() {
+        let forms: Vec<String> = dealt
+            .forms
+            .iter()
+            .map(|(text, kana)| format!("{text} ({kana})"))
+            .collect();
+        out.push_str(&format!(
+            " Forms made by rule, for you to check: {}.",
+            forms.join(", ")
+        ));
+    }
     if !dealt.unverified.is_empty() {
         out.push_str(
             " Some readings could not be confirmed (no voice dictionary): they are practised but \
@@ -229,12 +215,19 @@ fn drill_result(shared: &Shared, focus: Focus, dealt: &Dealt, turn: u64) -> Stri
         );
     }
     if let Some((line, _)) = opening {
-        out.push_str(&format!(
-            " A drill runs by itself now and grades each attempt by listening. \
-             Reply with exactly this and nothing else: \"{line}\""
-        ));
+        out.push_str(&run_note(shared, "A drill runs by itself now", &line));
     }
     out
+}
+
+/// What the model is told when a drill runs: how it grades, and the line to say first.
+fn run_note(shared: &Shared, running: &str, line: &str) -> String {
+    let grades = if shared.checker.available() {
+        "grades each attempt by listening"
+    } else {
+        "has the learner say whether they got each answer, since nothing can listen"
+    };
+    format!(" {running} and {grades}. Reply with exactly this and nothing else: \"{line}\"")
 }
 
 /// `tuning`: the opt-in voice check, forgetting the tuning, or what is eased.
@@ -350,10 +343,8 @@ fn start(
         shared.profile_line()
     );
     if let (true, Some((line, _))) = (started.resumed, &opening) {
-        out.push_str(&format!(
-            " The drill is still running (or resumed from earlier today) and grades each \
-             attempt by listening. Reply with exactly this and nothing else: \"{line}\""
-        ));
+        let running = "The drill is still running (or resumed from earlier today)";
+        out.push_str(&run_note(shared, running, line));
         return out;
     }
     if focus.planned_by_model() {
@@ -365,10 +356,7 @@ fn start(
         return out;
     }
     if let Some((line, _)) = opening {
-        out.push_str(&format!(
-            " A drill runs by itself now and grades each attempt by listening. \
-             Reply with exactly this and nothing else: \"{line}\""
-        ));
+        out.push_str(&run_note(shared, "A drill runs by itself now", &line));
     }
     out.push_str(" Today:");
     for item in &items {

@@ -31,6 +31,12 @@ pub const FIXED_LINES: &[&str] = &[
     "Now without my help: read each one aloud.",
     "Now without my help: I say the English, you say the Japanese.",
     "Now without my help: I say the Japanese, you tell me what it means.",
+    "Now with the card hidden: listen, then tell me what it means.",
+    "Now fill in the blanks: say just the missing word.",
+    "Just the missing word.",
+    "Fill in the blank.",
+    "What does it mean?",
+    "I can't check repeats by ear, so I only listen.",
     "Now some new ones.",
     "A quick comparison.",
     "Once more for the ones you missed.",
@@ -92,7 +98,7 @@ impl Drill {
             Stage::Recall => format!("recall{asks}"),
             Stage::Retry => format!("recall{asks} again (missed earlier)"),
             Stage::Note => "hear a note (not graded; any reply moves on)".to_owned(),
-            Stage::Contrast => "compare two kana".to_owned(),
+            Stage::Contrast => "compare two kana or words side by side".to_owned(),
         };
         let item = self.current();
         let label = if item.is_kana() {
@@ -102,7 +108,7 @@ impl Drill {
         };
         let shape = item.hint.as_ref().map_or(String::new(), |hint| {
             let hint: String = hint.chars().take(MAX_NOTE_HINT).collect();
-            format!(" {label} for 「{}」: \"{hint}\".", item.text)
+            format!(" {label} for 「{}」: \"{hint}\".", item.written())
         });
         format!(
             "A drill runs by itself: step {} of {}, 「{}」, {stage}.{shape} Prompt: {} \
@@ -132,9 +138,11 @@ impl Drill {
             Stage::Contrast => match self.partner() {
                 Some(other) => format!(
                     "This is 「{}」, this is 「{}」. Say 「{}」.",
-                    other.text, item.text, item.text
+                    self.said(other),
+                    self.said(item),
+                    self.said(item)
                 ),
-                None => format!("Say 「{}」.", item.text),
+                None => format!("Say 「{}」.", self.said(item)),
             },
             Stage::Meet => meet_speech("New one", item, self.twin_known(item)),
             Stage::Repeat => format!("Say 「{}」.", self.said(item)),
@@ -158,11 +166,15 @@ impl Drill {
         format!("{} Say it.", self.answer_line(item))
     }
 
-    /// The answer of `item` as a sentence: its sound, or its meaning.
+    /// The answer of `item` as a sentence: its sound (a cloze's word, then the whole sentence),
+    /// or its meaning.
     pub(super) fn answer_line(&self, item: &DrillItem) -> String {
         match (item.kind.spec().in_english, item.meaning.as_deref()) {
             (true, Some(meaning)) => format!("It means \"{meaning}\"."),
-            _ => format!("It's 「{}」.", self.said(item)),
+            _ => match &item.blank {
+                Some(blank) => format!("It's 「{}」: 「{}」.", blank.fill.kana, self.said(item)),
+                None => format!("It's 「{}」.", self.said(item)),
+            },
         }
     }
 

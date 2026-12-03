@@ -4,22 +4,25 @@
 //!
 //! - **Meet**: the first meeting of a new kana. Emily says it and shows the shape hint; the
 //!   learner repeats. Not recorded.
-//! - **Repeat**: Emily says a word and shows it; the learner repeats. Not recorded: copying a
-//!   sound is not knowing it.
+//! - **Repeat**: Emily says a word or a sentence and shows it; the learner repeats. Not recorded:
+//!   copying a sound is not knowing it. A sentence that is repeated with a stop in the middle is
+//!   asked once more in one breath (see [`crate::score::fluency`]).
 //! - **Note**: a teaching line, listened to and never graded: before the first pair of a dakuten
 //!   or handakuten group, what the marks do (「か」 becomes 「が」); before the words of a kanji,
 //!   what it means. Whatever the learner says (but "again", "slower" and "I don't know", which
 //!   say it again) moves on.
-//! - **Contrast**: two kana that were mixed up before, side by side ("This is 「た」, this is
-//!   「だ」. Say 「だ」."). Graded against the second one like any practice step, not recorded.
-//! - **Recall**: what the item's [`Kind`] asks: read it, say it from its meaning, or tell what it
-//!   means. This is what the spaced review records.
+//! - **Contrast**: two kana or two words that were mixed up before, side by side ("This is 「た」,
+//!   this is 「だ」. Say 「だ」."). Graded against the second one like any practice step, not
+//!   recorded.
+//! - **Recall**: what the item's [`Kind`] asks: read it, say it from its meaning, tell what it
+//!   means (also from hearing it with the card hidden), or fill the blank of a sentence. This is
+//!   what the spaced review records.
 //!
-//! New words are taken in groups of three: each is repeated, then each is recalled. Items the
-//! learner has practised before are only recalled. New kana are met in groups of at most three
-//! and recalled in reverse order of meeting. After a group, one contrast step is added when the
-//! learner has often mixed one of its kana up with another (at most [`MAX_CONTRASTS`] in a
-//! drill).
+//! New words are taken in groups of three: each is repeated, then each is recalled, easiest kind
+//! first. Items the learner has practised before are only recalled. New kana are met in groups of
+//! at most three and recalled in reverse order of meeting. After a group, one contrast step is
+//! added when the learner has often mixed one of its kana or words up with another (at most
+//! [`MAX_CONTRASTS`] in a drill).
 //!
 //! - **Retry**: a recall that was missed is asked once more, without help, at the end of the drill.
 //!   Practice only: the miss is already recorded.
@@ -28,7 +31,8 @@
 //! cue ladder is helped first (its first sound or letter), then shown. The second miss of an item adds a short tip on how to make
 //! the sound. A result that was only just short of a miss is not counted: the learner is asked
 //! once more. The learner can say "again", "slower", "skip", "I don't know" or "I said it right"
-//! at any time.
+//! at any time. Without a scorer the learner says whether they got each answer
+//! ([`Drill::listening`]).
 
 pub(crate) mod cards;
 mod flow;
@@ -42,11 +46,11 @@ use std::collections::BTreeMap;
 use emily_plugin::Card;
 use serde::{Deserialize, Serialize};
 
-use crate::items::Kind;
+use crate::items::{Fill, Kind};
 use crate::kana::rows;
 use crate::profile::KnownKana;
 use crate::romaji;
-use crate::score::ctc;
+use crate::score::{Target, ctc};
 use crate::srs::schedule::Grade;
 
 pub use lines::FIXED_LINES;
@@ -88,6 +92,19 @@ pub struct DrillItem {
     /// A teaching line to listen to instead of something to answer.
     #[serde(default)]
     pub note: Option<Note>,
+    /// The blank of a cloze: `text` is the sentence with its blank and `kana` reads the whole
+    /// sentence, filled.
+    #[serde(default)]
+    pub blank: Option<Blank>,
+}
+
+/// What a cloze is missing, and how it reads once filled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Blank {
+    /// The sentence with the blank filled, as written.
+    pub filled: String,
+    /// The word that fills it: saying only that is a right answer too.
+    pub fill: Fill,
 }
 
 /// A teaching line (what a kanji means, what the marks of a dakuten group do): listened to, never
@@ -109,6 +126,33 @@ impl DrillItem {
     /// Whether this is a teaching line, not something to answer.
     pub fn is_note(&self) -> bool {
         self.note.is_some()
+    }
+
+    /// The text as written once answered: a cloze with its blank filled.
+    pub fn written(&self) -> &str {
+        self.blank.as_ref().map_or(&self.text, |b| &b.filled)
+    }
+
+    /// The reading the learner is cued towards: the word of a cloze's blank, else the reading.
+    pub fn cue_kana(&self) -> &str {
+        self.blank.as_ref().map_or(&self.kana, |b| &b.fill.kana)
+    }
+
+    /// Every sound that is a right answer, to be scored in one run: the reading (with the pitch,
+    /// if it is checked), then the word of a cloze's blank, then the voice's other reading. A
+    /// cloze is answered with its word: the whole sentence is found out by its check, which is
+    /// first (see [`Drill::attempt`]).
+    pub fn targets(&self) -> Vec<Target<'_>> {
+        let main = Target {
+            kana: &self.kana,
+            tones: self.tones.as_deref(),
+        };
+        let word = self.blank.as_ref().map(|b| Target {
+            kana: &b.fill.kana,
+            tones: None,
+        });
+        let alt = self.alt.as_deref().map(|kana| Target { kana, tones: None });
+        [main].into_iter().chain(word).chain(alt).collect()
     }
 
     /// The accepted English answers: the listed ones, else the meaning.
@@ -145,7 +189,7 @@ pub enum Stage {
     Recall,
     /// Hear a teaching line (what the marks of a dakuten group do, what a kanji means). Not graded.
     Note,
-    /// Two kana side by side that the learner mixes up; say the second.
+    /// Two kana or two words side by side that the learner mixes up; say the second.
     Contrast,
     /// A recall that was missed, asked once more at the end. Practice: not recorded again.
     Retry,
@@ -186,7 +230,7 @@ pub struct Step {
     /// A wrong sound heard: (the kana asked for, the kana said), for the confusion log. At
     /// most once per kana in a drill.
     pub confusion: Option<(String, String)>,
-    /// A contrast on this pair (the kana asked for, the kana it is mixed up with) was passed:
+    /// A contrast on this pair (the text asked for, the text it is mixed up with) was passed:
     /// the log can forget one mix-up.
     pub settled: Option<(String, String)>,
     /// The learner said the last miss was right and it was a wrong sound on a one-mora kana: the
@@ -298,6 +342,16 @@ pub struct Drill {
     /// The answer of this recall was shown and "Did you get it?" asked.
     #[serde(default)]
     reported: bool,
+    /// An unscored drill already said that a repeat cannot be checked by ear.
+    #[serde(default)]
+    unchecked_told: bool,
+    /// The pause of this repeat was already pointed out: it is only said once.
+    #[serde(default)]
+    pause_advised: bool,
+    /// A word the learner was taught that the next attempt sounds like (see
+    /// [`Drill::mixed_with`]).
+    #[serde(default)]
+    said_word: Option<String>,
 }
 
 impl Drill {
@@ -312,9 +366,9 @@ impl Drill {
         })
     }
 
-    /// Name the kana group drilled (`dakuten-k`) and add a contrast step after a group for each
-    /// of `confusions` (the kana asked for, the kana it was mixed up with) whose first kana is in
-    /// it, up to [`MAX_CONTRASTS`].
+    /// Name the kana group drilled (`dakuten-k`, if any) and add a contrast step after a group for
+    /// each of `confusions` (the key of the item asked for, what it was mixed up with) whose first
+    /// item is in it, up to [`MAX_CONTRASTS`].
     pub fn planned(mut self, set: Option<String>, confusions: Vec<(String, DrillItem)>) -> Self {
         let planned = plan(&self.items, &confusions);
         self.steps = planned.steps;
@@ -348,9 +402,10 @@ impl Drill {
     }
 
     /// What is spoken for `item`: its text, or its kana when the voice may read the text another
-    /// way than the one taught (the reading is not confirmed, or the dictionary has another).
+    /// way than the one taught (the reading is not confirmed, or the dictionary has another) or
+    /// the text has a blank in it.
     fn said<'a>(&'a self, item: &'a DrillItem) -> &'a str {
-        if item.alt.is_some() || self.unverified.contains(&item.key) {
+        if item.alt.is_some() || item.blank.is_some() || self.unverified.contains(&item.key) {
             &item.kana
         } else {
             &item.text
@@ -368,7 +423,7 @@ impl Drill {
         self.items
             .iter()
             .find(|i| i.key == key)
-            .map_or(key, |i| i.text.as_str())
+            .map_or(key, DrillItem::written)
     }
 
     /// The items that are asked (a note is only heard).
@@ -432,7 +487,7 @@ impl Drill {
             && matches!(self.stage(), Stage::Meet | Stage::Recall | Stage::Retry)
             && !self.answering_in_english()
             && (1..=SHORT_MORAS)
-                .contains(&ctc::moras(&ctc::to_hiragana(&self.current().kana)).len())
+                .contains(&ctc::moras(&ctc::to_hiragana(self.current().cue_kana())).len())
     }
 
     /// Whether the learner may say the last miss was right.
@@ -500,6 +555,7 @@ impl Drill {
         self.tries = 0;
         self.revealed = false;
         self.reported = false;
+        self.pause_advised = false;
         self.unrelated_run = 0;
         self.unsure_run = 0;
         self.grey_used = false;
@@ -507,5 +563,7 @@ impl Drill {
     }
 }
 
+#[cfg(test)]
+mod kind_tests;
 #[cfg(test)]
 mod tests;

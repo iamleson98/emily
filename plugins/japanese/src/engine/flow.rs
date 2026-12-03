@@ -139,6 +139,7 @@ impl Drill {
         self.tries = 0;
         self.revealed = false;
         self.reported = false;
+        self.pause_advised = false;
         self.unrelated_run = 0;
         self.unsure_run = 0;
         self.rule_repeats = 0;

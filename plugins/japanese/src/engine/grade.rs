@@ -5,12 +5,12 @@ use emily_plugin::{Card, Segment, Tone};
 use super::lines::PRAISE;
 use super::{Drill, DrillItem, LastMiss, MissKind, Stage, Step};
 use crate::grading::speech::{
-    cue_hint, in_script, item_mora, mora_map, mora_text, pitch_hint, sound_hint,
+    at_punctuation, cue_hint, in_script, item_mora, mora_map, mora_text, pitch_hint, sound_hint,
 };
 use crate::grading::text::{self, Judged};
 use crate::items::kind::Ladder;
 use crate::kana::tips;
-use crate::score::{Check, Fault, Limits, Verdict, ctc};
+use crate::score::{Check, Fault, Limits, Verdict, ctc, fluency};
 use crate::srs::schedule::Grade;
 
 /// A competing wrong sound that wins by this share of the margin, but not by the whole margin, is
@@ -71,7 +71,8 @@ impl Drill {
             Judged::Near | Judged::Wrong(_) => {
                 let said = heard.trim().trim_end_matches(['.', '!', '?']).to_owned();
                 let hint = format!("I heard \"{said}\". Not quite. {}", self.reveal_line(&item));
-                self.miss(&item, practice, hint, Vec::new(), None, Some(&said))
+                let lead = format!("I heard \"{said}\". ");
+                self.miss(&item, practice, hint, Vec::new(), None, Some(lead))
             }
         }
     }
@@ -89,17 +90,33 @@ impl Drill {
         if verdict != Verdict::Unrelated {
             self.unrelated_run = 0;
         }
+        if verdict != Verdict::Unrelated && self.said_whole_sentence(&item, check) {
+            let line = format!("Just the missing word. {}", self.prompt());
+            return self.say(line, None, None);
+        }
+        let mixed = self.said_word.take().filter(|_| self.recalling());
         match verdict {
-            Verdict::Unrelated => {
-                // A recall has not shown the answer: do not name it.
-                let lead = if self.recalling() {
-                    "That didn't sound like an answer.".to_owned()
-                } else {
-                    format!("That didn't sound like 「{}」.", self.said(&item))
-                };
-                self.not_an_attempt(&item, &lead)
-            }
-            Verdict::Fine => match self.too_close_to_call(check, limits) {
+            Verdict::Unrelated => match mixed {
+                // Another word the learner was taught: a miss, and it is named.
+                Some(word) if !item.is_kana() => {
+                    let hint = format!("That was 「{word}」. Again: 「{}」.", self.said(&item));
+                    let lead = format!("That was 「{word}」. ");
+                    self.miss(&item, practice, hint, Vec::new(), None, Some(lead))
+                }
+                _ => {
+                    // A recall has not shown the answer: do not name it.
+                    let lead = if self.recalling() {
+                        "That didn't sound like an answer.".to_owned()
+                    } else {
+                        format!("That didn't sound like 「{}」.", self.said(&item))
+                    };
+                    self.not_an_attempt(&item, &lead)
+                }
+            },
+            Verdict::Fine => match self
+                .too_close_to_call(check, limits)
+                .or_else(|| self.advise_pause(&item, check))
+            {
                 Some(step) => step,
                 None => self.pass(&item, practice),
             },
@@ -118,38 +135,104 @@ impl Drill {
                 let map = mora_map(&item, &[fault.from, fault.to], Tone::Warn);
                 self.miss(&item, practice, hint, map, None, None)
             }
-            Verdict::Sound(mora, fault) | Verdict::Length(mora, fault) => {
-                // The second miss of an item says how to make the sound, while it can try again.
-                let second = self.miss_counts.get(&item.key).copied().unwrap_or(0) >= 1
-                    && !self.tipped.contains(&item.key);
-                let tip = second
-                    .then(|| tips::tip(&mora_text(&item.kana, mora), fault))
-                    .flatten();
-                let hint = sound_hint(&item, self.said(&item), mora, fault, tip.as_deref());
-                let map = mora_map(&item, &[mora], Tone::Bad);
-                let confusion = match (verdict, fault) {
-                    (Verdict::Sound(..), Fault::Sound(said)) => {
-                        Some((item_mora(&item, mora), in_script(&item, said)))
-                    }
-                    _ => None,
-                };
-                let pair = self.pair_of(&item, mora, fault, check);
-                let mut step = self.miss(&item, practice, hint, map, tip, None);
-                if let (Some(pair), Some(miss)) = (pair, self.last_miss.as_mut())
-                    && miss.key == item.key
-                    && miss.pair.is_none()
-                {
-                    miss.pair = Some(pair);
-                }
-                step.confusion = confusion
-                    .filter(|(target, said)| target != said)
-                    .filter(|(target, _)| !self.confused.contains(target));
-                if let Some((target, _)) = &step.confusion {
-                    self.confused.push(target.clone());
-                }
-                step
+            Verdict::Sound(mora, fault) => {
+                self.sound_miss(&item, check, practice, (mora, fault), true)
+            }
+            Verdict::Length(mora, fault) => {
+                self.sound_miss(&item, check, practice, (mora, fault), false)
             }
         }
+    }
+
+    /// A wrong sound (`wrong_sound`) or a cut-short length on `mora` (with its `fault`): the hint
+    /// and the mora map, a tip on the second miss, the mix-up for the log, and the tuning pair.
+    fn sound_miss(
+        &mut self,
+        item: &DrillItem,
+        check: &Check,
+        practice: bool,
+        (mora, fault): (usize, &Fault),
+        wrong_sound: bool,
+    ) -> Step {
+        // The mora is one of what the check aimed at: the sentence, the word of a cloze, or the
+        // voice's other reading.
+        let aim = DrillItem {
+            kana: check.target.clone(),
+            ..item.clone()
+        };
+        // The second miss of an item says how to make the sound, while it can try again.
+        let second = self.miss_counts.get(&item.key).copied().unwrap_or(0) >= 1
+            && !self.tipped.contains(&item.key);
+        let tip = second
+            .then(|| tips::tip(&mora_text(&aim.kana, mora), fault))
+            .flatten();
+        let hint = sound_hint(&aim, self.to_copy(item, check), mora, fault, tip.as_deref());
+        let map = mora_map(&aim, &[mora], Tone::Bad);
+        let confusion = match (wrong_sound, fault) {
+            (true, Fault::Sound(said)) => Some((item_mora(&aim, mora), in_script(item, said))),
+            _ => None,
+        };
+        let pair = self.pair_of(item, mora, fault, check);
+        let mut step = self.miss(item, practice, hint, map, tip, None);
+        if let (Some(pair), Some(miss)) = (pair, self.last_miss.as_mut())
+            && miss.key == item.key
+            && miss.pair.is_none()
+        {
+            miss.pair = Some(pair);
+        }
+        step.confusion = confusion
+            .filter(|(target, said)| target != said)
+            .filter(|(target, _)| self.first_mixup(target));
+        step
+    }
+
+    /// Whether this is the first time in the drill that `target` (a kana or a word) is logged as
+    /// mixed up with something: it is logged once.
+    pub fn first_mixup(&mut self, target: &str) -> bool {
+        let first = !self.confused.iter().any(|t| t == target);
+        if first {
+            self.confused.push(target.to_owned());
+        }
+        first
+    }
+
+    /// The learner said this word they were taught (heard in the next attempt), which is not the
+    /// one asked for.
+    pub fn mixed_with(&mut self, word: Option<String>) {
+        self.said_word = word;
+    }
+
+    /// Whether the learner said the whole sentence of a cloze where only its word is asked for.
+    fn said_whole_sentence(&self, item: &DrillItem, check: &Check) -> bool {
+        item.blank.is_some() && self.recalling() && check.target == item.kana
+    }
+
+    /// What to say as the sound to copy after a miss on `check`: the word of a cloze when that is
+    /// what was attempted, else what the item is spoken as.
+    fn to_copy<'a>(&'a self, item: &'a DrillItem, check: &Check) -> &'a str {
+        match &item.blank {
+            Some(blank) if blank.fill.kana == check.target => &blank.fill.kana,
+            _ => self.said(item),
+        }
+    }
+
+    /// A repeated sentence that was said right but with a stop in the middle (not at a comma): the
+    /// learner is asked once more to say it in one breath. `None` for anything else (only a
+    /// repeat of more than a kana is judged, only once per item, and never when the timing is in
+    /// doubt). Practice only: nothing is recorded.
+    fn advise_pause(&mut self, item: &DrillItem, check: &Check) -> Option<Step> {
+        if self.stage() != Stage::Repeat || item.is_kana() || self.pause_advised {
+            return None;
+        }
+        let gap = fluency::pause(check)
+            .filter(|gap| !at_punctuation(item.written(), &check.target, gap.after))?;
+        self.pause_advised = true;
+        let line = format!(
+            "You paused after 「{}」; try it in one breath: 「{}」.",
+            mora_text(&check.target, gap.after),
+            self.said(item)
+        );
+        Some(self.say(line, None, None))
     }
 
     /// The wrong sound of a miss on a one-mora kana: its pair (`が>あ`) and the gain it had
@@ -277,7 +360,7 @@ impl Drill {
             praise.to_owned()
         };
         let settled = (self.stage() == Stage::Contrast)
-            .then(|| self.partner().map(|p| (item.key.clone(), p.key.clone())))
+            .then(|| self.partner().map(|p| (item.text.clone(), p.text.clone())))
             .flatten();
         let mut step = self.advance(lead, record);
         step.settled = settled;
@@ -287,7 +370,7 @@ impl Drill {
     /// A miss. Practice: one more try with `hint` (and the mora `map`), then move on. A recall
     /// whose kind shows the answer at once does; one with a cue ladder is first helped with a
     /// cue, then shown. `tip` is the tip for the second miss of the item, if there is one, and
-    /// `heard` what the learner said when it was English.
+    /// `lead` what is said first (what was heard, when it was English or another word).
     pub(super) fn miss(
         &mut self,
         item: &DrillItem,
@@ -295,7 +378,7 @@ impl Drill {
         hint: String,
         map: Vec<Segment>,
         tip: Option<String>,
-        heard: Option<&str>,
+        lead: Option<String>,
     ) -> Step {
         self.tries += 1;
         let stage = self.stage();
@@ -320,7 +403,7 @@ impl Drill {
             }
             return step;
         }
-        let heard = heard.map_or_else(String::new, |h| format!("I heard \"{h}\". "));
+        let heard = lead.unwrap_or_default();
         if item.kind.spec().ladder == Ladder::Cue && self.tries < 2 {
             self.last_miss = Some(LastMiss {
                 key,

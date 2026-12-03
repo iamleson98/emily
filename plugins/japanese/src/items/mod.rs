@@ -28,13 +28,29 @@ pub enum Trust {
     Unverified,
 }
 
+/// The blank of a cloze is written `＿`.
+pub const BLANK: char = '＿';
+
+/// What goes in the blank of a cloze: its text and its reading.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fill {
+    /// The word as written (may have kanji).
+    pub text: String,
+    /// Its reading in hiragana: one of the sounds that is a right answer.
+    pub kana: String,
+}
+
 /// An item the model wrote, as the deck keeps it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeckItem {
-    /// The text as shown (may have kanji).
+    /// The text as shown (may have kanji). A cloze is shown with its blank (`＿`).
     pub text: String,
-    /// The reading in hiragana: what is taught and scored.
+    /// The reading in hiragana: what is taught and scored. For a cloze, that of the whole
+    /// sentence with the blank filled.
     pub kana: String,
+    /// The word that fills the blank of a cloze.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Fill>,
     /// The voice's dictionary reads it another way: that is accepted too, never taught.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alt: Option<String>,
@@ -57,6 +73,12 @@ impl DeckItem {
     /// The English shown for the item: the first accepted answer.
     pub fn meaning(&self) -> Option<&str> {
         self.en.first().map(String::as_str)
+    }
+
+    /// The sentence of a cloze with the blank filled; `None` for any other item.
+    pub fn filled(&self) -> Option<String> {
+        let fill = self.fill.as_ref()?;
+        Some(self.text.replacen(BLANK, &fill.text, 1))
     }
 
     /// Whether the item is about grammar, a kanji, or neither (a word).
