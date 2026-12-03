@@ -332,7 +332,7 @@ impl ConfirmRegistry {
                 is_batch_affirmation(said)
             } else {
                 is_affirmation(said)
-            };
+            } || (all_commands(&b.actions) && is_ok_to_run(said));
             // Spoken answers are valid for a shorter time than typed ones, counted from when
             // the question was last heard completely.
             let ttl = if confidence.is_some() {
@@ -481,8 +481,59 @@ fn trim_end(s: &str) -> &str {
 /// How every question starts, so it is recognisable as written by code, not by the model.
 pub const QUESTION_LEAD: &str = "Emily needs your OK";
 
+/// Whether every action is a command (the question that asks "Say OK to run").
+fn all_commands(actions: &[PendingAction]) -> bool {
+    !actions.is_empty()
+        && actions
+            .iter()
+            .all(|a| a.tool == crate::tools::run_command::NAME)
+}
+
+/// "OK", "okay", "OK, run it": the answer the command question asks for. Elsewhere "OK" only
+/// acknowledges something and is not a yes.
+fn is_ok_to_run(said: &str) -> bool {
+    let norm: String = said
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    let words: Vec<&str> = norm
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "please" | "emily" | "now" | "thanks"))
+        .collect();
+    matches!(
+        words.as_slice(),
+        ["ok" | "okay"]
+            | ["ok" | "okay", "run" | "go"]
+            | ["ok" | "okay", "run", "it"]
+            | ["run", "it"]
+    )
+}
+
 /// The question for a batch.
 fn question_for(actions: &[PendingAction]) -> String {
+    if all_commands(actions) {
+        // Commands are not read aloud: the short question is spoken and the commands follow
+        // on screen only (see `SCREEN_ONLY`).
+        let (spoken, shown) = match actions {
+            [one] => (
+                "I need your OK to run this command. Say OK to run.".to_owned(),
+                trim_end(&one.description).to_owned(),
+            ),
+            many => (
+                format!(
+                    "I need your OK to run these {} commands. Say OK to run them.",
+                    many.len()
+                ),
+                many.iter()
+                    .enumerate()
+                    .map(|(i, a)| format!("{}) {}", i + 1, trim_end(&a.description)))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        };
+        return format!("{spoken}{}\n{shown}", crate::speech::SCREEN_ONLY);
+    }
     match actions {
         [one] => format!(
             "{QUESTION_LEAD}: {}. Say yes to go ahead, or no.",

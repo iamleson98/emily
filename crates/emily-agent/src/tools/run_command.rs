@@ -1031,9 +1031,15 @@ mod tests {
             "{out}"
         );
         assert!(!rig.ws().join("made_by_emily").exists());
+        let question = rig.reg.question().unwrap();
         assert_eq!(
-            rig.reg.question().unwrap(),
-            "Emily needs your OK: Run: mkdir made_by_emily. Say yes to go ahead, or no."
+            question,
+            "I need your OK to run this command. Say OK to run.\u{2063}\nRun: mkdir made_by_emily"
+        );
+        // Only the short question is spoken; the command is on screen.
+        assert_eq!(
+            crate::speech::verbatim_for_speech(&question),
+            "I need your OK to run this command. Say OK to run."
         );
         match rig.say("yes", None).await {
             Resolution::Ran(t) => assert_eq!(t, "Done: ran the command (exit status 0)."),
@@ -1042,6 +1048,26 @@ mod tests {
         assert!(rig.ws().join("made_by_emily").is_dir());
         // Consumed: a second yes does nothing.
         assert_eq!(rig.say("yes", None).await, Resolution::Idle);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ok_runs_a_command_but_ok_with_doubt_does_not() {
+        for (reply, runs) in [
+            ("OK", true),
+            ("Okay.", true),
+            ("ok, run it", true),
+            ("run it please", true),
+            ("ok but wait", false),
+            ("okay what is that", false),
+        ] {
+            let rig = Rig::new("rc-ok");
+            let tool = RunCommand::new(CommandMode::Confirm);
+            rig.call(&tool, "mkdir by_ok").await;
+            let res = rig.say(reply, None).await;
+            assert_eq!(matches!(res, Resolution::Ran(_)), runs, "{reply}: {res:?}");
+            assert_eq!(rig.ws().join("by_ok").is_dir(), runs, "{reply}");
+        }
     }
 
     #[cfg(unix)]

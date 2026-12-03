@@ -481,8 +481,13 @@ fn strip_inline(line: &str) -> String {
 /// link" and remove code fences, which is how a staged command could be shown and spoken as
 /// something else than what runs. (Descriptions are made speech-safe, once, when staged.)
 pub fn verbatim_for_speech(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let spoken = text.split(SCREEN_ONLY).next().unwrap_or("");
+    spoken.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
+/// Marks the rest of a code-written question as for the screen only: it is shown, kept in the
+/// history, and not spoken (a command is read on screen, not aloud). U+2063, invisible.
+pub const SCREEN_ONLY: char = '\u{2063}';
 
 /// Strip markdown for speech: headers, emphasis, bullets and numbering, links (to their text),
 /// inline code (to its content), tables, fenced code (dropped), HTML tags and emoji; bare URLs
