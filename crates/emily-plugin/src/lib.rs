@@ -78,6 +78,23 @@ pub trait Plugin: Send + Sync {
         None
     }
 
+    /// Sentences this plugin's claimed turns say again and again ("Say it.", "Not quite."),
+    /// each one a whole sentence exactly as it will be spoken (replies are spoken a sentence at
+    /// a time). Emily synthesises them in advance, once, and remembers the audio, so they
+    /// start without waiting for the voice. Empty = none.
+    fn fixed_speech(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Is the answer Emily is about to listen for one short word or a single sound (a
+    /// one-kana drill step)? Then the pause that ends the turn is shortened to the app's
+    /// short-answer pause, whatever [`ListenPolicy::min_end_silence_ms`] asks, so the learner
+    /// is not kept waiting after a one-syllable reply. Called each time listening starts;
+    /// cheap and synchronous. `false` = the usual pause.
+    fn expects_short_answer(&self) -> bool {
+        false
+    }
+
     /// Something the plugin would like Emily to say on her own, such as "reviews are waiting".
     /// Cheap and synchronous; called now and then while Emily is idle. It only says there is
     /// something: whether, when and how often it is spoken is the app's rule (quiet hours,

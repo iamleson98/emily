@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use emily_agent::agent::UserTurn;
+use emily_agent::speech::SentenceChunker;
 use emily_agent::{
     JobEvent, JobOutcome, JobStatus, Payload, QuestionPlayed, RunReport, SaidNote, ScheduleEvent,
     TimerEvent,
@@ -215,6 +216,22 @@ fn can_reuse_early(
     final_pause_id: Option<u32>,
 ) -> bool {
     early_serial == capture_serial && final_pause_id == Some(early_id)
+}
+
+/// The pause that ends a turn when a plugin expects a one-word or single-sound answer (a
+/// one-kana drill step): nobody is going to say more, so waiting the usual 1.2 s only adds
+/// delay.
+pub(crate) const SHORT_ANSWER_END_SILENCE_MS: u32 = 700;
+
+/// How long the quiet that ends a turn is: the configured `end_silence_ms`, raised to a
+/// plugin's minimum (a learner needs time to think), but for a short expected answer
+/// (`short_answer`) lowered to [`SHORT_ANSWER_END_SILENCE_MS`], never past the configured one.
+fn end_silence_for(configured_ms: u32, plugin_min_ms: Option<u32>, short_answer: bool) -> u32 {
+    if short_answer {
+        configured_ms.min(SHORT_ANSWER_END_SILENCE_MS)
+    } else {
+        configured_ms.max(plugin_min_ms.unwrap_or(0))
+    }
 }
 
 /// Everything a transcription needs from the runtime, owned so it can move into a task.
@@ -1367,7 +1384,10 @@ impl Orchestrator {
         let budget = self.rt.cfg.proactive.daily_token_budget;
         let Some(runner) = self.rt.schedule_runner.clone() else {
             self.proactive.ask_finished();
-            (self.notifier)(&name, &format!("I could not run your \"{title}\" task here."));
+            (self.notifier)(
+                &name,
+                &format!("I could not run your \"{title}\" task here."),
+            );
             return;
         };
         if self.rt.schedules.tokens_today() >= budget {
@@ -1400,7 +1420,13 @@ impl Orchestrator {
     }
 
     /// An `ask` run ended: count its tokens, post the result, and say it when allowed.
-    async fn on_ask_done(&mut self, id: u64, title: String, own_time_quiet: bool, report: RunReport) {
+    async fn on_ask_done(
+        &mut self,
+        id: u64,
+        title: String,
+        own_time_quiet: bool,
+        report: RunReport,
+    ) {
         self.proactive.ask_finished();
         self.rt.schedules.add_tokens(report.tokens);
         let text = emily_agent::schedule::runner::report_text(&title, &report);
@@ -2007,13 +2033,10 @@ impl Orchestrator {
 
     fn capture_options(&self) -> CaptureOptions {
         let a = &self.rt.cfg.audio;
-        // A plugin may ask for longer pauses (a learner needs time to think); never shorter.
-        let end_silence_ms = a.end_silence_ms.max(
-            self.rt
-                .plugins
-                .listen_policy()
-                .min_end_silence_ms
-                .unwrap_or(0),
+        let end_silence_ms = end_silence_for(
+            a.end_silence_ms,
+            self.rt.plugins.listen_policy().min_end_silence_ms,
+            self.rt.plugins.expects_short_answer(),
         );
         CaptureOptions {
             device: Some(a.input_device.clone()).filter(|d| !d.trim().is_empty()),
@@ -2110,6 +2133,30 @@ impl Orchestrator {
     fn prewarm_models(&mut self) {
         self.rt.prewarm_models();
         self.prewarm_voice_gate();
+        self.warm_plugin_speech();
+    }
+
+    /// Have the lines a plugin says again and again (a drill's "Say it.") synthesised ahead of
+    /// time, or read from the cache folder, so they play at once. A conversation start asks
+    /// again; lines already ready cost nothing.
+    fn warm_plugin_speech(&self) {
+        let lines = self.rt.plugins.fixed_speech();
+        let Some(tts) = self.rt.tts.clone().filter(|_| !lines.is_empty()) else {
+            return;
+        };
+        if self.rt.cfg.tts.backend != emily_core::config::TtsBackend::Kokoro {
+            return;
+        }
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let (added, synthesised) = tts.warm_phrases_counted(&lines);
+            tracing::debug!(
+                added,
+                synthesised,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "plugin lines ready"
+            );
+        });
     }
 
     // ---- the "only my voice" gate -------------------------------------------------------------
@@ -3517,6 +3564,15 @@ fn take_back_if_asked(plugin: &dyn Plugin, flags: &TurnFlags) {
     }
 }
 
+/// `text` as the sentence-sized pieces the speech pipeline synthesises one after the other
+/// (the same cuts as a streamed reply; see [`SentenceChunker`]).
+fn speech_sentences(text: &str) -> Vec<String> {
+    let mut chunker = SentenceChunker::new();
+    let mut out = chunker.push(text);
+    out.extend(chunker.finish());
+    out
+}
+
 /// The task of a turn a plugin claimed. It looks like any assistant turn to the rest of the app
 /// (same speech queue, display, barge-in, cancel and follow-up) but never reaches the agent, so
 /// the exchange is not in its history: the plugin's note tells the model about it later.
@@ -3581,8 +3637,12 @@ async fn run_plugin_turn(ctx: PluginTurnCtx) {
         })
     };
     let speech = reply.speech.trim().to_owned();
-    if !speech.is_empty() {
-        sink.say(speech.clone()).await;
+    // Sentence by sentence, like an assistant reply: the first one plays while the rest is
+    // still being synthesised (one long chunk made the learner wait for all of it).
+    for sentence in speech_sentences(&speech) {
+        if !sink.say(sentence).await {
+            break;
+        }
     }
     sink.finish().await;
     if cancel.is_cancelled() {
@@ -6017,7 +6077,9 @@ mod tests {
         cfg.proactive.quiet_hours = "off".into();
         o.rt.cfg = Arc::new(cfg);
         let probe = Arc::new(FakeProbe(Mutex::new(crate::presence::Signals::default())));
-        o.proactive = proactive::Proactive::new(Arc::clone(&probe) as Arc<dyn crate::presence::PresenceProbe>);
+        o.proactive = proactive::Proactive::new(
+            Arc::clone(&probe) as Arc<dyn crate::presence::PresenceProbe>
+        );
         let disk = Arc::new(FakeDisk(
             Mutex::new(Some(100_000_000_000)),
             std::sync::atomic::AtomicUsize::new(0),
@@ -6059,7 +6121,12 @@ mod tests {
         assert!(speaking(&ui));
         assert!(matches!(o.machine.phase, Phase::Responding { .. }));
         // What Emily said is remembered for the model's next message.
-        assert!(o.rt.schedules.said_note().unwrap().contains("schedule \"brief\" (7)"));
+        assert!(
+            o.rt.schedules
+                .said_note()
+                .unwrap()
+                .contains("schedule \"brief\" (7)")
+        );
     }
 
     #[tokio::test]
@@ -6085,7 +6152,10 @@ mod tests {
         .await;
         let sent = lock(&posted).clone();
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].1.contains("I missed your \"brief\" schedule"), "{sent:?}");
+        assert!(
+            sent[0].1.contains("I missed your \"brief\" schedule"),
+            "{sent:?}"
+        );
         assert!(!speaking(&ui));
     }
 
@@ -6096,7 +6166,10 @@ mod tests {
             idle: Some(Duration::from_secs(3600)),
             ..Default::default()
         };
-        o.on_schedule_event(due(Payload::Say { text: "Brief.".into() })).await;
+        o.on_schedule_event(due(Payload::Say {
+            text: "Brief.".into(),
+        }))
+        .await;
         // The notification is posted at once; the speech waits.
         assert_eq!(lock(&posted).len(), 1);
         assert!(!speaking(&ui));
@@ -6104,7 +6177,10 @@ mod tests {
         o.poll_proactive().await;
         assert!(!speaking(&ui));
         // In a call: still waiting.
-        *lock(&probe.0) = crate::presence::Signals { mic_in_use: true, ..Default::default() };
+        *lock(&probe.0) = crate::presence::Signals {
+            mic_in_use: true,
+            ..Default::default()
+        };
         o.poll_proactive().await;
         assert!(!speaking(&ui));
         // Back.
@@ -6119,20 +6195,36 @@ mod tests {
     async fn nothing_unprompted_is_spoken_while_emily_is_off() {
         let (mut o, ui, posted, _probe, _disk) = proactive_orchestrator().await;
         o.machine.policy.assistant = AssistantMode::Off;
-        o.on_schedule_event(due(Payload::Say { text: "Brief.".into() })).await;
+        o.on_schedule_event(due(Payload::Say {
+            text: "Brief.".into(),
+        }))
+        .await;
         assert_eq!(lock(&posted).len(), 1, "the notification still comes");
         assert!(!speaking(&ui));
-        assert!(!o.proactive.is_waiting(), "and nothing waits to be said later");
+        assert!(
+            !o.proactive.is_waiting(),
+            "and nothing waits to be said later"
+        );
     }
 
     #[tokio::test]
     async fn an_ask_without_a_runner_says_so_and_never_hangs() {
         let (mut o, _ui, posted, _probe, _disk) = proactive_orchestrator().await;
         assert!(o.rt.schedule_runner.is_none());
-        o.on_schedule_event(due(Payload::Ask { prompt: "check mail".into() })).await;
-        assert!(lock(&posted)[0].1.contains("could not run your \"brief\" task"));
+        o.on_schedule_event(due(Payload::Ask {
+            prompt: "check mail".into(),
+        }))
+        .await;
+        assert!(
+            lock(&posted)[0]
+                .1
+                .contains("could not run your \"brief\" task")
+        );
         // The next one is not blocked by it.
-        o.on_schedule_event(due(Payload::Ask { prompt: "check mail".into() })).await;
+        o.on_schedule_event(due(Payload::Ask {
+            prompt: "check mail".into(),
+        }))
+        .await;
         assert_eq!(lock(&posted).len(), 2);
     }
 
@@ -6141,10 +6233,17 @@ mod tests {
         let (mut o, ui, posted, _probe, _disk) = proactive_orchestrator().await;
         let provider = crate::testkit::ScriptedProvider::text(&["Two new mails, one urgent."]);
         o.rt.schedule_runner = Some(Arc::new(
-            emily_agent::ScheduleRunner::new(&o.rt.cfg, provider, &emily_agent::ToolRegistry::new())
-                .unwrap(),
+            emily_agent::ScheduleRunner::new(
+                &o.rt.cfg,
+                provider,
+                &emily_agent::ToolRegistry::new(),
+            )
+            .unwrap(),
         ));
-        o.on_schedule_event(due(Payload::Ask { prompt: "check mail".into() })).await;
+        o.on_schedule_event(due(Payload::Ask {
+            prompt: "check mail".into(),
+        }))
+        .await;
         // Nothing is posted or said until the run ends.
         assert!(lock(&posted).is_empty());
         let msg = tokio::time::timeout(Duration::from_secs(5), o.msgs_rx.recv())
@@ -6164,15 +6263,22 @@ mod tests {
         let (mut o, ui, posted, _probe, _disk) = proactive_orchestrator().await;
         let provider = crate::testkit::ScriptedProvider::text(&["Should never run."]);
         o.rt.schedule_runner = Some(Arc::new(
-            emily_agent::ScheduleRunner::new(&o.rt.cfg, provider, &emily_agent::ToolRegistry::new())
-                .unwrap(),
+            emily_agent::ScheduleRunner::new(
+                &o.rt.cfg,
+                provider,
+                &emily_agent::ToolRegistry::new(),
+            )
+            .unwrap(),
         ));
         let mut cfg = (*o.rt.cfg).clone();
         cfg.proactive.daily_token_budget = 1000;
         o.rt.cfg = Arc::new(cfg);
         o.rt.schedules.add_tokens(1000);
         for _ in 0..3 {
-            o.on_schedule_event(due(Payload::Ask { prompt: "check mail".into() })).await;
+            o.on_schedule_event(due(Payload::Ask {
+                prompt: "check mail".into(),
+            }))
+            .await;
         }
         let sent = lock(&posted).clone();
         assert_eq!(sent.len(), 1, "told once: {sent:?}");
@@ -6210,15 +6316,33 @@ mod tests {
     async fn a_run_that_never_reports_is_reported_by_its_guard() {
         let (mut o, _ui, posted, _probe, _disk) = proactive_orchestrator().await;
         let (tx, mut rx) = unbounded_channel();
-        let guard = AskGuard { tx: tx.clone(), id: 3, title: "mail".into(), own_time_quiet: false, armed: true };
+        let guard = AskGuard {
+            tx: tx.clone(),
+            id: 3,
+            title: "mail".into(),
+            own_time_quiet: false,
+            armed: true,
+        };
         drop(guard);
-        let TaskMsg::AskDone { id, title, own_time_quiet, report } = rx.recv().await.unwrap() else {
+        let TaskMsg::AskDone {
+            id,
+            title,
+            own_time_quiet,
+            report,
+        } = rx.recv().await.unwrap()
+        else {
             panic!("a message");
         };
         assert_eq!((id, title.as_str()), (3, "mail"));
         assert!(matches!(report.outcome, emily_agent::RunOutcome::Failed(_)));
         // Finishing normally sends once, and the drop after it sends nothing more.
-        let guard = AskGuard { tx, id: 4, title: "x".into(), own_time_quiet: false, armed: true };
+        let guard = AskGuard {
+            tx,
+            id: 4,
+            title: "x".into(),
+            own_time_quiet: false,
+            armed: true,
+        };
         guard.finish(RunReport {
             text: "ok".into(),
             needs_ok: vec![],
@@ -6226,7 +6350,10 @@ mod tests {
             outcome: emily_agent::RunOutcome::Done,
             read_untrusted: false,
         });
-        assert!(matches!(rx.recv().await.unwrap(), TaskMsg::AskDone { id: 4, .. }));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            TaskMsg::AskDone { id: 4, .. }
+        ));
         assert!(rx.try_recv().is_err());
         // The failed run is told to the user, and the next ask may start.
         o.on_ask_done(id, title, own_time_quiet, report).await;
@@ -6240,19 +6367,27 @@ mod tests {
         let (mut o, ui, _posted, _probe, _disk) = proactive_orchestrator().await;
         // Quiet hours around now: any schedule due now is inside them.
         let now = chrono::Local::now().time().with_second(0).unwrap();
-        let (from, to) = (now - chrono::Duration::hours(1), now + chrono::Duration::hours(1));
+        let (from, to) = (
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+        );
         let mut cfg = (*o.rt.cfg).clone();
         cfg.proactive.quiet_hours = format!("{}-{}", from.format("%H:%M"), to.format("%H:%M"));
         o.rt.cfg = Arc::new(cfg);
         // Chosen by the user: speaks.
-        o.on_schedule_event(due(Payload::Say { text: "Chosen.".into() })).await;
+        o.on_schedule_event(due(Payload::Say {
+            text: "Chosen.".into(),
+        }))
+        .await;
         assert!(speaking(&ui));
         // Every 30 minutes: waits for the morning.
         let (mut o, ui, _posted, _probe, _disk) = proactive_orchestrator().await;
         let mut cfg = (*o.rt.cfg).clone();
         cfg.proactive.quiet_hours = format!("{}-{}", from.format("%H:%M"), to.format("%H:%M"));
         o.rt.cfg = Arc::new(cfg);
-        let ScheduleEvent::Due(mut every) = due(Payload::Say { text: "Poll.".into() }) else {
+        let ScheduleEvent::Due(mut every) = due(Payload::Say {
+            text: "Poll.".into(),
+        }) else {
             unreachable!()
         };
         every.frequent = true;
@@ -6284,14 +6419,23 @@ mod tests {
     #[tokio::test]
     async fn closing_posts_a_notification_for_a_task_that_never_ran() {
         let (mut o, _ui, posted, probe, _disk) = proactive_orchestrator().await;
-        *lock(&probe.0) = crate::presence::Signals { display_asleep: true, ..Default::default() };
-        o.on_schedule_event(due(Payload::Ask { prompt: "check mail".into() })).await;
+        *lock(&probe.0) = crate::presence::Signals {
+            display_asleep: true,
+            ..Default::default()
+        };
+        o.on_schedule_event(due(Payload::Ask {
+            prompt: "check mail".into(),
+        }))
+        .await;
         assert!(o.proactive.is_waiting());
         assert!(lock(&posted).is_empty());
         o.graceful_shutdown().await;
         let sent = lock(&posted).clone();
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].1.contains("did not run because I was closing"), "{sent:?}");
+        assert!(
+            sent[0].1.contains("did not run because I was closing"),
+            "{sent:?}"
+        );
     }
 
     #[tokio::test]
@@ -6334,7 +6478,10 @@ mod tests {
     #[tokio::test]
     async fn a_check_in_that_waits_too_long_becomes_a_notification() {
         let (mut o, ui, posted, probe, disk) = proactive_orchestrator().await;
-        *lock(&probe.0) = crate::presence::Signals { display_asleep: true, ..Default::default() };
+        *lock(&probe.0) = crate::presence::Signals {
+            display_asleep: true,
+            ..Default::default()
+        };
         *lock(&disk.0) = Some(5_000_000_000);
         o.poll_proactive().await;
         assert!(o.proactive.is_waiting() && !speaking(&ui));
@@ -6347,7 +6494,9 @@ mod tests {
             emily: proactive::EmilyState::Idle { silent_for: None },
         };
         let acts = o.proactive.poll(&env);
-        assert!(matches!(acts.as_slice(), [proactive::Act::Notify { checkin: Some(k), .. }] if k == "low_disk"));
+        assert!(
+            matches!(acts.as_slice(), [proactive::Act::Notify { checkin: Some(k), .. }] if k == "low_disk")
+        );
         assert!(lock(&posted).is_empty());
     }
 
@@ -6357,11 +6506,20 @@ mod tests {
         *lock(&disk.0) = Some(5_000_000_000);
         o.poll_proactive().await;
         o.step(Event::SpeechStarted, Instant::now()).await;
-        assert_eq!(o.rt.schedules.with_checkins(|s| s.kinds["low_disk"].ignored_streak), 0);
+        assert_eq!(
+            o.rt.schedules
+                .with_checkins(|s| s.kinds["low_disk"].ignored_streak),
+            0
+        );
         // Ignored: nobody spoke for ten minutes.
-        o.proactive.checkin_spoken("low_disk", Instant::now() - Duration::from_secs(11 * 60));
+        o.proactive
+            .checkin_spoken("low_disk", Instant::now() - Duration::from_secs(11 * 60));
         o.poll_proactive().await;
-        assert_eq!(o.rt.schedules.with_checkins(|s| s.kinds["low_disk"].ignored_streak), 1);
+        assert_eq!(
+            o.rt.schedules
+                .with_checkins(|s| s.kinds["low_disk"].ignored_streak),
+            1
+        );
     }
 
     #[tokio::test]
@@ -6697,6 +6855,101 @@ mod tests {
         assert!(finished, "the machine is told the turn is over");
     }
 
+    /// Answers with the same drill-like reply every time.
+    struct Talker(&'static str);
+    impl Plugin for Talker {
+        fn id(&self) -> &'static str {
+            "talker"
+        }
+        fn answer(&self, _turn: TurnInput) -> BoxFuture<'_, TurnReply> {
+            Box::pin(async move {
+                TurnReply {
+                    speech: self.0.to_owned(),
+                    ..TurnReply::default()
+                }
+            })
+        }
+    }
+
+    /// Says the same two lines every time, and asks for them to be ready.
+    struct Lines;
+    impl Plugin for Lines {
+        fn id(&self) -> &'static str {
+            "lines"
+        }
+        fn fixed_speech(&self) -> Vec<String> {
+            vec!["Say it.".into(), "Not quite.".into()]
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lines_a_plugin_repeats_are_synthesised_ahead_of_time() {
+        let (mut o, _ui) = orchestrator().await;
+        let inner = LenTts::new(None);
+        let cached = Arc::new(crate::phrases::CachedTts::new(inner.clone()));
+        o.rt.tts = Some(Arc::clone(&cached));
+        let mut cfg = (*o.rt.cfg).clone();
+        cfg.tts.backend = emily_core::config::TtsBackend::Kokoro;
+        o.rt.cfg = Arc::new(cfg);
+
+        // No plugin lines, nothing to do.
+        o.rt.plugins = Practice::set(None);
+        o.warm_plugin_speech();
+        assert_eq!(cached.len(), 0);
+
+        o.rt.plugins = Arc::new(PluginSet::new(vec![Arc::new(Lines)]));
+        o.warm_plugin_speech();
+        for _ in 0..200 {
+            if cached.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(cached.cached("Say it.").is_some());
+        assert!(cached.cached("Not quite.").is_some());
+        let spoken = lock(&inner.calls).len();
+        // Speaking them now does not reach the voice again.
+        use emily_tts::TextToSpeech as _;
+        cached.synthesize("Say it.").unwrap();
+        assert_eq!(lock(&inner.calls).len(), spoken);
+    }
+
+    #[test]
+    fn a_drill_reply_is_cut_into_sentences_and_nothing_is_lost() {
+        assert_eq!(
+            speech_sentences("Not quite. It's 「あ」. Say it."),
+            ["Not quite.", "It's 「あ」.", "Say it."]
+        );
+        assert_eq!(speech_sentences("Say 「あ」."), ["Say 「あ」."]);
+        assert_eq!(speech_sentences("Okay"), ["Okay"]);
+        assert!(speech_sentences("  ").is_empty());
+        assert_eq!(
+            speech_sentences("I heard 「か」. Close: 「が」. Say 「が」."),
+            ["I heard 「か」.", "Close: 「が」.", "Say 「が」."]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claimed_turn_speaks_each_sentence_on_its_own_in_order() {
+        let (out, tts) = (FakeOut::new(), LenTts::new(None));
+        let mut t = plugin_turn(
+            Practice {
+                policy: None,
+                hang: false,
+                taken_back: Arc::default(),
+            },
+            Arc::clone(&tts),
+            Arc::clone(&out),
+        );
+        t.ctx.plugin = Arc::new(Talker("Not quite. It's 「あ」. Say it."));
+        run_plugin_turn(t.ctx).await;
+        assert_eq!(*lock(&tts.calls), ["Not quite.", "It's 「あ」.", "Say it."]);
+        assert!(t.ui.events().iter().any(|e| matches!(
+            e,
+            UiEvent::LastExchange { assistant, .. } if assistant == "Not quite. It's 「あ」. Say it."
+        )));
+    }
+
     #[tokio::test]
     async fn a_claimed_turn_can_be_cancelled_before_it_answers() {
         let (out, tts) = (FakeOut::new(), LenTts::new(None));
@@ -6884,6 +7137,51 @@ mod tests {
                 vocabulary: Vec::new(),
             }));
             assert_eq!(o.capture_options().end_silence, Duration::from_millis(want));
+        }
+    }
+
+    #[test]
+    fn a_short_expected_answer_ends_the_turn_sooner_than_any_other() {
+        // Usual: the configured pause, raised to the plugin's minimum.
+        assert_eq!(end_silence_for(1200, None, false), 1200);
+        assert_eq!(end_silence_for(1200, Some(2000), false), 2000);
+        assert_eq!(end_silence_for(1200, Some(100), false), 1200);
+        // One kana: short, whatever the plugin's minimum, but never longer than configured.
+        assert_eq!(end_silence_for(1200, Some(1200), true), 700);
+        assert_eq!(end_silence_for(1200, None, true), 700);
+        assert_eq!(end_silence_for(500, Some(1200), true), 500);
+    }
+
+    /// Asks for long pauses, and says whether the next answer is one kana.
+    struct OneKana(bool);
+    impl Plugin for OneKana {
+        fn id(&self) -> &'static str {
+            "one_kana"
+        }
+        fn listen_policy(&self) -> Option<ListenPolicy> {
+            Some(ListenPolicy {
+                min_end_silence_ms: Some(1200),
+                ..ListenPolicy::default()
+            })
+        }
+        fn expects_short_answer(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn the_capture_uses_the_short_pause_only_for_a_single_kana_step() {
+        let (mut o, _ui) = orchestrator().await;
+        let configured = o.rt.cfg.audio.end_silence_ms;
+        for (short, want) in [
+            (false, configured.max(1200)),
+            (true, configured.min(SHORT_ANSWER_END_SILENCE_MS)),
+        ] {
+            o.rt.plugins = Arc::new(PluginSet::new(vec![Arc::new(OneKana(short))]));
+            assert_eq!(
+                o.capture_options().end_silence,
+                Duration::from_millis(u64::from(want))
+            );
         }
     }
 

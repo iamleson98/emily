@@ -423,6 +423,72 @@ pub(crate) fn size_text(bytes: usize) -> String {
     }
 }
 
+/// Whether the call was cut off inside `content` and only what arrived was kept
+/// ([`emily_llm::PARTIAL_KEY`]).
+pub(crate) fn is_partial(input: &Value) -> bool {
+    input
+        .get(emily_llm::PARTIAL_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The whole lines of a cut-off `content`: everything up to and including the last line break
+/// (the last line is probably cut in the middle, so it is dropped). `None` when no line arrived
+/// whole.
+fn whole_lines(content: &str) -> Option<&str> {
+    let end = content.rfind('\n')? + 1;
+    Some(&content[..end])
+}
+
+/// The line `kept` ends with, cut to a short length, so the model can see where to go on.
+fn last_line_of(kept: &str) -> String {
+    let line = kept.trim_end().rsplit('\n').next().unwrap_or("").trim();
+    let mut shown: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 {
+        shown.push_str("...");
+    }
+    shown
+}
+
+/// The result of a cut-off write that saved `kept`: what is in the file, that it is NOT finished,
+/// and where it stops. The agent adds how to go on (it depends on the tools the model has).
+/// `lead` and `place` frame the count: "Wrote x.py with only" ... "" or "Appended only" ... " to x.py".
+fn incomplete_note(lead: &str, place: &str, kept: &str) -> String {
+    format!(
+        "INCOMPLETE: your call was cut off by the output limit. {lead} the first {} lines \
+         ({} bytes){place}; the rest was lost, so the file is NOT finished. Its last saved line \
+         is: {}",
+        kept.lines().count(),
+        kept.len(),
+        last_line_of(kept)
+    )
+}
+
+/// Where the kept part of a cut-off write goes when the file it was meant for already exists:
+/// `dir/name.ext` becomes `dir/name.partial.ext` (`name` becomes `name.partial`). The good file
+/// is never replaced by half of its successor.
+pub(crate) fn partial_sibling(rel: &str) -> String {
+    let rel = rel.trim();
+    let (dir, name) = rel.rsplit_once('/').map_or(("", rel), |(d, n)| (d, n));
+    let name = match name.rfind('.') {
+        Some(i) if i > 0 => format!("{}.partial{}", &name[..i], &name[i..]),
+        _ => format!("{name}.partial"),
+    };
+    if dir.is_empty() {
+        name
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// What a cut-off call that cannot be kept says.
+fn nothing_kept(tool: &str, why: &str) -> AgentError {
+    AgentError::tool(format!(
+        "Your {tool} call was cut off by the output limit and {why}, so nothing was written. Do \
+         not retry the same large call; write smaller pieces."
+    ))
+}
+
 /// Writes (creates or overwrites) a text file in the workspace; with [`FileOps`] also under the
 /// home folder, after the user confirmed.
 pub struct WriteFile(pub(crate) Option<FileOps>);
@@ -488,6 +554,15 @@ impl Tool for WriteFile {
             .and_then(Value::as_str)
             .ok_or_else(|| AgentError::tool("missing required string argument `content`"))?
             .to_owned();
+        let partial = is_partial(&input);
+        // A cut-off call keeps whole lines only.
+        let content = if partial {
+            whole_lines(&content)
+                .ok_or_else(|| nothing_kept("write_file", "not one whole line had arrived"))?
+                .to_owned()
+        } else {
+            content
+        };
         if content.len() > MAX_WRITE_BYTES {
             return Err(AgentError::tool(format!(
                 "content is too large ({} bytes, limit {MAX_WRITE_BYTES})",
@@ -499,10 +574,25 @@ impl Tool for WriteFile {
         if !target.direct
             && let Some(ops) = ops
         {
+            if partial {
+                // The user is asked about the whole file; half of it must not be offered.
+                return Err(nothing_kept(
+                    "write_file",
+                    "the path is outside the workspace",
+                ));
+            }
             return ops.write_outside(ctx, target.full, content).await;
+        }
+        // Half a file never replaces a whole one: the kept lines go next to it.
+        let mut target = target;
+        let mut original = None;
+        if partial && target.full.symlink_metadata().is_ok() {
+            original = Some(display_rel(&ctx.workspace, &target.full));
+            target = file_write::write_target(ops, ctx, &partial_sibling(rel))?;
         }
         let shown = display_rel(&ctx.workspace, &target.full);
         let len = content.len();
+        let kept = partial.then(|| content.clone());
         let written = file_write::write_bytes(
             ops,
             &target.full,
@@ -512,14 +602,27 @@ impl Tool for WriteFile {
             true,
         )
         .await?;
-        Ok(format!(
-            "{} {shown} ({len} bytes)",
-            if written.existed {
-                "Overwrote"
-            } else {
-                "Wrote"
-            },
-        ))
+        let verb = if written.existed {
+            "Overwrote"
+        } else {
+            "Wrote"
+        };
+        if let (Some(kept), Some(original)) = (&kept, &original) {
+            return Ok(format!(
+                "{}\n{original} already existed and was left untouched. To finish: append the \
+                 rest to {shown} (append the lines after the last saved one), then replace \
+                 {original} with it.",
+                incomplete_note(&format!("Saved {shown} with only"), "", kept)
+            ));
+        }
+        if let Some(kept) = kept {
+            return Ok(incomplete_note(
+                &format!("{verb} {shown} with only"),
+                "",
+                &kept,
+            ));
+        }
+        Ok(format!("{verb} {shown} ({len} bytes)"))
     }
 }
 
@@ -575,6 +678,14 @@ impl Tool for AppendFile {
             .and_then(Value::as_str)
             .ok_or_else(|| AgentError::tool("missing required string argument `content`"))?
             .to_owned();
+        let partial = is_partial(&input);
+        let content = if partial {
+            whole_lines(&content)
+                .ok_or_else(|| nothing_kept("append_file", "not one whole line had arrived"))?
+                .to_owned()
+        } else {
+            content
+        };
         let target = resolve_for_write(&ctx.workspace, rel)?;
         let workspace = ctx.workspace.clone();
         let _guard = APPEND_LOCK.lock().await;
@@ -592,10 +703,17 @@ impl Tool for AppendFile {
             }
             bytes.extend_from_slice(content.as_bytes());
             write_atomic(&target, &bytes)?;
+            let shown = display_rel(&workspace, &target);
+            if partial {
+                return Ok(format!(
+                    "{} The file is now {} bytes.",
+                    incomplete_note("Appended only", &format!(" to {shown}"), &content),
+                    bytes.len()
+                ));
+            }
             Ok::<_, AgentError>(format!(
-                "Appended {} bytes to {} (now {} bytes)",
+                "Appended {} bytes to {shown} (now {} bytes)",
                 content.len(),
-                display_rel(&workspace, &target),
                 bytes.len()
             ))
         })
@@ -995,6 +1113,128 @@ mod tests {
         assert!(resolve_for_write(&ws, "dir_link/deep/new.txt").is_err());
         assert!(resolve_for_write(&ws, "file_link").is_err());
         assert!(resolve_for_write(&ws, "dangling").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_write_keeps_whole_lines_and_says_it_is_incomplete() {
+        let tmp = TempDir::new("cutwrite");
+        let ws = tmp.path().join("ws");
+        let c = ctx(&ws);
+        let out = WriteFile(None)
+            .call(
+                json!({"path": "src/big.py", "content": "a = 1\nb = 2\nc = [3, 4", "__partial": true}),
+                &c,
+            )
+            .await
+            .unwrap();
+        // Only the whole lines are on disk; the cut line is not.
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/big.py")).unwrap(),
+            "a = 1\nb = 2\n"
+        );
+        assert!(out.starts_with("INCOMPLETE:"), "{out}");
+        assert!(out.contains("first 2 lines (12 bytes)"), "{out}");
+        assert!(out.contains("NOT finished"), "{out}");
+        assert!(out.ends_with("Its last saved line is: b = 2"), "{out}");
+        // A whole call is unchanged.
+        let ok = WriteFile(None)
+            .call(json!({"path": "src/big.py", "content": "a = 1\n"}), &c)
+            .await
+            .unwrap();
+        assert!(
+            !ok.contains("INCOMPLETE") && ok.starts_with("Overwrote"),
+            "{ok}"
+        );
+        // Not even one whole line: nothing is written, and it says so.
+        let e = WriteFile(None)
+            .call(
+                json!({"path": "none.py", "content": "import o", "__partial": true}),
+                &c,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("nothing was written"), "{e}");
+        assert!(!ws.join("none.py").exists());
+    }
+
+    #[test]
+    fn the_partial_sibling_keeps_the_directory_and_extension() {
+        assert_eq!(partial_sibling("big.py"), "big.partial.py");
+        assert_eq!(partial_sibling("src/a.b.rs"), "src/a.b.partial.rs");
+        assert_eq!(partial_sibling("Makefile"), "Makefile.partial");
+        assert_eq!(partial_sibling("d/.env"), "d/.env.partial");
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_write_over_an_existing_file_leaves_it_alone() {
+        let tmp = TempDir::new("cutexisting");
+        let ws = tmp.path().join("ws");
+        let c = ctx(&ws);
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/big.py"), "good = 1\n").unwrap();
+        let out = WriteFile(None)
+            .call(
+                json!({"path": "src/big.py", "content": "a = 1\nb = 2\nc = [", "__partial": true}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/big.py")).unwrap(),
+            "good = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/big.partial.py")).unwrap(),
+            "a = 1\nb = 2\n"
+        );
+        assert!(out.starts_with("INCOMPLETE:"), "{out}");
+        assert!(
+            out.contains("Saved src/big.partial.py with only the first 2 lines"),
+            "{out}"
+        );
+        assert!(
+            out.contains("src/big.py already existed and was left untouched"),
+            "{out}"
+        );
+        assert!(
+            out.contains("append the rest to src/big.partial.py"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_append_adds_whole_lines_only() {
+        let tmp = TempDir::new("cutappend");
+        let ws = tmp.path().join("ws");
+        let c = ctx(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("log.txt"), "one\n").unwrap();
+        let out = AppendFile
+            .call(
+                json!({"path": "log.txt", "content": "two\nthree\nfo", "__partial": true}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.join("log.txt")).unwrap(),
+            "one\ntwo\nthree\n"
+        );
+        assert!(out.starts_with("INCOMPLETE:"), "{out}");
+        assert!(
+            out.contains("Appended only the first 2 lines (10 bytes) to log.txt"),
+            "{out}"
+        );
+        assert!(out.contains("The file is now 14 bytes."), "{out}");
+        assert!(out.contains("Its last saved line is: three"), "{out}");
+    }
+
+    #[test]
+    fn the_last_saved_line_is_shown_short() {
+        let long = format!("{}\n", "x".repeat(200));
+        let note = incomplete_note("Wrote f with only", "", &long);
+        assert!(note.ends_with(&format!("{}...", "x".repeat(80))), "{note}");
     }
 
     #[tokio::test]

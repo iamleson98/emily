@@ -1628,6 +1628,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cut_off_write_outside_the_workspace_is_refused_not_staged() {
+        use super::super::files::WriteFile;
+        let f = fixture();
+        let w = WriteFile(Some(f.ops.clone()));
+        let input = json!({"path": "~/Desktop/half.txt", "content": "a\nb\nc", "__partial": true});
+        let e = w
+            .call(input, &ctx(&f, 1, "write it"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("outside the workspace") && e.contains("nothing was written"),
+            "{e}"
+        );
+        assert!(!f.home.join("Desktop/half.txt").exists());
+        // Nothing was staged for a yes either.
+        assert!(!matches!(say(&f, 2, "yes").await, Resolution::Ran(_)));
+    }
+
+    #[tokio::test]
     async fn write_file_outside_is_staged_and_backs_up() {
         use super::super::files::WriteFile;
         let f = fixture();

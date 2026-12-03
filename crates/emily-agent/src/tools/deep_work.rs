@@ -82,6 +82,9 @@ struct Written {
     names: Vec<String>,
     /// Canonical paths of the files this run wrote.
     paths: HashSet<PathBuf>,
+    /// Files whose last write was cut off by the output limit and not continued since: only
+    /// part of each is there.
+    partial: Vec<String>,
 }
 
 impl WrittenFiles {
@@ -101,6 +104,20 @@ impl WrittenFiles {
         }
         w.names.push(path.to_owned());
         true
+    }
+
+    /// A write of `path` kept only part of what was meant (`cut`), or a later write finished it.
+    fn set_partial(&self, path: &str, cut: bool) {
+        let mut w = self.lock();
+        w.partial.retain(|p| p != path);
+        if cut {
+            w.partial.push(path.to_owned());
+        }
+    }
+
+    /// Files whose last write was cut off and never continued.
+    fn partial(&self) -> Vec<String> {
+        self.lock().partial.clone()
     }
 
     /// Whether this run wrote the file at canonical path `full`.
@@ -165,11 +182,28 @@ impl Tool for Recording {
         }
     }
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, AgentError> {
+        // A cut-off write over an existing file goes to a sibling (see `partial_sibling`); that
+        // is the file this run wrote.
+        let sibling = (self.inner.spec().name == "write_file" && super::files::is_partial(&input))
+            .then(|| input.get("path").and_then(Value::as_str))
+            .flatten()
+            .filter(|p| resolve_existing(&self.workspace, p.trim()).is_ok())
+            .map(super::files::partial_sibling);
         let out = self.inner.call(input.clone(), ctx).await?;
-        if let Some(path) = input.get("path").and_then(Value::as_str) {
+        if let Some(path) = sibling
+            .as_deref()
+            .or_else(|| input.get("path").and_then(Value::as_str))
+        {
             let path = path.trim();
             let full = resolve_existing(&self.workspace, path).ok();
             self.checks.note_write(path);
+            if matches!(
+                self.inner.spec().name.as_str(),
+                "write_file" | "append_file"
+            ) {
+                self.written
+                    .set_partial(path, super::files::is_partial(&input));
+            }
             if self.written.record(path, full) {
                 let name = path.rsplit('/').next().unwrap_or(path);
                 ctx.report_progress("deep_work", format!("Wrote {name}"));
@@ -297,7 +331,7 @@ fn resume_note(last: Option<&FinishedJob>, title: &str) -> Option<String> {
         last.files.join(", ")
     };
     Some(format!(
-        "RESUMING an unfinished job (\"{}\"). The earlier run stopped early (time limit or error). Files it \
+        "RESUMING an unfinished job (\"{}\"). The earlier run stopped early (time limit, no steps left, or an error). Files it \
          wrote in the workspace: {files}. Its last note: {}\nStart by reading those files with \
          read_file, then finish what is missing; do not rewrite what is already good.\n\n",
         last.title, last.summary
@@ -319,6 +353,79 @@ fn clean_title(raw: &str) -> String {
         title.to_owned()
     }
 }
+
+/// What the model said about its own progress, flattened and cut to a spoken length. A long
+/// text keeps its END: a closing "what's left" is what matters, not how it began.
+fn clip_note(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let total = flat.chars().count();
+    if total <= MAX_NOTE_CHARS {
+        return flat;
+    }
+    let tail: String = flat.chars().skip(total - MAX_NOTE_CHARS).collect();
+    format!("...{tail}")
+}
+
+/// Whether a model's closing words say that part of the work is still to do. The LAST sign
+/// wins: "nothing left to fix. Left: the tests" says something is left, and "left: the tests.
+/// Done now, nothing left" says nothing is.
+fn says_something_is_left(text: &str) -> bool {
+    let t = text.to_lowercase();
+    let none_words = [
+        "nothing left",
+        "nothing is left",
+        "nothing remains",
+        "nothing remaining",
+        "nothing else",
+        "nothing more",
+        "no work left",
+    ];
+    let none: Vec<(usize, usize)> = none_words
+        .iter()
+        .flat_map(|w| t.match_indices(w).map(|(at, m)| (at, at + m.len())))
+        .collect();
+    let left_words = [
+        "left to do",
+        "what's left",
+        "what is left",
+        "still left",
+        "remaining",
+        "remains",
+        "not finished",
+        "unfinished",
+        "not done",
+        "not complete",
+        "incomplete",
+        "still need",
+        "yet to",
+        "not yet",
+        "ran out",
+        "couldn't finish",
+        "could not finish",
+        "didn't get to",
+        "did not get to",
+        "pending",
+        "missing",
+        "unable to",
+        "todo",
+        "left:",
+    ];
+    // A sign inside a "nothing left" phrase ("nothing left to do") is part of that phrase.
+    let last_left = left_words
+        .iter()
+        .flat_map(|w| t.match_indices(w).map(|(at, _)| at))
+        .filter(|at| !none.iter().any(|(from, to)| (*from..*to).contains(at)))
+        .max();
+    let last_none = none.iter().map(|(from, _)| *from).max();
+    match (last_left, last_none) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(l), Some(n)) => l > n,
+    }
+}
+
+/// The longest model note put into an unfinished job's summary.
+const MAX_NOTE_CHARS: usize = 600;
 
 /// "a.py", "a.py and b.md", "a, b, and c", "a, b, c, d, e, and 2 more files".
 fn describe_files(files: &[String]) -> String {
@@ -571,6 +678,63 @@ impl Worker {
                     None,
                 )
             }
+            // Every round was used. Code cannot tell a clean finish on the last round from a real
+            // overrun, so it states the limit, passes on what the model said (asked, on the last
+            // step, for what is done and what is left), and only calls the job unfinished when
+            // the model itself says something is left. A half-written file is caught later.
+            Some(Ok(LoopEnd::Completed {
+                text,
+                final_text,
+                exhausted: true,
+                ..
+            })) => {
+                tracing::warn!(files = files.len(), "deep_work used all its rounds");
+                // The last round's words when there are any; the unclipped text is what is
+                // searched, the clipped tail is what is shown.
+                let closing = if final_text.trim().is_empty() {
+                    &text
+                } else {
+                    &final_text
+                };
+                let said = clip_note(closing);
+                let wrote = if files.is_empty() {
+                    "I wrote no files.".to_owned()
+                } else {
+                    format!("What I wrote: {}.", describe_files(&files))
+                };
+                if said.is_empty() && files.is_empty() {
+                    (
+                        JobOutcome::Unfinished,
+                        format!("I hit the {MAX_ROUNDS}-step limit without writing any files."),
+                        None,
+                    )
+                } else if said.is_empty() {
+                    // Files, and no closing words: nothing says the work is done.
+                    (
+                        JobOutcome::Unfinished,
+                        format!(
+                            "I hit the {MAX_ROUNDS}-step limit. {wrote} The model gave no closing \
+                             words, so I cannot tell what is left."
+                        ),
+                        None,
+                    )
+                } else if says_something_is_left(closing) {
+                    (
+                        JobOutcome::Unfinished,
+                        format!(
+                            "I hit the {MAX_ROUNDS}-step limit. {wrote} What I report done and \
+                             what's left, in its words: {said}"
+                        ),
+                        None,
+                    )
+                } else {
+                    (
+                        JobOutcome::Done,
+                        format!("{said} (I hit the {MAX_ROUNDS}-step limit on this run.)"),
+                        None,
+                    )
+                }
+            }
             Some(Ok(LoopEnd::Completed { text, .. })) if !text.trim().is_empty() => {
                 (JobOutcome::Done, text.clone(), Some(text))
             }
@@ -650,6 +814,37 @@ async fn run_job(
             &task, budget, &sub_ctx, &written, &checks, &reporter, effort,
         )
         .await;
+    // A file whose last write was cut off and never continued is not finished, whatever the
+    // model says.
+    let cut = written.partial();
+    let (outcome, summary, model_text) = if cut.is_empty() {
+        (outcome, summary, model_text)
+    } else if outcome == JobOutcome::Done {
+        let files = written.list();
+        (
+            JobOutcome::Unfinished,
+            synthesize_summary(
+                &files,
+                &format!(
+                    ", but {} was cut off while it was being written and never finished, so it \
+                     is incomplete.",
+                    describe_files(&cut)
+                ),
+            ),
+            None,
+        )
+    } else if outcome == JobOutcome::Unfinished {
+        (
+            outcome,
+            format!(
+                "{summary} Note: {} was cut off while it was being written and is incomplete.",
+                describe_files(&cut)
+            ),
+            None,
+        )
+    } else {
+        (outcome, summary, model_text)
+    };
     // The last line is made here, from what really ran: the model cannot write or change it,
     // and its words about the code only stand next to a passing check.
     let state = checks.state();
@@ -1603,10 +1798,18 @@ mod tests {
             &test_ctx(&tmp.path().join("ws")),
         )
         .await;
-        // The final round's tool call is ignored; the summary comes from the files.
+        // The final round's tool call is ignored. The model gave no closing words, so nothing
+        // says the work is done: unfinished, and the summary says what could not be told.
+        assert_eq!(job.outcome, JobOutcome::Unfinished, "{}", job.summary);
         assert!(
             job.summary
-                .starts_with("I created f0.txt, f1.txt, f2.txt, f3.txt, f4.txt, and "),
+                .contains("What I wrote: f0.txt, f1.txt, f2.txt, f3.txt, f4.txt, and "),
+            "{}",
+            job.summary
+        );
+        assert!(
+            job.summary.contains("I hit the 40-step limit")
+                && job.summary.contains("cannot tell what is left"),
             "{}",
             job.summary
         );
@@ -1626,6 +1829,213 @@ mod tests {
         assert!(
             reqs.iter()
                 .all(|r| r.tools.iter().all(|t| t.name != "open_file"))
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_rounds_is_unfinished_and_carries_the_models_account() {
+        let tmp = TempDir::new("deepwork4b");
+        let provider = ScriptedProvider::new(|n, req| {
+            if req.tool_choice == emily_llm::ToolChoice::None {
+                Reply::ok(vec![
+                    StreamEvent::TextDelta("Done: chapters 1-3. Left: chapter 4.".into()),
+                    done(StopReason::EndTurn),
+                ])
+            } else {
+                write_call(&format!("w{n}"), &format!("f{n}.txt"))
+            }
+        });
+        let (tool, jobs) = tool(provider.clone());
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "long", "title": "long"}),
+            &test_ctx(&tmp.path().join("ws")),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Unfinished, "{}", job.summary);
+        assert!(
+            job.summary.contains(
+                "I hit the 40-step limit. What I wrote: f0.txt, f1.txt, f2.txt, f3.txt, f4.txt, and 34 more files. What I report done and what's left, in its words: Done: chapters 1-3. Left: chapter 4."
+            ),
+            "{}",
+            job.summary
+        );
+        // The last request told the model that no tools were left.
+        let reqs = provider.requests();
+        let last = reqs.last().unwrap();
+        assert!(last.messages.last().is_some_and(|m| {
+            m.content.iter().any(|p| {
+                matches!(p, emily_llm::ContentPart::Text { text } if text.contains("last step"))
+            })
+        }));
+        // A rerun with the same title resumes from this summary.
+        let note = resume_note(Some(&job), "long").expect("resumable");
+        assert!(note.contains("Left: chapter 4."), "{note}");
+    }
+
+    fn cut_write(id: &str, tool: &str, path: &str) -> Reply {
+        Reply::ok(vec![
+            StreamEvent::ToolCall {
+                id: id.into(),
+                name: tool.into(),
+                input: json!({"path": path, "content": "a = 1\nb = 2\nc = [", "__partial": true}),
+            },
+            done(StopReason::ToolUse),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_file_left_half_written_is_never_reported_as_done() {
+        let tmp = TempDir::new("deepwork-cut");
+        let ws = tmp.path().join("ws");
+        let provider = ScriptedProvider::sequence(vec![
+            cut_write("w1", "write_file", "big.py"),
+            text_reply("All done, the program is complete."),
+        ]);
+        let (tool, jobs) = tool(provider);
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "write it", "title": "big"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Unfinished, "{}", job.summary);
+        assert!(
+            job.summary.contains("big.py was cut off") && job.summary.contains("incomplete"),
+            "{}",
+            job.summary
+        );
+        assert!(
+            !job.summary.contains("program is complete"),
+            "{}",
+            job.summary
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("big.py")).unwrap(),
+            "a = 1\nb = 2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn continuing_a_cut_off_file_with_append_file_finishes_it() {
+        let tmp = TempDir::new("deepwork-cut2");
+        let ws = tmp.path().join("ws");
+        let provider = ScriptedProvider::sequence(vec![
+            cut_write("w1", "write_file", "big.py"),
+            Reply::ok(vec![
+                StreamEvent::ToolCall {
+                    id: "a1".into(),
+                    name: "append_file".into(),
+                    input: json!({"path": "big.py", "content": "c = [1]\n"}),
+                },
+                done(StopReason::ToolUse),
+            ]),
+            text_reply("Wrote the program."),
+        ]);
+        let (tool, jobs) = tool(provider.clone());
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "write it", "title": "big"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Done, "{}", job.summary);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("big.py")).unwrap(),
+            "a = 1\nb = 2\nc = [1]\n"
+        );
+        // The model was told, in the first result, to go on with append_file.
+        let second = &provider.requests()[1];
+        let told = second.messages.iter().flat_map(|m| &m.content).any(|p| {
+            matches!(p, emily_llm::ContentPart::ToolResult { content, .. }
+                if content.starts_with("INCOMPLETE:") && content.contains("Continue with append_file"))
+        });
+        assert!(told);
+    }
+
+    #[tokio::test]
+    async fn a_last_round_that_says_all_is_done_is_done_with_a_note() {
+        let tmp = TempDir::new("deepwork4c");
+        let provider = ScriptedProvider::new(|n, req| {
+            if req.tool_choice == emily_llm::ToolChoice::None {
+                text_reply("Everything is written; nothing left to do.")
+            } else {
+                write_call(&format!("w{n}"), &format!("f{n}.txt"))
+            }
+        });
+        let (tool, jobs) = tool(provider);
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "long", "title": "long"}),
+            &test_ctx(&tmp.path().join("ws")),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Done, "{}", job.summary);
+        assert!(
+            job.summary.contains("I hit the 40-step limit"),
+            "{}",
+            job.summary
+        );
+        assert!(says_something_is_left("What's left: the tests."));
+        assert!(says_something_is_left("I ran out of steps."));
+        assert!(!says_something_is_left("All done, nothing left."));
+        assert!(!says_something_is_left(
+            "Everything is done; nothing left to do."
+        ));
+        // The last sign wins.
+        assert!(says_something_is_left(
+            "Nothing left to fix. Left: the tests."
+        ));
+        assert!(!says_something_is_left(
+            "Left: the tests. I did them; nothing left."
+        ));
+        for w in [
+            "I didn't get to the tests.",
+            "Tests are pending.",
+            "One file is missing.",
+            "I was unable to build it.",
+            "Not yet tested.",
+        ] {
+            assert!(says_something_is_left(w), "{w}");
+        }
+        assert!(!says_something_is_left("I wrote the report."));
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_rewrite_of_an_existing_file_goes_to_a_sibling_and_finishing_it_is_done() {
+        let tmp = TempDir::new("deepwork-sibling");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("big.py"), "good = 1\n").unwrap();
+        let provider = ScriptedProvider::sequence(vec![
+            cut_write("w1", "write_file", "big.py"),
+            text_reply("All done, the program is complete."),
+        ]);
+        let (tool, jobs) = tool(provider);
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "rewrite it", "title": "big"}),
+            &test_ctx(&ws),
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(ws.join("big.py")).unwrap(),
+            "good = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("big.partial.py")).unwrap(),
+            "a = 1\nb = 2\n"
+        );
+        assert_eq!(job.outcome, JobOutcome::Unfinished, "{}", job.summary);
+        assert!(
+            job.summary.contains("big.partial.py was cut off"),
+            "{}",
+            job.summary
         );
     }
 
@@ -2312,5 +2722,40 @@ mod tests {
         assert_eq!(job.outcome, JobOutcome::Cancelled);
         assert_eq!(job.files, ["a.py"]);
         assert!(ws.join("a.py").exists());
+    }
+
+    #[test]
+    fn a_long_note_keeps_its_end() {
+        let long = format!("{} Left: chapter 4.", "Done a thing. ".repeat(200));
+        let clipped = clip_note(&long);
+        assert!(clipped.starts_with("...") && clipped.ends_with("Left: chapter 4."));
+        assert!(clipped.chars().count() <= MAX_NOTE_CHARS + 3);
+        assert_eq!(clip_note("short  note"), "short note");
+    }
+
+    #[tokio::test]
+    async fn a_left_over_at_the_end_of_a_long_closing_text_is_not_lost() {
+        let tmp = TempDir::new("deepwork-tail");
+        let closing = format!(
+            "{} Left: chapter 4.",
+            "I wrote the first chapters. ".repeat(60)
+        );
+        let provider = ScriptedProvider::new(move |n, req| {
+            if req.tool_choice == emily_llm::ToolChoice::None {
+                text_reply(&closing)
+            } else {
+                write_call(&format!("w{n}"), &format!("f{n}.txt"))
+            }
+        });
+        let (tool, jobs) = tool(provider);
+        let job = run_to_end(
+            &tool,
+            &jobs,
+            json!({"task": "long", "title": "long"}),
+            &test_ctx(&tmp.path().join("ws")),
+        )
+        .await;
+        assert_eq!(job.outcome, JobOutcome::Unfinished, "{}", job.summary);
+        assert!(job.summary.ends_with("Left: chapter 4."), "{}", job.summary);
     }
 }

@@ -220,6 +220,27 @@ pub(crate) fn pick_language(
         .map(|(code, _)| code.clone())
 }
 
+/// Clips up to this long fit one 30 s whisper window, so the encoder output left in the state
+/// after a decode is the whole clip's (a longer clip is encoded window by window and only the
+/// last one stays).
+pub(crate) const ONE_WINDOW_SECS: f32 = 29.0;
+
+/// The decoder's score for each language from the logits of its first step: language `id` is
+/// the token `first_lang_token + id`. Scores are raw logits (higher is likelier), which is all
+/// [`pick_language`] needs to rank them. `None` when the logits do not cover every language
+/// (a model without language tokens) or hold no finite score.
+pub(crate) fn language_scores(
+    logits: &[f32],
+    first_lang_token: usize,
+    n_langs: usize,
+) -> Option<Vec<f32>> {
+    let scores = logits.get(first_lang_token..first_lang_token.checked_add(n_langs)?)?;
+    scores
+        .iter()
+        .any(|s| s.is_finite())
+        .then(|| scores.to_vec())
+}
+
 /// Below this confidence the primary-language decode is double-checked by language detection.
 pub(crate) const SECOND_OPINION_BELOW: f32 = 0.55;
 
@@ -385,6 +406,40 @@ mod tests {
         assert!(!is_prompt_echo("", prev, 0.1));
         // Word boundaries: "can" is not inside "scan".
         assert!(!is_prompt_echo("can", Some("scan it"), 0.5));
+    }
+
+    #[test]
+    fn language_scores_are_read_from_the_language_tokens() {
+        // Tokens 3..=5 are languages 0..=2.
+        let logits = [9.0, 9.0, 9.0, -1.0, 4.0, 2.5, 9.0];
+        let scores = super::language_scores(&logits, 3, 3).unwrap();
+        assert_eq!(scores, vec![-1.0, 4.0, 2.5]);
+        let allowed = vec!["en".to_owned(), "ja".to_owned()];
+        // Ids: en = 0, ja = 2, de = 1 (here): the likelier of the allowed ones wins, whatever
+        // a language outside the set scores.
+        let id_of = |c: &str| match c {
+            "en" => Some(0),
+            "de" => Some(1),
+            "ja" => Some(2),
+            _ => None,
+        };
+        assert_eq!(
+            super::pick_language(&scores, &allowed, id_of).as_deref(),
+            Some("ja")
+        );
+    }
+
+    #[test]
+    fn language_scores_refuse_short_or_unusable_logits() {
+        assert_eq!(super::language_scores(&[1.0, 2.0], 1, 3), None);
+        assert_eq!(super::language_scores(&[], 0, 1), None);
+        assert_eq!(super::language_scores(&[1.0], usize::MAX, 2), None);
+        assert_eq!(
+            super::language_scores(&[f32::NAN, f32::NEG_INFINITY], 0, 2),
+            None
+        );
+        // One finite score is enough: the others are skipped when picking.
+        assert!(super::language_scores(&[f32::NAN, 1.0], 0, 2).is_some());
     }
 
     #[test]

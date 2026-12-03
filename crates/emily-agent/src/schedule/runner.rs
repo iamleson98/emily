@@ -234,12 +234,34 @@ impl ScheduleRunner {
             Err(_) => (String::new(), RunOutcome::TimedOut),
             Ok(Err(e)) => (String::new(), RunOutcome::Failed(e.to_string())),
             Ok(Ok(LoopEnd::Cancelled { .. })) => (String::new(), RunOutcome::Cancelled),
-            Ok(Ok(LoopEnd::Completed { text, .. })) => {
+            Ok(Ok(LoopEnd::Completed {
+                text,
+                exhausted,
+                partial_files,
+                ..
+            })) => {
                 let text = match &question {
                     Some(q) => text.strip_suffix(q.as_str()).unwrap_or(&text).to_owned(),
                     None => text,
                 };
-                (clip(&text), RunOutcome::Done)
+                let mut text = clip(&text);
+                if exhausted {
+                    // Said by code: the model's closing words may sound finished.
+                    text = format!(
+                        "{text} I ran out of steps before finishing, so this may be incomplete."
+                    )
+                    .trim()
+                    .to_owned();
+                }
+                if !partial_files.is_empty() {
+                    text = format!(
+                        "{text} {}",
+                        crate::agent::partial_write_note(&partial_files)
+                    )
+                    .trim()
+                    .to_owned();
+                }
+                (text, RunOutcome::Done)
             }
         };
         RunReport {

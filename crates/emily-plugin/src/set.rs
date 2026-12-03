@@ -58,6 +58,30 @@ impl PluginSet {
         merged
     }
 
+    /// The sentences the plugins say again and again (see [`Plugin::fixed_speech`]), without
+    /// repeats.
+    pub fn fixed_speech(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for line in self.plugins.iter().flat_map(|p| p.fixed_speech()) {
+            if !line.trim().is_empty() && !out.contains(&line) {
+                out.push(line);
+            }
+        }
+        out
+    }
+
+    /// Is the next answer expected to be one short word or a single sound? Only when every
+    /// plugin that is active (it has a listen policy, or says so itself) expects it: one
+    /// plugin's drill step must not shorten the pause for another plugin's turn.
+    pub fn expects_short_answer(&self) -> bool {
+        let mut active = self
+            .plugins
+            .iter()
+            .filter(|p| p.listen_policy().is_some() || p.expects_short_answer())
+            .peekable();
+        active.peek().is_some() && active.all(|p| p.expects_short_answer())
+    }
+
     /// The plugins' notes for the model as `(id, text)`.
     pub fn notes(&self) -> Vec<(String, String)> {
         self.plugins
@@ -171,6 +195,50 @@ mod tests {
     }
 
     #[test]
+    fn a_short_answer_is_expected_when_any_plugin_says_so() {
+        struct OneKana;
+        impl Plugin for OneKana {
+            fn id(&self) -> &'static str {
+                "one_kana"
+            }
+            fn expects_short_answer(&self) -> bool {
+                true
+            }
+        }
+        let plain = PluginSet::new(vec![Arc::new(Fake::new("a", "x"))]);
+        assert!(!plain.expects_short_answer());
+        assert!(!PluginSet::default().expects_short_answer());
+        // An inactive plugin does not count either way.
+        let set = PluginSet::new(vec![Arc::new(Fake::new("a", "x")), Arc::new(OneKana)]);
+        assert!(set.expects_short_answer());
+        // An active plugin that does not expect one overrules it.
+        let mut busy = Fake::new("b", "x");
+        busy.policy = Some(ListenPolicy::default());
+        let set = PluginSet::new(vec![Arc::new(busy), Arc::new(OneKana)]);
+        assert!(!set.expects_short_answer());
+    }
+
+    #[test]
+    fn fixed_speech_is_gathered_without_repeats_or_blanks() {
+        struct Says(&'static [&'static str]);
+        impl Plugin for Says {
+            fn id(&self) -> &'static str {
+                "says"
+            }
+            fn fixed_speech(&self) -> Vec<String> {
+                self.0.iter().map(|s| (*s).to_owned()).collect()
+            }
+        }
+        assert!(PluginSet::default().fixed_speech().is_empty());
+        let set = PluginSet::new(vec![
+            Arc::new(Says(&["Say it.", " ", "Not quite."])),
+            Arc::new(Fake::new("a", "x")),
+            Arc::new(Says(&["Not quite.", "Okay."])),
+        ]);
+        assert_eq!(set.fixed_speech(), ["Say it.", "Not quite.", "Okay."]);
+    }
+
+    #[test]
     fn check_ins_come_from_the_plugins_that_have_one() {
         struct Nudge;
         impl Plugin for Nudge {
@@ -187,7 +255,10 @@ mod tests {
         let set = PluginSet::new(vec![Arc::new(Fake::new("a", "x")), Arc::new(Nudge)]);
         let found = set.check_ins();
         assert_eq!(found.len(), 1);
-        assert_eq!((found[0].kind, found[0].text.as_str()), ("tutor_due", "Hello."));
+        assert_eq!(
+            (found[0].kind, found[0].text.as_str()),
+            ("tutor_due", "Hello.")
+        );
     }
 
     #[test]

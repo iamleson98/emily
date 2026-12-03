@@ -23,6 +23,8 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
 pub use error::LlmError;
+/// The key a call carries when its `content` was cut off and only the part that arrived is kept.
+pub use sse::PARTIAL_KEY;
 pub use types::*;
 
 /// A stream of events for one model response.

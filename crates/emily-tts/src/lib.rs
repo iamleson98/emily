@@ -15,6 +15,7 @@ pub mod models;
 mod openai;
 pub mod polish;
 mod routed;
+mod span_cache;
 mod system;
 pub mod voicevox;
 

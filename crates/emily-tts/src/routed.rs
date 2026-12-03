@@ -14,6 +14,7 @@ use crate::error::TtsError;
 use crate::lang::{kanji_label, split_spans};
 use crate::mix;
 use crate::polish;
+use crate::span_cache::{self, SpanCache};
 use crate::system::strip_say_commands;
 use crate::voicevox::{self, SharedEngine, VoiceStyle};
 use crate::{
@@ -192,6 +193,9 @@ struct Backends {
     /// Backends that failed to set up, with the time and message of the failure.
     failed: Mutex<HashMap<BackendKey, (Instant, String)>>,
     failure_ttl: Duration,
+    /// Recently spoken short spans of the local voices (a drill repeats a few of them), so a
+    /// repeat is not synthesised again and does not even wake the engine.
+    spans: Mutex<SpanCache>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -457,7 +461,29 @@ impl Backends {
         Ok(tts)
     }
 
+    /// Speak one span, from the memory of recent spans when this voice has said exactly this
+    /// before. Only the local voices are remembered (the system voice is already instant and a
+    /// cloud voice costs money, so a repeat there is rare enough not to be worth the memory).
     fn speak(&self, target: &Target, text: &str) -> Result<Speech, TtsError> {
+        let remembered = matches!(target.backend, TtsBackend::Kokoro | TtsBackend::Voicevox)
+            && SpanCache::wanted(text);
+        if !remembered {
+            return self.synthesize_span(target, text);
+        }
+        let key = span_cache::key(&format!("{:?}", target.backend), &target.voice, text);
+        let hit = self.spans.lock().ok().and_then(|mut c| c.get(&key));
+        if let Some(speech) = hit {
+            tracing::debug!(chars = text.chars().count(), "span repeated; not synthesised");
+            return Ok(speech);
+        }
+        let speech = self.synthesize_span(target, text)?;
+        if let Ok(mut cache) = self.spans.lock() {
+            cache.put(key, &speech);
+        }
+        Ok(speech)
+    }
+
+    fn synthesize_span(&self, target: &Target, text: &str) -> Result<Speech, TtsError> {
         match target.backend {
             TtsBackend::Kokoro => {
                 let engine = self.kokoro()?;
@@ -569,6 +595,7 @@ impl RoutedTts {
             voicevox_idle: Mutex::new(idle),
             failed: Mutex::new(HashMap::new()),
             failure_ttl: FAILURE_TTL,
+            spans: Mutex::default(),
         };
         match default.backend {
             TtsBackend::Kokoro => {
@@ -1540,6 +1567,7 @@ garbage line without locale
             voicevox_idle: Mutex::new(Duration::ZERO),
             failed: Mutex::new(HashMap::new()),
             failure_ttl: ttl,
+            spans: Mutex::default(),
         }
     }
 

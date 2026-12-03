@@ -139,14 +139,183 @@ pub(crate) fn parse_tool_args(raw: &str, tool: &str) -> Value {
         return Value::Object(serde_json::Map::new());
     }
     match serde_json::from_str::<Value>(raw) {
-        Ok(v @ Value::Object(_)) => v,
+        Ok(Value::Object(mut args)) => {
+            // The marker is ours alone: a model cannot ask for a call to be read as cut off.
+            args.remove(PARTIAL_KEY);
+            Value::Object(args)
+        }
         Ok(_) => {
             tracing::warn!(tool, "tool arguments were not a JSON object");
             invalid("tool arguments were not a JSON object".into(), false)
         }
         Err(e) => {
+            if e.is_eof()
+                && PARTIAL_OK_TOOLS.contains(&tool)
+                && let Some(salvaged) = salvage_file_args(raw)
+            {
+                tracing::warn!(
+                    tool,
+                    kept_chars = salvaged["content"]
+                        .as_str()
+                        .map_or(0, |c| c.chars().count()),
+                    "tool arguments were cut off; keeping the part that arrived"
+                );
+                return salvaged;
+            }
             tracing::warn!(tool, error = %e, "malformed tool arguments");
             invalid(e.to_string(), e.is_eof())
+        }
+    }
+}
+
+/// Tools for which a cut-off call is still useful, because what arrived is a safe prefix of what
+/// was meant: a file written so far can be continued with an append. Every other tool gets the
+/// error, since half a command or half an edit must never run.
+pub const PARTIAL_OK_TOOLS: &[&str] = &["write_file", "append_file"];
+
+/// The marker key of a call whose `content` was cut off (see [`PARTIAL_OK_TOOLS`]). The tool
+/// keeps whole lines only and tells the model how far it got.
+pub const PARTIAL_KEY: &str = "__partial";
+
+/// What [`salvage_file_args`] finds in cut-off JSON: the fields that arrived whole, and the
+/// string the cut fell inside, with its key.
+struct Scanned {
+    done: serde_json::Map<String, Value>,
+    open: Option<(String, String)>,
+}
+
+/// A JSON string that was read: whole, or cut by the end of the input (with what arrived).
+enum Str {
+    Whole(String, usize),
+    Cut(String),
+}
+
+/// Read the JSON string at the start of `s` (which begins with `"`). `None`: not valid JSON
+/// (more than a cut).
+fn read_json_string(s: &str) -> Option<Str> {
+    let mut out = String::new();
+    let mut chars = s.char_indices().skip(1);
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => return Some(Str::Whole(out, at + 1)),
+            '\\' => {
+                let Some((_, e)) = chars.next() else {
+                    return Some(Str::Cut(out));
+                };
+                match e {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    '/' | '\\' | '"' => out.push(e),
+                    'u' => {
+                        let hex: String = chars.by_ref().take(4).map(|(_, h)| h).collect();
+                        if hex.len() < 4 {
+                            return Some(Str::Cut(out));
+                        }
+                        let unit = u32::from_str_radix(&hex, 16).ok()?;
+                        if (0xD800..0xDC00).contains(&unit) {
+                            // A high surrogate needs its low half, which may not have arrived.
+                            let rest = &s[chars.clone().next().map_or(s.len(), |(i, _)| i)..];
+                            let Some(low) = rest.strip_prefix("\\u").and_then(|r| r.get(..4))
+                            else {
+                                return Some(Str::Cut(out));
+                            };
+                            let low = u32::from_str_radix(low, 16).ok()?;
+                            let ch =
+                                char::from_u32(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00))?;
+                            out.push(ch);
+                            chars.by_ref().take(6).for_each(drop);
+                        } else {
+                            out.push(char::from_u32(unit)?);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    Some(Str::Cut(out))
+}
+
+/// Read a JSON object that ends early: its whole fields, and the string it ended inside.
+fn scan_cut_object(raw: &str) -> Option<Scanned> {
+    let mut pos = raw.find('{')? + 1;
+    if !raw[..pos - 1].trim().is_empty() {
+        return None;
+    }
+    let mut done = serde_json::Map::new();
+    loop {
+        let rest = raw[pos..].trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        pos = raw.len() - rest.len();
+        if rest.is_empty() || rest.starts_with('}') {
+            return Some(Scanned { done, open: None });
+        }
+        if !rest.starts_with('"') {
+            return None;
+        }
+        let Str::Whole(key, used) = read_json_string(rest)? else {
+            // Cut inside a key: nothing more arrived.
+            return Some(Scanned { done, open: None });
+        };
+        pos += used;
+        let after = raw[pos..].trim_start();
+        let Some(value) = after.strip_prefix(':').map(str::trim_start) else {
+            return if after.is_empty() {
+                Some(Scanned { done, open: None })
+            } else {
+                None
+            };
+        };
+        pos = raw.len() - value.len();
+        if value.starts_with('"') {
+            match read_json_string(value)? {
+                Str::Whole(text, used) => {
+                    done.insert(key, Value::String(text));
+                    pos += used;
+                }
+                Str::Cut(text) => {
+                    return Some(Scanned {
+                        done,
+                        open: Some((key, text)),
+                    });
+                }
+            }
+        } else {
+            let mut values = serde_json::Deserializer::from_str(value).into_iter::<Value>();
+            match values.next() {
+                Some(Ok(v)) => {
+                    pos += values.byte_offset();
+                    done.insert(key, v);
+                }
+                // Cut inside a number, array or object: nothing usable follows.
+                _ => return Some(Scanned { done, open: None }),
+            }
+        }
+    }
+}
+
+/// For [`PARTIAL_OK_TOOLS`]: arguments cut off inside `content`, as `{"path", "content"}` with
+/// the text that arrived and `__partial: true`. `None` when the path did not arrive whole or the
+/// cut was not inside `content` (then it is the plain truncation error). If `content` had in
+/// fact arrived whole and only the closing brace is missing, the call is complete and is
+/// returned without the marker.
+fn salvage_file_args(raw: &str) -> Option<Value> {
+    let Scanned { done, open } = scan_cut_object(raw)?;
+    let path = done
+        .get("path")?
+        .as_str()
+        .filter(|p| !p.trim().is_empty())?;
+    match open {
+        Some((key, text)) if key == "content" => {
+            Some(serde_json::json!({"path": path, "content": text, PARTIAL_KEY: true}))
+        }
+        Some(_) => None,
+        None => {
+            let content = done.get("content")?.as_str()?;
+            Some(serde_json::json!({"path": path, "content": content}))
         }
     }
 }
@@ -246,5 +415,100 @@ mod tests {
             parse_tool_args("{\"a\":1}", "t"),
             serde_json::json!({"a": 1})
         );
+    }
+
+    fn salvaged(raw: &str, tool: &str) -> Value {
+        parse_tool_args(raw, tool)
+    }
+
+    #[test]
+    fn a_cut_off_write_keeps_the_text_that_arrived() {
+        let v = salvaged(
+            r#"{"path": "a/b.py", "content": "line 1\nline \"2\"\nli"#,
+            "write_file",
+        );
+        assert_eq!(v["path"], "a/b.py");
+        assert_eq!(v["content"], "line 1\nline \"2\"\nli");
+        assert_eq!(v[PARTIAL_KEY], true);
+        assert!(v.get("__invalid_arguments").is_none());
+        let v = salvaged(r#"{"path":"a.txt","content":"x"#, "append_file");
+        assert_eq!(v["content"], "x");
+        assert_eq!(v[PARTIAL_KEY], true);
+    }
+
+    #[test]
+    fn a_cut_inside_an_escape_drops_only_the_half_escape() {
+        for (raw, kept) in [
+            (r#"{"path":"p","content":"ab\"#, "ab"),
+            (r#"{"path":"p","content":"ab\u00"#, "ab"),
+            (r#"{"path":"p","content":"ab\u00e9c"#, "abéc"),
+            (r#"{"path":"p","content":"ab\ud83d"#, "ab"),
+            (r#"{"path":"p","content":"ab\ud83d\ude0"#, "ab"),
+            (r#"{"path":"p","content":"ab\ud83d\ude00c"#, "ab😀c"),
+        ] {
+            let v = salvaged(raw, "write_file");
+            assert_eq!(v["content"], kept, "{raw}");
+            assert_eq!(v[PARTIAL_KEY], true, "{raw}");
+        }
+    }
+
+    #[test]
+    fn content_that_arrived_whole_is_a_complete_call() {
+        let v = salvaged(r#"{"path": "a.txt", "content": "done""#, "write_file");
+        assert_eq!(v, serde_json::json!({"path": "a.txt", "content": "done"}));
+    }
+
+    #[test]
+    fn other_cut_offs_stay_errors() {
+        // Not a tool where half a result is safe.
+        for tool in ["run_command", "edit_file", "make_pdf", "deep_work"] {
+            let v = salvaged(r#"{"path": "a", "content": "abc"#, tool);
+            assert_eq!(v["__truncated"], true, "{tool}");
+            assert!(v.get(PARTIAL_KEY).is_none(), "{tool}");
+        }
+        // The path did not arrive whole, or the cut was before the content, or inside another
+        // field.
+        for raw in [
+            r#"{"pa"#,
+            r#"{"path": "a/b"#,
+            r#"{"path": "a/b.txt", "con"#,
+            r#"{"path": "a/b.txt", "content": "#,
+            r#"{"content": "abc", "path": "a/b.tx"#,
+            r#"{"path": "a/b.txt", "mode": "ov"#,
+            r#"{"content": "abc"#,
+        ] {
+            let v = salvaged(raw, "write_file");
+            assert_eq!(v["__truncated"], true, "{raw}");
+            assert!(v["__invalid_arguments"].is_string(), "{raw}");
+        }
+        // Not just cut: broken.
+        let v = salvaged(r#"{"path" "a", "content": "abc"#, "write_file");
+        assert_eq!(v["__truncated"], false);
+    }
+
+    #[test]
+    fn the_scanner_reads_a_big_cut_off_write() {
+        let body: String = (0..2000).map(|i| format!("line {i}\\n")).collect();
+        let raw = format!(r#"{{"path": "big.txt", "content": "{body}lin"#);
+        let v = salvaged(&raw, "write_file");
+        let c = v["content"].as_str().unwrap();
+        assert!(
+            c.starts_with("line 0\nline 1\n") && c.ends_with("line 1999\nlin"),
+            "{}",
+            &c[c.len() - 20..]
+        );
+        assert_eq!(v[PARTIAL_KEY], true);
+    }
+
+    #[test]
+    fn a_model_cannot_mark_its_own_call_as_cut_off() {
+        let v = parse_tool_args(
+            r#"{"path":"a","content":"x","__partial":true}"#,
+            "write_file",
+        );
+        assert_eq!(v, serde_json::json!({"path": "a", "content": "x"}));
+        // A cut after the whole content keeps its last line, whole, with no marker.
+        let v = parse_tool_args(r#"{"path":"a","content":"x\nlast""#, "write_file");
+        assert_eq!(v, serde_json::json!({"path": "a", "content": "x\nlast"}));
     }
 }

@@ -530,6 +530,17 @@ struct Pipeline<C> {
     cfg: EndpointConfig,
     voice: Option<VoiceGate>,
     gate: GateState,
+    /// The final voice check, started at a pause and running meanwhile.
+    early_verdict: Option<EarlyVerdict>,
+}
+
+/// The final voice check of the speech kept so far, scored on its own thread from a pause on
+/// (the early transcript is made at the same time), so that the recording ending does not wait
+/// for it. Valid only while the speech it scored is still exactly what the recording keeps.
+struct EarlyVerdict {
+    /// The speech frames scored (see [`Pipeline::kept_speech_frames`]).
+    kept: Vec<usize>,
+    handle: std::thread::JoinHandle<Verdict>,
 }
 
 /// What the pipeline remembers for the voice gate (unused without one).
@@ -593,6 +604,7 @@ impl<C: SpeechClassifier> Pipeline<C> {
             cfg,
             voice: opts.voice.clone(),
             gate: GateState::default(),
+            early_verdict: None,
         })
     }
 
@@ -656,6 +668,7 @@ impl<C: SpeechClassifier> Pipeline<C> {
                 last_speech_frame: self.flags.iter().rposition(|&f| f),
             });
             self.flush_start(emit);
+            self.start_early_verdict();
             emit(CaptureEvent::Paused {
                 id: self.pauses,
                 audio,
@@ -869,27 +882,74 @@ impl<C: SpeechClassifier> Pipeline<C> {
             .count()
     }
 
-    /// The gate's verdict on the speech that was kept (the latest part of it).
-    fn final_verdict(&self) -> Option<Verdict> {
-        let gate = self.voice.as_ref()?;
+    /// The frames of the speech that is kept, latest [`VOICE_FINAL_MAX_FRAMES`] at most, in order.
+    fn kept_speech_frames(&self) -> Vec<usize> {
         let mut kept: Vec<usize> = (0..self.flags.len())
             .rev()
             .filter(|&i| self.flags[i])
             .take(VOICE_FINAL_MAX_FRAMES)
             .collect();
+        kept.reverse();
+        kept
+    }
+
+    /// The samples of `frames` (from [`Pipeline::kept_speech_frames`]), joined.
+    fn speech_of(&self, frames: &[usize]) -> Vec<f32> {
+        let mut samples = Vec::with_capacity(frames.len() * FRAME_SAMPLES);
+        for &i in frames {
+            samples.extend_from_slice(&self.samples[i * FRAME_SAMPLES..(i + 1) * FRAME_SAMPLES]);
+        }
+        samples
+    }
+
+    /// Start the final voice check now, at a pause, in the background: scoring takes tens of
+    /// milliseconds (up to about 150 ms for a long answer) and would otherwise run after the
+    /// recording ends, in front of the transcript. It is used only if no speech comes after
+    /// (see [`Pipeline::final_verdict`]). Nothing to do for speech too short to be scored, or
+    /// while an earlier check is still running (the final one then runs as before).
+    fn start_early_verdict(&mut self) {
+        let Some(gate) = self.voice.clone() else {
+            return;
+        };
+        let kept = self.kept_speech_frames();
+        let ms = kept.len() as u32 * FRAME_MS;
+        if ms < MIN_SCORED_MS {
+            return;
+        }
+        if let Some(early) = &self.early_verdict
+            && (early.kept == kept || !early.handle.is_finished())
+        {
+            return;
+        }
+        let samples = self.speech_of(&kept);
+        self.early_verdict = std::thread::Builder::new()
+            .name("voice-final-check".into())
+            .spawn(move || gate.judge(&samples, ms))
+            .ok()
+            .map(|handle| EarlyVerdict { kept, handle });
+    }
+
+    /// The gate's verdict on the speech that was kept (the latest part of it): the one started
+    /// at a pause when that scored this very speech, else scored now.
+    fn final_verdict(&mut self) -> Option<Verdict> {
+        let gate = self.voice.clone()?;
+        let kept = self.kept_speech_frames();
+        let early = self.early_verdict.take();
         if kept.is_empty() {
             return Some(match self.gate.last {
                 Some(v) if v.is_not_mine() && self.gate.ignored.iter().any(|&g| g) => v,
                 _ => Verdict::Unsure(None),
             });
         }
-        kept.reverse();
-        let mut samples = Vec::with_capacity(kept.len() * FRAME_SAMPLES);
-        for &i in &kept {
-            samples.extend_from_slice(&self.samples[i * FRAME_SAMPLES..(i + 1) * FRAME_SAMPLES]);
-        }
         let ms = kept.len() as u32 * FRAME_MS;
-        Some(whole_recording_verdict(gate.judge(&samples, ms), ms))
+        let early = early
+            .filter(|e| e.kept == kept)
+            .and_then(|e| e.handle.join().ok());
+        if early.is_some() {
+            tracing::debug!("final voice check was already done at the pause");
+        }
+        let verdict = early.unwrap_or_else(|| gate.judge(&self.speech_of(&kept), ms));
+        Some(whole_recording_verdict(verdict, ms))
     }
 
     fn finish(mut self, emit: &mut dyn FnMut(CaptureEvent)) -> Utterance {
@@ -1650,6 +1710,80 @@ mod tests {
         let (u, _) = run(&cat(&[silence(500), tone(16_000), silence(1000)]), 30);
         assert_eq!(u.voice, None);
         assert_eq!(u.ignored_ms, 0);
+    }
+
+    /// Records where and on how much audio it was asked to score; the user's voice.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<(usize, std::thread::ThreadId)>>);
+    impl SpeakerScorer for Recording {
+        fn score(&self, samples: &[f32]) -> Option<f32> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((samples.len(), std::thread::current().id()));
+            Some(0.8)
+        }
+    }
+
+    fn recorded_run(audio: &[f32]) -> (Utterance, Vec<(usize, std::thread::ThreadId)>) {
+        let scorer = Arc::new(Recording::default());
+        let opts = CaptureOptions {
+            voice: Some(VoiceGate::new(scorer.clone())),
+            ..pause_opts(Some(96), 1500)
+        };
+        let (u, _) = run_gated(audio, &opts);
+        let calls = scorer.0.lock().unwrap().clone();
+        (u, calls)
+    }
+
+    #[test]
+    fn the_final_voice_check_is_made_at_the_pause_not_after_the_recording_ends() {
+        let audio = cat(&[silence(500), user(2500), silence(2500)]);
+        let (u, calls) = recorded_run(&audio);
+        assert!(matches!(u.voice, Some(Verdict::Mine(_))), "{:?}", u.voice);
+        // The whole of the speech is scored exactly once (live windows are 1.5 s at most) ...
+        let whole: Vec<_> = calls
+            .iter()
+            .filter(|(n, _)| *n > 16 * VOICE_WINDOW_MS + 16 * 100)
+            .collect();
+        assert_eq!(whole.len(), 1, "{calls:?}");
+        // ... and not on the thread that ends the recording.
+        assert_ne!(whole[0].1, std::thread::current().id());
+    }
+
+    #[test]
+    fn speech_after_the_pause_is_scored_again_at_the_end() {
+        let audio = cat(&[
+            silence(500),
+            user(2500),
+            silence(400),
+            user(2500),
+            silence(2500),
+        ]);
+        let (u, calls) = recorded_run(&audio);
+        assert!(matches!(u.voice, Some(Verdict::Mine(_))), "{:?}", u.voice);
+        let long = |n: usize| n > 16 * VOICE_WINDOW_MS + 16 * 100;
+        // The check made at the first pause covered less speech than the final recording
+        // keeps, so the final one is a second, later check over all of it.
+        let whole: Vec<_> = calls.iter().filter(|(n, _)| long(*n)).collect();
+        assert!(whole.len() >= 2, "{calls:?}");
+        let most = whole.iter().map(|(n, _)| *n).max().unwrap();
+        assert!(most >= 16 * 4800, "the last check saw both parts: {most}");
+    }
+
+    #[test]
+    fn without_pauses_the_final_voice_check_runs_when_the_recording_ends() {
+        let scorer = Arc::new(Recording::default());
+        let opts = CaptureOptions {
+            voice: Some(VoiceGate::new(scorer.clone())),
+            ..pause_opts(None, 1500)
+        };
+        let audio = cat(&[silence(500), user(2500), silence(2500)]);
+        let (u, _) = run_gated(&audio, &opts);
+        assert!(matches!(u.voice, Some(Verdict::Mine(_))), "{:?}", u.voice);
+        let calls = scorer.0.lock().unwrap().clone();
+        let last = calls.last().expect("scored");
+        assert_eq!(last.1, std::thread::current().id(), "{calls:?}");
     }
 
     #[test]

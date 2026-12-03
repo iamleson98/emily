@@ -202,23 +202,57 @@ fn effective_threads(requested: u32, gpu: bool) -> i32 {
 }
 
 impl WhisperStt {
-    /// Most probable of `allowed`, from whisper's language probabilities for the mel already in
-    /// `state` (left there by a previous `full` call). Costs one encoder pass.
-    fn detect_among(&self, state: &WhisperState, allowed: &[String]) -> Option<String> {
+    /// Most probable of `allowed`, for the clip `full` just decoded (its mel and encoder output
+    /// are still in `state`).
+    ///
+    /// The encoder output is reused: only the decoder's first step (the start token, one token
+    /// long) runs, about a tenth of what `whisper_lang_auto_detect` costs, because that one
+    /// encodes the clip a second time. Falls back to `lang_detect` when the output cannot be
+    /// trusted to be the clip's (longer than one window) or the decoder step fails.
+    fn detect_among(
+        &self,
+        state: &mut WhisperState,
+        allowed: &[String],
+        audio_secs: f32,
+    ) -> Option<String> {
         let threads = usize::try_from(self.threads).unwrap_or(1).max(1);
-        match state.lang_detect(0, threads) {
-            Ok((_, probs)) => {
-                let picked = support::pick_language(&probs, allowed, |c| {
-                    whisper_rs::get_lang_id(c).and_then(|id| usize::try_from(id).ok())
-                });
-                tracing::debug!(?picked, ?allowed, "language detected among allowed set");
-                picked
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "language detection failed");
-                None
-            }
-        }
+        let id_of = |c: &str| whisper_rs::get_lang_id(c).and_then(|id| usize::try_from(id).ok());
+        let started = Instant::now();
+        let reused = (audio_secs <= support::ONE_WINDOW_SECS)
+            .then(|| self.lang_scores_from_decoder(state, threads))
+            .flatten();
+        let (scores, how) = match reused {
+            Some(scores) => (scores, "decoder step"),
+            None => match state.lang_detect(0, threads) {
+                Ok((_, probs)) => (probs, "encoder pass"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "language detection failed");
+                    return None;
+                }
+            },
+        };
+        let picked = support::pick_language(&scores, allowed, id_of);
+        tracing::debug!(
+            ?picked,
+            ?allowed,
+            how,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "language detected among allowed set"
+        );
+        picked
+    }
+
+    /// Per-language scores (indexed by language id; higher is likelier) from one decoder step
+    /// over the encoder output `full` left in `state`. `None` when the step fails.
+    fn lang_scores_from_decoder(
+        &self,
+        state: &mut WhisperState,
+        threads: usize,
+    ) -> Option<Vec<f32>> {
+        let sot = usize::try_from(self.ctx.token_sot()).ok()?;
+        state.decode(&[self.ctx.token_sot()], 0, threads).ok()?;
+        let n_langs = usize::try_from(whisper_rs::get_lang_max_id()).ok()? + 1;
+        support::language_scores(state.get_logits().ok()?, sot + 1, n_langs)
     }
 
     /// One `whisper_full` run. `language == None` lets whisper auto-detect.
@@ -423,7 +457,7 @@ impl SpeechToText for WhisperStt {
             if cancelled() {
                 return Err(SttError::Cancelled);
             }
-            let pick = self.detect_among(&state, &allowed);
+            let pick = self.detect_among(&mut state, &allowed, audio_secs);
             // Re-decode in the detected language; when detection agrees with the primary
             // language, a wider beam is the remaining way to improve the text, but only when
             // the first result was really doubtful (not merely under the language-check bar).
@@ -577,6 +611,59 @@ mod tests {
         path.is_file()
             .then(|| WhisperStt::load(&path, 0, true).ok())
             .flatten()
+    }
+
+    /// Language scores from the decoder's first step over the encoder output `full` left behind
+    /// must rank the languages exactly as whisper's own `lang_detect` (which encodes again).
+    /// `EMILY_STT_MODEL` is a ggml model, `EMILY_DETECT_WAVS` 16 kHz mono WAVs joined by `:`.
+    #[test]
+    #[ignore = "needs a model and test audio; see the doc comment"]
+    fn decoder_step_language_scores_agree_with_lang_detect() {
+        let model = std::env::var("EMILY_STT_MODEL").expect("EMILY_STT_MODEL");
+        let wavs = std::env::var("EMILY_DETECT_WAVS").expect("EMILY_DETECT_WAVS");
+        let stt = WhisperStt::load(Path::new(&model), 0, true).expect("model");
+        let threads = usize::try_from(stt.threads).unwrap();
+        let opts = TranscribeOptions::default();
+        let id_of = |c: &str| whisper_rs::get_lang_id(c).and_then(|id| usize::try_from(id).ok());
+        let softmax_at = |scores: &[f32], id: usize| {
+            let max = scores.iter().copied().fold(f32::MIN, f32::max);
+            let sum: f32 = scores.iter().map(|s| (s - max).exp()).sum();
+            (scores[id] - max).exp() / sum
+        };
+        let mut state = stt.state.lock().unwrap();
+        for wav in wavs.split(':') {
+            let mut reader = hound::WavReader::open(wav).expect("wav");
+            let mut audio: Vec<f32> = reader
+                .samples::<i16>()
+                .map(|s| f32::from(s.expect("sample")) / 32768.0)
+                .collect();
+            prepare_audio(&mut audio);
+            for lang in [Some("en"), Some("ja"), None] {
+                WhisperStt::run_full(&mut state, &audio, lang, &opts, None, stt.threads, false)
+                    .expect("full");
+                let t = Instant::now();
+                let fast = stt
+                    .lang_scores_from_decoder(&mut state, threads)
+                    .expect("decoder scores");
+                let fast_ms = t.elapsed().as_millis();
+                let t = Instant::now();
+                let (_, slow) = state.lang_detect(0, threads).expect("lang_detect");
+                let slow_ms = t.elapsed().as_millis();
+                let (en, ja) = (id_of("en").unwrap(), id_of("ja").unwrap());
+                eprintln!(
+                    "{wav} forced {lang:?}: decoder step {fast_ms} ms (en {:.3}, ja {:.3}) vs \
+                     lang_detect {slow_ms} ms (en {:.3}, ja {:.3})",
+                    softmax_at(&fast, en),
+                    softmax_at(&fast, ja),
+                    slow[en],
+                    slow[ja],
+                );
+                for id in [en, ja] {
+                    let diff = (softmax_at(&fast, id) - slow[id]).abs();
+                    assert!(diff < 0.02, "language {id}: probabilities differ by {diff}");
+                }
+            }
+        }
     }
 
     #[test]

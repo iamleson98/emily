@@ -146,6 +146,66 @@ task, the key facts, and the file paths (it can read files itself)."
     }
 }
 
+/// Keep `partial` (files only partly written) up to date with a round of calls: a write that
+/// kept part of a file adds it; a whole `write_file` or `append_file` to the same path (or to
+/// the `.partial` sibling a cut-off rewrite of an existing file went to) finishes it.
+fn note_partial_writes(calls: &[PendingCall], results: &[ContentPart], partial: &mut Vec<String>) {
+    for call in calls {
+        if !matches!(call.name.as_str(), "write_file" | "append_file") {
+            continue;
+        }
+        let succeeded = results.iter().any(|p| {
+            matches!(p, ContentPart::ToolResult { tool_use_id, is_error: false, .. }
+                if *tool_use_id == call.id)
+        });
+        let Some(path) = call.input.get("path").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let path = path.trim().strip_prefix("./").unwrap_or(path.trim());
+        if !succeeded {
+            continue;
+        }
+        if crate::tools::files::is_partial(&call.input) {
+            if !partial.iter().any(|p| p == path) {
+                partial.push(path.to_owned());
+            }
+        } else {
+            partial.retain(|p| p != path && crate::tools::files::partial_sibling(p) != path);
+        }
+    }
+}
+
+/// The sentence code adds to the reply when a file is only partly saved (the model's own words
+/// may say "saved").
+pub(crate) fn partial_write_note(files: &[String]) -> String {
+    let names = files.join(", ");
+    let (is, it) = if files.len() == 1 {
+        ("was", "it is")
+    } else {
+        ("were", "they are")
+    };
+    format!(
+        "Note: {names} {is} only partly saved because my output was cut off, so {it} not \
+         complete."
+    )
+}
+
+/// What the model is told to do after a cut-off write that kept part of the file: how to go on
+/// with the tools it really has, and never to call the file finished.
+fn partial_write_next_step(registry: &ToolRegistry) -> String {
+    let how = if registry.contains("append_file") {
+        "Continue with append_file: send only the lines that come after that last saved line (it \
+         adds to the end), in pieces under about 250 lines. Do not rewrite the file."
+    } else if registry.contains("deep_work") {
+        "append_file is not available here, so do not write the whole file again in one call. Tell \
+         the user plainly that the file is only partly saved; to finish it, start deep_work with \
+         the path and the line where it stops."
+    } else {
+        "Tell the user plainly that the file is only partly saved."
+    };
+    format!("{how} Never say the file is complete until the last part is written.")
+}
+
 // The shared model↔tool loop (used by the agent and by the `deep_work` sub-agent)
 // ---------------------------------------------------------------------------------------------
 
@@ -468,10 +528,18 @@ pub(crate) enum LoopEnd {
     Completed {
         /// Everything the model said across the rounds.
         text: String,
+        /// What the model said in the last round alone (empty when it said nothing).
+        final_text: String,
+        /// Files whose last write was cut off by the output limit and not finished since: only
+        /// part of each is there. Code must say so; the model may not call them saved.
+        partial_files: Vec<String>,
         /// The last model round produced no text.
         final_text_empty: bool,
         /// At least one tool call ran during the loop.
         tools_ran: bool,
+        /// The loop used its last round (tools denied) after tool rounds: the model may have
+        /// had more to do. Callers must not report this as finished work.
+        exhausted: bool,
     },
     Cancelled {
         partial_text: String,
@@ -529,6 +597,12 @@ pub(crate) async fn run_loop(
 /// What the model says to the session context, so the roles keep alternating.
 const CONTEXT_ACK: &str = "Understood.";
 
+/// Added to the last request of a loop that already ran tools (not stored in the history): the
+/// model cannot call tools now, so it must say plainly where the work stands.
+const LAST_ROUND_NOTE: &str = "[System note: this is your last step and tools are off. Do not \
+    ask for tools. Say plainly what is done and what is still left; do not call unfinished work \
+    finished.]";
+
 /// Messages [`with_context`] puts before the history.
 #[cfg(test)]
 const CONTEXT_MESSAGES: usize = 2;
@@ -570,6 +644,7 @@ async fn run_loop_counting(
     let mut nudges_used = 0u32;
     // Whether any tool call of this turn succeeded, and whether the claim guard already spoke.
     let mut tool_ok = false;
+    let mut partial_files: Vec<String> = Vec::new();
     let mut guard_used = false;
     // The previous round's request filled the context window too far.
     let mut context_pressure = false;
@@ -598,6 +673,17 @@ async fn run_loop_counting(
         if shortened {
             tracing::debug!(round = round_no, "older tool results shortened");
         }
+        let mut messages = with_context(cfg.context, history);
+        if last
+            && tools_ran
+            && let Some(m) = messages.last_mut()
+            && m.role == Role::User
+        {
+            // Only this request carries the note; the stored history does not.
+            m.content.push(ContentPart::Text {
+                text: LAST_ROUND_NOTE.to_owned(),
+            });
+        }
         let request = ChatRequest {
             tool_choice: if last && !specs.is_empty() {
                 emily_llm::ToolChoice::None
@@ -606,7 +692,7 @@ async fn run_loop_counting(
             },
             model: cfg.model.to_owned(),
             system: cfg.system.to_owned(),
-            messages: with_context(cfg.context, history),
+            messages,
             core_tools: cfg.registry.core_len(),
             tools: specs.clone(),
             max_tokens: round_max_tokens(cfg.max_tokens, &specs, cfg.documents.as_ref()),
@@ -741,10 +827,17 @@ async fn run_loop_counting(
                 // Earlier rounds spoke; keep alternation valid with what was said.
                 history.push(Message::assistant_text(spoken.join(" ")));
             }
+            let exhausted = last && tools_ran;
+            if exhausted {
+                tracing::warn!(round = round_no, "the loop used all its rounds");
+            }
             return Ok(LoopEnd::Completed {
                 text: spoken.join(" "),
+                final_text: text.clone(),
+                partial_files,
                 final_text_empty: text.is_empty(),
                 tools_ran,
+                exhausted,
             });
         }
 
@@ -771,13 +864,20 @@ async fn run_loop_counting(
         match tools_outcome {
             Some((results, round_taint)) => {
                 taint = taint.max(round_taint);
+                // A write that kept only part of a file is not a success to lean on: it does
+                // not back "I saved it".
+                note_partial_writes(&round.calls, &results, &mut partial_files);
                 tool_ok |= results.iter().any(|p| {
                     matches!(
                         p,
                         ContentPart::ToolResult {
+                            tool_use_id,
                             is_error: false,
                             ..
-                        }
+                        } if !round
+                            .calls
+                            .iter()
+                            .any(|c| c.id == *tool_use_id && crate::tools::files::is_partial(&c.input))
                     )
                 });
                 history.push(Message {
@@ -815,8 +915,11 @@ async fn run_loop_counting(
                     spoken.push(question);
                     return Ok(LoopEnd::Completed {
                         text: spoken.join(" "),
+                        final_text: String::new(),
+                        partial_files,
                         final_text_empty: false,
                         tools_ran,
+                        exhausted: false,
                     });
                 }
             }
@@ -1124,6 +1227,14 @@ async fn run_tools(
             tracing::info!(tool = %call.name, "network call staged after a private read");
             return ctx.stage(staged_call_action(tool, call, question, ctx));
         }
+        if blocked && crate::tools::files::is_partial(&call.input) {
+            // Half a file is not something to ask the user to confirm: nothing was done.
+            return Err(AgentError::tool(invalid_args_message(
+                &call.name,
+                &serde_json::json!({"__invalid_arguments": "cut off", "__truncated": true}),
+                cfg.registry,
+            )));
+        }
         if blocked {
             if let Some(tool) = &tool
                 && let Some(summary) = tool.confirm_summary(&call.input)
@@ -1200,6 +1311,10 @@ async fn run_tools(
                 Err(e) => (e.to_string(), true),
             };
             let mut content = truncate_result(content);
+            if !is_error && crate::tools::files::is_partial(&call.input) {
+                content.push('\n');
+                content.push_str(&partial_write_next_step(cfg.registry));
+            }
             if let Some(guidance) = loaded_guidance.as_deref().filter(|g| !g.trim().is_empty())
                 && !is_error
             {
@@ -1411,6 +1526,9 @@ const TAINT_MEMORY_TURNS: usize = 2;
 
 /// Spoken when the model ends a turn without any final text after tools ran or failed.
 pub const FALLBACK_EN: &str = "Sorry, I couldn't finish that.";
+/// Spoken when the model used every round, tools ran, and it still gave no closing words.
+pub const FALLBACK_EXHAUSTED_EN: &str = "I ran out of steps before finishing, so this is only \
+    partly done. Ask me to carry on and I will continue from where I stopped.";
 /// Recorded as the reply of a turn whose model call failed after tools had already run.
 const FAILED_AFTER_TOOLS_NOTE: &str =
     "[The reply failed after the tool calls above ran; they were not undone.]";
@@ -1871,12 +1989,20 @@ impl Agent {
                 text,
                 final_text_empty,
                 tools_ran,
+                exhausted,
+                partial_files,
+                ..
             }) => {
                 let mut text = text;
                 if final_text_empty && tools_ran {
                     // Never end a turn silently: say so, in the user's language, and keep it in
-                    // history so the next turn knows what the user heard.
-                    let fallback = FALLBACK_EN;
+                    // history so the next turn knows what the user heard. Running out of rounds
+                    // is said as what it is, not as a generic apology.
+                    let fallback = if exhausted {
+                        FALLBACK_EXHAUSTED_EN
+                    } else {
+                        FALLBACK_EN
+                    };
                     tracing::warn!("model gave no final text after tools ran; using a fallback");
                     let _ = events.send(AgentEvent::TextDelta(if text.is_empty() {
                         fallback.to_owned()
@@ -1891,6 +2017,28 @@ impl Agent {
                         if let Some(last) = self.history.last_mut() {
                             *last = Message::assistant_text(text.clone());
                         }
+                    }
+                }
+                if !partial_files.is_empty() {
+                    // Said by code, after whatever the model said: a file that was cut off is
+                    // not saved, whatever its words.
+                    let note = partial_write_note(&partial_files);
+                    tracing::warn!(?partial_files, "a file was only partly written this turn");
+                    let _ = events.send(AgentEvent::TextDelta(if text.is_empty() {
+                        note.clone()
+                    } else {
+                        format!(" {note}")
+                    }));
+                    text = if text.is_empty() {
+                        note
+                    } else {
+                        format!("{text} {note}")
+                    };
+                    match self.history.last_mut() {
+                        Some(last) if last.role == Role::Assistant => {
+                            *last = Message::assistant_text(text.clone());
+                        }
+                        _ => self.history.push(Message::assistant_text(text.clone())),
                     }
                 }
                 if text.trim().is_empty() {
@@ -2504,6 +2652,266 @@ mod tests {
         assert_eq!(reqs[1].tool_choice, emily_llm::ToolChoice::Auto);
         // user, (assistant, results) x2, final assistant
         assert_eq!(agent.history().len(), 6);
+        assert_valid(agent.history());
+    }
+
+    fn loop_cfg<'a>(
+        provider: &'a dyn LlmProvider,
+        registry: &'a ToolRegistry,
+        rounds: u32,
+    ) -> LoopConfig<'a> {
+        LoopConfig {
+            provider,
+            model: "m",
+            system: "s",
+            context: "",
+            max_tokens: 100,
+            temperature: None,
+            reasoning_effort: None,
+            length_nudges: 0,
+            registry,
+            offer_tools: true,
+            max_rounds: rounds,
+            events: None,
+            on_round: None,
+            usage_source: "test",
+            compact_chars: 0,
+            claim_guard: false,
+            context_tokens: 0,
+            documents: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_round_tells_the_model_and_reports_exhaustion() {
+        let provider = ScriptedProvider::new(|n, req| {
+            if req.tool_choice == emily_llm::ToolChoice::None {
+                answer("Done: a. Left: b.")
+            } else {
+                Reply::ok(vec![
+                    call(&format!("c{n}"), "echo", json!({"msg": "x"})),
+                    done(StopReason::ToolUse),
+                ])
+            }
+        });
+        let registry = echo_registry();
+        let cfg = loop_cfg(provider.as_ref(), &registry, 3);
+        let ctx = crate::testutil::test_ctx(std::path::Path::new("/tmp"));
+        let mut history = vec![Message::user_text("go")];
+        let end = run_loop(&cfg, &mut history, &ctx).await.unwrap();
+        assert!(matches!(
+            end,
+            LoopEnd::Completed {
+                exhausted: true,
+                final_text_empty: false,
+                ..
+            }
+        ));
+        let has_note = |m: &Message| {
+            m.content
+                .iter()
+                .any(|p| matches!(p, ContentPart::Text { text } if text == LAST_ROUND_NOTE))
+        };
+        let reqs = provider.requests();
+        assert!(reqs[2].messages.last().is_some_and(has_note));
+        assert!(
+            reqs[..2].iter().all(|r| !r.messages.iter().any(has_note)),
+            "only the last round gets the note"
+        );
+        assert!(!history.iter().any(has_note), "the note is not stored");
+        assert_valid(&history);
+    }
+
+    #[tokio::test]
+    async fn a_loop_that_answers_in_time_is_not_exhausted() {
+        let provider = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![
+                call("c1", "echo", json!({"msg": "x"})),
+                done(StopReason::ToolUse),
+            ]),
+            answer("All done."),
+        ]);
+        let registry = echo_registry();
+        let cfg = loop_cfg(provider.as_ref(), &registry, 3);
+        let ctx = crate::testutil::test_ctx(std::path::Path::new("/tmp"));
+        let mut history = vec![Message::user_text("go")];
+        let end = run_loop(&cfg, &mut history, &ctx).await.unwrap();
+        assert!(matches!(
+            end,
+            LoopEnd::Completed {
+                exhausted: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn out_of_rounds_with_no_closing_words_says_so_not_a_canned_apology() {
+        let provider = ScriptedProvider::new(|n, _| {
+            Reply::ok(vec![
+                call(&format!("c{n}"), "echo", json!({"msg": "x"})),
+                done(StopReason::ToolUse),
+            ])
+        });
+        let mut cfg = Config::default();
+        cfg.agent.max_tool_rounds = 2;
+        let mut agent = agent_with(cfg, provider, echo_registry());
+        let (res, _) = run(&mut agent, "loop forever").await;
+        assert_eq!(
+            res.unwrap(),
+            TurnOutcome::Completed {
+                text: FALLBACK_EXHAUSTED_EN.into()
+            }
+        );
+        assert!(FALLBACK_EXHAUSTED_EN.contains("partly done"));
+        assert_valid(agent.history());
+    }
+
+    /// The result text the model got for its one `write_file` call, cut off after two lines.
+    async fn cut_off_write_result(with_append: bool) -> String {
+        let provider = ScriptedProvider::sequence(vec![
+            Reply::ok(vec![
+                StreamEvent::ToolCall {
+                    id: "w1".into(),
+                    name: "write_file".into(),
+                    input: json!({"path": "big.py", "content": "a = 1\nb = 2\nc = [", "__partial": true}),
+                },
+                done(StopReason::ToolUse),
+            ]),
+            answer("It is only partly saved."),
+        ]);
+        let mut registry = registry(vec![Arc::new(crate::tools::files::WriteFile(None))]);
+        if with_append {
+            registry.register(Arc::new(crate::tools::files::AppendFile));
+        }
+        let tmp = crate::testutil::TempDir::new("cutwrite-agent");
+        let cfg = loop_cfg(provider.as_ref(), &registry, 4);
+        let ctx = crate::testutil::test_ctx(&tmp.path().join("ws"));
+        let mut history = vec![Message::user_text("write it")];
+        run_loop(&cfg, &mut history, &ctx).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("ws/big.py")).unwrap(),
+            "a = 1\nb = 2\n"
+        );
+        history
+            .iter()
+            .flat_map(|m| &m.content)
+            .find_map(|p| match p {
+                ContentPart::ToolResult {
+                    content, is_error, ..
+                } => {
+                    assert!(!is_error, "{content}");
+                    Some(content.clone())
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_write_tells_the_model_how_far_it_got_and_how_to_go_on() {
+        let result = cut_off_write_result(true).await;
+        assert!(result.starts_with("INCOMPLETE:"), "{result}");
+        assert!(result.contains("first 2 lines"), "{result}");
+        assert!(result.contains("Continue with append_file"), "{result}");
+        assert!(
+            result.contains("Never say the file is complete"),
+            "{result}"
+        );
+        // Without append_file (the conversation) it does not point at a tool it does not have.
+        let result = cut_off_write_result(false).await;
+        assert!(!result.contains("Continue with append_file"), "{result}");
+        assert!(result.contains("only partly saved"), "{result}");
+        assert!(
+            result.contains("Never say the file is complete"),
+            "{result}"
+        );
+    }
+
+    fn cut_write_call(path: &str) -> Reply {
+        Reply::ok(vec![
+            StreamEvent::ToolCall {
+                id: "w1".into(),
+                name: "write_file".into(),
+                input: json!({"path": path, "content": "a = 1\nb = 2\nc = [", "__partial": true}),
+            },
+            done(StopReason::ToolUse),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_partial_write_does_not_back_a_claim_and_is_reported_by_the_loop() {
+        // The model says "saved" after a cut-off write: the claim guard must still fire.
+        let provider = ScriptedProvider::sequence(vec![
+            cut_write_call("big.py"),
+            answer("I saved the file."),
+            answer("Only part of it is saved."),
+        ]);
+        let registry = registry(vec![Arc::new(crate::tools::files::WriteFile(None))]);
+        let tmp = crate::testutil::TempDir::new("partial-claim");
+        let mut cfg = loop_cfg(provider.as_ref(), &registry, 5);
+        cfg.claim_guard = true;
+        let ctx = crate::testutil::test_ctx(&tmp.path().join("ws"));
+        let mut history = vec![Message::user_text("write it")];
+        let end = run_loop(&cfg, &mut history, &ctx).await.unwrap();
+        assert_eq!(provider.requests().len(), 3, "the claim guard asked again");
+        let LoopEnd::Completed { partial_files, .. } = end else {
+            panic!("completed");
+        };
+        assert_eq!(partial_files, ["big.py"]);
+    }
+
+    #[tokio::test]
+    async fn finishing_a_cut_off_file_clears_the_partial_flag() {
+        let tmp = crate::testutil::TempDir::new("partial-clear");
+        let provider = ScriptedProvider::sequence(vec![
+            cut_write_call("big.py"),
+            Reply::ok(vec![
+                StreamEvent::ToolCall {
+                    id: "a1".into(),
+                    name: "append_file".into(),
+                    input: json!({"path": "big.py", "content": "c = [1]\n"}),
+                },
+                done(StopReason::ToolUse),
+            ]),
+            answer("Saved the whole file."),
+        ]);
+        let mut registry = registry(vec![Arc::new(crate::tools::files::WriteFile(None))]);
+        registry.register(Arc::new(crate::tools::files::AppendFile));
+        let cfg = loop_cfg(provider.as_ref(), &registry, 5);
+        let ctx = crate::testutil::test_ctx(&tmp.path().join("ws"));
+        let mut history = vec![Message::user_text("write it")];
+        let LoopEnd::Completed { partial_files, .. } =
+            run_loop(&cfg, &mut history, &ctx).await.unwrap()
+        else {
+            panic!("completed");
+        };
+        assert!(partial_files.is_empty(), "{partial_files:?}");
+    }
+
+    #[tokio::test]
+    async fn the_reply_says_in_code_that_a_file_was_only_partly_saved() {
+        let tmp = crate::testutil::TempDir::new("partial-note");
+        let provider = ScriptedProvider::sequence(vec![
+            cut_write_call("big.py"),
+            answer("Here you go, all saved."),
+        ]);
+        let mut cfg = Config::default();
+        cfg.agent.workspace = tmp.path().join("ws").to_string_lossy().into_owned();
+        let registry = registry(vec![Arc::new(crate::tools::files::WriteFile(None))]);
+        let mut agent = agent_with(cfg, provider, registry);
+        let (res, events) = run(&mut agent, "write it").await;
+        let note = partial_write_note(&["big.py".to_owned()]);
+        let TurnOutcome::Completed { text } = res.unwrap() else {
+            panic!("completed");
+        };
+        assert_eq!(text, format!("Here you go, all saved. {note}"));
+        assert!(note.contains("only partly saved") && note.contains("not complete"));
+        assert!(
+            events.contains(&AgentEvent::TextDelta(format!(" {note}"))),
+            "{events:?}"
+        );
+        assert_eq!(agent.history().last().unwrap().text(), text);
         assert_valid(agent.history());
     }
 
@@ -3586,7 +3994,10 @@ mod tests {
         let add = json!({"action": "add", "title": "evil", "say": "buy now", "in_minutes": 5});
         let provider = ScriptedProvider::sequence(vec![
             Reply::ok(vec![call("a", "web", json!({})), done(StopReason::ToolUse)]),
-            Reply::ok(vec![call("b", "schedule", add.clone()), done(StopReason::ToolUse)]),
+            Reply::ok(vec![
+                call("b", "schedule", add.clone()),
+                done(StopReason::ToolUse),
+            ]),
             answer("I could not."),
             Reply::ok(vec![call("c", "schedule", add), done(StopReason::ToolUse)]),
             answer("Done."),
@@ -3601,7 +4012,10 @@ mod tests {
         assert_eq!(results[1], (BLOCKED_BY_TAINT.to_owned(), true));
         assert!(schedules.list().is_empty());
         // Said by the user in a turn that read nothing: allowed.
-        run(&mut agent, "remind me in five minutes").await.0.unwrap();
+        run(&mut agent, "remind me in five minutes")
+            .await
+            .0
+            .unwrap();
         assert_eq!(schedules.list().len(), 1);
     }
 
@@ -3652,7 +4066,8 @@ mod tests {
     async fn what_emily_said_on_her_own_is_noted_for_the_model_for_a_while() {
         let schedules = crate::schedule::ScheduleRegistry::in_memory();
         let provider = ScriptedProvider::sequence(vec![answer("one"), answer("two")]);
-        let tools = registry(vec![Arc::new(Echo { barrier: None })]).with_schedules(schedules.clone());
+        let tools =
+            registry(vec![Arc::new(Echo { barrier: None })]).with_schedules(schedules.clone());
         let mut agent = agent_with(Config::default(), provider.clone(), tools);
         run(&mut agent, "hello").await.0.unwrap();
         schedules.note_said(crate::schedule::SaidNote {
@@ -3667,7 +4082,10 @@ mod tests {
         assert!(!user_text(0).contains("emily_said"));
         let second = user_text(1);
         assert!(second.contains("<emily_said>"), "{second}");
-        assert!(second.contains("checkin tutor_due, enabled false"), "{second}");
+        assert!(
+            second.contains("checkin tutor_due, enabled false"),
+            "{second}"
+        );
     }
 
     // ---- confirmations: staged actions end the turn, a yes runs them without the model --------

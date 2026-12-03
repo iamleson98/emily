@@ -34,6 +34,18 @@ fn with_min_silence(decision: FastEnd, wanted_ms: Option<u32>, silence: Duration
     }
 }
 
+/// The shortest quiet a fast end of turn may wait for: the plugin's minimum, or, when a
+/// one-word answer is expected, the short-answer pause (never less: the turn has just been
+/// given that much time to start, and a reply that plays at once cannot be taken back if the
+/// user was only slow).
+fn fast_end_floor(plugin_min_ms: Option<u32>, short_answer: bool) -> Option<u32> {
+    if short_answer {
+        Some(super::SHORT_ANSWER_END_SILENCE_MS)
+    } else {
+        plugin_min_ms
+    }
+}
+
 /// What the user can still undo about a reply: set by the turn task as it goes (see
 /// [`merges_after_fast_end`]).
 #[derive(Default)]
@@ -222,7 +234,10 @@ impl Orchestrator {
             &self.machine.policy.end_phrases,
             silence,
         );
-        let wanted = self.rt.plugins.listen_policy().min_end_silence_ms;
+        let wanted = fast_end_floor(
+            self.rt.plugins.listen_policy().min_end_silence_ms,
+            self.rt.plugins.expects_short_answer(),
+        );
         match with_min_silence(decision, wanted, silence) {
             FastEnd::No => {}
             FastEnd::After(wait) => {
@@ -298,6 +313,28 @@ mod tests {
 
     const fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_fast_end_never_comes_before_the_short_answer_pause() {
+        let floor = super::super::SHORT_ANSWER_END_SILENCE_MS;
+        assert_eq!(fast_end_floor(Some(1200), true), Some(floor));
+        assert_eq!(fast_end_floor(None, true), Some(floor));
+        assert_eq!(fast_end_floor(Some(1200), false), Some(1200));
+        assert_eq!(fast_end_floor(None, false), None);
+        // The decision wanted to end at 500 ms of quiet; the floor holds it until 700 ms.
+        assert_eq!(
+            with_min_silence(FastEnd::After(ms(0)), Some(floor), ms(500)),
+            FastEnd::After(ms(u64::from(floor) - 500))
+        );
+        assert_eq!(
+            with_min_silence(FastEnd::Now, Some(floor), ms(500)),
+            FastEnd::After(ms(u64::from(floor) - 500))
+        );
+        assert_eq!(
+            with_min_silence(FastEnd::Now, Some(floor), ms(floor.into())),
+            FastEnd::Now
+        );
     }
 
     #[test]

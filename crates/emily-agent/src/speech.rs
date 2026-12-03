@@ -17,24 +17,54 @@ const FORCE_CLAUSE_MIN_CHARS: usize = 100;
 /// Text with no whitespace at all (e.g. unpunctuated CJK) is hard-split beyond this length.
 const HARD_SPLIT_CHARS: usize = 400;
 /// The first chunk may end at a clause break (`, ; :` or a dash, followed by a space) once it has
-/// this many characters: the sooner speech starts the better (synthesis costs about 12 ms per
-/// character plus about 400 ms fixed), and the next chunk is synthesised while this one plays.
-/// Earlier breaks ("Well, ...") sound like a sentence end, so the chunk must also hold at least
-/// two words. The second chunk has its own, later threshold; the rest end only at sentences.
-const FIRST_CLAUSE_MIN_CHARS: usize = 20;
+/// this many characters: the sooner speech starts the better, and the next chunk is synthesised
+/// while this one plays. Earlier breaks ("Well, ...") sound like a sentence end, so the chunk
+/// must also hold at least two words. The second chunk has its own, later threshold; the rest
+/// end only at sentences.
+///
+/// What a chunk costs, measured on 1,236 first sentences in the real log (Kokoro and VOICEVOX
+/// on the user's Mac, median): about 265 ms fixed plus 19 ms per character (5 characters 330 ms,
+/// 30 characters 730 ms, 60 characters 1.2 s, 100 characters 2.6 s), 2-3 times what this file
+/// first assumed. Speech plays at about 70 ms per character, so the chunk that follows stays
+/// ahead of playback while it is no more than about `(70 * first - 265) / 19` characters
+/// (60 after a 20-character first chunk, 45 after a 16-character one).
+const FIRST_CLAUSE_MIN_CHARS: usize = 16;
 /// The second chunk, when its sentence runs on, is cut at the first clause break from this many
 /// characters in, so synthesis stays ahead of playback instead of waiting for a long sentence
-/// to end. Sentences shorter than this end at their full stop as before.
-const SECOND_CLAUSE_MIN_CHARS: usize = 50;
+/// to end (see [`FIRST_CLAUSE_MIN_CHARS`] for how long it may be). Sentences shorter than this
+/// end at their full stop as before.
+const SECOND_CLAUSE_MIN_CHARS: usize = 44;
 /// Where the soft cut may fall at the earliest (it has no punctuation to lean on).
-const FIRST_SOFT_CUT_MIN_CHARS: usize = 40;
+const FIRST_SOFT_CUT_MIN_CHARS: usize = 28;
 /// Same for CJK clause marks (`，；：、`), where a character carries much more speech.
 const FIRST_CJK_CLAUSE_MIN_CHARS: usize = 30;
 /// Fallback: if the first chunk has no sentence or clause boundary by this many characters, cut
-/// it at a word boundary (at least [`FIRST_SOFT_CUT_MIN_CHARS`] in) so speech does start.
-/// Measured on the full Kokoro model (6 threads): 6 ms per character, so 90 characters cost
-/// about 0.5 s before the first sound, where 160 cost about 1 s and more under load.
-const FIRST_SOFT_CUT_CHARS: usize = 90;
+/// it at a word boundary (at least [`FIRST_SOFT_CUT_MIN_CHARS`] in) so speech does start. By the
+/// measured cost, 56 characters take about 1.3 s before the first sound where the 90 this was
+/// once set to take about 2 s; the cut chunk plays for about 3.9 s, which hides the next one.
+const FIRST_SOFT_CUT_CHARS: usize = 56;
+/// The modelled cost of synthesising a chunk of `n` characters: [`SYNTH_FIXED_MS`] plus
+/// [`SYNTH_MS_PER_CHAR`] per character (see [`FIRST_CLAUSE_MIN_CHARS`] for where it comes from),
+/// and the modelled playing time of `n` characters, [`PLAY_MS_PER_CHAR`] each.
+const SYNTH_FIXED_MS: usize = 265;
+const SYNTH_MS_PER_CHAR: usize = 19;
+const PLAY_MS_PER_CHAR: usize = 70;
+/// How long a chunk may take to synthesise beyond what the chunk before it plays for, before it
+/// is cut shorter: a gap this small is not heard as one.
+const ALLOWED_GAP_MS: usize = 150;
+/// A chunk after the first is never soft-cut shorter than this, whatever the model says (after
+/// a very short chunk a gap is unavoidable, and tiny chunks only add breaks).
+const MIN_FOLLOW_CHARS: usize = 60;
+
+/// The most characters a chunk may have when it follows a chunk of `prev_chars`, so that it is
+/// synthesised (while the previous one plays) within [`ALLOWED_GAP_MS`] of that one ending. A
+/// long sentence with no punctuation is cut at this length instead of making the listener wait.
+fn follow_limit(prev_chars: usize) -> usize {
+    ((PLAY_MS_PER_CHAR * prev_chars + ALLOWED_GAP_MS).saturating_sub(SYNTH_FIXED_MS)
+        / SYNTH_MS_PER_CHAR)
+        .max(MIN_FOLLOW_CHARS)
+}
+
 /// Words a soft cut prefers to fall in front of: a phrase boundary, so the cut sounds like a
 /// breath and not like a word chopped out of a phrase.
 const SOFT_CUT_BEFORE: &[&str] = &[
@@ -59,14 +89,14 @@ enum Seg {
 /// Incrementally splits streamed text into speakable chunks.
 ///
 /// Chunks end at sentence boundaries and at line breaks. The first chunk may instead end at a
-/// clause break (`,` `;` `:` or a dash followed by a space) once it is at least 20 characters
+/// clause break (`,` `;` `:` or a dash followed by a space) once it is at least 16 characters
 /// and two words long, for a faster first audio without an unnatural mid-phrase cut; the second
-/// chunk does the same from 50 characters on. Numbers (`3.14`, `1,000`), common abbreviations
+/// chunk does the same from 44 characters on. Numbers (`3.14`, `1,000`), common abbreviations
 /// (`e.g.`, `Mr.`, `U.S.`),
 /// list markers (`1.`), ellipses and URLs never end a chunk. Fenced code blocks are dropped, even
 /// when the fence is split across deltas. A sentence that runs past about 300 characters is
 /// split at its last clause break, or on a space if it has none. The first chunk, which has no
-/// earlier audio to hide behind, is cut on a word boundary at 90 characters instead.
+/// earlier audio to hide behind, is cut on a word boundary at 56 characters instead.
 ///
 /// Chunks are returned as written (markdown included); run them through
 /// [`sanitize_for_speech`] before synthesis.
@@ -77,6 +107,9 @@ pub struct SentenceChunker {
     in_code: bool,
     /// Chunks emitted so far (the first two may be cut at clause breaks).
     emitted: usize,
+    /// Length in characters of the chunk emitted last: how long it plays decides how long the
+    /// next one may be before synthesising it makes a gap (see [`follow_limit`]).
+    prev_chars: usize,
 }
 
 impl Default for SentenceChunker {
@@ -93,6 +126,7 @@ impl SentenceChunker {
             held: String::new(),
             in_code: false,
             emitted: 0,
+            prev_chars: 0,
         }
     }
 
@@ -131,6 +165,7 @@ impl SentenceChunker {
         if has_content(text) {
             out.push(text.to_owned());
             self.emitted += 1;
+            self.prev_chars = text.chars().count();
         }
     }
 
@@ -138,7 +173,7 @@ impl SentenceChunker {
         loop {
             let start = self.buf.len() - self.buf.trim_start().len();
             self.buf.drain(..start);
-            let Some(end) = find_boundary(&self.buf, self.emitted) else {
+            let Some(end) = find_boundary(&self.buf, self.emitted, self.prev_chars) else {
                 return;
             };
             let chunk: String = self.buf.drain(..end).collect();
@@ -224,23 +259,37 @@ fn soft_cut_point(buf: &str, window: &[(usize, char)]) -> Option<usize> {
 
 /// Find the end (byte offset, exclusive) of the first complete chunk in `buf`, if any.
 /// `buf` has no leading whitespace.
-fn find_boundary(buf: &str, emitted: usize) -> Option<usize> {
+fn find_boundary(buf: &str, emitted: usize, prev_chars: usize) -> Option<usize> {
     let first = emitted == 0;
     let second = emitted == 1;
     let chars: Vec<(usize, char)> = buf.char_indices().collect();
     let n = chars.len();
     let mut i = 0;
-    // First chunk only: no boundary by FIRST_SOFT_CUT_CHARS and no usable space before it, so
+    // No boundary by the soft cut length and no usable space before it, so
     // cut at the next space instead. Decided from the text seen so far at each position, so the
     // result does not depend on how the stream was split into deltas.
     let mut soft_cut_pending = false;
+    // Where a chunk with no boundary is cut: the first at a fixed length, each later one at the
+    // longest length whose synthesis the previous chunk's playback still hides.
+    // (A limit past the forced-split length changes nothing: that split, which prefers a
+    // clause break, takes over.)
+    let (soft_min, soft_at) = if first {
+        (FIRST_SOFT_CUT_MIN_CHARS, FIRST_SOFT_CUT_CHARS)
+    } else {
+        let at = follow_limit(prev_chars);
+        if at >= MAX_CHUNK_CHARS {
+            (0, usize::MAX)
+        } else {
+            (at / 2, at)
+        }
+    };
     while i < n {
         let (pos, c) = chars[i];
         if c == '\n' {
             return Some(pos);
         }
-        if first && i == FIRST_SOFT_CUT_CHARS {
-            if let Some(p) = soft_cut_point(buf, &chars[FIRST_SOFT_CUT_MIN_CHARS..i]) {
+        if i == soft_at {
+            if let Some(p) = soft_cut_point(buf, &chars[soft_min..i]) {
                 return Some(p);
             }
             soft_cut_pending = true;
@@ -570,6 +619,14 @@ mod tests {
         out
     }
 
+    /// A chunker that has just emitted a chunk of `chars` characters (not the first).
+    fn after_chunk(chars: usize) -> SentenceChunker {
+        let mut c = SentenceChunker::new();
+        c.emitted = 2;
+        c.prev_chars = chars;
+        c
+    }
+
     /// Split `text` into 1-3 char deltas to simulate token streaming.
     fn char_stream(text: &str, size: usize) -> Vec<String> {
         let chars: Vec<char> = text.chars().collect();
@@ -596,7 +653,7 @@ mod tests {
         let out = chunks(&[text]);
         assert!(out.len() >= 2, "{out:?}");
         let first = &out[0];
-        assert!((40..=90).contains(&first.chars().count()), "{first:?}");
+        assert!((28..=56).contains(&first.chars().count()), "{first:?}");
         assert!(text.starts_with(first.as_str()));
         // Only the first chunk is cut early: the rest waits for the sentence end.
         assert_eq!(out[1], text[first.len()..].trim());
@@ -609,10 +666,7 @@ mod tests {
     fn soft_cut_prefers_to_fall_before_a_conjunction() {
         let text = "I think that is a really good idea and I would start with the smaller project first because it gives you a quick win.";
         let out = chunks(&[text]);
-        assert_eq!(
-            out[0],
-            "I think that is a really good idea and I would start"
-        );
+        assert_eq!(out[0], "I think that is a really good idea");
         for size in 1..=9 {
             assert_eq!(chunks_streamed(text, size), out, "delta size {size}");
         }
@@ -626,7 +680,7 @@ mod tests {
         for c in &out {
             assert!(!c.ends_with("https://example.com/a/very"), "{c:?}");
         }
-        // No whitespace inside the first 90 chars after position 40: wait for the next space.
+        // No whitespace inside the first 56 chars after position 28: wait for the next space.
         let long_token = format!("{} tail words follow here.", "x".repeat(100));
         let out = chunks(&[&long_token]);
         assert_eq!(out[0], "x".repeat(100));
@@ -819,20 +873,14 @@ mod tests {
     #[test]
     fn first_clause_early_flush() {
         let mut c = SentenceChunker::new();
-        let out = c.push(
-            "Well, the weather in Hanoi today is quite pleasant and mild across the whole city, with sun and clouds. ",
-        );
-        assert_eq!(
-            out[0],
-            "Well, the weather in Hanoi today is quite pleasant and mild across the whole city,"
-        );
+        let out = c.push("Well, the weather in Hanoi today is quite mild, with sun and clouds. ");
+        assert_eq!(out[0], "Well, the weather in Hanoi today is quite mild,");
         assert_eq!(out[1], "with sun and clouds.");
         // Only the first chunk is eligible.
-        let out =
-            c.push("Tomorrow will be warm and dry, and the evening will stay mild, then cool. ");
+        let out = c.push("Tomorrow will be warm and dry, and mild by evening, then cool. ");
         assert_eq!(
             out,
-            ["Tomorrow will be warm and dry, and the evening will stay mild, then cool."]
+            ["Tomorrow will be warm and dry, and mild by evening, then cool."]
         );
     }
 
@@ -844,15 +892,10 @@ mod tests {
         );
         // 32+ chars but the colon is in a time, not followed by a space.
         assert_eq!(
-            chunks(&[
-                "The meeting about the quarterly planning for all teams is at exactly 12:30 tomorrow. Ok."
-            ]),
-            [
-                "The meeting about the quarterly planning for all teams is at exactly 12:30 tomorrow.",
-                "Ok."
-            ]
+            chunks(&["The team meeting is at exactly 12:30 tomorrow. Ok."]),
+            ["The team meeting is at exactly 12:30 tomorrow.", "Ok."]
         );
-        let lead = "The three things you really need to know before the trip next month are";
+        let lead = "The things you need to know before the trip are";
         let mut c = SentenceChunker::new();
         assert!(
             c.push(&format!("{lead} these:")).is_empty(),
@@ -863,7 +906,7 @@ mod tests {
 
     #[test]
     fn short_first_clause_does_not_split() {
-        // Under 20 chars a comma, semicolon, colon or dash is not a break.
+        // Under 16 chars a comma, semicolon, colon or dash is not a break.
         let text = "Well, it is; clear skies. Ok.";
         assert_eq!(chunks(&[text]), ["Well, it is; clear skies.", "Ok."]);
         let text = "Hi, so; ok: go";
@@ -874,7 +917,7 @@ mod tests {
             chunks(&[text]),
             ["Unfortunately, the server is down right now.", "Ok."]
         );
-        // From 20 chars and two words on, the first clause break is a cut.
+        // From 16 chars and two words on, the first clause break is a cut.
         let out = chunks(&["Sure, I can check the weather in Hanoi, if you like. Ok."]);
         assert_eq!(
             out,
@@ -906,13 +949,13 @@ mod tests {
 
     #[test]
     fn a_long_second_chunk_is_cut_at_its_first_clause_mark_after_50_chars() {
-        let text = "First one. The second sentence is quite long and wanders on for a while, \
-                    and then it finally stops here. Third.";
+        let text = "This is the first one here. The second sentence is quite long and wanders on \
+                    for a while, and then it finally stops here. Third.";
         let out = chunks(&[text]);
         assert_eq!(
             out,
             [
-                "First one.",
+                "This is the first one here.",
                 "The second sentence is quite long and wanders on for a while,",
                 "and then it finally stops here.",
                 "Third."
@@ -921,18 +964,22 @@ mod tests {
         let deltas = char_stream(text, 3);
         let refs: Vec<&str> = deltas.iter().map(String::as_str).collect();
         assert_eq!(chunks(&refs), out);
-        // A short second sentence is untouched, and the third chunk is never cut early.
+        // A short second sentence is untouched, and the third chunk is never cut at a clause
+        // mark (only where the playing time of the one before runs out: see `follow_limit`).
         let out = chunks(&[
-            "First one. Second, short one. Third sentence is long and wanders on for a while, and then stops.",
+            "This is the first one here. Second, short one. Third sentence is fairly long, and wanders on, then stops.",
         ]);
         assert_eq!(out[1], "Second, short one.");
+        assert_eq!(
+            out[2],
+            "Third sentence is fairly long, and wanders on, then stops."
+        );
         assert_eq!(out.len(), 3);
     }
 
     #[test]
     fn first_chunk_breaks_at_a_dash_after_32_chars() {
-        let head =
-            "The forecast for the whole week across the northern region looks calm and bright";
+        let head = "The forecast for the whole week looks calm and bright";
         for dash in [" -", "—", "–"] {
             let text = format!("{head}{dash} with a light breeze from the east.");
             let out = chunks(&[&text]);
@@ -951,8 +998,14 @@ mod tests {
     #[test]
     fn later_chunks_ignore_clause_marks() {
         let mut c = SentenceChunker::new();
-        assert_eq!(c.push("First one. "), ["First one."]);
-        assert_eq!(c.push("Second one. "), ["Second one."]);
+        assert_eq!(
+            c.push("First one is a longer sentence than before. "),
+            ["First one is a longer sentence than before."]
+        );
+        assert_eq!(
+            c.push("Second one is also a rather long sentence. "),
+            ["Second one is also a rather long sentence."]
+        );
         let out = c.push(
             "Third, with a comma and more words after it, and still more to say here, until done. ",
         );
@@ -969,24 +1022,27 @@ mod tests {
         let a = "alpha ".repeat(25); // 150 chars
         let b = "beta ".repeat(40); // 200 chars
         let text = format!("{}one, {}end.", a, b);
-        // Later chunk: prefix with a sentence so `first` is false.
-        let out = chunks(&[&format!("Hi there. {text}")]);
-        assert_eq!(out[0], "Hi there.");
-        assert!(out[1].ends_with("one,"), "{out:?}");
-        assert!(out[1].chars().count() <= MAX_CHUNK_CHARS);
-        assert_eq!(out[1..].join(" "), text);
+        // A later chunk, after one that plays long enough to hide any synthesis.
+        let mut c = after_chunk(120);
+        let mut out = c.push(&text);
+        out.extend(c.finish());
+        assert!(out[0].ends_with("one,"), "{out:?}");
+        assert!(out[0].chars().count() <= MAX_CHUNK_CHARS);
+        assert_eq!(out.join(" "), text);
     }
 
     #[test]
     fn text_up_to_300_chars_stays_in_one_chunk() {
-        let text = format!("Intro. {}", "word ".repeat(55).trim_end());
-        let out = chunks(&[&text]);
-        assert_eq!(out.len(), 2, "{out:?}");
+        let text = "word ".repeat(55).trim_end().to_owned();
+        let mut c = after_chunk(150);
+        let mut out = c.push(&text);
+        out.extend(c.finish());
+        assert_eq!(out, [text]);
     }
 
     #[test]
     fn long_run_without_punctuation_is_split_on_space() {
-        let text = "word ".repeat(120); // 600 chars, no punctuation; first chunk cut at 90
+        let text = "word ".repeat(120); // 600 chars, no punctuation; first chunk cut at 56
         let out = chunks(&[text.trim_end()]);
         assert!(out.len() >= 2, "{out:?}");
         assert!(out[0].chars().count() <= FIRST_SOFT_CUT_CHARS, "{out:?}");
@@ -1009,6 +1065,80 @@ mod tests {
         for size in [1, 2, 5] {
             assert_eq!(chunks_streamed(&text, size), chunks(&[&text]));
         }
+    }
+
+    /// The longest wait between one chunk ending and the next starting, in ms, by the cost
+    /// model: chunks are synthesised one after the other from the start, and each plays as soon
+    /// as it is ready and the one before has finished.
+    fn modelled_gap_ms(chunks: &[String]) -> usize {
+        let cost = |n: usize| SYNTH_FIXED_MS + SYNTH_MS_PER_CHAR * n;
+        let length = |c: &String| c.chars().count();
+        let mut ready = cost(length(&chunks[0]));
+        let mut playing_until = ready + PLAY_MS_PER_CHAR * length(&chunks[0]);
+        let mut worst = 0;
+        for c in &chunks[1..] {
+            ready += cost(length(c));
+            worst = worst.max(ready.saturating_sub(playing_until));
+            playing_until = ready.max(playing_until) + PLAY_MS_PER_CHAR * length(c);
+        }
+        worst
+    }
+
+    #[test]
+    fn long_replies_without_punctuation_leave_no_audible_gap_by_the_cost_model() {
+        // Where the first conjunction falls decides how short the first chunk is.
+        let words = |n: usize, and_at: usize| {
+            (0..n)
+                .map(|i| if i == and_at { "and" } else { "plain" })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut shapes = Vec::new();
+        for n in [12, 20, 30, 45] {
+            for and_at in [4, 5, 7, 10] {
+                shapes.push(format!("{}.", words(n, and_at)));
+            }
+        }
+        // Several sentences, short and long.
+        shapes.push(format!(
+            "This is a plain start of the answer. {} Then it ends here.",
+            words(30, 6)
+        ));
+        shapes.push(format!("{} {}", words(25, 5), words(35, 9)));
+        for text in &shapes {
+            for size in [usize::MAX, 3] {
+                let out = if size == usize::MAX {
+                    chunks(&[text])
+                } else {
+                    chunks_streamed(text, size)
+                };
+                assert_eq!(out.join(" "), *text);
+                if out[0].chars().count() < FIRST_CLAUSE_MIN_CHARS {
+                    continue;
+                }
+                let gap = modelled_gap_ms(&out);
+                assert!(
+                    gap <= ALLOWED_GAP_MS,
+                    "gap {gap} ms in {:?} ({} chars)",
+                    out.iter().map(|c| c.chars().count()).collect::<Vec<_>>(),
+                    text.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_chunk_after_a_short_one_is_cut_sooner_and_after_a_long_one_not_at_all() {
+        assert_eq!(follow_limit(10), MIN_FOLLOW_CHARS);
+        assert!(
+            follow_limit(28) >= 90 && follow_limit(28) <= 100,
+            "{}",
+            follow_limit(28)
+        );
+        assert!(follow_limit(56) < MAX_CHUNK_CHARS);
+        assert!(follow_limit(100) >= MAX_CHUNK_CHARS);
+        // Longer first chunk, longer allowance.
+        assert!(follow_limit(40) > follow_limit(30));
     }
 
     #[test]

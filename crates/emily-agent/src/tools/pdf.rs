@@ -133,6 +133,34 @@ pub(crate) async fn extract_text(full: &Path) -> Result<String, AgentError> {
     Ok(clean_text(&text))
 }
 
+/// The text of a PDF that is in memory (a download), through the same extraction as `read_doc`:
+/// the bytes go to a private temp folder for the extractor and are removed afterwards. The
+/// result has the `--- page N ---` lines of [`extract_text`].
+///
+/// The bytes come from the internet, and PDFKit (in `osascript`) parses them: that parser is
+/// the attack surface, and the guards are its 25 s timeout (see [`extract_text`]), the size
+/// limit of the download, a temp folder only the user can enter, and a script that is a
+/// constant (the path is an argument, never part of it). The temp file is written and removed
+/// off the async workers: it can be 20 MB.
+pub(crate) async fn extract_text_from_bytes(bytes: Vec<u8>) -> Result<String, AgentError> {
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(err("that is not a PDF (it does not start with %PDF-)"));
+    }
+    let (dir, file) = tokio::task::spawn_blocking(move || {
+        let dir =
+            PrivateDir::new().map_err(|e| err(format!("could not make a temp folder: {e}")))?;
+        let file = dir.0.join("download.pdf");
+        std::fs::write(&file, &bytes)?;
+        check_pdf_file(&file)?;
+        Ok::<_, AgentError>((dir, file))
+    })
+    .await
+    .map_err(|e| err(format!("could not save the PDF: {e}")))??;
+    let text = extract_text(&file).await;
+    let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+    text
+}
+
 /// Windows has `Windows.Data.Pdf`, but it only draws pages; it cannot give the text. Saying so
 /// is better than a fake.
 #[cfg(not(target_os = "macos"))]
