@@ -645,6 +645,10 @@ mod tests {
             "/etc".into(),
             "../x".into(),
         ];
+        if WINDOWS {
+            // A folder that exists, outside the home folder.
+            bad.push("C:\\Windows".into());
+        }
         match make_link(&f.home.join(".ssh"), &f.ws.join("sneaky")) {
             Ok(_) => bad.push("sneaky".into()),
             Err(why) => skipped(T, &why),

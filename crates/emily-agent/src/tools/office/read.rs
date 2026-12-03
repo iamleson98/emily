@@ -731,9 +731,20 @@ fn odt_content_text(xml: &str) -> Result<String, AgentError> {
                     continue;
                 }
                 let local = e.local_name();
+                // Alt text (`svg:title`, `svg:desc`) and a comment's author and date
+                // (`dc:creator`, `dc:date`) are left out; the fields `text:title` and
+                // `text:date` are text of the document and stay.
+                let skipped = matches!(
+                    e.name().as_ref(),
+                    b"svg:desc" | b"svg:title" | b"dc:creator" | b"dc:date"
+                );
                 match local.as_ref() {
-                    b"tracked-changes" | b"note-citation" | b"desc" | b"title" | b"creator"
-                    | b"date" => {
+                    _ if skipped => {
+                        if !empty {
+                            skip_at = Some(depth);
+                        }
+                    }
+                    b"tracked-changes" | b"note-citation" => {
                         if !empty {
                             skip_at = Some(depth);
                         }
@@ -1444,6 +1455,18 @@ mod tests {
              [comment] A comment"
         );
         assert!(odt_content_text("<a><b></a>").is_err());
+    }
+
+    #[test]
+    fn odt_date_and_title_fields_are_text_but_alt_text_is_not() {
+        let xml = "<office:document-content><office:body><office:text>\
+            <text:p>Due <text:date>3 December</text:date> for <text:title>The plan</text:title></text:p>\
+            <text:p>Look<draw:frame><svg:title>alt</svg:title><svg:desc>more alt</svg:desc></draw:frame></text:p>\
+            </office:text></office:body></office:document-content>";
+        assert_eq!(
+            odt_content_text(xml).unwrap(),
+            "Due 3 December for The plan\nLook"
+        );
     }
 
     /// Where there is no `textutil`: `.odt` and `.rtf` by Emily's own readers, and an honest

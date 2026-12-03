@@ -562,7 +562,15 @@ fn undo_blocking(
                 #[cfg(not(target_os = "macos"))]
                 Some(TrashPlace::BinItem(id)) => restore_from_bin(id, entry, &name),
                 // Nothing more can be done by code: say where to look, and drop the entry.
-                None => Ok(format!("I could not put {label} back myself. {look}")),
+                None if cfg!(target_os = "macos") => {
+                    Ok(format!("I could not put {label} back myself. {look}"))
+                }
+                // Outside macOS: it was never confirmed in the bin.
+                None => Ok(format!(
+                    "I could not put {label} back myself: I could not confirm that it went to \
+                     the {bin}. If it is there, open the {bin} and choose {} on {name}",
+                    put_back_name()
+                )),
             }
         }
         UndoKind::Folders { created } => {
@@ -889,10 +897,12 @@ mod tests {
         );
         // Nobody knows where it went: say where to look.
         let said = undo_blocking(&env, &entry(None), false).unwrap();
-        assert!(
-            said.contains(&format!("It should still be in the {bin}, named Slack.app")),
-            "{said}"
-        );
+        let look = if cfg!(target_os = "macos") {
+            format!("It should still be in the {bin}, named Slack.app")
+        } else {
+            format!("I could not confirm that it went to the {bin}")
+        };
+        assert!(said.contains(&look), "{said}");
         // Still there: put back.
         std::fs::create_dir_all(root.join("Trash/here")).unwrap();
         let said = undo_blocking(&env, &entry(Some(root.join("Trash/here"))), false).unwrap();

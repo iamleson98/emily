@@ -90,6 +90,8 @@ pub struct Overlay {
     last_draw: Option<Instant>,
     /// Creating the window failed; do not try again.
     broken: bool,
+    /// A failed mouse-handling switch was logged already (it is retried at every poll).
+    passthrough_warned: bool,
     /// System calls for the window, made by [`Overlay::flush`] outside gpui's `update`.
     pending: Vec<NativeOp>,
 }
@@ -122,6 +124,7 @@ impl Overlay {
             next_draw: None,
             last_draw: None,
             broken: false,
+            passthrough_warned: false,
             pending: Vec::new(),
         }
     }
@@ -419,14 +422,23 @@ impl Overlay {
                 NativeOp::Hide => {
                     native::set_passthrough(&window, true);
                     native::set_visible(&window, false);
+                    // Hidden: it does not catch the mouse, whatever was switched before.
+                    if let Some(live) = &mut self.live {
+                        live.over = false;
+                    }
                 }
                 NativeOp::Passthrough(on) => {
                     if native::set_passthrough(&window, on) {
                         if let Some(live) = &mut self.live {
                             live.over = !on;
                         }
-                    } else {
-                        tracing::warn!("could not change the overlay's mouse handling");
+                        self.passthrough_warned = false;
+                    } else if !self.passthrough_warned {
+                        self.passthrough_warned = true;
+                        tracing::warn!(
+                            "could not change the overlay's mouse handling (trying again while \
+                             the pointer moves)"
+                        );
                     }
                 }
             }

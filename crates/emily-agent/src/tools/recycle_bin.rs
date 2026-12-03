@@ -1,23 +1,32 @@
 //! The Windows Recycle Bin (and the freedesktop Trash on Linux), through the `trash` crate.
 //!
 //! A delete keeps the id of the item in the bin, so an undo can put exactly that item back:
-//! after `trash::delete`, the bin is listed and the newest item with the same original folder
-//! and name (deleted since the call began) is taken. An undo lists the bin again, finds the
+//! the bin is listed before and after `trash::delete`, and the one new item with the same
+//! original folder and name is taken (none, or more than one: not confirmed, no id). An undo
+//! lists the bin again, finds the
 //! item by that id and restores it with `trash::os_limited::restore_all`, only when nothing is
 //! at the old place now. When the item cannot be found, nothing is claimed: the caller says to
 //! open the bin.
 //!
 //! Every call into the `trash` crate runs on a short-lived thread of its own: on Windows the
 //! crate starts COM once per thread and panics when a reused thread (a tokio blocking thread,
-//! say) already started COM in another mode.
+//! say) already started COM in another mode. Each call has a time limit, so a bin that does
+//! not answer cannot hold a tool call up for ever.
 //!
-//! The matching rules ([`pick`], [`same_place`]) are plain code and tested on every system.
+//! The matching rules ([`pick_new`], [`same_place`]) are plain code and tested on every system.
 
 // macOS uses its own Trash (`file_ops`): only the matching rules' tests run there.
 #![cfg_attr(target_os = "macos", allow(dead_code))]
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long listing the bin may take.
+const LIST_LIMIT: Duration = Duration::from_secs(20);
+/// How long moving one file or folder to the bin, or back, may take.
+const MOVE_LIMIT: Duration = Duration::from_secs(120);
 
 /// One item of the bin, as far as matching needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,12 +49,30 @@ pub(crate) fn same_place(a: &Path, b: &Path, windows: bool) -> bool {
 
 /// The id of the item that `path` became: same original place, deleted at or after `since`
 /// (seconds since 1970, minus a little slack), the newest of those. `None` when there is none.
+/// Not exact when two items share the place and the second; [`pick_new`] is.
+#[allow(dead_code)]
 pub(crate) fn pick(items: &[BinEntry], path: &Path, since: i64, windows: bool) -> Option<OsString> {
     items
         .iter()
         .filter(|i| i.deleted >= since - SLACK_SECS && same_place(&i.original, path, windows))
         .max_by_key(|i| i.deleted)
         .map(|i| i.id.clone())
+}
+
+/// The id of the item that `path` became: the one item of `items` with that original place
+/// whose id was not in the bin before the delete (`before`). `None` when there is no such item
+/// or more than one (then it is not known which one is ours).
+pub(crate) fn pick_new(
+    before: &HashSet<OsString>,
+    items: &[BinEntry],
+    path: &Path,
+    windows: bool,
+) -> Option<OsString> {
+    let mut new = items
+        .iter()
+        .filter(|i| !before.contains(&i.id) && same_place(&i.original, path, windows));
+    let first = new.next()?;
+    new.next().is_none().then(|| first.id.clone())
 }
 
 /// What an undo from the bin came to.
@@ -59,22 +86,41 @@ pub(crate) enum Restore {
     Occupied,
 }
 
-/// Seconds since 1970 now.
-fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
-
-/// Runs `f` on a new thread of its own (see the module docs) and waits for it.
+/// Runs `f` on a new thread of its own (see the module docs) and waits for it, at most
+/// `limit`. After that the thread is left to finish on its own, and the answer is an error.
 #[cfg(not(target_os = "macos"))]
-fn on_own_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+fn on_own_thread<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("emily-recycle-bin".into())
-        .spawn(f)
-        .map_err(|e| format!("could not start a thread: {e}"))?
-        .join()
-        .map_err(|_| "the system's bin call failed unexpectedly".to_owned())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .map_err(|e| format!("could not start a thread: {e}"))?;
+    match rx.recv_timeout(limit) {
+        Ok(value) => Ok(value),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "the system did not answer within {} seconds",
+            limit.as_secs()
+        )),
+        // The thread ended without an answer: it panicked.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("the system's bin call failed unexpectedly".to_owned())
+        }
+    }
+}
+
+/// The ids of everything in the bin now.
+#[cfg(not(target_os = "macos"))]
+fn list_entries() -> Result<Vec<BinEntry>, String> {
+    on_own_thread(LIST_LIMIT, || {
+        trash::os_limited::list()
+            .map(|items| entries(&items))
+            .map_err(|e| e.to_string())
+    })?
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -89,25 +135,31 @@ fn entries(items: &[trash::TrashItem]) -> Vec<BinEntry> {
         .collect()
 }
 
-/// Moves `path` to the bin. Returns the id of its item there when it can be found again;
-/// `Ok(None)` when it was deleted but its item was not found (then an undo cannot restore it).
+/// Moves `path` to the bin. Returns the id of its item there when it is found for certain;
+/// `Ok(None)` when it was deleted but its item was not confirmed (then an undo cannot restore
+/// it, and the caller says so).
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn delete(path: &Path) -> Result<Option<OsString>, String> {
-    let since = now_secs();
+    let before =
+        list_entries().map(|items| items.into_iter().map(|i| i.id).collect::<HashSet<_>>());
     let p = path.to_path_buf();
-    on_own_thread(move || trash::delete(&p).map_err(|e| e.to_string()))??;
-    let p = path.to_path_buf();
-    let found = on_own_thread(move || {
-        trash::os_limited::list()
-            .map(|items| pick(&entries(&items), &p, since, cfg!(windows)))
-            .map_err(|e| e.to_string())
-    })
-    .and_then(|r| r);
-    match found {
-        Ok(Some(id)) => Ok(Some(id)),
-        Ok(None) => {
-            tracing::warn!(path = %path.display(), "deleted, but its item was not found in the bin");
-            Ok(None)
+    on_own_thread(MOVE_LIMIT, move || {
+        trash::delete(&p).map_err(|e| e.to_string())
+    })??;
+    let before = match before {
+        Ok(before) => before,
+        Err(e) => {
+            tracing::warn!(error = %e, "deleted, but the bin could not be listed before");
+            return Ok(None);
+        }
+    };
+    match list_entries() {
+        Ok(items) => {
+            let id = pick_new(&before, &items, path, cfg!(windows));
+            if id.is_none() {
+                tracing::warn!(path = %path.display(), "deleted, but its item was not found in the bin for certain");
+            }
+            Ok(id)
         }
         Err(e) => {
             tracing::warn!(error = %e, "deleted, but the bin could not be listed");
@@ -121,7 +173,7 @@ pub(crate) fn delete(path: &Path) -> Result<Option<OsString>, String> {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn restore(id: &OsString, dest: &Path) -> Result<Restore, String> {
     let (id, dest) = (id.clone(), dest.to_path_buf());
-    on_own_thread(move || {
+    on_own_thread(MOVE_LIMIT, move || {
         let items = trash::os_limited::list().map_err(|e| e.to_string())?;
         let Some(item) = items.into_iter().find(|i| i.id == id) else {
             return Ok(Restore::NotInBin);
@@ -131,6 +183,11 @@ pub(crate) fn restore(id: &OsString, dest: &Path) -> Result<Restore, String> {
         }
         if dest.symlink_metadata().is_ok() {
             return Ok(Restore::Occupied);
+        }
+        // The folder it was in may be gone since; it is made again, as the Finder does.
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not make its folder again: {e}"))?;
         }
         match trash::os_limited::restore_all([item]) {
             Ok(()) => Ok(Restore::Done),
@@ -145,7 +202,7 @@ pub(crate) fn restore(id: &OsString, dest: &Path) -> Result<Restore, String> {
 #[cfg(all(test, windows))]
 pub(crate) fn purge(id: &OsString) -> Result<bool, String> {
     let id = id.clone();
-    on_own_thread(move || {
+    on_own_thread(MOVE_LIMIT, move || {
         let items = trash::os_limited::list().map_err(|e| e.to_string())?;
         let mine: Vec<_> = items.into_iter().filter(|i| i.id == id).collect();
         if mine.is_empty() {
@@ -160,12 +217,7 @@ pub(crate) fn purge(id: &OsString) -> Result<bool, String> {
 /// Whether the bin holds the item `id`.
 #[cfg(all(test, windows))]
 pub(crate) fn holds(id: &OsString) -> Result<bool, String> {
-    let id = id.clone();
-    on_own_thread(move || {
-        trash::os_limited::list()
-            .map(|items| items.iter().any(|i| i.id == id))
-            .map_err(|e| e.to_string())
-    })?
+    Ok(list_entries()?.iter().any(|i| &i.id == id))
 }
 
 #[cfg(test)]
@@ -196,6 +248,28 @@ mod tests {
         assert_eq!(pick(&items, Path::new("/h/Desktop/c.txt"), 0, false), None);
         // A few seconds of clock slack are allowed.
         assert_eq!(pick(&items, a, 452, false), Some("newest".into()));
+    }
+
+    #[test]
+    fn only_the_one_new_item_from_the_same_place_is_ours() {
+        let before: HashSet<OsString> = ["old".into()].into_iter().collect();
+        let a = Path::new("/h/Desktop/a.txt");
+        // The old item of the same place, and new items of other places, are not ours.
+        let items = [
+            entry("old", "/h/Desktop/a.txt", 100),
+            entry("other", "/h/Desktop/b.txt", 100),
+            entry("ours", "/h/Desktop/a.txt", 100),
+        ];
+        assert_eq!(pick_new(&before, &items, a, false), Some("ours".into()));
+        // Two new items of the same place in the same second: not known which, so none.
+        let twins = [
+            entry("old", "/h/Desktop/a.txt", 100),
+            entry("x", "/h/Desktop/a.txt", 100),
+            entry("y", "/h/Desktop/a.txt", 100),
+        ];
+        assert_eq!(pick_new(&before, &twins, a, false), None);
+        // Nothing new: none.
+        assert_eq!(pick_new(&before, &items[..1], a, false), None);
     }
 
     #[test]

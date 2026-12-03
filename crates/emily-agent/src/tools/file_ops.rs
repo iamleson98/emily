@@ -1097,11 +1097,27 @@ impl Tool for DeleteFile {
                 return Err(err("the file's location changed since I asked"));
             }
             let trashed = trash(full.clone()).await?;
+            let confirmed = trashed.is_some();
             journal.record_trash(&full, trashed, &shown);
-            Ok(format!("moved {shown} to the {bin}"))
+            Ok(deleted_words(&shown, bin, confirmed))
         });
         // Always asks, trust mode or not: a delete is never done on the model's word alone.
         ctx.stage_always(action)
+    }
+}
+
+/// What to say after a delete. Outside macOS the bin is listed after the delete to find the
+/// item again (for undo); when it was not found for certain, that is said, and that undo will
+/// not work. (On macOS the Trash's answer is the place itself; without it the undo says where
+/// to look, as before.)
+fn deleted_words(shown: &str, bin: &str, confirmed: bool) -> String {
+    if confirmed || cfg!(target_os = "macos") {
+        format!("moved {shown} to the {bin}")
+    } else {
+        format!(
+            "deleted {shown}, but I could not confirm that it is in the {bin}, so I cannot undo \
+             this"
+        )
     }
 }
 
@@ -2013,7 +2029,22 @@ mod tests {
         del.call(json!({"path": "w.txt"}), &ctx(&f, 6, "x"))
             .await
             .unwrap();
-        assert!(matches!(say(&f, 7, "yes").await, Resolution::Ran(_)));
+        // This fake bin never says where the file went: outside macOS that is said plainly.
+        match say(&f, 7, "yes").await {
+            Resolution::Ran(t) if cfg!(target_os = "macos") => {
+                assert!(t.contains(&format!("moved w.txt to the {bin}")), "{t}");
+            }
+            Resolution::Ran(t) => {
+                assert!(
+                    t.contains(&format!(
+                        "deleted w.txt, but I could not confirm that it is in the {bin}, so I \
+                         cannot undo this"
+                    )),
+                    "{t}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(*f.trashed.lock().unwrap(), [f.ws.join("w.txt")]);
     }
 
@@ -2356,10 +2387,12 @@ mod tests {
         ));
         assert!(matches!(say(&f, 5, "yes").await, Resolution::Ran(_)));
         let out = u.call(json!({}), &ctx(&f, 6, "")).await.unwrap();
-        assert!(
-            out.contains(&format!("in the {bin}, named gone.txt")),
-            "{out}"
-        );
+        let look = if cfg!(target_os = "macos") {
+            format!("in the {bin}, named gone.txt")
+        } else {
+            "I could not confirm that it went to the Recycle Bin".to_owned()
+        };
+        assert!(out.contains(&look), "{out}");
         assert_eq!(ops.journal.len(), 0);
     }
 
@@ -2921,23 +2954,23 @@ mod recycle_bin_tests {
         std::fs::write(&file, &bytes).unwrap();
 
         let said = rig.delete(name).await;
-        if !said.contains("moved") {
-            skipped(T, &format!("the delete did not happen here: {said}"));
-            return;
-        }
         assert!(!file.exists(), "{said}");
-        let Some(id) = rig.bin_id() else {
+        if said.contains("could not confirm that it is in the Recycle Bin") {
+            // The only accepted way out: the file went, but no new bin item appeared (an
+            // account without a Recycle Bin deletes for good). The undo must not claim it.
             skipped(
                 T,
-                "the file left its folder, but no Recycle Bin item was found for it (this \
-                 account may have no Recycle Bin)",
+                &format!("Recycle Bin round trip DID NOT RUN: no bin item appeared: {said}"),
             );
-            // The undo must not claim it put the file back.
             let out = rig.undo().await.unwrap();
-            assert!(out.contains("open the Recycle Bin"), "{out}");
+            assert!(out.contains("I could not put"), "{out}");
             assert!(!file.exists());
             return;
-        };
+        }
+        assert!(said.starts_with("Done: moved"), "{said}");
+        let id = rig
+            .bin_id()
+            .expect("a confirmed delete keeps the bin item's id");
         assert!(recycle_bin::holds(&id).unwrap());
 
         // Undo: the same bytes are back, and the item has left the bin.
@@ -2966,9 +2999,22 @@ mod recycle_bin_tests {
         );
         assert!(out.contains("open the Recycle Bin"), "{out}");
         assert!(!file.exists());
+
+        // Its folder was removed meanwhile: it is made again.
+        let sub = ws.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(name), &bytes).unwrap();
+        let said = rig.delete(&format!("sub/{name}")).await;
+        assert!(said.starts_with("Done: moved"), "{said}");
+        let id3 = rig.bin_id().expect("found the third time too");
+        std::fs::remove_dir(&sub).unwrap();
+        let out = rig.undo().await.unwrap();
+        assert_eq!(out, format!("Put sub/{name} back from the Recycle Bin."));
+        assert_eq!(std::fs::read(sub.join(name)).unwrap(), bytes);
+        assert!(!recycle_bin::holds(&id3).unwrap());
         ci_fact(
-            "Recycle Bin round trip: deleted, put back with the same bytes, refused over a new \
-             file, and not claimed after the item was purged",
+            "Recycle Bin round trip RAN: deleted, put back with the same bytes, refused over a \
+             new file, not claimed after the item was purged, folder made again",
         );
     }
 }

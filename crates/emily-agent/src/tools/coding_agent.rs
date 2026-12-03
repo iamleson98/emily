@@ -199,43 +199,51 @@ async fn run_agent(
         Err(e) => return AgentEnd::StartFailed(format!("could not start `{program}`: {e}")),
     };
     let pgid = child.id();
-    let stdout = child.stdout.take().map(|r| tokio::spawn(read_all(r)));
-    let stderr = child.stderr.take().map(|r| tokio::spawn(read_all(r)));
-    // `child` stays alive (only borrowed by `wait`) until the tree is stopped: on Windows
-    // `taskkill /T` finds the children through the living parent.
+    let mut stdout = child.stdout.take().map(|r| tokio::spawn(read_all(r)));
+    let mut stderr = child.stderr.take().map(|r| tokio::spawn(read_all(r)));
+    // The exit and the end of its output are both under the time limit and the cancel: a
+    // child the agent left behind (a dev server) can hold the pipes open after it exits.
+    // `child` stays alive (only borrowed) until the tree is stopped: on Windows `taskkill /T`
+    // finds the children through the living parent.
     let ended = tokio::select! {
         biased;
         _ = cancel.cancelled() => None,
-        res = tokio::time::timeout(timeout, child.wait()) => Some(res),
+        res = tokio::time::timeout(timeout, async {
+            let status = child.wait().await;
+            let out = joined(&mut stdout).await;
+            let err = joined(&mut stderr).await;
+            (status, out, err)
+        }) => Some(res),
     };
-    let status = match ended {
+    match ended {
         None => {
             terminate_group(pgid);
             abort_readers([stdout, stderr]);
-            return AgentEnd::Cancelled;
+            AgentEnd::Cancelled
         }
         Some(Err(_)) => {
             terminate_group(pgid);
             abort_readers([stdout, stderr]);
-            return AgentEnd::TimedOut;
+            AgentEnd::TimedOut
         }
-        Some(Ok(Err(e))) => {
+        Some(Ok((Err(e), _, _))) => {
             abort_readers([stdout, stderr]);
-            return AgentEnd::StartFailed(format!("coding agent failed: {e}"));
+            AgentEnd::StartFailed(format!("coding agent failed: {e}"))
         }
-        Some(Ok(Ok(status))) => status,
-    };
-    let text = |reader: Option<tokio::task::JoinHandle<Vec<u8>>>| async move {
-        match reader {
-            Some(r) => String::from_utf8_lossy(&r.await.unwrap_or_default()).into_owned(),
-            None => String::new(),
-        }
-    };
-    AgentEnd::Exited {
-        success: status.success(),
-        status: status.to_string(),
-        stdout: text(stdout).await,
-        stderr: text(stderr).await,
+        Some(Ok((Ok(status), stdout, stderr))) => AgentEnd::Exited {
+            success: status.success(),
+            status: status.to_string(),
+            stdout,
+            stderr,
+        },
+    }
+}
+
+/// The text a reader task collected, once its pipe closed (the task stays, to be aborted).
+async fn joined(reader: &mut Option<tokio::task::JoinHandle<Vec<u8>>>) -> String {
+    match reader {
+        Some(r) => String::from_utf8_lossy(&r.await.unwrap_or_default()).into_owned(),
+        None => String::new(),
     }
 }
 
@@ -1643,6 +1651,64 @@ mod tests {
         );
         // The task ("go") is the agent's last argument, so the printer says it too.
         assert_eq!(job.detail.as_deref(), Some("finished go"));
+    }
+
+    /// An agent that exits but leaves a child holding its output (a dev server) does not hang
+    /// the job: the time limit and a cancel still end it.
+    #[tokio::test]
+    async fn an_agent_whose_child_keeps_its_output_open_still_ends() {
+        const T: &str = "an_agent_whose_child_keeps_its_output_open_still_ends";
+        // The background `sleep` inherits the agent's stdout; the agent itself exits at once.
+        let Some(command) = sh_agent(T, "sleep 30 & echo $! > ../child.pid; echo started") else {
+            return;
+        };
+        let tmp = TempDir::new("ca-held");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let stop_child = || {
+            // The unix group stop already ended it; on Windows the orphan is stopped here.
+            if let Ok(pid) = std::fs::read_to_string(tmp.path().join("child.pid")) {
+                let _ = std::process::Command::new(posix_sh().unwrap())
+                    .args(["-c", &format!("kill {} 2>/dev/null", pid.trim())])
+                    .status();
+            }
+        };
+        // The time limit.
+        let started = std::time::Instant::now();
+        let end = run_agent(
+            &command,
+            "go",
+            &ws,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await;
+        stop_child();
+        assert!(
+            matches!(end, AgentEnd::TimedOut),
+            "the job hung on the pipe"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+        // A cancel.
+        let token = CancellationToken::new();
+        let t = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            t.cancel();
+        });
+        let started = std::time::Instant::now();
+        let end = run_agent(&command, "go", &ws, Duration::from_secs(120), &token).await;
+        stop_child();
+        assert!(matches!(end, AgentEnd::Cancelled), "cancel did not end it");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// Windows: a grandchild started by the agent dies with it, on a timeout and on a cancel

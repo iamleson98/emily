@@ -148,14 +148,36 @@ pub(crate) async fn extract_text(full: &Path) -> Result<String, AgentError> {
     let bytes = tokio::fs::read(full)
         .await
         .map_err(|e| err(format!("could not read the PDF: {e}")))?;
-    let job = tokio::task::spawn_blocking(move || pages_text(&bytes));
-    let text = tokio::time::timeout(EXTRACT_TIMEOUT, job)
+    // A reader thread cannot be stopped from outside: after the time limit it is left to
+    // finish on its own (its answer is dropped). At most two run at once, so reads of a PDF
+    // that hangs the reader cannot pile up threads; each holds a slot until it really ends.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let slot = tokio::time::timeout(EXTRACT_TIMEOUT, SLOTS.acquire())
+        .await
+        .map_err(|_| err("another PDF is still being read; try again in a minute"))?
+        .map_err(|e| err(format!("could not read the PDF: {e}")))?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // A big stack: the PDF parser recurses into nested objects, and a stack overflow cannot be
+    // caught (it would end Emily), so it gets far more room than a normal thread.
+    std::thread::Builder::new()
+        .name("emily-pdf-text".into())
+        .stack_size(PDF_THREAD_STACK)
+        .spawn(move || {
+            let _slot = slot;
+            let _ = tx.send(pages_text(&bytes));
+        })
+        .map_err(|e| err(format!("could not read the PDF: {e}")))?;
+    let text = tokio::time::timeout(EXTRACT_TIMEOUT, rx)
         .await
         .map_err(|_| err("reading the PDF took too long and was stopped"))?
-        .map_err(|e| err(format!("could not read the PDF: {e}")))?
+        .map_err(|_| err("could not read the PDF: the reader stopped unexpectedly"))?
         .map_err(|e| err(format!("could not read the PDF: {e}")))?;
     Ok(clean_text(&text))
 }
+
+/// The stack of the PDF reader's thread.
+#[cfg(not(target_os = "macos"))]
+const PDF_THREAD_STACK: usize = 64 * 1024 * 1024;
 
 /// The text of every page of the PDF in `bytes`, each after a `--- page N ---` line. A page the
 /// reader fails on (or panics on: `pdf-extract` asserts on some odd files) gets a line saying
