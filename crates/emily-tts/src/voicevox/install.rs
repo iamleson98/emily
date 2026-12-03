@@ -170,6 +170,28 @@ pub fn missing_files(dir: &Path) -> Vec<String> {
     missing
 }
 
+/// Text that changes when the installed engine or its voice models change (names, sizes and
+/// modification times of the core library and the `.vvm` files); empty when nothing is
+/// installed. For [`crate::TextToSpeech::cache_identity`].
+pub fn signature(models_dir: &Path) -> String {
+    let dir = dir(models_dir);
+    let part = |p: &Path| {
+        let meta = std::fs::metadata(p).ok();
+        let secs = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let name = p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        format!("{name}:{}:{secs}", meta.map_or(0, |m| m.len()))
+    };
+    std::iter::once(core_lib(&dir))
+        .chain(voice_files(&dir))
+        .map(|p| part(&p))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Is VOICEVOX fully installed under `models_dir`?
 pub fn is_installed(models_dir: &Path) -> bool {
     missing_files(&dir(models_dir)).is_empty()

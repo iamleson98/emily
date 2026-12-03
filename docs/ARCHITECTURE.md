@@ -107,7 +107,7 @@ user stops talking, Kokoro (1.8 to 2.8 s) before the first reply sentence exists
 token). If a sentence is ready before Kokoro is, `synthesize` waits for the load instead of
 switching voices and logs `tts_wait_ms`. `CachedTts` answers the fixed phrases (tool hints, error
 notices) from memory without touching the engine, so those play instantly even while Kokoro loads
-or after it was unloaded; the phrase cache (a few MB) is kept. Background `deep_work` jobs do not
+or after it was unloaded. The phrases are also saved under `~/Library/Caches/emily/phrases/<voice identity>/` (keyed by `TextToSpeech::cache_identity`: voice settings plus model file sizes), so a launch synthesises nothing and does not even load Kokoro, and the audio is read from disk when spoken instead of held in memory. Background `deep_work` jobs do not
 use the models; the spoken completion announcement simply loads the voice on demand. Logs:
 `models loaded` (model, load_ms) and `models unloaded` (model, idle_secs, unload_ms).
 `cargo run --release -p emily --example idle_footprint` measures footprint per step.

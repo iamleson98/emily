@@ -554,8 +554,6 @@ pub struct Runtime {
     providers: ProviderPool,
     /// Spoken hints of the registered tools, for the phrase cache.
     tool_hints: Vec<String>,
-    /// The voice is new (not shared with the previous runtime) and needs its first-use warm-up.
-    voice_is_new: bool,
     /// Same for the recogniser.
     stt_is_new: bool,
     /// Loads and unloads the memory search model alongside the speech models.
@@ -625,12 +623,14 @@ impl Runtime {
                     && let Some(tts) = old.and_then(|r| r.tts.clone())
                 {
                     tts.set_idle_unload(idle_unload(&cfg));
-                    return Some(Ok((tts, None, false)));
+                    return Some(Ok((tts, None)));
                 }
                 Some(
-                    load_tts(&cfg, &models_dir, true)
-                        .await
-                        .map(|(engine, warning)| (Arc::new(CachedTts::new(engine)), warning, true)),
+                    load_tts(&cfg, &models_dir, true).await.map(|(engine, warning)| {
+                        // Fixed phrases are remembered between launches (see `phrases`).
+                        let cache = emily_core::paths::cache_dir().ok().map(|d| d.join("phrases"));
+                        (Arc::new(CachedTts::with_disk(engine, cache)), warning)
+                    }),
                 )
             },
             async {
@@ -673,16 +673,16 @@ impl Runtime {
             }
             None => (None, false),
         };
-        let (tts, voice_is_new) = match tts {
-            Some(Ok((engine, warning, fresh))) => {
+        let tts = match tts {
+            Some(Ok((engine, warning))) => {
                 problems.extend(warning);
-                (Some(engine), fresh)
+                Some(engine)
             }
             Some(Err(p)) => {
                 problems.push(p);
-                (None, false)
+                None
             }
-            None => (None, false),
+            None => None,
         };
         let player = match player {
             Some(Ok(p)) => Some(p),
@@ -759,7 +759,6 @@ impl Runtime {
             card_relay,
             providers,
             tool_hints,
-            voice_is_new,
             stt_is_new,
             embed: Arc::new(EmbedSlot::default()),
         })
@@ -946,7 +945,6 @@ impl Runtime {
         }
         if let Some(tts) = self.tts.clone() {
             let kokoro = self.cfg.tts.backend == TtsBackend::Kokoro;
-            let first_use = self.voice_is_new;
             let phrases = self.fixed_phrases();
             tokio::task::spawn_blocking(move || {
                 let started = Instant::now();
@@ -956,18 +954,12 @@ impl Runtime {
                 if !kokoro {
                     return;
                 }
-                if first_use {
-                    match tts.synthesize("Ready.") {
-                        Ok(_) => tracing::debug!(
-                            elapsed_ms = started.elapsed().as_millis() as u64,
-                            "tts warm-up done"
-                        ),
-                        Err(e) => tracing::debug!("tts warm-up failed: {e}"),
-                    }
-                }
-                let added = tts.warm_phrases(&phrases);
+                // Phrases saved by an earlier launch need no synthesis, and then the voice
+                // model is not loaded at all: it loads when a conversation starts.
+                let (added, synthesised) = tts.warm_phrases_counted(&phrases);
                 tracing::debug!(
                     added,
+                    synthesised,
                     cached = tts.len(),
                     bytes = tts.bytes(),
                     elapsed_ms = started.elapsed().as_millis() as u64,

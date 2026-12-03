@@ -35,8 +35,11 @@ pub use support::confidence;
 const SAMPLE_RATE: usize = 16_000;
 /// whisper.cpp rejects inputs under 1 s; shorter clips are zero-padded to this length.
 const MIN_SAMPLES: usize = SAMPLE_RATE + SAMPLE_RATE / 10;
-/// Cap on automatically chosen decoder threads.
+/// Cap on automatically chosen decoder threads on the CPU.
 const MAX_AUTO_THREADS: usize = 8;
+/// Cap when the GPU runs the model: the CPU only feeds it and samples tokens, and extra ggml
+/// threads would just spin-wait for the GPU (whisper.cpp's own default is 4).
+const MAX_AUTO_THREADS_GPU: usize = 4;
 /// Confidence ceiling for a transcript that needed repetition-loop collapsing.
 const LOOP_CONFIDENCE_CAP: f32 = 0.5;
 /// Encoder positions whisper uses for 30 s of audio (1500), i.e. 50 per second.
@@ -146,7 +149,7 @@ pub struct WhisperStt {
 }
 
 impl WhisperStt {
-    /// Load a ggml model. `threads == 0` picks `min(cores, 8)`; `gpu` enables Metal, and with it
+    /// Load a ggml model. `threads == 0` picks the performance cores, at most 8 (4 with the GPU); `gpu` enables Metal, and with it
     /// flash attention (the same text, measurably faster on Metal).
     pub fn load(model_path: &Path, threads: u32, gpu: bool) -> Result<Self, SttError> {
         if !model_path.is_file() {
@@ -165,7 +168,7 @@ impl WhisperStt {
         let ctx = WhisperContext::new_with_params(model_path, params)
             .map_err(|e| load_err(e.to_string()))?;
         let state = ctx.create_state().map_err(|e| load_err(e.to_string()))?;
-        let threads = effective_threads(threads);
+        let threads = effective_threads(threads, gpu);
         tracing::info!(
             model = %model_path.display(),
             threads,
@@ -182,12 +185,16 @@ impl WhisperStt {
     }
 }
 
-/// `0` means auto: all cores, capped at [`MAX_AUTO_THREADS`].
-fn effective_threads(requested: u32) -> i32 {
+/// `0` means auto: the performance cores (efficiency cores only slow a parallel job down),
+/// capped at [`MAX_AUTO_THREADS`], or [`MAX_AUTO_THREADS_GPU`] when the GPU runs the model.
+fn effective_threads(requested: u32, gpu: bool) -> i32 {
     let n = if requested == 0 {
-        std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .min(MAX_AUTO_THREADS)
+        let cap = if gpu {
+            MAX_AUTO_THREADS_GPU
+        } else {
+            MAX_AUTO_THREADS
+        };
+        emily_core::cpu::compute_cores().min(cap)
     } else {
         requested as usize
     };
@@ -508,9 +515,13 @@ mod tests {
 
     #[test]
     fn thread_selection() {
-        assert_eq!(effective_threads(3), 3);
-        let auto = effective_threads(0);
-        assert!((1..=8).contains(&auto));
+        assert_eq!(effective_threads(3, true), 3, "an explicit count is kept");
+        assert_eq!(effective_threads(12, false), 12);
+        let cpu = effective_threads(0, false);
+        assert!((1..=8).contains(&cpu));
+        let gpu = effective_threads(0, true);
+        assert!((1..=4).contains(&gpu), "{gpu}");
+        assert!(gpu <= cpu);
     }
 
     #[test]

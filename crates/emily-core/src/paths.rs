@@ -70,6 +70,25 @@ pub fn models_dir() -> Result<PathBuf, CoreError> {
     Ok(data_dir()?.join("models"))
 }
 
+/// Files the app can rebuild at will, such as synthesised phrases: `~/Library/Caches/emily`
+/// (Windows: `%LOCALAPPDATA%\emily\cache`), or `$EMILY_CACHE_DIR` if set. The system may
+/// delete them; nothing here is ever the only copy.
+pub fn cache_dir() -> Result<PathBuf, CoreError> {
+    if let Some(p) = std::env::var_os("EMILY_CACHE_DIR").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
+    #[cfg(windows)]
+    {
+        Ok(windows_dir("LOCALAPPDATA", &["AppData", "Local"])?
+            .join("emily")
+            .join("cache"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(home()?.join("Library").join("Caches").join("emily"))
+    }
+}
+
 /// `~/Library/Logs/emily` (Windows: `%LOCALAPPDATA%\emily\logs`).
 pub fn log_dir() -> Result<PathBuf, CoreError> {
     #[cfg(windows)]

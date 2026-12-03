@@ -56,6 +56,22 @@ pub trait TextToSpeech: Send + Sync {
     /// Change how long a model that is loaded on demand stays loaded without use (zero:
     /// forever). The default does nothing.
     fn set_idle_unload(&self, _idle: std::time::Duration) {}
+
+    /// Like [`synthesize`](Self::synthesize), but never with a stand-in: where `synthesize`
+    /// would fall back to another voice or leave out a span it cannot speak, this fails. Used
+    /// for audio that is kept and replayed, which must not hold a stand-in for good. The
+    /// default is `synthesize` (a voice with no fallbacks).
+    fn synthesize_exact(&self, text: &str) -> Result<Speech, TtsError> {
+        self.synthesize(text)
+    }
+
+    /// Text that changes whenever this voice would sound different for the same sentence (its
+    /// settings, voices and model files), so audio saved on disk for one identity is never
+    /// played for another. `None` (the default): the voice is not stable enough to remember
+    /// its audio between runs (cloud voices, the system voice).
+    fn cache_identity(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Does `voice` look like a Kokoro voice id (`af_heart`)? Used to ignore the default Kokoro voice

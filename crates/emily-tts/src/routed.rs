@@ -254,7 +254,98 @@ fn poisoned() -> TtsError {
     TtsError::Synthesis("backend cache poisoned".into())
 }
 
+/// Bump when synthesis changes in a way that alters the audio of a sentence. (Changes to the
+/// trimming, loudness and pause stage are caught by [`polish_fingerprint`].)
+const CACHE_FORMAT: u32 = 2;
+
+/// 64-bit FNV-1a over `bytes`, continuing from `hash`.
+fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        hash = (hash ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// A fingerprint of what [`polish::finish_chunk`] does: a fixed test signal run through it with
+/// several kinds of text, hashed. Part of the cache identity, so changing the post-processing
+/// (trim thresholds, loudness target, pause lengths) retires saved audio without anyone having
+/// to remember to bump [`CACHE_FORMAT`].
+fn polish_fingerprint() -> u64 {
+    static FINGERPRINT: OnceLock<u64> = OnceLock::new();
+    *FINGERPRINT.get_or_init(|| {
+        let rate = 24_000_u32;
+        let probe = || Speech {
+            samples: (0..rate as usize)
+                .map(|i| {
+                    let edge = i < 3_000 || i >= rate as usize - 3_000;
+                    let amp = if edge { 0.001 } else { 0.3 };
+                    amp * (i as f32 * 0.05).sin()
+                })
+                .collect(),
+            sample_rate: rate,
+        };
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        for text in ["Hello there.", "Really?", "Well, okay", "Wow!", "One two..."] {
+            let out = polish::finish_chunk(probe(), text);
+            hash = fnv1a(hash, &(out.samples.len() as u64).to_le_bytes());
+            hash = fnv1a(hash, &out.sample_rate.to_le_bytes());
+            for s in &out.samples {
+                hash = fnv1a(hash, &s.to_bits().to_le_bytes());
+            }
+        }
+        hash
+    })
+}
+
+/// Size and modification time (seconds) of `path`, `0:0` when it is missing.
+fn file_stamp(path: &Path) -> String {
+    let meta = std::fs::metadata(path).ok();
+    let secs = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    format!("{}:{secs}", meta.map_or(0, |m| m.len()))
+}
+
 impl Backends {
+    /// See [`TextToSpeech::cache_identity`]. Only an all-local setup has one: Kokoro as the
+    /// default voice, with local voices (Kokoro or VOICEVOX) for the other languages, and every
+    /// configured VOICEVOX voice installed (without it Japanese goes to a system voice that
+    /// depends on the Mac). The text covers every setting that reaches the audio, the size and
+    /// modification time of the model files (a re-download or upgrade changes them), the
+    /// VOICEVOX files, and a fingerprint of the post-processing.
+    fn cache_identity(&self) -> Option<String> {
+        let targets: Vec<Target> = self
+            .cfg
+            .voices
+            .values()
+            .map(|spec| Target::parse(spec))
+            .collect::<Option<_>>()?;
+        let local = |t: &Target| matches!(t.backend, TtsBackend::Kokoro | TtsBackend::Voicevox);
+        if self.cfg.backend != TtsBackend::Kokoro || !targets.iter().all(local) {
+            return None;
+        }
+        let voicevox = if targets.iter().any(|t| t.backend == TtsBackend::Voicevox) {
+            if !voicevox::install::is_installed(&self.models_dir) {
+                return None;
+            }
+            voicevox::install::signature(&self.models_dir)
+        } else {
+            String::new()
+        };
+        let dir = models::resolve_dir(&self.cfg.kokoro_model, &self.models_dir);
+        let info = models::find(&self.cfg.kokoro_model).unwrap_or_else(|| models::infer(&dir));
+        Some(format!(
+            "tts{CACHE_FORMAT}|{:?}|{}:{}|voices.bin:{}|voicevox:{voicevox}|polish:{:016x}",
+            self.cfg,
+            info.model_file,
+            file_stamp(&dir.join(info.model_file)),
+            file_stamp(&dir.join("voices.bin")),
+            polish_fingerprint(),
+        ))
+    }
+
     /// The error to return instead of retrying `key`, while its last failure is recent.
     fn recent_failure(&self, key: &BackendKey) -> Option<TtsError> {
         let mut failed = self.failed.lock().ok()?;
@@ -615,8 +706,12 @@ impl RoutedTts {
 
     /// Speak one chunk with `target`, falling back (to the target's own fallback voice, else the
     /// default voice) when the routed backend cannot be set up.
-    fn speak_chunk(&self, target: &Target, text: &str) -> Result<Speech, TtsError> {
+    ///
+    /// With `exact`, a voice that cannot be used is an error instead: the caller wants this
+    /// voice's audio or nothing.
+    fn speak_chunk(&self, target: &Target, text: &str, exact: bool) -> Result<Speech, TtsError> {
         match self.backends.speak(target, text) {
+            Err(e) if exact && is_unavailable(&e) => Err(e),
             Err(e) if *target != self.default && is_unavailable(&e) => {
                 let using = self
                     .fallback_for(target)
@@ -662,11 +757,21 @@ impl RoutedTts {
     }
 
     /// Synthesise `text` (already stripped of `say` commands) per language span, unpolished.
-    fn synthesize_planned(&self, text: &str) -> Result<Speech, TtsError> {
+    ///
+    /// With `exact`, nothing is substituted: a span whose voice is unavailable or fails makes the
+    /// whole call fail, instead of being spoken by another voice or left out.
+    fn synthesize_planned(&self, text: &str, exact: bool) -> Result<Speech, TtsError> {
         let plan = self.plan(text);
         match plan.as_slice() {
-            [] => self.speak_chunk(&self.default, ""),
-            [(target, _)] => self.speak_chunk(target, text.trim()),
+            [] => self.speak_chunk(&self.default, "", exact),
+            [(target, _)] => self.speak_chunk(target, text.trim(), exact),
+            _ if exact => {
+                let parts = plan
+                    .iter()
+                    .map(|(target, chunk)| self.speak_chunk(target, chunk, true))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(mix::concat(parts))
+            }
             _ => {
                 // A Japanese span that fails is retried with the Japanese fallback voice, not with
                 // the default (English) one, which would read it as noise.
@@ -676,7 +781,7 @@ impl RoutedTts {
                         self.fallback_for(target)
                             .unwrap_or_else(|| self.default.clone())
                     },
-                    |target, chunk| self.speak_chunk(target, chunk),
+                    |target, chunk| self.speak_chunk(target, chunk, false),
                 )?;
                 Ok(mix::concat(parts))
             }
@@ -719,12 +824,12 @@ fn speak_each(
     }
 }
 
-impl TextToSpeech for RoutedTts {
-    fn synthesize(&self, text: &str) -> Result<Speech, TtsError> {
+impl RoutedTts {
+    fn synthesize_inner(&self, text: &str, exact: bool) -> Result<Speech, TtsError> {
         // `say` embedded commands could otherwise be split across spans and slip through.
         let text = strip_say_commands(text);
         let started = Instant::now();
-        let raw = self.synthesize_planned(&text)?;
+        let raw = self.synthesize_planned(&text, exact)?;
         let synth = started.elapsed();
         let audio_secs = raw.samples.len() as f32 / raw.sample_rate.max(1) as f32;
         // The one place every engine's chunk is trimmed and given its end-of-chunk pause.
@@ -737,6 +842,20 @@ impl TextToSpeech for RoutedTts {
             "chunk synthesised"
         );
         Ok(speech)
+    }
+}
+
+impl TextToSpeech for RoutedTts {
+    fn synthesize(&self, text: &str) -> Result<Speech, TtsError> {
+        self.synthesize_inner(text, false)
+    }
+
+    fn synthesize_exact(&self, text: &str) -> Result<Speech, TtsError> {
+        self.synthesize_inner(text, true)
+    }
+
+    fn cache_identity(&self) -> Option<String> {
+        self.backends.cache_identity()
     }
 
     fn set_idle_unload(&self, idle: Duration) {
@@ -905,6 +1024,141 @@ garbage line without locale
 
     fn router(cfg: &TtsConfig, installed: fn() -> Vec<InstalledVoice>) -> RoutedTts {
         RoutedTts::build(cfg, Path::new("/nonexistent"), Duration::ZERO, installed).unwrap()
+    }
+
+    /// A models folder with the files of the default Kokoro model (empty, but non-zero sized).
+    fn fake_models(voices_bytes: usize) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("kokoro-multi-lang");
+        std::fs::create_dir_all(model.join("espeak-ng-data")).unwrap();
+        std::fs::create_dir_all(model.join("dict")).unwrap();
+        for f in ["model.onnx", "tokens.txt", "lexicon-us-en.txt", "lexicon-zh.txt"] {
+            std::fs::write(model.join(f), b"x").unwrap();
+        }
+        std::fs::write(model.join("voices.bin"), vec![1u8; voices_bytes]).unwrap();
+        dir
+    }
+
+    /// All-Kokoro: Chinese by Kokoro, Japanese not routed (VOICEVOX is tested separately).
+    fn kokoro_cfg() -> TtsConfig {
+        TtsConfig {
+            kokoro_model: "kokoro-multi-lang".into(),
+            voices: BTreeMap::from([("zh".to_owned(), "kokoro:zf_xiaoxiao".to_owned())]),
+            ..TtsConfig::default()
+        }
+    }
+
+    fn identity_of(cfg: &TtsConfig, models: &Path) -> Option<String> {
+        RoutedTts::build(cfg, models, Duration::ZERO, all_voices)
+            .unwrap()
+            .cache_identity()
+    }
+
+    #[test]
+    fn a_local_voice_has_an_identity_that_follows_every_setting_and_the_model_files() {
+        let models = fake_models(10);
+        let base = identity_of(&kokoro_cfg(), models.path()).expect("local voice");
+        assert_eq!(identity_of(&kokoro_cfg(), models.path()), Some(base.clone()));
+
+        let changed = |edit: fn(&mut TtsConfig)| {
+            let mut cfg = kokoro_cfg();
+            edit(&mut cfg);
+            identity_of(&cfg, models.path()).expect("still local")
+        };
+        assert_ne!(changed(|c| c.voice = "af_bella".into()), base, "voice");
+        assert_ne!(changed(|c| c.speed = 1.2), base, "speed");
+        assert_ne!(changed(|c| c.japanese_speed = 0.8), base, "japanese speed");
+        assert_ne!(
+            changed(|c| {
+                c.voices.insert("ja".into(), "kokoro:jf_alpha".into());
+            }),
+            base,
+            "language voice"
+        );
+        // A model file of another size (re-downloaded, upgraded) is another voice.
+        let other = fake_models(11);
+        assert_ne!(identity_of(&kokoro_cfg(), other.path()), Some(base.clone()));
+        // So is one replaced by a file of the same size but another date.
+        let voices = models.path().join("kokoro-multi-lang").join("voices.bin");
+        std::fs::File::options()
+            .write(true)
+            .open(&voices)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(86_400))
+            .unwrap();
+        assert_ne!(identity_of(&kokoro_cfg(), models.path()), Some(base));
+    }
+
+    #[test]
+    fn a_configured_voicevox_voice_that_is_not_installed_means_no_identity() {
+        // The default config routes Japanese to VOICEVOX, which is not installed here: Japanese
+        // would be spoken by whichever system voice the Mac has.
+        let models = fake_models(10);
+        assert!(!voicevox::install::is_installed(models.path()));
+        let cfg = TtsConfig {
+            kokoro_model: "kokoro-multi-lang".into(),
+            ..TtsConfig::default()
+        };
+        assert!(cfg.voices.values().any(|v| v.starts_with("voicevox:")));
+        assert_eq!(identity_of(&cfg, models.path()), None);
+    }
+
+    #[test]
+    fn the_post_processing_fingerprint_is_stable_and_part_of_the_identity() {
+        assert_eq!(polish_fingerprint(), polish_fingerprint());
+        // The identity carries it, so changing the trim, loudness or pause stage retires saved
+        // audio. (It hashes `finish_chunk`'s output for a fixed signal: any change shows.)
+        let models = fake_models(10);
+        let id = identity_of(&kokoro_cfg(), models.path()).unwrap();
+        assert!(id.contains(&format!("polish:{:016x}", polish_fingerprint())));
+        assert_ne!(fnv1a(0xcbf2_9ce4_8422_2325, b"a"), fnv1a(0xcbf2_9ce4_8422_2325, b"b"));
+    }
+
+    #[test]
+    fn exact_synthesis_refuses_a_stand_in_voice() {
+        // Chinese routes to Kokoro, whose model is absent: `synthesize` speaks it with the system
+        // voice, `synthesize_exact` reports the failure so nothing is saved for good.
+        let mut cfg = system_cfg();
+        cfg.voice = String::new();
+        cfg.kanji_language = "zh".into();
+        let r = router(&cfg, all_voices);
+        assert_eq!(r.route("今天天气怎么样？").backend, TtsBackend::Kokoro);
+        assert!(r.synthesize_exact("今天天气怎么样？").is_err());
+        if cfg!(target_os = "macos") {
+            assert!(r.synthesize("今天天气怎么样？").is_ok(), "the live path still falls back");
+        }
+        // A mixed sentence fails as a whole too, rather than dropping or replacing the span.
+        assert!(r.synthesize_exact("Say 今天天气怎么样？ please").is_err());
+    }
+
+    #[test]
+    fn cloud_and_system_voices_have_no_identity() {
+        let models = fake_models(10);
+        let with = |backend, voices: &[(&str, &str)]| {
+            let cfg = TtsConfig {
+                backend,
+                voices: voices
+                    .iter()
+                    .map(|(l, v)| ((*l).to_owned(), (*v).to_owned()))
+                    .collect(),
+                ..kokoro_cfg()
+            };
+            RoutedTts::build(&cfg, models.path(), Duration::ZERO, all_voices)
+                .map(|r| r.cache_identity())
+        };
+        assert_eq!(with(TtsBackend::System, &[]).unwrap(), None);
+        assert_eq!(
+            with(TtsBackend::Kokoro, &[("ja", "system:Kyoko")]).unwrap(),
+            None,
+            "a system voice for Japanese: its audio depends on what is installed"
+        );
+        assert_eq!(
+            with(TtsBackend::Kokoro, &[("ja", "openai:alloy")]).unwrap(),
+            None
+        );
+        assert!(with(TtsBackend::Kokoro, &[("zh", "kokoro:zf_xiaoxiao")])
+            .unwrap()
+            .is_some());
     }
 
     fn system_cfg() -> TtsConfig {
