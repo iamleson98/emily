@@ -10,6 +10,7 @@ pub mod length;
 #[cfg(not(windows))]
 mod ort;
 pub mod pitch;
+pub mod tune;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use emily_core::LazyModel;
 
 pub use ctc::{Check, Fault, Verdict};
 pub use pitch::PitchFault;
+pub use tune::Tuning;
 
 /// How picky each check is (from the strictness setting; tuned on the Phase 0 bench).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -260,6 +262,9 @@ pub(crate) mod fake {
         /// The pitch steps (semitones, one per mora boundary) the learner is heard with; used
         /// when the item has expected tones.
         pub pitch: Mutex<Option<Vec<Option<f32>>>>,
+        /// Rivals set by hand: (target kana, the kana said instead, its gain over the target),
+        /// for the attempts whose target is that kana.
+        pub near: Mutex<Vec<(String, String, f64)>>,
     }
 
     impl Fake {
@@ -268,12 +273,21 @@ pub(crate) mod fake {
             Self {
                 said: Mutex::new(Some(kana.to_owned())),
                 pitch: Mutex::new(None),
+                near: Mutex::new(Vec::new()),
             }
         }
 
         /// The next attempts sound like `kana`.
         pub fn say(&self, kana: &str) {
             *self.said.lock().unwrap() = Some(kana.to_owned());
+        }
+
+        /// Attempts at `target` have one rival `rival` that wins by `gain` over it (borderline
+        /// takes, in the raw check as the scorer would give it).
+        pub fn near(&self, target: &str, rival: &str, gain: f64) {
+            let mut near = self.near.lock().unwrap();
+            near.retain(|(t, _, _)| t != target);
+            near.push((target.to_owned(), rival.to_owned(), gain));
         }
 
         /// The next attempts have these pitch steps (one per mora boundary).
@@ -286,6 +300,19 @@ pub(crate) mod fake {
         fn check(&self, _audio: &[f32], kana: &str, tones: Option<&[bool]>) -> Option<Check> {
             let said = self.said.lock().unwrap().clone()?;
             let mut check = ctc::check(&ctc::tests::speaking(&said), &ctc::to_hiragana(kana));
+            let near = self.near.lock().unwrap().clone();
+            if let Some((_, rival, gain)) = near
+                .iter()
+                .find(|(t, _, _)| *t == crate::romaji::hiragana(kana))
+            {
+                check.rivals = vec![(0, rival.clone(), *gain)];
+                check.moras[0] = if *gain > 0.0 {
+                    (*gain, Some(super::Fault::Sound(rival.clone())))
+                } else {
+                    (0.0, None)
+                };
+                check.unrelated = false;
+            }
             let heard = self.pitch.lock().unwrap().clone();
             if let (Some(tones), Some(steps)) = (tones, heard) {
                 check.pitch = Some(super::pitch::Pitch {
@@ -451,6 +478,21 @@ mod tests {
                     per_type.join(", ")
                 );
             }
+        }
+        // Sounds alone at plain margins, to see what a margin (or a per-pair extra) would cost.
+        for margin in [5.0, 10.0, 15.0] {
+            let caught = takes
+                .iter()
+                .filter(|t| t.1 != "ok" && t.2.worst(margin).is_some())
+                .count();
+            let alarms = takes
+                .iter()
+                .filter(|t| t.1 == "ok" && t.2.worst(margin).is_some())
+                .count();
+            println!(
+                "margin {margin}: sounds caught {caught}/{} false alarms {alarms}/{oks}",
+                takes.len() - oks
+            );
         }
         let limits = Strictness::Normal.limits();
         for (id, ty, check) in &takes {

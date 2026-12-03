@@ -103,6 +103,27 @@ pub fn pack() -> &'static Pack {
     PACK.get_or_init(|| Pack::parse(PACK_JSON).unwrap_or_default())
 }
 
+/// The words a learner practises the long-vowel mark `ー` with: katakana-only items, taught after
+/// the katakana `n-solo` row (the mark is not a kana of its own, so the pack has no entry).
+const LONG_MARKS: [(&str, &str); 3] = [("カー", "kaa"), ("ミー", "mii"), ("ルー", "ruu")];
+
+/// `kana` with the long-mark items placed after the katakana `n-solo` row (at the end when the
+/// pack has no such row).
+fn with_long_marks(mut kana: Vec<Kana>) -> Vec<Kana> {
+    let at = kana
+        .iter()
+        .rposition(|k| k.kind == "katakana" && k.row == "n-solo")
+        .map_or(kana.len(), |i| i + 1);
+    let marks = LONG_MARKS.iter().map(|(char, romaji)| Kana {
+        char: (*char).to_owned(),
+        romaji: (*romaji).to_owned(),
+        kind: "katakana".to_owned(),
+        row: "long".to_owned(),
+    });
+    kana.splice(at..at, marks);
+    kana
+}
+
 /// `N5` first, then `N4`; anything else last.
 fn level_rank(level: &str) -> u8 {
     match level {
@@ -145,7 +166,7 @@ impl Pack {
         Ok(Self {
             vocab: raw.vocab,
             grammar: raw.grammar,
-            kana: raw.kana,
+            kana: with_long_marks(raw.kana),
             path: order,
         })
     }
@@ -167,9 +188,19 @@ impl Pack {
         self.kana.iter().filter(|k| k.kind == "hiragana")
     }
 
-    /// Whether `text` is exactly one hiragana character of the pack.
-    pub fn is_hiragana(&self, text: &str) -> bool {
-        self.hiragana().any(|k| k.char == text)
+    /// Katakana, in teaching order.
+    pub fn katakana(&self) -> impl Iterator<Item = &Kana> {
+        self.kana.iter().filter(|k| k.kind == "katakana")
+    }
+
+    /// All kana in teaching order: hiragana first, then katakana.
+    pub fn kana(&self) -> impl Iterator<Item = &Kana> {
+        self.hiragana().chain(self.katakana())
+    }
+
+    /// Whether `text` is exactly one kana (or long-mark drill item) of the pack, in either script.
+    pub fn is_kana(&self, text: &str) -> bool {
+        self.kana().any(|k| k.char == text)
     }
 
     /// The vocabulary entries that match `query` on word, reading, romaji or English meaning
@@ -219,7 +250,30 @@ mod tests {
         assert!(pack.vocab.len() > 2000);
         assert!(pack.grammar.len() > 50);
         assert!(pack.hiragana().count() >= 71);
+        assert!(pack.katakana().count() >= 71 + LONG_MARKS.len());
         assert!(!super::pack().path().next().unwrap().word.is_empty());
+    }
+
+    #[test]
+    fn kana_come_hiragana_first_and_the_long_mark_items_follow_n() {
+        let pack = super::pack();
+        let all: Vec<&Kana> = pack.kana().collect();
+        let first_kata = all.iter().position(|k| k.kind == "katakana").unwrap();
+        assert!(all[..first_kata].iter().all(|k| k.kind == "hiragana"));
+        assert!(all[first_kata..].iter().all(|k| k.kind == "katakana"));
+        assert!(pack.is_kana("ア") && pack.is_kana("あ") && pack.is_kana("カー"));
+        assert!(!pack.is_kana("ー") && !pack.is_kana("a"));
+        // No katakana shares a character with a hiragana: progress keys cannot collide.
+        let mut seen = HashSet::new();
+        assert!(all.iter().all(|k| seen.insert(k.char.as_str())));
+        let long: Vec<&str> = pack
+            .katakana()
+            .skip_while(|k| k.row != "n-solo")
+            .skip(1)
+            .take(3)
+            .map(|k| k.char.as_str())
+            .collect();
+        assert_eq!(long, ["カー", "ミー", "ルー"]);
     }
 
     #[test]

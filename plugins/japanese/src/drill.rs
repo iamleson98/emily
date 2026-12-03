@@ -44,7 +44,7 @@ use crate::tips;
 /// What is being drilled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
-    /// Single hiragana: recall is reading the shape aloud.
+    /// Single kana (hiragana or katakana): recall is reading the shape aloud.
     Kana,
     /// Words and phrases: recall is saying it from the English meaning.
     Word,
@@ -57,7 +57,7 @@ pub struct DrillItem {
     pub key: String,
     /// What is spoken and shown (may have kanji).
     pub text: String,
-    /// The reading in hiragana: what is scored.
+    /// The reading in hiragana: what is scored (a katakana kana is read the same way).
     pub kana: String,
     /// Romaji, for the card.
     pub romaji: String,
@@ -85,6 +85,42 @@ const GREY_SHARE: f64 = 0.7;
 /// A kana set is passed, and the next one offered, when this share (3 in 4) of it was right.
 const PASS_NUM: u32 = 3;
 const PASS_DEN: u32 = 4;
+
+/// The whole sentences a drill says again and again, each exactly as it is spoken (replies are
+/// spoken a sentence at a time), so they can be made ready ahead. None has a kana, a number or
+/// a name in it: only lines that never vary.
+pub const FIXED_LINES: &[&str] = &[
+    "Good.",
+    "Nice.",
+    "Yes, that's it.",
+    "Well done.",
+    "Right.",
+    "Okay.",
+    "Not quite.",
+    "Say it.",
+    "Try again.",
+    "Once more?",
+    "I'm not sure.",
+    "I didn't catch that.",
+    "That didn't sound like an answer.",
+    "Read the one on the screen.",
+    "Now without my help: read each one aloud.",
+    "Now some new ones.",
+    "A quick comparison.",
+    "Once more for the ones you missed.",
+    "Say okay to go on.",
+    "Okay, skipping that one.",
+    "Okay, counted as right.",
+    "I'll listen more carefully for that one.",
+    "I have nothing to take back.",
+    "I'm not hearing the drill, so I'll pause it here.",
+    "Tell me when you want to carry on.",
+    "More, or stop here?",
+    "Let's go over this set once more before moving on.",
+];
+
+/// The most pairs "I said it right" may loosen the tuning of in one drill.
+pub const MAX_LOOSENED: usize = 3;
 
 /// The most contrast steps in one drill.
 pub const MAX_CONTRASTS: usize = 2;
@@ -143,6 +179,9 @@ pub struct Step {
     /// A contrast on this pair (the kana asked for, the kana it is mixed up with) was passed:
     /// the log can forget one mix-up.
     pub settled: Option<(String, String)>,
+    /// The learner said the last miss was right and it was a wrong sound on a one-mora kana: the
+    /// pair (`が>あ`) the tuning may judge more gently, within this drill's limits.
+    pub loosen: Option<String>,
     /// The learner said the last miss was right: the miss recorded for `record` is taken back
     /// before the right result in `record` is saved.
     pub retract: bool,
@@ -166,6 +205,9 @@ struct LastMiss {
     kind: MissKind,
     /// The step it was missed at (the same item may come again at another step).
     stage: Stage,
+    /// The wrong sound it was, for a one-mora kana: the pair and its gain before tuning.
+    #[serde(default)]
+    pair: Option<(String, f64)>,
 }
 
 const PRAISE: [&str; 5] = ["Good.", "Nice.", "Yes, that's it.", "Well done.", "Right."];
@@ -238,6 +280,9 @@ pub struct Drill {
     /// What to say for a word whose voice reading is not the scored one: (key, kana).
     #[serde(default)]
     spoken: Vec<(String, String)>,
+    /// The pairs the tuning was loosened for in this drill: one each, three at most.
+    #[serde(default)]
+    loosened: Vec<String>,
 }
 
 impl Drill {
@@ -272,6 +317,7 @@ impl Drill {
             grey_used: false,
             last_miss: None,
             spoken: Vec::new(),
+            loosened: Vec::new(),
         })
     }
 
@@ -323,6 +369,50 @@ impl Drill {
     /// Whether the set was passed: at least 3 in 4 of its items right.
     pub fn passed(&self) -> bool {
         self.right * PASS_DEN >= self.items.len() as u32 * PASS_NUM
+    }
+
+    /// The drill is going badly: two pairs were disputed, or five kana were missed. The voice
+    /// check is offered then.
+    pub fn struggling(&self) -> bool {
+        self.loosened.len() >= 2 || self.missed.len() >= 5
+    }
+
+    /// Whether this drills single kana (not words): tuning to the voice is for those only.
+    pub fn is_kana(&self) -> bool {
+        self.kind == Kind::Kana
+    }
+
+    /// The script of the kana drilled, from its set or its items; `None` for a mix.
+    pub fn script(&self) -> Option<crate::rows::Script> {
+        use crate::rows::Script;
+        if self.kind != Kind::Kana {
+            return None;
+        }
+        if let Some(set) = &self.set {
+            return Some(Script::of_row(set));
+        }
+        let mut scripts = self
+            .items
+            .iter()
+            .filter_map(|i| i.key.chars().next())
+            .map(|c| {
+                if romaji::is_katakana(c) {
+                    Script::Katakana
+                } else {
+                    Script::Hiragana
+                }
+            });
+        let first = scripts.next()?;
+        scripts.all(|s| s == first).then_some(first)
+    }
+
+    /// Is the answer being waited for one short sound: a meeting, a recall or a retry of a
+    /// one-mora kana? A rule, a contrast or a word is not.
+    pub fn expects_short_answer(&self) -> bool {
+        self.kind == Kind::Kana
+            && self.at < self.steps.len()
+            && matches!(self.stage(), Stage::Meet | Stage::Recall | Stage::Retry)
+            && ctc::moras(&ctc::to_hiragana(&self.current().kana)).len() == 1
     }
 
     /// Whether the learner may say the last miss was right.
@@ -552,7 +642,7 @@ impl Drill {
                     pitch_hint(&item, self.said(&item))
                 );
                 let hint = format!("{said} Again: 「{}」.", self.said(&item));
-                let map = mora_map(&item.kana, &[fault.from, fault.to], Tone::Warn);
+                let map = mora_map(&item, &[fault.from, fault.to], Tone::Warn);
                 self.miss(&item, practice, hint, map, None)
             }
             Verdict::Sound(mora, fault) | Verdict::Length(mora, fault) => {
@@ -563,14 +653,21 @@ impl Drill {
                     .then(|| tips::tip(&mora_text(&item.kana, mora), fault))
                     .flatten();
                 let hint = sound_hint(&item, self.said(&item), mora, fault, tip.as_deref());
-                let map = mora_map(&item.kana, &[mora], Tone::Bad);
+                let map = mora_map(&item, &[mora], Tone::Bad);
                 let confusion = match (verdict, fault) {
                     (Verdict::Sound(..), Fault::Sound(said)) => {
-                        Some((mora_text(&item.kana, mora), said.clone()))
+                        Some((item_mora(&item, mora), in_script(&item, said)))
                     }
                     _ => None,
                 };
+                let pair = self.pair_of(&item, mora, fault, check);
                 let mut step = self.miss(&item, practice, hint, map, tip);
+                if let (Some(pair), Some(miss)) = (pair, self.last_miss.as_mut())
+                    && miss.key == item.key
+                    && miss.pair.is_none()
+                {
+                    miss.pair = Some(pair);
+                }
                 step.confusion = confusion
                     .filter(|(target, said)| target != said)
                     .filter(|(target, _)| !self.confused.contains(target));
@@ -580,6 +677,31 @@ impl Drill {
                 step
             }
         }
+    }
+
+    /// The wrong sound of a miss on a one-mora kana: its pair (`が>あ`) and the gain it had
+    /// before tuning. `None` for a longer target, or a fault that is not a wrong sound.
+    fn pair_of(
+        &self,
+        item: &DrillItem,
+        mora: usize,
+        fault: &Fault,
+        check: &Check,
+    ) -> Option<(String, f64)> {
+        let Fault::Sound(said) = fault else {
+            return None;
+        };
+        // Tuning is for single kana: not for a one-mora word (木, 火) or a particle.
+        if self.kind != Kind::Kana || ctc::moras(&ctc::to_hiragana(&item.kana)).len() != 1 {
+            return None;
+        }
+        let pair = crate::score::tune::pair_key(&item.kana, said);
+        let raw = check
+            .picked
+            .as_ref()
+            .filter(|p| p.pair == pair)
+            .map_or_else(|| check.moras[mora].0, |p| p.raw);
+        Some((pair, raw))
     }
 
     /// Whether the current step is practice (nothing is recorded): a step that is not a recall, a
@@ -629,6 +751,7 @@ impl Drill {
                 paused: true,
                 confusion: None,
                 settled: None,
+                loosen: None,
                 retract: false,
             };
         }
@@ -727,6 +850,7 @@ impl Drill {
                 key,
                 kind: MissKind::Pending,
                 stage,
+                pair: None,
             });
             return self.say(
                 format!("Not quite. {} Try again.{tip}", word_hint(item)),
@@ -741,6 +865,7 @@ impl Drill {
             key: item.key.clone(),
             kind: MissKind::Recorded,
             stage,
+            pair: None,
         });
         let step = self.say(
             format!("Not quite. It's 「{said}」. Say it.{tip}"),
@@ -765,6 +890,7 @@ impl Drill {
                 key,
                 kind: MissKind::Practice,
                 stage,
+                pair: None,
             });
         }
     }
@@ -846,6 +972,25 @@ impl Drill {
     /// that was recorded is taken back (`retract`) and the right result saved instead; the drill
     /// moves on when the item is still the current one.
     fn dispute(&mut self) -> Step {
+        let pair = self
+            .last_miss
+            .as_ref()
+            .and_then(|m| m.pair.as_ref())
+            .map(|(pair, _)| pair.clone());
+        let mut step = self.dispute_miss();
+        // Tuning is loosened once per pair and for three pairs at most in a drill.
+        if let Some(pair) = pair
+            && !self.loosened.contains(&pair)
+            && self.loosened.len() < MAX_LOOSENED
+        {
+            self.loosened.push(pair.clone());
+            step.loosen = Some(pair);
+        }
+        step
+    }
+
+    /// Take the last miss back (see [`Drill::dispute`]).
+    fn dispute_miss(&mut self) -> Step {
         let Some(miss) = self.last_miss.take() else {
             let line = format!("I have nothing to take back. {}", self.prompt());
             return self.say(line, None, None);
@@ -975,6 +1120,7 @@ impl Drill {
             paused: false,
             confusion: None,
             settled: None,
+            loosen: None,
             retract: false,
         }
     }
@@ -1034,6 +1180,7 @@ impl Drill {
             paused: false,
             confusion: None,
             settled: None,
+            loosen: None,
             retract: false,
         }
     }
@@ -1441,6 +1588,20 @@ fn mora_text(kana: &str, index: usize) -> String {
         .unwrap_or_default()
 }
 
+/// `text` (hiragana, as the scorer writes it) in the script of `item`: katakana for an item
+/// written in katakana, so a katakana drill never shows the hiragana twin of what it teaches.
+fn in_script(item: &DrillItem, text: &str) -> String {
+    match item.key.chars().next() {
+        Some(c) if romaji::is_katakana(c) => romaji::katakana(text),
+        _ => text.to_owned(),
+    }
+}
+
+/// The kana of mora `index` of the item, in its own script.
+fn item_mora(item: &DrillItem, index: usize) -> String {
+    in_script(item, &mora_text(&item.kana, index))
+}
+
 /// What to tell the learner about a wrong sound or length on mora `mora`, with a `tip` on how to
 /// make the sound when there is one. `spoken` is the word as the voice says it.
 fn sound_hint(
@@ -1450,7 +1611,12 @@ fn sound_hint(
     fault: &Fault,
     tip: Option<&str>,
 ) -> String {
-    let said = mora_text(&item.kana, mora);
+    let said = item_mora(item, mora);
+    let fault = match fault {
+        Fault::Sound(heard) => Fault::Sound(in_script(item, heard)),
+        Fault::Split(heard) => Fault::Split(in_script(item, heard)),
+        other => other.clone(),
+    };
     let tip = tip.map_or_else(String::new, |t| format!(" Tip: {t}"));
     format!(
         "Close: {}.{tip} Again: 「{spoken}」.",
@@ -1463,7 +1629,7 @@ fn sound_hint(
 fn word_hint(item: &DrillItem) -> String {
     let chars = ctc::to_hiragana(&item.kana);
     if ctc::moras(&chars).len() > 1 {
-        return format!("It starts with 「{}」.", mora_text(&item.kana, 0));
+        return format!("It starts with 「{}」.", item_mora(item, 0));
     }
     match item.romaji.chars().next() {
         Some(c) if !"aiueo".contains(c) => {
@@ -1485,21 +1651,24 @@ fn pitch_hint(item: &DrillItem, spoken: &str) -> String {
     match tones.iter().rposition(|&high| high) {
         Some(last) if last + 1 < tones.len() => format!(
             "{word} rises, then drops after 「{}」.",
-            mora_text(&item.kana, last)
+            item_mora(item, last)
         ),
         _ => format!("{word} starts low and rises."),
     }
 }
 
 /// The reading with the moras in `marks` in the `mark` tone and the rest in green.
-fn mora_map(kana: &str, marks: &[usize], mark: Tone) -> Vec<Segment> {
-    let chars = ctc::to_hiragana(kana);
+fn mora_map(item: &DrillItem, marks: &[usize], mark: Tone) -> Vec<Segment> {
+    let chars = ctc::to_hiragana(&item.kana);
     ctc::moras(&chars)
         .iter()
         .enumerate()
         .map(|(i, &(a, b))| {
             let tone = if marks.contains(&i) { mark } else { Tone::Good };
-            plain(&chars[a..b].iter().collect::<String>(), tone)
+            plain(
+                &in_script(item, &chars[a..b].iter().collect::<String>()),
+                tone,
+            )
         })
         .collect()
 }
@@ -3218,5 +3387,204 @@ mod tests {
         );
         let step = make(false).attempt(Some(&said("か", "か")), &normal());
         assert!(step.speech.contains("Next: the S row."), "{}", step.speech);
+    }
+
+    #[test]
+    fn a_katakana_miss_names_the_katakana_it_sounded_like_and_logs_it_as_katakana() {
+        // Met first, so the miss is practice: a hint, no answer given away.
+        let mut drill = Drill::new(Kind::Kana, pack_items("ツ", true), None).unwrap();
+        let step = drill.attempt(Some(&said("し", "ツ")), &normal());
+        assert_eq!(step.confusion, Some(("ツ".to_owned(), "シ".to_owned())));
+        assert!(
+            step.speech.contains("that sounded like 「シ」, not 「ツ」"),
+            "{}",
+            step.speech
+        );
+        assert!(
+            drill
+                .attempt(Some(&said("つ", "ツ")), &normal())
+                .confusion
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn marked_katakana_are_met_with_their_katakana_rule_and_pair() {
+        let mut drill = Drill::new(Kind::Kana, pack_items("ガギ", true), None).unwrap();
+        assert_eq!(drill.stage(), Stage::Rule);
+        assert_eq!(
+            drill.prompt(),
+            "Two small marks at the top right make a softer, buzzing sound. 「カ」 becomes 「ガ」. Say okay to go on."
+        );
+        assert_eq!(
+            drill.card(None).rows[0][0].text,
+            "カキクケコ \u{2192} ガギグゲゴ"
+        );
+        let step = drill.hear_rule(true);
+        assert!(
+            step.speech
+                .contains("「カ」 with the marks is 「ガ」. Say 「ガ」."),
+            "{}",
+            step.speech
+        );
+        let glyphs: Vec<(&str, Option<&str>)> = step
+            .card
+            .hero
+            .iter()
+            .map(|g| (g.text.as_str(), g.caption.as_deref()))
+            .collect();
+        assert_eq!(glyphs, [("カ", Some("ka")), ("ガ", Some("ga"))]);
+    }
+
+    #[test]
+    fn a_katakana_look_alike_gets_its_side_by_side_step() {
+        let wanted = vec![("ツ".to_owned(), partner("シ"))];
+        let mut drill = Drill::new(Kind::Kana, pack_items("アツ", false), None)
+            .unwrap()
+            .planned(None, wanted);
+        assert_eq!(queue(&drill), ["アR", "ツR", "ツC"]);
+        drill.attempt(Some(&said("あ", "ア")), &normal());
+        let step = drill.attempt(Some(&said("つ", "ツ")), &normal());
+        assert!(
+            step.speech
+                .ends_with("A quick comparison. This is 「シ」, this is 「ツ」. Say 「ツ」."),
+            "{}",
+            step.speech
+        );
+        let shown: Vec<&str> = step.card.hero.iter().map(|g| g.text.as_str()).collect();
+        assert_eq!(shown, ["シ", "ツ"]);
+        let step = drill.attempt(Some(&said("つ", "ツ")), &normal());
+        assert_eq!(step.settled, Some(("ツ".to_owned(), "シ".to_owned())));
+    }
+
+    #[test]
+    fn every_katakana_hint_fits_two_lines() {
+        for kana in crate::content::pack().katakana() {
+            let hint = crate::hints::shape(&kana.char);
+            assert!(
+                hint.as_ref().is_some_and(|h| h.chars().count() <= 70)
+                    || kana.char.chars().count() > 1,
+                "{}: {hint:?}",
+                kana.char
+            );
+        }
+    }
+
+    /// A dispute of one pair loosens the tuning once, three pairs at most in a drill.
+    #[test]
+    fn disputes_loosen_one_pair_once_and_three_pairs_at_most_per_drill() {
+        let mut drill = Drill::new(Kind::Kana, pack_items("かきくけ", true), None).unwrap();
+        let mut loosened = Vec::new();
+        // Each meeting is said as あ: a wrong sound on a one-mora kana, disputed at once.
+        for _ in 0..3 {
+            drill.attempt(Some(&said("あ", &drill.current().kana.clone())), &normal());
+            loosened.push(drill.command(Command::SaidRight).loosen);
+        }
+        assert_eq!(
+            loosened,
+            [
+                Some("か>あ".to_owned()),
+                Some("き>あ".to_owned()),
+                Some("く>あ".to_owned())
+            ]
+        );
+        // Recall of く, said as え: a fourth pair is over the limit of three.
+        assert_eq!(drill.stage(), Stage::Recall);
+        drill.attempt(Some(&said("え", "く")), &normal());
+        assert_eq!(drill.command(Command::SaidRight).loosen, None);
+        // The same pair again (き said as あ at its recall) is not loosened twice either.
+        drill.attempt(Some(&said("あ", "き")), &normal());
+        assert_eq!(drill.command(Command::SaidRight).loosen, None);
+        assert!(!drill.struggling() || drill.loosened.len() >= 2);
+        // A wrong length or pitch has no pair to loosen.
+        let mut word = Drill::new(Kind::Kana, pack_items("かき", true), None).unwrap();
+        word.attempt(Some(&said("か", "か")), &normal());
+        assert_eq!(word.command(Command::SaidRight).loosen, None);
+    }
+
+    #[test]
+    fn a_drill_that_goes_badly_is_struggling_and_old_misses_still_load() {
+        let mut drill = Drill::new(Kind::Kana, pack_items("かき", true), None).unwrap();
+        assert!(!drill.struggling());
+        drill.loosened = vec!["か>あ".into(), "き>あ".into()];
+        assert!(drill.struggling());
+        drill.loosened.clear();
+        drill.missed = vec!["あ".into(); 5];
+        assert!(drill.struggling());
+        // A miss saved before tuning existed has no pair, and a drill saved before it no list.
+        let old: LastMiss =
+            serde_json::from_str(r#"{"key":"か","kind":"Practice","stage":"Meet"}"#).unwrap();
+        assert_eq!(old.pair, None);
+        let mut value = serde_json::to_value(&drill).unwrap();
+        value.as_object_mut().unwrap().remove("loosened");
+        let back: Drill = serde_json::from_value(value).unwrap();
+        assert!(back.loosened.is_empty());
+    }
+
+    #[test]
+    fn only_a_meeting_a_recall_or_a_retry_of_one_kana_expects_a_short_answer() {
+        let mut drill = Drill::new(Kind::Kana, pack_items("がぎ", true), None).unwrap();
+        assert_eq!(drill.stage(), Stage::Rule);
+        assert!(!drill.expects_short_answer());
+        drill.acknowledge();
+        assert_eq!(drill.stage(), Stage::Meet);
+        assert!(drill.expects_short_answer());
+        // A word is not a short answer, and neither is a long mark item.
+        let word = Drill::new(Kind::Word, pack_items("あ", false), None).unwrap();
+        assert!(!word.expects_short_answer());
+        let long = Drill::new(Kind::Kana, pack_items("あ", true), None).unwrap();
+        assert!(long.expects_short_answer());
+        let mut two = pack_items("あ", true);
+        two[0].kana = "あー".into();
+        assert!(
+            !Drill::new(Kind::Kana, two, None)
+                .unwrap()
+                .expects_short_answer()
+        );
+    }
+
+    #[test]
+    fn the_fixed_lines_are_whole_sentences_without_kana_or_numbers() {
+        let mut seen = std::collections::HashSet::new();
+        for line in FIXED_LINES {
+            assert!(seen.insert(*line), "{line} twice");
+            assert!(line.ends_with(['.', '?', '!']), "{line}");
+            assert!(
+                !line.chars().any(|c| c.is_ascii_digit() || c > '\u{2fff}'),
+                "{line}"
+            );
+        }
+        for praise in PRAISE {
+            assert!(FIXED_LINES.contains(&praise), "{praise}");
+        }
+    }
+
+    #[test]
+    fn a_one_mora_word_is_not_tuned_or_disputed_like_a_kana() {
+        let mut word = pack_items("き", false);
+        word[0].meaning = Some("tree".into());
+        let mut drill = Drill::new(Kind::Word, word, None).unwrap();
+        assert!(!drill.is_kana());
+        drill.attempt(Some(&said("あ", "き")), &normal());
+        assert_eq!(drill.command(Command::SaidRight).loosen, None);
+        let kana = Drill::new(Kind::Kana, pack_items("き", true), None).unwrap();
+        assert!(kana.is_kana());
+    }
+
+    #[test]
+    fn a_drill_knows_its_script_from_its_set_or_its_kana() {
+        use crate::rows::Script;
+        let hira = Drill::new(Kind::Kana, pack_items("あい", true), None).unwrap();
+        assert_eq!(hira.script(), Some(Script::Hiragana));
+        let kata = Drill::new(Kind::Kana, pack_items("アイ", true), None).unwrap();
+        assert_eq!(kata.script(), Some(Script::Katakana));
+        let mixed = Drill::new(Kind::Kana, pack_items("あイ", false), None).unwrap();
+        assert_eq!(mixed.script(), None);
+        let named = Drill::new(Kind::Kana, pack_items("あ", true), None)
+            .unwrap()
+            .planned(Some("kata-k".into()), Vec::new());
+        assert_eq!(named.script(), Some(Script::Katakana));
+        let word = Drill::new(Kind::Word, pack_items("あ", false), None).unwrap();
+        assert_eq!(word.script(), None);
     }
 }

@@ -36,6 +36,7 @@ pub mod score;
 mod session;
 mod tips;
 mod tool;
+mod voicecheck;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -171,6 +172,7 @@ impl JapanesePlugin {
     ) -> Self {
         let saved_path = progress_path.with_file_name("drill.json");
         let profile_path = progress_path.with_file_name("profile.json");
+        let tuning_path = progress_path.with_file_name("tuning.json");
         let shared = Shared::new(
             config,
             content::pack(),
@@ -181,7 +183,8 @@ impl JapanesePlugin {
             today,
         )
         .keeping_drill_at(saved_path)
-        .keeping_profile_at(profile_path);
+        .keeping_profile_at(profile_path)
+        .keeping_tuning_at(tuning_path);
         Self {
             shared: Arc::new(shared),
         }
@@ -239,6 +242,16 @@ impl Plugin for JapanesePlugin {
     /// Where the practice stands, while it is on.
     fn note(&self) -> Option<String> {
         self.shared.note()
+    }
+
+    /// Short single-sound answers: the pause that ends the turn can be short.
+    fn expects_short_answer(&self) -> bool {
+        self.shared.expects_short_answer()
+    }
+
+    /// The sentences a drill says over and over, ready ahead of time.
+    fn fixed_speech(&self) -> Vec<String> {
+        self.shared.fixed_speech()
     }
 
     /// "You have 7 Japanese reviews waiting": at least five due and none practised today.
@@ -299,7 +312,7 @@ mod tests {
     fn without_the_scoring_model_no_turn_is_claimed() {
         let dir = tempfile::tempdir().unwrap();
         let plugin = JapanesePlugin::new(context("", dir.path())).unwrap();
-        plugin.shared().start(session::Focus::Kana, None);
+        plugin.shared().start(session::Focus::Kana, None, None);
         let policy = plugin.listen_policy().unwrap();
         assert_eq!(policy.audio_graded, None, "no drill without the scorer");
         for term in [

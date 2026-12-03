@@ -105,6 +105,13 @@ impl Progress {
         );
     }
 
+    /// The kana among `keys` that were practised, with how often each was answered wrong.
+    pub fn misses(&self, keys: &[&str]) -> Vec<(String, u32)> {
+        keys.iter()
+            .filter_map(|key| Some(((*key).to_owned(), self.items.get(*key)?.wrong)))
+            .collect()
+    }
+
     /// Whether `key` was ever practised.
     pub fn started(&self, key: &str) -> bool {
         self.items.contains_key(key)
@@ -446,5 +453,26 @@ mod tests {
         p.record("え", false, day(2));
         p.restore("え", none);
         assert!(!p.started("え"));
+    }
+
+    #[test]
+    fn an_old_file_loads_unchanged_and_hiragana_and_katakana_keys_never_meet() {
+        // The file as it was before katakana: no confusions, hiragana keys only.
+        let json = r#"{"items":{"あ":{"box":2,"due":"2026-12-05","first":"2026-12-01","correct":2,"wrong":0}}}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        std::fs::write(&path, json).unwrap();
+        let mut p = Progress::load(&path);
+        assert!(p.started("あ") && !p.started("ア"));
+        assert_eq!(p.get("あ").unwrap().level, 2);
+        p.record("ア", false, day(2));
+        assert_eq!(p.get("あ").unwrap().correct, 2);
+        assert_eq!(p.get("ア").unwrap().wrong, 1);
+        p.confuse("ツ", "シ");
+        assert_eq!(p.confusion_count("ツ", "シ"), 1);
+        assert_eq!(p.confusion_count("つ", "し"), 0);
+        p.save().unwrap();
+        let again = Progress::load(&path);
+        assert!(again.started("あ") && again.started("ア"));
     }
 }

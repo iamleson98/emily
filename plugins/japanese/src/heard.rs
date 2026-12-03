@@ -461,6 +461,107 @@ pub fn more_kind(text: &str) -> Option<More> {
     }
 }
 
+/// A request about the learner's voice tuning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Voice {
+    /// "Voice check": run the opt-in check.
+    Check,
+    /// "Stop the voice check": end the one that runs.
+    Stop,
+    /// "Reset my voice tuning": forget it.
+    Reset,
+}
+
+/// The most words of a turn that asks about the voice tuning: longer is talking to the model.
+const MAX_VOICE_WORDS: usize = 8;
+
+/// Words that turn a mention of the voice check into something else ("no voice check, thanks",
+/// "don't reset my voice tuning", "later").
+const VOICE_NEGATIONS: [&str; 8] = [
+    "no", "not", "don't", "dont", "never", "skip", "later", "without",
+];
+
+/// Whether `text` asks for the voice check ("voice check", "let's do the voice check"), to stop
+/// the one that runs ("stop the voice check") or to forget the tuning ("reset my voice
+/// tuning"); `None` for anything else: a question, a refusal ("no voice check", "don't reset
+/// it"), or a mention in a longer sentence.
+pub fn voice_request(text: &str) -> Option<Voice> {
+    let all = words(text);
+    if all.len() > MAX_VOICE_WORDS || text.contains('?') {
+        return None;
+    }
+    let has = |w: &str| all.iter().any(|x| x == w);
+    if VOICE_NEGATIONS.iter().any(|w| has(w)) || has("what") || has("why") || has("how") {
+        return None;
+    }
+    let tuning = has("tuning") || has("calibration");
+    if has("voice")
+        && tuning
+        && ["reset", "forget", "clear", "delete"]
+            .iter()
+            .any(|w| has(w))
+    {
+        return Some(Voice::Reset);
+    }
+    let check = all
+        .windows(2)
+        .any(|w| w[0] == "voice" && matches!(w[1].as_str(), "check" | "calibration"));
+    if !check {
+        return None;
+    }
+    if ["stop", "cancel", "end", "quit", "abort"]
+        .iter()
+        .any(|w| has(w))
+    {
+        return Some(Voice::Stop);
+    }
+    Some(Voice::Check)
+}
+
+/// What the learner answered to the offer of the voice check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// "Yes", "sure", "go ahead".
+    Yes,
+    /// "No thanks", "not now", "later".
+    No,
+}
+
+/// Whether `text` accepts or declines the offer of the voice check. "Okay" is not a yes and a
+/// bare "no" is not a no: both are also what a kana sounds like to the recogniser.
+pub fn offer_answer(text: &str) -> Option<Offer> {
+    if text.contains('?') {
+        return None;
+    }
+    let phrase = words(text).join(" ");
+    const YES: [&str; 9] = [
+        "yes",
+        "yeah",
+        "yep",
+        "sure",
+        "please",
+        "yes please",
+        "sure please",
+        "go ahead",
+        "why not",
+    ];
+    const NO: [&str; 8] = [
+        "nope",
+        "no thanks",
+        "no thank you",
+        "not now",
+        "not today",
+        "maybe later",
+        "later",
+        "no not now",
+    ];
+    if YES.contains(&phrase.as_str()) {
+        Some(Offer::Yes)
+    } else {
+        NO.contains(&phrase.as_str()).then_some(Offer::No)
+    }
+}
+
 /// Does the learner's short turn at a rule step look like an answer ("okay", "I understand")
 /// and not a question for the model? Four words or fewer, no question mark, no question word.
 pub fn is_acknowledgement(text: &str) -> bool {
@@ -904,6 +1005,69 @@ mod tests {
             "",
         ] {
             assert_eq!(more_request(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_voice_check_and_the_reset_are_asked_for_in_a_few_plain_words() {
+        for text in [
+            "Voice check.",
+            "voice check please",
+            "Let's do a voice check",
+            "Emily, run the voice check",
+            "start a voice check",
+        ] {
+            assert_eq!(voice_request(text), Some(Voice::Check), "{text}");
+        }
+        for text in [
+            "Reset my voice tuning.",
+            "reset voice tuning",
+            "forget my voice tuning",
+            "Please clear my voice tuning",
+        ] {
+            assert_eq!(voice_request(text), Some(Voice::Reset), "{text}");
+        }
+        for text in [
+            "Stop the voice check",
+            "cancel the voice check please",
+            "end voice check",
+        ] {
+            assert_eq!(voice_request(text), Some(Voice::Stop), "{text}");
+        }
+        for text in [
+            "No voice check, thanks",
+            "Don't do the voice check",
+            "not now, no voice check",
+            "don't reset my voice tuning",
+            "skip the voice check",
+            "voice check later",
+            "What is a voice check?",
+            "Why do I need a voice check",
+            "I checked my voice yesterday and it was fine and then I went home",
+            "Okay.",
+            "か",
+        ] {
+            assert_eq!(voice_request(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_offer_is_accepted_or_declined_in_plain_words() {
+        for text in ["Yes.", "yeah", "Sure!", "Yes, please", "go ahead"] {
+            assert_eq!(offer_answer(text), Some(Offer::Yes), "{text}");
+        }
+        for text in ["No thanks.", "Not now", "maybe later", "Nope"] {
+            assert_eq!(offer_answer(text), Some(Offer::No), "{text}");
+        }
+        // "Okay" and "no" are kana to the recogniser; a question or a sentence is the model's.
+        for text in [
+            "Okay.",
+            "No.",
+            "Why?",
+            "yes I want to know what it keeps",
+            "か",
+        ] {
+            assert_eq!(offer_answer(text), None, "{text}");
         }
     }
 }

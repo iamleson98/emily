@@ -72,7 +72,7 @@ const NEEDS_PAUSE: &str = "かきくけこさしすせそたちつてとぱぴ�
 /// false alarms on right takes (かき, びる), so it is for single kana only.
 const WIDE_CHECK_MORAS: usize = 1;
 
-fn vowel_of(c: char) -> Option<char> {
+pub(super) fn vowel_of(c: char) -> Option<char> {
     VOWEL_ROWS
         .iter()
         .find(|(_, chars)| chars.contains(c))
@@ -651,6 +651,27 @@ pub struct Check {
     pub pitch: Option<Pitch>,
     /// What was heard is not an attempt at the target (see [`unrelated`]).
     pub unrelated: bool,
+    /// The target as scored (hiragana).
+    pub target: String,
+    /// Every wrong-sound rival that was tried: (target mora, the kana said, gain over the
+    /// target, which may be below 0). Kana and numbers only.
+    pub rivals: Vec<(usize, String, f64)>,
+    /// The faults that are not a wrong sound, with their gain (a yoon split in two, a っ added):
+    /// tuning does not touch them, but must not lose them.
+    pub faults: Vec<(usize, Fault, f64)>,
+    /// The rival [`Check::tuned`] settled on, for a one-mora target.
+    pub picked: Option<Picked>,
+}
+
+/// The wrong sound that decided a tuned check on a one-mora target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picked {
+    /// The pair, `が>あ` (target, what was said), in scored hiragana.
+    pub pair: String,
+    /// Its gain over the target before tuning.
+    pub raw: f64,
+    /// What tuning took off it.
+    pub extra: f64,
 }
 
 impl Check {
@@ -700,6 +721,54 @@ impl Check {
             Some(fault) => Verdict::Pitch(fault),
             None => Verdict::Fine,
         }
+    }
+
+    /// This check with the learner's per-pair tuning applied (see [`super::tune`]): on a one-mora
+    /// target each wrong-sound rival loses its pair's extra margin, and the best one left decides
+    /// the sound. Length, pitch, [`Check::unrelated`] and words are not touched, and neither are
+    /// the limits. `margin` is the strictness margin, which scales the extra.
+    pub fn tuned(&self, tuning: &super::Tuning, margin: f64) -> Check {
+        let mut out = self.clone();
+        if self.moras.len() != 1 {
+            return out;
+        }
+        // A fault that is not a wrong sound (a flattened yoon is a Sound; a っ is not) stays as
+        // it was.
+        let mut best: (f64, Option<Fault>, Option<Picked>) = (0.0, None, None);
+        for (_, fault, gain) in self.faults.iter().filter(|f| f.0 == 0) {
+            if *gain > best.0 {
+                best = (*gain, Some(fault.clone()), None);
+            }
+        }
+        for (_, said, gain) in self.rivals.iter().filter(|r| r.0 == 0) {
+            let extra = tuning.extra(&self.target, said, margin);
+            let adjusted = gain - extra;
+            if adjusted > best.0 {
+                best = (
+                    adjusted,
+                    Some(Fault::Sound(said.clone())),
+                    Some(Picked {
+                        pair: super::tune::pair_key(&self.target, said),
+                        raw: *gain,
+                        extra,
+                    }),
+                );
+            }
+        }
+        out.moras[0] = (best.0, best.1);
+        out.picked = best.2.or_else(|| {
+            // Nothing was flagged: the rival that came closest, for the log.
+            self.rivals
+                .iter()
+                .filter(|r| r.0 == 0)
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+                .map(|(_, said, gain)| Picked {
+                    pair: super::tune::pair_key(&self.target, said),
+                    raw: *gain,
+                    extra: tuning.extra(&self.target, said, margin),
+                })
+        });
+        out
     }
 
     /// The smallest length ratio of any length mora (for the log).
@@ -808,19 +877,66 @@ fn heard_rivals(
     out
 }
 
+/// Whether `kana` is a lone は or へ, which is read as it is written (see [`equivalents`]): the
+/// held form of a rival, or of the target, would be read as わ or え and flag a right take.
+fn lone_particle(kana: &[char]) -> bool {
+    matches!(kana, ['は' | 'へ'])
+}
+
+/// How well `kana` explains the audio. A one-mora target (or rival) is also tried with its own
+/// vowel as a second token (が then あ), and the better of the two counts: a learner who holds
+/// the vowel gives the model an onset and then a vowel peak, which a single token cannot use
+/// while a bare-vowel rival can. A plain vowel needs no such help.
+fn fair_score(lp: &LogProbs, kana: &[char]) -> f64 {
+    let plain = lp.align(kana).score;
+    let spans = moras(kana);
+    let (Some(&(a, _)), 1) = (spans.first(), spans.len()) else {
+        return plain;
+    };
+    let Some(vowel) = kana.last().and_then(|&c| vowel_of(c)) else {
+        return plain;
+    };
+    // A plain vowel needs no help; は and へ would be read as わ and え once there is a second
+    // token (see [`equivalents`]), which a lone one is not.
+    if kana.len() == 1 && "あいうえおはへ".contains(kana[a]) {
+        return plain;
+    }
+    let mut held = kana.to_vec();
+    held.push(vowel_kana(vowel));
+    plain.max(lp.align(&held).score)
+}
+
 /// Check an attempt at `kana` (hiragana).
 pub fn check(lp: &LogProbs, kana: &[char]) -> Check {
     let aligned = lp.align(kana);
-    let base = aligned.score;
+    // A lone は or へ is judged as before: no held forms for it or for its rivals.
+    let fair = !lone_particle(kana);
+    let base = if fair {
+        fair_score(lp, kana).max(aligned.score)
+    } else {
+        aligned.score
+    };
     let spans = moras(kana);
     let frames = mora_frames(&aligned, &spans);
     let decoded = lp.greedy_frames();
     let mut out: Vec<(f64, Option<Fault>)> = vec![(0.0, None); spans.len()];
+    let mut tried: Vec<(usize, String, f64)> = Vec::new();
+    let mut other: Vec<(usize, Fault, f64)> = Vec::new();
     let rivals = variants(kana)
         .into_iter()
         .chain(heard_rivals(kana, &decoded, &frames));
     for v in rivals {
-        let gain = lp.align(&v.kana).score - base;
+        let score = if fair {
+            fair_score(lp, &v.kana)
+        } else {
+            lp.align(&v.kana).score
+        };
+        let gain = score - base;
+        if let Fault::Sound(said) = &v.fault {
+            tried.push((v.mora, said.clone(), gain));
+        } else if gain > 0.0 {
+            other.push((v.mora, v.fault.clone(), gain));
+        }
         if gain > out[v.mora].0 {
             out[v.mora] = (gain, Some(v.fault));
         }
@@ -833,6 +949,10 @@ pub fn check(lp: &LogProbs, kana: &[char]) -> Check {
         spans: frames,
         moras: out,
         pitch: None,
+        target: kana.iter().collect(),
+        rivals: tried,
+        faults: other,
+        picked: None,
     }
 }
 
@@ -1157,5 +1277,122 @@ pub(crate) mod tests {
             Fault::TooShort.describe("あ"),
             "hold 「あ」 longer, it's a long sound"
         );
+    }
+
+    #[test]
+    fn a_weak_onset_and_a_held_vowel_is_not_a_bare_vowel_but_a_bare_vowel_is() {
+        // が said with a quick onset and the vowel held: not an あ.
+        let held = speaking_timed(&[('が', 1), ('あ', 8)]);
+        let result = check(&held, &k("が"));
+        assert!(result.passed(5.0), "{result:?}");
+        // A true bare あ for が is still flagged, as it was.
+        let bare = check(&speaking("あ"), &k("が"));
+        assert!(!bare.passed(5.0), "{bare:?}");
+        assert_eq!(
+            bare.worst(5.0).map(|w| w.1),
+            Some(&Fault::Sound("あ".into()))
+        );
+        // The same holds for a plain onset: し then a held い.
+        assert!(check(&speaking_timed(&[('し', 1), ('い', 8)]), &k("し")).passed(5.0));
+    }
+
+    #[test]
+    fn rivals_list_every_wrong_sound_and_tuned_picks_by_adjusted_gain() {
+        use crate::score::Tuning;
+        // 「が」 said as a bare あ: あ is far ahead, and other rivals are listed too.
+        let check = check(&speaking("あ"), &k("が"));
+        assert_eq!(check.target, "が");
+        let gain_of = |said: &str| {
+            check
+                .rivals
+                .iter()
+                .find(|r| r.1 == said)
+                .map(|r| r.2)
+                .unwrap_or_else(|| panic!("{said} is not a rival: {:?}", check.rivals))
+        };
+        assert!(gain_of("あ") > 10.0 && check.rivals.iter().all(|r| r.0 == 0));
+        assert!(check.rivals.len() > 5, "every neighbour is tried");
+        // An empty tuning changes nothing, and the pair is known for the log.
+        let same = check.tuned(&Tuning::default(), 5.0);
+        assert_eq!(same.moras, check.moras);
+        assert_eq!(same.picked.as_ref().map(|p| p.extra), Some(0.0));
+        // The raw gain is far above the largest extra (10): still flagged.
+        let mut tuning = Tuning::default();
+        for g in [14.0, 15.0, 16.0] {
+            tuning.add_own("が", "あ", g);
+        }
+        for g in [40.0, 41.0] {
+            tuning.add_rival_side("が", "あ", g);
+        }
+        let mut strong = check.clone();
+        for r in &mut strong.rivals {
+            if r.1 == "あ" {
+                r.2 = 30.0;
+            }
+        }
+        strong.moras[0].0 = 30.0;
+        let eased = strong.tuned(&tuning, 5.0);
+        let picked = eased.picked.clone().unwrap();
+        assert_eq!((picked.pair.as_str(), picked.extra), ("が>あ", 10.0));
+        assert!((eased.moras[0].0 - 20.0).abs() < 1e-9);
+        assert!(!eased.passed(5.0), "{eased:?}");
+        // The synthetic 12 is within reach of the extra: the take passes.
+        assert!(check.tuned(&tuning, 5.0).passed(5.0));
+        // A borderline take goes the other way: あ is within the extra, so the next best rival
+        // (or none) decides.
+        let mut close = check.clone();
+        close.rivals = vec![(0, "あ".into(), 12.0), (0, "ざ".into(), 6.0)];
+        close.moras = vec![(12.0, Some(Fault::Sound("あ".into())))];
+        let t = close.tuned(&tuning, 5.0);
+        assert_eq!(t.moras[0], (6.0, Some(Fault::Sound("ざ".into()))));
+        // が>ざ has nothing in the tuning: it is not eased by が>あ.
+        assert_eq!(t.picked.unwrap().extra, 0.0);
+        // Longer targets and other kinds of fault are never touched.
+        let word = check_of_word();
+        assert_eq!(word.tuned(&tuning, 5.0), word);
+    }
+
+    fn check_of_word() -> Check {
+        check(&speaking("こんにちは"), &k("こんにちは"))
+    }
+
+    #[test]
+    fn a_pair_is_scored_in_hiragana_so_katakana_drills_share_it() {
+        use crate::score::Tuning;
+        let mut tuning = Tuning::default();
+        tuning.dispute("が>あ");
+        let hira = check(&speaking("あ"), &k("が")).tuned(&tuning, 5.0);
+        let kata = check(&speaking("あ"), &k("ガ")).tuned(&tuning, 5.0);
+        assert_eq!(hira.picked, kata.picked);
+    }
+
+    #[test]
+    fn a_held_lone_ha_or_he_is_not_read_as_wa_or_e_and_a_yoon_split_survives_tuning() {
+        use crate::score::Tuning;
+        // A lone は or へ is judged as it always was: no held forms for it or for its rivals, so
+        // the particle わ is not made a rival by the held form わあ (which accepts は).
+        let held = check(&speaking_timed(&[('は', 1), ('あ', 8)]), &k("は"));
+        let ワ = held.rivals.iter().find(|r| r.1 == "わ").map(|r| r.2);
+        assert_eq!(ワ, Some(0.0), "{held:?}");
+        for target in ["は", "へ"] {
+            assert!(check(&speaking(target), &k(target)).passed(5.0), "{target}");
+        }
+        // Still flagged: は said as わ (not the particle), へ said as え.
+        assert!(!check(&speaking("わ"), &k("は")).passed(5.0));
+        assert!(!check(&speaking("え"), &k("へ")).passed(5.0));
+        // A yoon said as two sounds (きよ) is a Split. When an eased Sound rival was on top, the
+        // Split must come back as the fault instead of being lost.
+        let mut result = check(&speaking("きよ"), &k("きょ"));
+        result.rivals = vec![(0, "き".into(), 9.0)];
+        result.faults = vec![(0, Fault::Split("きよ".into()), 7.0)];
+        result.moras = vec![(9.0, Some(Fault::Sound("き".into())))];
+        let mut tuning = Tuning::default();
+        for g in [10.0, 10.0, 10.0] {
+            tuning.add_own("きょ", "き", g);
+        }
+        tuning.add_rival_side("きょ", "き", 40.0);
+        tuning.add_rival_side("きょ", "き", 40.0);
+        let tuned = result.tuned(&tuning, 5.0);
+        assert_eq!(tuned.moras[0], (7.0, Some(Fault::Split("きよ".into()))));
     }
 }

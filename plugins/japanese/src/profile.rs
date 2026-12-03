@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::content::Pack;
 use crate::progress::Progress;
-use crate::rows::{self, ROW_NAMES};
+use crate::rows;
 
 /// How one mora of a text looks to the learner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,15 +35,16 @@ pub struct KnownKana {
     set: BTreeSet<String>,
 }
 
-/// Small kana that go with the kana before them and need no lesson of their own.
-const SMALL: &str = "っぁぃぅぇぉゃゅょゎ";
+/// Small kana that go with the kana before them and need no lesson of their own. The long mark
+/// `ー` only holds the vowel of the kana before it.
+const SMALL: &str = "っぁぃぅぇぉゃゅょゎッァィゥェォャュョヮー";
 
 impl KnownKana {
-    /// Every hiragana of the pack that has been practised.
+    /// Every kana of the pack (hiragana or katakana) that has been practised.
     pub fn from_progress(progress: &Progress, pack: &Pack) -> Self {
         Self {
             set: pack
-                .hiragana()
+                .kana()
                 .filter(|k| progress.started(&k.char))
                 .map(|k| k.char.clone())
                 .collect(),
@@ -77,8 +78,8 @@ impl KnownKana {
             let c = chars[i];
             let mut mora = c.to_string();
             if let Some(&next) = chars.get(i + 1)
-                && "ゃゅょ".contains(next)
-                && is_hiragana(c)
+                && (("ゃゅょ".contains(next) && is_hiragana(c))
+                    || ("ャュョ".contains(next) && is_katakana(c)))
                 && !SMALL.contains(c)
             {
                 mora.push(next);
@@ -169,11 +170,10 @@ pub const NOTABLE: u32 = 2;
 impl Profile {
     /// The profile for `progress`, with the learner's preference.
     pub fn build(progress: &Progress, pack: &Pack, shapes_before_phrases: bool) -> Self {
-        let known_rows = ROW_NAMES
+        let known_rows = rows::sequence()
             .iter()
-            .filter(|name| **name != "dakuten")
             .filter(|name| {
-                let mut kana = pack.hiragana().filter(|k| rows::in_row(name, k)).peekable();
+                let mut kana = pack.kana().filter(|k| rows::in_row(name, k)).peekable();
                 kana.peek().is_some() && kana.all(|k| progress.started(&k.char))
             })
             .map(|name| (*name).to_owned())
@@ -218,13 +218,24 @@ impl Profile {
     }
 
     /// One short line for the model and the start result:
-    /// `Learner: knows rows vowels–n; shapes before phrases; mixes up た/だ, す/そ.`
+    /// `Learner: knows rows vowels–n; shapes before phrases; mixes up た/だ, す/そ.` Katakana rows
+    /// are said apart: `knows katakana rows vowels–k`.
     pub fn line(&self) -> String {
-        let mut parts = vec![if self.known_rows.is_empty() {
-            "no kana rows known yet".to_owned()
-        } else {
-            format!("knows rows {}", compress(&self.known_rows))
-        }];
+        let (kata, hira): (Vec<String>, Vec<String>) = self
+            .known_rows
+            .iter()
+            .cloned()
+            .partition(|row| rows::is_katakana_row(row));
+        let mut parts = Vec::new();
+        if !hira.is_empty() {
+            parts.push(format!("knows rows {}", compress(&hira)));
+        }
+        if !kata.is_empty() {
+            parts.push(format!("knows katakana rows {}", compress(&kata)));
+        }
+        if parts.is_empty() {
+            parts.push("no kana rows known yet".to_owned());
+        }
         if self.shapes_before_phrases {
             parts.push("shapes before phrases".to_owned());
         }
@@ -242,14 +253,12 @@ impl Profile {
     }
 }
 
-/// Row names with runs of three or more in teaching order joined: `vowels–n`, `vowels, m`.
+/// Row names with runs of three or more in teaching order joined: `vowels–n`, `vowels, m`. A
+/// katakana row is named without its prefix (the caller says "katakana").
 fn compress(known: &[String]) -> String {
-    let order: Vec<&str> = ROW_NAMES
-        .iter()
-        .copied()
-        .filter(|name| *name != "dakuten")
-        .collect();
+    let order = rows::sequence();
     let at = |row: &String| order.iter().position(|name| name == row);
+    let name = |row: &String| row.strip_prefix("kata-").unwrap_or(row).to_owned();
     let mut parts: Vec<String> = Vec::new();
     let mut i = 0;
     while i < known.len() {
@@ -262,9 +271,9 @@ fn compress(known: &[String]) -> String {
             end += 1;
         }
         if end >= i + 2 {
-            parts.push(format!("{}\u{2013}{}", known[i], known[end]));
+            parts.push(format!("{}\u{2013}{}", name(&known[i]), name(&known[end])));
         } else {
-            parts.extend(known[i..=end].iter().cloned());
+            parts.extend(known[i..=end].iter().map(name));
         }
         i = end + 1;
     }
@@ -348,5 +357,51 @@ mod tests {
         assert!(Profile::load_preference(&path));
         std::fs::write(&path, r#"{"known_rows":[]}"#).unwrap();
         assert!(Profile::load_preference(&path));
+    }
+
+    #[test]
+    fn katakana_are_known_when_started_and_the_long_mark_and_small_kana_come_free() {
+        let known = KnownKana::of(&["コ", "ヒ", "キャ", "キ"]);
+        assert!(known.reads("コーヒー"));
+        assert!(known.reads("キャッ"));
+        assert!(!known.reads("キョ") && !known.reads("コーヒ\u{3042}"));
+        // Hiragana are not known because the katakana are.
+        assert!(!known.reads("こ"));
+        assert_eq!(
+            known.runs("コーサ"),
+            [("コー".to_owned(), false), ("サ".to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn the_profile_names_katakana_rows_apart_from_hiragana_rows() {
+        let pack = crate::content::pack();
+        let mut progress = Progress::default();
+        start(&mut progress, "あいうえお");
+        start(&mut progress, "アイウエオカキクケコサシスセソ");
+        let profile = Profile::build(&progress, pack, true);
+        assert_eq!(
+            profile.known_rows,
+            ["vowels", "kata-vowels", "kata-k", "kata-s"]
+        );
+        assert_eq!(
+            profile.line(),
+            "Learner: knows rows vowels; knows katakana rows vowels\u{2013}s; shapes before phrases."
+        );
+        let mut only = Progress::default();
+        start(&mut only, "アイウエオ");
+        assert_eq!(
+            Profile::build(&only, pack, false).line(),
+            "Learner: knows katakana rows vowels."
+        );
+        // The known kana of the learner include katakana.
+        assert!(KnownKana::from_progress(&progress, pack).contains("ソ"));
+        assert!(!KnownKana::from_progress(&progress, pack).contains("そ"));
+        // An old profile file (no katakana rows) is read as it was.
+        let old: Profile = serde_json::from_str(r#"{"known_rows":["vowels","k"]}"#).unwrap();
+        assert_eq!(
+            old.line(),
+            "Learner: knows rows vowels, k; shapes before phrases."
+        );
     }
 }

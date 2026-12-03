@@ -13,6 +13,24 @@ pub fn to_hiragana(c: char) -> char {
     }
 }
 
+/// Hiragana to katakana (`ー` stays); everything else is unchanged.
+pub fn to_katakana(c: char) -> char {
+    match c {
+        'ぁ'..='ゖ' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+        _ => c,
+    }
+}
+
+/// Whether `c` is a katakana letter (the long mark `ー` is not).
+pub fn is_katakana(c: char) -> bool {
+    matches!(c, 'ァ'..='ヶ')
+}
+
+/// The text with its hiragana turned into katakana.
+pub fn katakana(text: &str) -> String {
+    text.chars().map(to_katakana).collect()
+}
+
 /// The text with its katakana turned into hiragana.
 pub fn hiragana(text: &str) -> String {
     text.chars().map(to_hiragana).collect()
