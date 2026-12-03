@@ -34,6 +34,7 @@ mod rows;
 mod saved;
 pub mod score;
 mod session;
+mod tips;
 mod tool;
 
 use std::path::{Path, PathBuf};

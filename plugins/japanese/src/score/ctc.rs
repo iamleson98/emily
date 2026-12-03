@@ -145,18 +145,36 @@ fn edit_distance(a: &[char], b: &[char]) -> usize {
     row[b.len()]
 }
 
+/// A free decode of more moras than this, for a one-mora target, is a garble the learner did
+/// not mean (た heard as はえへあいどんるいまんぶん), not a wrong sound.
+const GARBLE_MORAS: usize = 3;
+
+/// Whether `target` appears as one run inside `heard` (a right answer with noise around it).
+fn contains_run(heard: &[char], target: &[char]) -> bool {
+    !target.is_empty() && heard.windows(target.len()).any(|w| w == target)
+}
+
 /// Is what was heard (`heard`, the kana the model decoded on its own) clearly not an attempt at
-/// `target`? Nothing, or only a stray small kana, is not an attempt. A one-mora target accepts
-/// any sound (a beginner says it with a tail or twice). A longer target is unrelated when most
-/// of its romaji would have to change to give what was heard.
+/// `target`? Nothing, or only a stray small kana, is not an attempt. The target heard as one
+/// run inside the noise is an attempt. A one-mora target accepts a short wrong sound (a beginner
+/// says it with a tail or twice) but not a long garble of other kana that lacks it. A longer
+/// target is unrelated when most of its romaji would have to change to give what was heard.
 pub fn unrelated(heard: &str, target: &[char]) -> bool {
     let heard = to_hiragana(heard);
     let start = heard.iter().position(|&c| starts_mora(c));
     let Some(start) = start else {
         return true;
     };
-    if moras(target).len() <= 1 {
+    if contains_run(&heard, target) {
         return false;
+    }
+    if moras(target).len() <= 1 {
+        let tail = &heard[start..];
+        let sounded = moras(tail)
+            .into_iter()
+            .filter(|&(a, _)| long_kind(tail, a).is_none())
+            .count();
+        return sounded > GARBLE_MORAS;
     }
     let said: Vec<char> = romaji::to_romaji(&heard[start..].iter().collect::<String>())
         .chars()
@@ -310,6 +328,14 @@ fn sounds_alike(target: char, said: &str) -> bool {
         .any(|&(a, b)| (target == a && c == b) || (target == b && c == a))
 }
 
+/// Which of ゃゅょ `tail` is, when it is exactly one of them.
+fn yoon_index(tail: &[char]) -> Option<usize> {
+    match tail {
+        [small] => "ゃゅょ".chars().position(|c| c == *small),
+        _ => None,
+    }
+}
+
 /// The likely mistakes for `kana`.
 pub fn variants(kana: &[char]) -> Vec<Variant> {
     let spans = moras(kana);
@@ -343,6 +369,23 @@ pub fn variants(kana: &[char]) -> Vec<Variant> {
                 sounds.extend(voicing_partner(head).map(String::from));
                 if wide && tail.is_empty() {
                     sounds.extend(neighbours(head).into_iter().map(String::from));
+                } else if wide && yoon_index(tail).is_some() {
+                    // A lone きょ: another consonant with the same small kana (ちょ said as
+                    // きょ), or the same consonant with another one (ちょ as ちゅ).
+                    sounds.extend(
+                        neighbours(head)
+                            .into_iter()
+                            .filter(|&c| vowel_of(c) == Some('i'))
+                            .map(String::from),
+                    );
+                    if vowel_of(head) == Some('i') {
+                        sounds.extend(
+                            "ゃゅょ"
+                                .chars()
+                                .filter(|c| !tail.contains(c))
+                                .map(|c| format!("{head}{c}")),
+                        );
+                    }
                 }
                 for sound in sounds {
                     // A rival that sounds exactly like the target (じ and ぢ) is no fault.
@@ -350,7 +393,9 @@ pub fn variants(kana: &[char]) -> Vec<Variant> {
                         continue;
                     }
                     let mut rep: Vec<char> = sound.chars().collect();
-                    rep.extend_from_slice(tail);
+                    if !sound.chars().any(|c| SMALL.contains(c)) {
+                        rep.extend_from_slice(tail);
+                    }
                     let said: String = rep.iter().collect();
                     put(&rep, Fault::Sound(said), b);
                 }
@@ -466,14 +511,19 @@ impl LogProbs {
 
     /// Greedy decoding: what the model heard on its own (for messages and "heard nothing").
     pub fn greedy(&self) -> String {
-        let mut out = String::new();
+        self.greedy_frames().into_iter().map(|(c, _)| c).collect()
+    }
+
+    /// Greedy decoding with the frame each kana was heard at.
+    pub fn greedy_frames(&self) -> Vec<(char, usize)> {
+        let mut out = Vec::new();
         let mut prev = 0;
         for t in 0..self.frames {
             let best = (0..self.cols)
                 .max_by(|&a, &b| self.at(t, a).total_cmp(&self.at(t, b)))
                 .unwrap_or(0);
             if best != prev && best != 0 {
-                out.push(self.alphabet[best]);
+                out.push((self.alphabet[best], t));
             }
             prev = best;
         }
@@ -680,20 +730,102 @@ fn mora_frames(al: &Alignment, moras: &[(usize, usize)]) -> Vec<(usize, usize)> 
         .collect()
 }
 
+/// Heard rivals are used on targets of up to this many moras (kana, words). On a sentence the
+/// frame windows drift and the model's slips on right takes became false alarms (bench: 14 of 55
+/// right takes flagged).
+const HEARD_RIVAL_MAX_MORAS: usize = 8;
+
+/// The sounds the model heard on its own inside each target mora, as a rival of that mora: what
+/// the learner seems to have said instead. `decoded` is the free decode with frames, `frames`
+/// where each target mora sits (see [`mora_frames`]). The first mora also takes what was heard
+/// before it, the last what came after. Pure lengthening (ー, a repeated vowel) and a trailing
+/// ん or っ are not a different sound. A rival is one full mora (nothing made of two moras, a lone
+/// small kana, or a mora heard right with a tail or inside noise), and in a word it must have
+/// another vowel than the target mora, or drop its consonant (see the note in the body). Length moras have their
+/// own checks, and sentences are left out ([`HEARD_RIVAL_MAX_MORAS`]).
+fn heard_rivals(
+    kana: &[char],
+    decoded: &[(char, usize)],
+    frames: &[(usize, usize)],
+) -> Vec<Variant> {
+    let spans = moras(kana);
+    let mut out = Vec::new();
+    if spans.len() > HEARD_RIVAL_MAX_MORAS {
+        return out;
+    }
+    for (mi, &(a, b)) in spans.iter().enumerate() {
+        if long_kind(kana, a).is_some() {
+            continue;
+        }
+        let from = if mi == 0 { 0 } else { frames[mi].0 };
+        let to = frames.get(mi + 1).map_or(usize::MAX, |f| f.0);
+        let heard: Vec<char> = decoded
+            .iter()
+            .filter(|&&(_, t)| (from..to).contains(&t))
+            .map(|&(c, _)| c)
+            .collect();
+        let mut sounds: Vec<&[char]> = Vec::new();
+        for (x, y) in moras(&heard) {
+            if long_kind(&heard, x) != Some(Long::Vowel) {
+                sounds.push(&heard[x..y]);
+            }
+        }
+        while sounds
+            .last()
+            .is_some_and(|m| matches!(long_kind(m, 0), Some(Long::N | Long::Geminate)))
+        {
+            sounds.pop();
+        }
+        // One full mora only: a lone small kana, or two or more moras, is the model's noise.
+        let [rep] = sounds.as_slice() else {
+            continue;
+        };
+        if SMALL.contains(rep[0]) || *rep == &kana[a..b] {
+            continue;
+        }
+        // In a word, a rival that differs only in the consonant (び heard as み, ほ as ぽ) is
+        // what the model does to right takes, so only a different vowel counts there, or a
+        // dropped consonant (が heard as あ). A lone kana is drilled for that very mistake, so
+        // it takes any sound.
+        if spans.len() > 1
+            && vowel_of(rep[rep.len() - 1]) == vowel_of(kana[b - 1])
+            && !"あいうえお".contains(rep[0])
+        {
+            continue;
+        }
+        let rep = rep.to_vec();
+        let mut v = kana[..a].to_vec();
+        v.extend_from_slice(&rep);
+        v.extend_from_slice(&kana[b..]);
+        if v != kana {
+            out.push(Variant {
+                kana: v,
+                mora: mi,
+                fault: Fault::Sound(rep.iter().collect()),
+            });
+        }
+    }
+    out
+}
+
 /// Check an attempt at `kana` (hiragana).
 pub fn check(lp: &LogProbs, kana: &[char]) -> Check {
     let aligned = lp.align(kana);
     let base = aligned.score;
     let spans = moras(kana);
+    let frames = mora_frames(&aligned, &spans);
+    let decoded = lp.greedy_frames();
     let mut out: Vec<(f64, Option<Fault>)> = vec![(0.0, None); spans.len()];
-    for v in variants(kana) {
+    let rivals = variants(kana)
+        .into_iter()
+        .chain(heard_rivals(kana, &decoded, &frames));
+    for v in rivals {
         let gain = lp.align(&v.kana).score - base;
         if gain > out[v.mora].0 {
             out[v.mora] = (gain, Some(v.fault));
         }
     }
-    let frames = mora_frames(&aligned, &spans);
-    let heard = lp.greedy();
+    let heard: String = decoded.iter().map(|&(c, _)| c).collect();
     Check {
         unrelated: unrelated(&heard, kana),
         heard,
@@ -874,6 +1006,138 @@ pub(crate) mod tests {
         }
         // Nothing heard at all is not an attempt either.
         assert!(unrelated("", &k("あ")));
+    }
+
+    /// A sound fault named on this mora at the normal margin.
+    fn sound_fault(spoken: &str, target: &str) -> Option<(usize, String)> {
+        let result = check(&speaking(spoken), &k(target));
+        match result.worst(5.0) {
+            Some((i, Fault::Sound(said))) => Some((i, said.clone())),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_wrong_sound_that_is_not_a_listed_mistake_is_still_caught() {
+        // (target, heard, the mora at fault): from real sessions, which used to pass.
+        let wrong = [
+            ("ちょ", "きょう", 0),
+            ("ちゅ", "きゅう", 0),
+            ("みょ", "びょう", 0),
+            ("ど", "るー", 0),
+            ("いぬ", "えぬ", 0),
+            ("と", "きょう", 0),
+            ("こんにちは", "かんりちゅうは", 3),
+        ];
+        let limits = crate::config::Strictness::Normal.limits();
+        for (target, heard, mora) in wrong {
+            let result = check(&speaking(heard), &k(target));
+            assert!(!result.passed(5.0), "{target} heard {heard}: {result:?}");
+            assert!(
+                matches!(result.verdict(&limits), Verdict::Sound(..)),
+                "{target} heard {heard}"
+            );
+            let (i, _) = sound_fault(heard, target).unwrap_or_else(|| panic!("{target}"));
+            assert_eq!(i, mora, "{target} heard {heard}");
+        }
+        // The word's fault is on the mora that was heard wrong.
+        assert_eq!(sound_fault("いえ", "いぬ").map(|f| f.0), Some(1));
+        assert_eq!(sound_fault("えぬ", "いぬ").map(|f| f.1), Some("え".into()));
+    }
+
+    #[test]
+    fn right_answers_with_extra_length_or_a_tail_still_pass() {
+        let right = [
+            ("いぬ", "いぬ"),
+            ("ちょ", "ちょ"),
+            ("みょ", "みょ"),
+            ("ど", "どう"),
+            ("ど", "どー"),
+            ("か", "かあ"),
+            ("き", "きい"),
+            ("いぬ", "いいぬ"),
+            // A valid long vowel spelled another way.
+            ("おとうさん", "おとおさん"),
+            ("せんせい", "せんせえ"),
+            ("こんにちは", "こんにちわ"),
+            ("ほん", "ほんん"),
+        ];
+        for (target, heard) in right {
+            let result = check(&speaking(heard), &k(target));
+            assert!(result.passed(5.0), "{target} heard {heard}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_lone_yoon_is_checked_against_its_neighbours() {
+        let others = variants(&k("ちょ"));
+        for said in ["きょ", "しょ", "ちゃ", "ちゅ"] {
+            let said: Vec<char> = said.chars().collect();
+            assert!(others.iter().any(|v| v.kana == said), "{said:?}");
+        }
+        // Not on a yoon inside a word (as with plain kana).
+        assert!(variants(&k("ちょうど")).len() < 12);
+    }
+
+    #[test]
+    fn a_long_garble_for_one_kana_is_not_graded_but_a_short_wrong_sound_is() {
+        let limits = crate::config::Strictness::Normal.limits();
+        let garble = ["はえへあいどんるいまんぶん", "あえいうえおかき"];
+        for heard in garble {
+            assert!(unrelated(heard, &k("た")), "{heard}");
+            let result = check(&speaking(heard), &k("た"));
+            assert_eq!(result.verdict(&limits), Verdict::Unrelated, "{heard}");
+        }
+        // Lengthening and ん do not add up to a garble.
+        assert!(!unrelated("かあああ", &k("せ")));
+        assert!(!unrelated("むんむんむん", &k("ぬ")));
+        // The target inside a longer decode is an attempt.
+        assert!(!unrelated("あえいうえおたかき", &k("た")));
+        // The same for a word: the target as a run inside noise.
+        assert!(!unrelated("はいいあけけはいい", &k("はい")));
+        let result = check(&speaking("はいいあけけはいい"), &k("はい"));
+        assert_ne!(result.verdict(&limits), Verdict::Unrelated);
+        // Real garbage for a word is still unrelated.
+        assert!(unrelated("ざざああ", &k("じゃね")));
+    }
+
+    #[test]
+    fn what_was_heard_in_a_mora_ignores_lengthening_and_a_trailing_n() {
+        let kana = k("いぬ");
+        // い (frames 1..4) then ぬ.
+        let frames = [(1, 5), (5, 9)];
+        let rivals = |heard: &[(char, usize)]| heard_rivals(&kana, heard, &frames);
+        // Heard as written, with a long vowel or ん after: nothing to flag.
+        assert!(rivals(&[('い', 1), ('い', 2), ('ぬ', 5), ('ー', 6), ('ん', 7)]).is_empty());
+        // Another sound is a rival, named as heard.
+        let found = rivals(&[('え', 1), ('ぬ', 5)]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].mora, 0);
+        assert_eq!(found[0].kana, k("えぬ"));
+        // The target heard inside noise is not made into a rival.
+        assert!(rivals(&[('あ', 1), ('い', 2), ('ぬ', 5)]).is_empty());
+        // A long garble in one mora is noise.
+        assert!(rivals(&[('あ', 1), ('か', 2), ('さ', 3), ('た', 4), ('ぬ', 5)]).is_empty());
+        // So is two moras, and a lone small kana.
+        assert!(rivals(&[('ら', 1), ('い', 2), ('ぬ', 5)]).is_empty());
+        assert!(rivals(&[('ょ', 1), ('ぬ', 5)]).is_empty());
+    }
+
+    #[test]
+    fn a_rival_in_a_word_needs_another_vowel_and_sentences_have_none() {
+        // The consonant alone (ぬ heard as む, び as み) is what the model does to right takes.
+        let word = k("いぬ");
+        let frames = [(1, 5), (5, 9)];
+        assert!(heard_rivals(&word, &[('い', 1), ('む', 5)], &frames).is_empty());
+        // A lone kana takes any sound.
+        let one = k("ぬ");
+        let found = heard_rivals(&one, &[('む', 1)], &[(1, 4)]);
+        assert_eq!(found.len(), 1);
+        // A long target (a sentence) gets no heard rival.
+        let long = k("きょうはいいてんきですね");
+        let frames: Vec<(usize, usize)> = (0..11).map(|i| (i * 4 + 1, i * 4 + 5)).collect();
+        assert_eq!(moras(&long).len(), 11);
+        assert!(heard_rivals(&long, &[('え', 1)], &frames).is_empty());
     }
 
     #[test]

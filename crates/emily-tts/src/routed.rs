@@ -668,13 +668,54 @@ impl RoutedTts {
             [] => self.speak_chunk(&self.default, ""),
             [(target, _)] => self.speak_chunk(target, text.trim()),
             _ => {
-                let parts = plan
-                    .iter()
-                    .map(|(target, chunk)| self.speak_chunk(target, chunk))
-                    .collect::<Result<Vec<_>, _>>()?;
+                // A Japanese span that fails is retried with the Japanese fallback voice, not with
+                // the default (English) one, which would read it as noise.
+                let parts = speak_each(
+                    &plan,
+                    |target| {
+                        self.fallback_for(target)
+                            .unwrap_or_else(|| self.default.clone())
+                    },
+                    |target, chunk| self.speak_chunk(target, chunk),
+                )?;
                 Ok(mix::concat(parts))
             }
         }
+    }
+}
+
+/// Speak every chunk of a mixed reply. A chunk that fails (a Japanese span that cannot be parsed
+/// or synthesised) is tried again with the voice `retry_with` names for its target (the Japanese
+/// fallback voice for a Japanese span, else the default voice), and if that fails too it is skipped,
+/// so the rest of the reply still plays. Only when no chunk at all could be spoken is the last
+/// error returned.
+fn speak_each(
+    plan: &[(Target, String)],
+    retry_with: impl Fn(&Target) -> Target,
+    mut speak: impl FnMut(&Target, &str) -> Result<Speech, TtsError>,
+) -> Result<Vec<Speech>, TtsError> {
+    let mut parts = Vec::with_capacity(plan.len());
+    let mut last_error = None;
+    for (target, chunk) in plan {
+        let mut result = speak(target, chunk);
+        if let Err(first) = &result {
+            tracing::warn!(error = %first, ?target, "a span could not be spoken");
+            let retry = retry_with(target);
+            if retry != *target {
+                result = speak(&retry, chunk);
+            }
+        }
+        match result {
+            Ok(speech) => parts.push(speech),
+            Err(e) => {
+                tracing::warn!(error = %e, ?target, "skipping a span that could not be spoken");
+                last_error = Some(e);
+            }
+        }
+    }
+    match (parts.is_empty(), last_error) {
+        (true, Some(e)) => Err(e),
+        _ => Ok(parts),
     }
 }
 
@@ -996,6 +1037,110 @@ garbage line without locale
         if cfg!(target_os = "macos") {
             assert!(!speech.samples.is_empty());
         }
+    }
+
+    fn tone(n: usize) -> Speech {
+        Speech {
+            samples: vec![0.1; n],
+            sample_rate: 24_000,
+        }
+    }
+
+    fn sys(voice: &str) -> Target {
+        Target {
+            backend: TtsBackend::System,
+            voice: voice.into(),
+        }
+    }
+
+    #[test]
+    fn a_failing_span_falls_back_to_the_default_voice_and_the_rest_plays() {
+        let plan = vec![
+            (sys("Samantha"), "Say".to_owned()),
+            (sys("Kyoko"), "壊れた".to_owned()),
+            (sys("Samantha"), "please".to_owned()),
+        ];
+        // Kyoko fails on its span; the default speaks it instead.
+        let parts = speak_each(
+            &plan,
+            |_| sys("Samantha"),
+            |t, _| {
+                if t.voice == "Kyoko" {
+                    Err(TtsError::Synthesis("cannot parse".into()))
+                } else {
+                    Ok(tone(10))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(parts.len(), 3);
+    }
+
+    #[test]
+    fn a_failing_span_is_retried_with_the_voice_chosen_for_its_target() {
+        // A Japanese span retries with the Japanese fallback voice, never the English default.
+        let plan = vec![
+            (sys("Samantha"), "Say".to_owned()),
+            (voicevox_target(), "壊れた".to_owned()),
+        ];
+        let mut tried = Vec::new();
+        let parts = speak_each(
+            &plan,
+            |t| {
+                if t.backend == TtsBackend::Voicevox {
+                    sys("Kyoko")
+                } else {
+                    sys("Samantha")
+                }
+            },
+            |t, _| {
+                tried.push(t.voice.clone());
+                if t.backend == TtsBackend::Voicevox {
+                    Err(TtsError::Synthesis("cannot parse".into()))
+                } else {
+                    Ok(tone(10))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(tried, ["Samantha", "No.7", "Kyoko"]);
+    }
+
+    fn voicevox_target() -> Target {
+        Target {
+            backend: TtsBackend::Voicevox,
+            voice: "No.7".into(),
+        }
+    }
+
+    #[test]
+    fn a_span_that_fails_everywhere_is_skipped_not_fatal() {
+        let plan = vec![
+            (sys("Samantha"), "Say".to_owned()),
+            (sys("Kyoko"), "壊れた".to_owned()),
+            (sys("Samantha"), "please".to_owned()),
+        ];
+        let parts = speak_each(
+            &plan,
+            |_| sys("Samantha"),
+            |_, text| {
+                if text == "壊れた" {
+                    Err(TtsError::Synthesis("cannot parse".into()))
+                } else {
+                    Ok(tone(10))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(parts.len(), 2);
+        // Nothing speakable at all is still an error.
+        let all_fail = speak_each(
+            &plan,
+            |_| sys("Samantha"),
+            |_, _| Err(TtsError::Synthesis("no".into())),
+        );
+        assert!(all_fail.is_err());
     }
 
     #[test]

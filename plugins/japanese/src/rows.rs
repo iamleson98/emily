@@ -99,6 +99,16 @@ pub fn is_common_pair(a: &str, b: &str) -> bool {
         || is_marked_pair(a, b)
 }
 
+/// A mix-up heard this many times is worth a contrast step, whatever the pair.
+pub const ANY_PAIR_AFTER: u32 = 3;
+
+/// Whether a mix-up of `a` and `b` heard `count` times deserves a side-by-side step: a usual pair
+/// (see [`is_common_pair`]) as soon as it is notable, any other pair once it was heard
+/// [`ANY_PAIR_AFTER`] times.
+pub fn worth_contrast(a: &str, b: &str, count: u32) -> bool {
+    is_common_pair(a, b) || count >= ANY_PAIR_AFTER
+}
+
 /// The order a learner meets the rows in, for "what comes next".
 const SEQUENCE: [&str; 17] = [
     "vowels",
@@ -339,5 +349,15 @@ mod tests {
         assert_eq!(members("n-solo"), "ん");
         assert!(members("yoon").starts_with("きゃきゅきょ"));
         assert!(!is_row("kanji") && !is_row(""));
+    }
+
+    #[test]
+    fn any_pair_heard_three_times_is_worth_a_contrast() {
+        // Usual pairs count at once; others only once they became a habit.
+        assert!(worth_contrast("た", "だ", 1));
+        assert!(!worth_contrast("ぬ", "め", 2));
+        assert!(worth_contrast("ぬ", "め", ANY_PAIR_AFTER));
+        assert!(worth_contrast("が", "あ", 3));
+        assert!(!worth_contrast("が", "あ", 2));
     }
 }

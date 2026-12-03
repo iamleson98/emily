@@ -376,6 +376,81 @@ const AGAIN_SET: [&str; 6] = [
     "one more time",
 ];
 
+/// Words that alone are only a yes: after a turn for the model they do not ask for a set.
+const WEAK_YES: [&str; 5] = ["yes", "yeah", "yep", "ok", "okay"];
+
+/// Words of a short request for another set ("another one please", "more words").
+const REQUEST_WORDS: [&str; 22] = [
+    "more", "another", "next", "continue", "again", "one", "set", "sets", "word", "words", "kana",
+    "please", "some", "give", "me", "let's", "do", "a", "the", "go", "on", "of",
+];
+
+/// A clear ask for another set ("more", "another one", "next word"), kept apart from a bare "yes"
+/// or "okay": it still counts when other turns came between the set and the ask, as long as no
+/// new practice started.
+pub fn more_request(text: &str) -> Option<More> {
+    let phrase = core_words(text);
+    if let Some(kind) = more_kind(text)
+        && !WEAK_YES.contains(&phrase.as_str())
+    {
+        return Some(kind);
+    }
+    let words: Vec<&str> = phrase.split(' ').filter(|w| !w.is_empty()).collect();
+    let asks = words
+        .iter()
+        .any(|w| ["more", "another", "next", "again"].contains(w));
+    (words.len() <= 5 && asks && words.iter().all(|w| REQUEST_WORDS.contains(w))).then(|| {
+        if words.contains(&"again") {
+            More::Again
+        } else {
+            More::Next
+        }
+    })
+}
+
+/// How a learner says that what Emily marked wrong was right.
+const SAID_RIGHT: [&str; 14] = [
+    "i said it right",
+    "i said that right",
+    "i said it correctly",
+    "i said that correctly",
+    "i said it correct",
+    "i said right",
+    "i said it right though",
+    "i got it right",
+    "i was right",
+    "that was right",
+    "that was correct",
+    "it was right",
+    "it was correct",
+    "that was actually right",
+];
+
+/// Does the learner say they said it right ("No, I said it right")? A short statement only: a
+/// question (a '?') or a longer sentence is for the model.
+pub fn says_it_was_right(text: &str) -> bool {
+    if text.contains('?') {
+        return false;
+    }
+    let mut all = words(text);
+    while all.first().is_some_and(|w| {
+        [
+            "no", "but", "hey", "emily", "um", "uh", "well", "yes", "actually",
+        ]
+        .contains(&w.as_str())
+    }) {
+        all.remove(0);
+    }
+    if all.last().map(String::as_str) == Some("please") {
+        all.pop();
+    }
+    let phrase = all.join(" ");
+    all.len() <= 6
+        && SAID_RIGHT
+            .iter()
+            .any(|p| phrase == *p || phrase.starts_with(&format!("{p} ")))
+}
+
 /// Whether `text` asks for the next set or for the same one again; `None` for anything else.
 pub fn more_kind(text: &str) -> Option<More> {
     let phrase = core_words(text);
@@ -417,6 +492,9 @@ pub fn classify(text: &str, confidence: Option<f32>, seconds: f32, item: &DrillI
         core.pop();
     }
     let phrase = core.join(" ");
+    if says_it_was_right(text) {
+        return Heard::Command(Command::SaidRight);
+    }
     if seconds < AMBIGUOUS_SECS
         && let Some((_, command)) = AMBIGUOUS.iter().find(|(word, _)| *word == phrase)
     {
@@ -765,5 +843,67 @@ mod tests {
             classify("Thank you.", Some(0.3), 9.0, &target),
             Heard::Other
         );
+    }
+
+    #[test]
+    fn a_learner_who_says_it_was_right_is_a_command_not_an_attempt() {
+        let target = item("あ", "a");
+        for text in [
+            "I said it right.",
+            "No, I said it right",
+            "I said that correctly.",
+            "That was right.",
+            "Hey Emily, I said it right please",
+            "But I said it right though",
+            "I got it right",
+        ] {
+            assert!(says_it_was_right(text), "{text}");
+            assert_eq!(
+                classify(text, Some(0.9), 1.5, &target),
+                Heard::Command(Command::SaidRight),
+                "{text}"
+            );
+        }
+        for text in [
+            "Was that right?",
+            "I said it right?",
+            "Right.",
+            "That's right",
+            "Why was that wrong when I said it right yesterday and today",
+            "Okay",
+            "",
+        ] {
+            assert!(!says_it_was_right(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_clear_ask_for_more_is_told_from_a_bare_yes() {
+        for (text, kind) in [
+            ("More", More::Next),
+            ("More words please", More::Next),
+            ("Another one please", More::Next),
+            ("Another set", More::Next),
+            ("Next word", More::Next),
+            ("Give me more", More::Next),
+            ("One more", More::Next),
+            ("Keep going", More::Next),
+            ("Again", More::Again),
+            ("Another one again", More::Again),
+        ] {
+            assert_eq!(more_request(text), Some(kind), "{text}");
+        }
+        for text in [
+            "Yes",
+            "Okay",
+            "Yeah.",
+            "I want more words",
+            "No more",
+            "What's next?",
+            "Why?",
+            "",
+        ] {
+            assert_eq!(more_request(text), None, "{text}");
+        }
     }
 }

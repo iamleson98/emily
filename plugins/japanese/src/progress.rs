@@ -110,6 +110,31 @@ impl Progress {
         self.items.contains_key(key)
     }
 
+    /// How many of `keys` were first practised on `day`.
+    pub fn started_on(&self, day: NaiveDate, keys: &[&str]) -> usize {
+        self.items
+            .iter()
+            .filter(|(key, e)| e.first == day && keys.contains(&key.as_str()))
+            .count()
+    }
+
+    /// The entry of `key` as it is now, to put back with [`Progress::restore`].
+    pub fn snapshot(&self, key: &str) -> Option<Entry> {
+        self.items.get(key).cloned()
+    }
+
+    /// Put the entry of `key` back as `before` (`None` = it was not practised yet).
+    pub fn restore(&mut self, key: &str, before: Option<Entry>) {
+        match before {
+            Some(entry) => {
+                self.items.insert(key.to_owned(), entry);
+            }
+            None => {
+                self.items.remove(key);
+            }
+        }
+    }
+
     /// Record an answer on `today`. Right moves the word up a box, wrong back to box 1; either
     /// way it is due again `INTERVALS[box]` days later.
     pub fn record(&mut self, key: &str, correct: bool, today: NaiveDate) {
@@ -384,5 +409,28 @@ mod tests {
         p.record("水", true, day(1));
         p.save().unwrap();
         assert!(Progress::load(&path).started("水"));
+    }
+
+    #[test]
+    fn started_today_and_a_miss_that_can_be_put_back() {
+        let mut p = Progress::default();
+        p.record("あ", true, day(1));
+        p.record("い", true, day(1));
+        p.record("う", true, day(2));
+        assert_eq!(p.started_on(day(1), &["あ", "い", "う", "え"]), 2);
+        assert_eq!(p.started_on(day(1), &["あ"]), 1);
+        assert_eq!(p.started_on(day(3), &["あ", "い", "う"]), 0);
+        // A miss, then taken back: the entry is as it was.
+        let before = p.snapshot("あ");
+        p.record("あ", false, day(2));
+        assert_eq!(p.get("あ").unwrap().wrong, 1);
+        p.restore("あ", before.clone());
+        assert_eq!(p.snapshot("あ"), before);
+        // A word never practised before goes back to not started.
+        let none = p.snapshot("え");
+        assert_eq!(none, None);
+        p.record("え", false, day(2));
+        p.restore("え", none);
+        assert!(!p.started("え"));
     }
 }

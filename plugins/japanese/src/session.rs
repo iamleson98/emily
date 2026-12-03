@@ -14,11 +14,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::content::{Kana, Pack, Vocab};
-use crate::drill::{Drill, DrillItem, Kind, Stage, Step};
-use crate::heard::{Heard, More, classify, is_acknowledgement, max_seconds_for, more_kind};
+use crate::drill::{Command, Drill, DrillItem, Kind, Stage, Step};
+use crate::heard::{
+    Heard, More, classify, is_acknowledgement, max_seconds_for, more_kind, more_request,
+    says_it_was_right,
+};
 use crate::profile::{KnownKana, NOTABLE, Profile};
-use crate::progress::Progress;
-use crate::reading::{Analyzer, word_tones};
+use crate::progress::{Entry, Progress};
+use crate::reading::{Analyzer, spoken_kana, word_tones};
 use crate::romaji;
 use crate::rows;
 use crate::saved::Saved;
@@ -146,6 +149,7 @@ struct Undo {
     weak: Vec<String>,
     drill: Option<Drill>,
     pitch_weak: Vec<String>,
+    miss_before: Option<(String, Option<Entry>)>,
 }
 
 /// What the model last put on the card with `show`: the item it is teaching now.
@@ -169,6 +173,22 @@ pub struct Started {
     /// Words or phrases were asked for but the learner can read none of them yet: nothing was
     /// started, kana come first.
     pub needs_kana: bool,
+    /// Nothing is new today, and this many are due (the same review would start again): nothing
+    /// was started; "yes" or "more" reviews them.
+    pub nothing_new: Option<usize>,
+}
+
+/// How a `start` is made.
+#[derive(Debug, Default)]
+struct Opts {
+    /// A kana row is practised only with kana already started.
+    review: bool,
+    /// The kana to practise (a drill with no row, once more).
+    only: Option<Vec<String>>,
+    /// New kana are held to what `new_per_day` allows (the learner did not name a row).
+    capped: bool,
+    /// Start the review even when nothing is new and the same one was done today.
+    force: bool,
 }
 
 /// The practice session so far.
@@ -210,6 +230,27 @@ struct State {
     only: Option<Vec<String>>,
     /// The kana row drill is a review of what was learned: no new kana are added.
     review: bool,
+    /// New kana are held to `new_per_day`.
+    capped: bool,
+    /// What "more" starts, kept through the turns that went to the model: only a clear ask
+    /// ("more", "another one") uses it, not a bare "yes".
+    kept_set: Option<(Focus, Option<String>)>,
+    /// The drill that just ended, so "I said it right" can still correct its last miss.
+    finished: Option<Drill>,
+    /// The set that just ended was passed (3 in 4 right).
+    set_passed: bool,
+    /// The day a drill last ended.
+    last_day: Option<NaiveDate>,
+    /// "More" reviews what is due even though nothing is new (the learner was told so).
+    force_next: bool,
+    /// The last miss that was recorded, and what its entry was before: (key, entry).
+    miss_before: Option<(String, Option<Entry>)>,
+    /// The teaching rules were sent in this conversation.
+    rules_sent: bool,
+    /// The user turn the rules were last sent in.
+    rules_turn: u64,
+    /// The next note says the drill ended (once).
+    finished_pending: bool,
 }
 
 /// Everything the tool and the plugin share.
@@ -268,6 +309,16 @@ impl Shared {
                 review: false,
                 last_keys: Vec::new(),
                 only: None,
+                capped: false,
+                kept_set: None,
+                finished: None,
+                set_passed: true,
+                last_day: None,
+                force_next: false,
+                miss_before: None,
+                rules_sent: false,
+                rules_turn: 0,
+                finished_pending: false,
             }),
         }
     }
@@ -308,18 +359,35 @@ impl Shared {
     /// items to hand over (at most [`MAX_START_ITEMS`] and [`MAX_START_CHARS`] characters). A
     /// drill that runs now is replaced.
     pub fn start(&self, focus: Focus, row: Option<&str>) -> Started {
-        self.start_with(focus, row, false, None)
+        // A row the learner named is theirs to choose; without one, `new_per_day` holds.
+        let opts = Opts {
+            capped: row.is_none(),
+            ..Opts::default()
+        };
+        self.start_with(focus, row, opts)
     }
 
-    /// [`Shared::start`]; with `review` a kana row is practised only with kana already started.
-    /// `only` names the kana to practise (a drill with no row, once more).
-    fn start_with(
-        &self,
-        focus: Focus,
-        row: Option<&str>,
-        review: bool,
-        only: Option<Vec<String>>,
-    ) -> Started {
+    /// Whether the teaching rules have to be sent now, in user turn `turn`: once per
+    /// conversation, and again after [`RULES_AGAIN_AFTER`] user turns, because the agent shortens
+    /// old long tool results and the rules may be gone from its history by then.
+    pub fn rules_needed(&self, turn: u64) -> bool {
+        let mut state = self.lock();
+        let due = !state.rules_sent || turn.saturating_sub(state.rules_turn) >= RULES_AGAIN_AFTER;
+        if due {
+            state.rules_sent = true;
+            state.rules_turn = turn;
+        }
+        due
+    }
+
+    /// [`Shared::start`] with the options of [`Opts`].
+    fn start_with(&self, focus: Focus, row: Option<&str>, opts: Opts) -> Started {
+        let Opts {
+            review,
+            only,
+            capped,
+            force,
+        } = opts;
         let mut state = self.lock();
         // The same focus and row while a drill runs: keep it where it is.
         let same = state.focus == Some(focus)
@@ -337,6 +405,7 @@ impl Shared {
                 items: Vec::new(),
                 resumed: true,
                 needs_kana: false,
+                nothing_new: None,
             };
         }
         // Words and phrases need kana the learner can read: with none, kana come first.
@@ -345,12 +414,21 @@ impl Shared {
                 items: Vec::new(),
                 resumed: false,
                 needs_kana: true,
+                nothing_new: None,
             };
         }
+        let had_drill = state.drill.is_some();
+        // A start that follows "nothing new today" for the same set is the go-ahead to review.
+        let force =
+            force || (state.force_next && state.kept_set == Some((focus, row.map(str::to_owned))));
         state.focus = Some(focus);
         state.row = row.map(str::to_owned);
         state.review = review;
         state.only = only;
+        state.capped = capped;
+        state.kept_set = None;
+        state.finished = None;
+        state.force_next = false;
         state.profile_pending = true;
         state.heard_note = None;
         state.last_shown = None;
@@ -368,10 +446,37 @@ impl Shared {
                 items: Vec::new(),
                 resumed: true,
                 needs_kana: false,
+                nothing_new: None,
             };
         }
         self.clear_saved(&mut state);
         let items = self.first_items(&state, focus, row);
+        // Nothing is new and a set was done today: the same review would only start again.
+        let today = (self.today)();
+        let due = items
+            .iter()
+            .filter(|i| state.progress.is_due(&i.key, today))
+            .count();
+        let fresh = items.iter().any(|i| !state.progress.started(&i.key));
+        if !force
+            && !review
+            && !had_drill
+            && !fresh
+            && due > 0
+            && state.last_day == Some(today)
+            && focus != Focus::Conversation
+        {
+            state.next_set = Some((focus, row.map(str::to_owned)));
+            state.kept_set = state.next_set.clone();
+            state.force_next = true;
+            state.finished_pending = true;
+            return Started {
+                items: Vec::new(),
+                resumed: false,
+                needs_kana: false,
+                nothing_new: Some(due),
+            };
+        }
         // With the scorer, words, phrases and kana run as a drill that grades by listening.
         if focus != Focus::Conversation && self.checker.available() {
             let kind = if focus == Focus::Kana {
@@ -380,9 +485,15 @@ impl Shared {
                 Kind::Word
             };
             let mut drill_items: Vec<DrillItem> = items.iter().map(|i| i.drill.clone()).collect();
+            let mut spoken = Vec::new();
             for item in &mut drill_items {
                 if kind == Kind::Word {
                     item.tones = word_tones(self.analyzer.as_ref(), &item.text, &item.kana);
+                    // The voice must say what is scored (日本 is にほん, not にっぽん).
+                    if let Some(kana) = spoken_kana(self.analyzer.as_ref(), &item.text, &item.kana)
+                    {
+                        spoken.push((item.key.clone(), kana));
+                    }
                 } else {
                     item.fresh = !state.progress.started(&item.key);
                 }
@@ -391,21 +502,24 @@ impl Shared {
             let set = self.set_name(row, &drill_items);
             let known = KnownKana::from_progress(&state.progress, self.pack);
             // A kana brought back only for a contrast, and not due, must not move its box.
-            let today = (self.today)();
             let practice: Vec<String> = confusions
                 .iter()
                 .map(|(target, _)| target.clone())
                 .filter(|t| state.progress.started(t) && !state.progress.is_due(t, today))
                 .collect();
             let next = self.next_phrase(&state, set.as_deref(), &drill_items);
+            // The next set would start new kana: is there room for them today, after this one?
+            let fresh = drill_items.iter().filter(|i| i.fresh).count();
+            let limit = next.is_some() && self.kana_room_today(&state) <= fresh;
             state.drill = Drill::new(kind, drill_items, self.credit()).map(|drill| {
                 let drill = drill.knowing(known);
                 match kind {
                     Kind::Kana => drill
                         .planned(set, confusions)
                         .practising(practice)
-                        .then(next),
-                    Kind::Word => drill,
+                        .then(next)
+                        .limited(limit),
+                    Kind::Word => drill.speaking(spoken),
                 }
             });
             self.checker.prewarm();
@@ -415,6 +529,7 @@ impl Shared {
             items,
             resumed: false,
             needs_kana: false,
+            nothing_new: None,
         }
     }
 
@@ -481,7 +596,7 @@ impl Shared {
             .into_iter()
             .filter(|(target, heard, count)| {
                 *count >= NOTABLE
-                    && rows::is_common_pair(target, heard)
+                    && rows::worth_contrast(target, heard, *count)
                     && state.progress.started(target)
                     && state.progress.started(heard)
                     && items.iter().any(|i| i.key == *target)
@@ -631,10 +746,18 @@ impl Shared {
         let state = self.lock();
         let secs = seconds(&turn.audio);
         let Some(drill) = &state.drill else {
-            return state.focus.is_some()
-                && state.next_set.is_some()
-                && secs <= MAX_MORE_SECS
-                && more_kind(&turn.text).is_some();
+            if state.focus.is_none() || secs > MAX_MORE_SECS {
+                return false;
+            }
+            // A drill just ended: "I said it right" is answered here, whether or not there is
+            // still a miss to take back.
+            if says_it_was_right(&turn.text) {
+                return state.finished.is_some();
+            }
+            // Right after a set a plain "yes" asks for the next one; a clear ask ("more",
+            // "another one") still does after other turns went to the model.
+            return (state.next_set.is_some() && more_kind(&turn.text).is_some())
+                || (state.kept_set.is_some() && more_request(&turn.text).is_some());
         };
         // A rule is only listened to: "okay" or "I understand" belongs to it, not to the model.
         if drill.stage() == Stage::Rule && is_acknowledgement(&turn.text) {
@@ -652,6 +775,9 @@ impl Shared {
             state.heard_note = None;
             let Some(drill) = &state.drill else {
                 drop(state);
+                if says_it_was_right(&turn.text) {
+                    return self.answer_finished_dispute();
+                }
                 return self.answer_more(&turn.text);
             };
             let item = drill.current().clone();
@@ -693,6 +819,7 @@ impl Shared {
             weak: state.weak.clone(),
             drill: state.drill.clone(),
             pitch_weak: state.pitch_weak.clone(),
+            miss_before: state.miss_before.clone(),
         });
         let Some(drill) = state.drill.as_mut() else {
             return TurnReply::default();
@@ -728,26 +855,72 @@ impl Shared {
             // Kept after every step, so a quit or an install loses nothing.
             self.save_drill(&mut state, drill);
         }
-        if let Some((key, correct)) = &step.record {
-            self.note_result(&mut state, key, *correct);
-        }
-        if let Some((target, said)) = &step.confusion {
-            state.progress.confuse(target, said);
-            self.persist(&state);
-        }
-        if let Some((target, other)) = &step.settled {
-            state.progress.relieve(target, other);
-            self.persist(&state);
-        }
-        if let Some(key) = &step.pitch_miss {
-            state.pitch_weak.retain(|w| w != key);
-            state.pitch_weak.push(key.clone());
-        }
+        self.apply(&mut state, &step);
         TurnReply {
             speech: step.speech,
             card: Some(step.card),
             heard: heard_line,
         }
+    }
+
+    /// Save what a step of the drill found: a result (taking the last miss back first when the
+    /// learner said it was right), a mix-up, a pitch slip.
+    fn apply(&self, state: &mut State, step: &Step) {
+        if let Some((key, correct)) = &step.record {
+            if step.retract {
+                self.take_back_miss(state, key);
+            }
+            self.note_result(state, key, *correct);
+        }
+        if let Some((target, said)) = &step.confusion {
+            state.progress.confuse(target, said);
+            self.persist(state);
+        }
+        if let Some((target, other)) = &step.settled {
+            state.progress.relieve(target, other);
+            self.persist(state);
+        }
+        if let Some(key) = &step.pitch_miss {
+            state.pitch_weak.retain(|w| w != key);
+            state.pitch_weak.push(key.clone());
+        }
+    }
+
+    /// The learner says the last miss of the drill that just ended was right.
+    fn answer_finished_dispute(&self) -> TurnReply {
+        let mut state = self.lock();
+        let Some(mut drill) = state.finished.take().filter(Drill::disputable) else {
+            return TurnReply {
+                speech: "There's nothing to take back.".to_owned(),
+                card: None,
+                heard: None,
+            };
+        };
+        let step = drill.command(Command::SaidRight);
+        // One more right may make it a set that was passed.
+        state.set_passed = drill.passed();
+        state.finished = Some(drill);
+        self.apply(&mut state, &step);
+        TurnReply {
+            speech: step.speech,
+            card: Some(step.card),
+            heard: None,
+        }
+    }
+
+    /// Put the progress of `key` back as it was before the miss that was recorded for it, and
+    /// forget that the miss was counted.
+    fn take_back_miss(&self, state: &mut State, key: &str) {
+        let Some((missed, before)) = state.miss_before.take() else {
+            return;
+        };
+        if missed != key {
+            state.miss_before = Some((missed, before));
+            return;
+        }
+        state.progress.restore(key, before);
+        state.done = state.done.saturating_sub(1);
+        state.weak.retain(|w| w != key);
     }
 
     /// The drill is over. A paused one is kept for later; a finished one is remembered as the
@@ -766,7 +939,13 @@ impl Shared {
                     .clone()
                     .or_else(|| drill.as_ref().and_then(|d| d.set().map(str::to_owned)));
                 state.last_keys = drill.as_ref().map(Drill::keys).unwrap_or_default();
+                state.last_day = Some((self.today)());
+                state.set_passed = drill.as_ref().is_none_or(Drill::passed);
                 state.next_set = state.focus.map(|focus| (focus, row));
+                state.kept_set = state.next_set.clone();
+                state.force_next = false;
+                state.finished_pending = true;
+                state.finished = drill;
             }
         }
     }
@@ -775,11 +954,23 @@ impl Shared {
     /// practise the same row once more, as review. The next set is the rest of the row when it
     /// has kana left, else the first later row (in teaching order) with kana not started.
     fn answer_more(&self, said: &str) -> TurnReply {
-        let next = self.lock().next_set.take();
+        let (next, passed, force) = {
+            let mut state = self.lock();
+            let next = state.next_set.take().or_else(|| state.kept_set.take());
+            state.kept_set = None;
+            (
+                next,
+                state.set_passed,
+                std::mem::take(&mut state.force_next),
+            )
+        };
         let Some((focus, row)) = next else {
             return TurnReply::default();
         };
-        let again = more_kind(said) == Some(More::Again);
+        // A set that was not passed is practised again before the next one.
+        let again = more_kind(said) == Some(More::Again)
+            || more_request(said) == Some(More::Again)
+            || (focus == Focus::Kana && !passed && !force);
         let (row, review, only) = {
             let state = self.lock();
             match row {
@@ -792,7 +983,29 @@ impl Shared {
                 Some(r) => (self.next_row_with_new(&state, &r), false, None),
             }
         };
-        self.start_with(focus, row.as_deref(), review, only);
+        let opts = Opts {
+            review,
+            only,
+            capped: true,
+            force,
+        };
+        let mut started = self.start_with(focus, row.as_deref(), opts);
+        // "Again" on a set with nothing practised (all skipped): none of it is started, so there
+        // is nothing to review: teach it as it was.
+        if review && started.items.is_empty() && started.nothing_new.is_none() && !force {
+            let opts = Opts {
+                capped: true,
+                ..Opts::default()
+            };
+            started = self.start_with(focus, row.as_deref(), opts);
+        }
+        if let Some(due) = started.nothing_new {
+            return TurnReply {
+                speech: format!("Nothing new today; {due} are due. Say \"more\" to review them."),
+                card: None,
+                heard: None,
+            };
+        }
         match self.drill_opening() {
             Some((speech, card)) => TurnReply {
                 speech,
@@ -830,6 +1043,10 @@ impl Shared {
         state.pitch_weak = undo.pitch_weak;
         // The turn may have ended or paused the drill: it runs again.
         state.next_set = None;
+        state.kept_set = None;
+        state.finished = None;
+        state.finished_pending = false;
+        state.miss_before = undo.miss_before;
         self.clear_saved(&mut state);
         if let Some(drill) = state.drill.clone() {
             self.save_drill(&mut state, drill);
@@ -855,7 +1072,14 @@ impl Shared {
         state.heard_note = None;
         state.last_shown = None;
         state.next_set = None;
+        state.kept_set = None;
+        state.finished = None;
+        state.force_next = false;
         state.paused = false;
+        // The conversation is over, and so is what it knew: the rules go out again next time.
+        if keep_drill {
+            state.rules_sent = false;
+        }
         match state.drill.take() {
             Some(drill) if keep_drill => self.save_drill(&mut state, drill),
             _ if !keep_drill => self.clear_saved(&mut state),
@@ -891,6 +1115,8 @@ impl Shared {
         state.undo = None;
         state.heard_note = None;
         state.next_set = None;
+        state.kept_set = None;
+        state.finished = None;
         self.clear_saved(&mut state);
         if state.drill.take().is_none() {
             return "No drill was running.".to_owned();
@@ -901,22 +1127,25 @@ impl Shared {
         )
     }
 
-    /// The model put `shown` on the card: it is what it teaches now, so a drill that runs is
-    /// replaced by it, and the next unclaimed turn is graded against it.
-    /// Returns whether a drill was running: it is saved, and `start` resumes it.
-    pub fn shown(&self, shown: Shown) -> bool {
+    /// The model put `shown` on the card. A drill that runs is not touched: it goes on grading
+    /// against its own item, and the answer to a side question is only an aside. Returns the
+    /// drill's prompt then, for the model to say after its answer. With no drill, `shown` is what
+    /// the next unclaimed turn is graded against.
+    pub fn shown(&self, shown: Shown) -> Option<String> {
         let mut state = self.lock();
         state.undo = None;
         state.heard_note = None;
         state.next_set = None;
         state.paused = false;
-        let had_drill = state.drill.is_some();
-        if let Some(drill) = state.drill.take() {
-            self.save_drill(&mut state, drill);
+        if let Some(drill) = &state.drill {
+            return Some(drill.prompt());
         }
+        // The model teaches something of its own now: "more" no longer means the old set.
+        state.kept_set = None;
+        state.finished_pending = false;
         state.last_shown = Some(shown);
         self.checker.prewarm();
-        had_drill
+        None
     }
 
     /// Look at a turn the drill did not claim. While practice is on and no drill runs, a short
@@ -982,6 +1211,8 @@ impl Shared {
         let mut state = self.lock();
         state.undo = None;
         state.next_set = None;
+        state.kept_set = None;
+        state.finished_pending = false;
         self.note_result(&mut state, &key, correct);
         let focus = state.focus.unwrap_or(Focus::Words);
         self.items(&state, focus, state.row.as_deref())
@@ -991,6 +1222,9 @@ impl Shared {
 
     /// Save one result and count it in today's session.
     fn note_result(&self, state: &mut State, key: &str, correct: bool) {
+        if !correct {
+            state.miss_before = Some((key.to_owned(), state.progress.snapshot(key)));
+        }
         state.progress.record(key, correct, (self.today)());
         self.persist(state);
         state.done += 1;
@@ -1057,12 +1291,30 @@ impl Shared {
             .into_iter()
             .find(|(target, heard, count)| {
                 *count >= NOTABLE
-                    && rows::is_common_pair(target, heard)
+                    && rows::worth_contrast(target, heard, *count)
                     && state.progress.started(target)
                     && state.progress.started(heard)
                     && self.pack.is_hiragana(heard)
             })
             .map(|(target, _, _)| target)
+    }
+
+    /// How many new kana may still be started today when the learner named no row: `new_per_day`
+    /// for the whole day, kana first practised today counted ([`usize::MAX`] when not held).
+    fn new_kana_room(&self, state: &State) -> usize {
+        if state.capped {
+            self.kana_room_today(state)
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// How many new kana `new_per_day` still allows today, whatever way the drill was asked for
+    /// (a set that ends offers its next set only when this is more than it started itself).
+    fn kana_room_today(&self, state: &State) -> usize {
+        let chars: Vec<&str> = self.pack.hiragana().map(|k| k.char.as_str()).collect();
+        (self.config.new_per_day as usize)
+            .saturating_sub(state.progress.started_on((self.today)(), &chars))
     }
 
     /// Kana with no row asked for: what is due, then the kana of the top confusion (so a
@@ -1088,12 +1340,15 @@ impl Shared {
             }
         }
         let mut first = true;
+        let mut allowed = self.new_kana_room(state);
         for (_, chars) in rows {
-            let room = MAX_START_ITEMS.saturating_sub(keys.len());
+            let room = MAX_START_ITEMS.saturating_sub(keys.len()).min(allowed);
             if room == 0 || (!first && chars.len() > room) {
                 break;
             }
-            keys.extend(chars.into_iter().take(room).map(str::to_owned));
+            let take: Vec<&str> = chars.into_iter().take(room).collect();
+            allowed = allowed.saturating_sub(take.len());
+            keys.extend(take.into_iter().map(str::to_owned));
             first = false;
         }
         keys.iter()
@@ -1126,7 +1381,9 @@ impl Shared {
             review.extend(in_row.iter().map(|c| (*c).to_owned()));
             keys = review;
         } else {
-            keys.extend(new.iter().map(|c| (*c).to_owned()));
+            // Only as many new kana as the day allows; the rest of the row waits.
+            let room = self.new_kana_room(state);
+            keys.extend(new.iter().take(room).map(|c| (*c).to_owned()));
         }
         let mut seen = std::collections::HashSet::new();
         keys.retain(|k| seen.insert(k.clone()));
@@ -1201,6 +1458,9 @@ impl Shared {
             note.push(' ');
             note.push_str(&drill.note());
         } else {
+            if state.kept_set.is_some() && std::mem::take(&mut state.finished_pending) {
+                note.push_str(FINISHED_NOTE);
+            }
             if state.paused {
                 note.push_str(PAUSED_NOTE);
             }
@@ -1269,6 +1529,13 @@ fn shown_item(shown: &Shown) -> DrillItem {
 
 /// What is said when nothing is on the card to wait for.
 const PLAIN_NUDGE: &str = "Take your time.";
+
+/// How many user turns after the rules were sent they go out again.
+pub const RULES_AGAIN_AFTER: u64 = 12;
+
+/// What the model is told after a drill ended and the learner may ask for more.
+const FINISHED_NOTE: &str = " The drill ended. If they ask for more or another, call japanese \
+    start (it runs a drill that grades by itself); do not make up exercises or scores.";
 
 /// What the model is told after a drill was paused.
 const PAUSED_NOTE: &str = " The drill was paused because the learner seemed to be doing \

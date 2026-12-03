@@ -168,6 +168,26 @@ pub fn word_tones(analyzer: &dyn Analyzer, text: &str, kana: &str) -> Option<Vec
     (count >= 2 && phrase.moras.len() == count).then(|| tones(count, phrase.accent))
 }
 
+/// The kana to speak for `text` when the voice would read it another way than the pack's `kana`
+/// (日本 as にっぽん, the pack says にほん): the scorer grades `kana`, so the learner must hear
+/// it. `None` when the voice reads it the same way, when `text` is kana already, or when the
+/// voice cannot say.
+pub fn spoken_kana(analyzer: &dyn Analyzer, text: &str, kana: &str) -> Option<String> {
+    if romaji::is_kana(text) {
+        return None;
+    }
+    let analysis = analyzer.analyze(text).ok()?;
+    let voiced: String = analysis
+        .phrases
+        .iter()
+        .flat_map(|p| p.moras.iter())
+        .map(|m| romaji::hiragana(m))
+        .collect();
+    // A long vowel written ー or with its vowel (おう, おお) is one sound.
+    let sound = |s: &str| romaji::to_romaji(s).replace("ou", "oo").replace("ei", "ee");
+    (!voiced.is_empty() && sound(&voiced) != sound(kana)).then(|| kana.to_owned())
+}
+
 /// The romaji of each mora of a phrase (kana in hiragana). A small `っ` shows the consonant it
 /// doubles and `ー` the vowel it repeats, so the pieces join into the word's romaji.
 fn mora_romaji(kana: &[String]) -> Vec<String> {
@@ -285,6 +305,8 @@ pub(crate) mod fake {
                 "橋" => vec![phrase(&["ハ", "シ"], 2)],
                 "花" => vec![phrase(&["ハ", "ナ"], 2)],
                 "名前" => vec![phrase(&["ナ", "マ", "エ"], 3)],
+                "日本" => vec![phrase(&["ニ", "ッ", "ポ", "ン"], 2)],
+                "先生" => vec![phrase(&["セ", "ン", "セ", "ー"], 3)],
                 "切手" => vec![phrase(&["キ", "ッ", "テ"], 1)],
                 "コーヒー" => vec![phrase(&["コ", "ー", "ヒ", "ー"], 3)],
                 "おはようございます" => vec![
@@ -338,6 +360,21 @@ mod tests {
             None
         );
         assert_eq!(word_tones(&Fake, "謎", "なぞ"), None);
+    }
+
+    #[test]
+    fn the_voice_is_told_the_pack_reading_only_when_it_would_read_the_word_another_way() {
+        // The voice reads 日本 as にっぽん; the scorer grades にほん.
+        assert_eq!(
+            spoken_kana(&Fake, "日本", "にほん").as_deref(),
+            Some("にほん")
+        );
+        // Same sound, written another way (せんせい / せんせー): nothing to change.
+        assert_eq!(spoken_kana(&Fake, "先生", "せんせい"), None);
+        assert_eq!(spoken_kana(&Fake, "雨", "あめ"), None);
+        // Kana, and words the voice cannot read, are left alone.
+        assert_eq!(spoken_kana(&Fake, "あめ", "あめ"), None);
+        assert_eq!(spoken_kana(&Fake, "謎", "なぞ"), None);
     }
 
     #[test]

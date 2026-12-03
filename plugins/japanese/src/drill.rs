@@ -14,14 +14,23 @@
 //! - **Recall**: a kana is shown without sound ("read this one"), or a word is asked by its
 //!   English meaning. This is what the spaced review records.
 //!
-//! A word drill repeats every word, then recalls every word. A kana drill recalls the kana
+//! A word drill takes the words in groups of [`WORD_GROUP`]: it repeats each word of a group, then
+//! recalls them. A kana drill recalls the kana
 //! already learned first (no repeat), then meets the new ones in groups of at most
 //! [`GROUP`], recalling each group in reverse order of meeting. After a group, one contrast
 //! step is added when the learner has often mixed one of its kana up with another (at most
 //! [`MAX_CONTRASTS`] in a drill).
 //!
-//! A miss gets one more try with a precise hint; a second miss moves on. The learner can say
-//! "again", "slower", "skip" or "I don't know" at any time.
+//! - **Retry**: a recall that was missed is asked once more, without help, at the end of the drill.
+//!   Practice only: the miss is already recorded.
+//!
+//! A miss gets one more try with a precise hint; a second miss moves on. A word recall is helped
+//! first (its first sound), then shown. The second miss of an item adds a short tip on how to make
+//! the sound. A result that was only just short of a miss is not counted: the learner is asked
+//! once more. The learner can say "again", "slower", "skip", "I don't know" or "I said it right"
+//! at any time.
+
+use std::collections::BTreeMap;
 
 use emily_plugin::{Card, Glyph, Segment, Tone};
 use serde::{Deserialize, Serialize};
@@ -30,6 +39,7 @@ use crate::profile::KnownKana;
 use crate::romaji;
 use crate::rows;
 use crate::score::{Check, Fault, Limits, Verdict, ctc};
+use crate::tips;
 
 /// What is being drilled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +75,17 @@ pub struct DrillItem {
 /// How many new kana are met before they are recalled.
 const GROUP: usize = 3;
 
+/// How many words are repeated before they are recalled.
+pub const WORD_GROUP: usize = 3;
+
+/// A competing wrong sound that wins by this share of the margin, but not by the whole margin, is
+/// too close to call: the learner is asked once more and nothing is recorded.
+const GREY_SHARE: f64 = 0.7;
+
+/// A kana set is passed, and the next one offered, when this share (3 in 4) of it was right.
+const PASS_NUM: u32 = 3;
+const PASS_DEN: u32 = 4;
+
 /// The most contrast steps in one drill.
 pub const MAX_CONTRASTS: usize = 2;
 
@@ -81,6 +102,8 @@ pub enum Stage {
     Rule,
     /// Two kana side by side that the learner mixes up; say the second.
     Contrast,
+    /// A recall that was missed, asked once more at the end. Practice: not recorded again.
+    Retry,
 }
 
 /// Something the learner said that is not an attempt.
@@ -94,6 +117,8 @@ pub enum Command {
     Skip,
     /// "I don't know": show the answer.
     DontKnow,
+    /// "I said it right": take the last miss back.
+    SaidRight,
 }
 
 /// What the drill wants said and shown after a turn.
@@ -118,6 +143,29 @@ pub struct Step {
     /// A contrast on this pair (the kana asked for, the kana it is mixed up with) was passed:
     /// the log can forget one mix-up.
     pub settled: Option<(String, String)>,
+    /// The learner said the last miss was right: the miss recorded for `record` is taken back
+    /// before the right result in `record` is saved.
+    pub retract: bool,
+}
+
+/// How the last miss was counted, to take it back when the learner says it was right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum MissKind {
+    /// Practice: nothing was recorded.
+    Practice,
+    /// A word recall helped with its first sound: nothing was recorded yet.
+    Pending,
+    /// The miss was recorded (the answer was shown).
+    Recorded,
+}
+
+/// The last miss of the drill.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct LastMiss {
+    key: String,
+    kind: MissKind,
+    /// The step it was missed at (the same item may come again at another step).
+    stage: Stage,
 }
 
 const PRAISE: [&str; 5] = ["Good.", "Nice.", "Yes, that's it.", "Well done.", "Right."];
@@ -172,6 +220,24 @@ pub struct Drill {
     /// What the end of the set offers next ("S to Z"), when "next" would start exactly that.
     #[serde(default)]
     next: Option<String>,
+    /// Misses of each item in this drill, across its steps: the second one earns a tip.
+    #[serde(default)]
+    miss_counts: BTreeMap<String, u32>,
+    /// The items whose tip was already said.
+    #[serde(default)]
+    tipped: Vec<String>,
+    /// The daily limit of new kana is reached: the set ends without offering the next one.
+    #[serde(default)]
+    limit_reached: bool,
+    /// The current item was already asked once more because it was too close to call.
+    #[serde(default)]
+    grey_used: bool,
+    /// The last miss, until something else is graded.
+    #[serde(default)]
+    last_miss: Option<LastMiss>,
+    /// What to say for a word whose voice reading is not the scored one: (key, kana).
+    #[serde(default)]
+    spoken: Vec<(String, String)>,
 }
 
 impl Drill {
@@ -200,6 +266,12 @@ impl Drill {
             rule_repeats: 0,
             practice_only: Vec::new(),
             next: None,
+            miss_counts: BTreeMap::new(),
+            tipped: Vec::new(),
+            limit_reached: false,
+            grey_used: false,
+            last_miss: None,
+            spoken: Vec::new(),
         })
     }
 
@@ -225,6 +297,37 @@ impl Drill {
     pub fn practising(mut self, keys: Vec<String>) -> Self {
         self.practice_only = keys;
         self
+    }
+
+    /// Say these kana instead of the text of the word with that key (the voice would read the
+    /// text another way than the one scored).
+    pub fn speaking(mut self, spoken: Vec<(String, String)>) -> Self {
+        self.spoken = spoken;
+        self
+    }
+
+    /// What is spoken for `item`: its kana when the voice would misread the text, else the text.
+    fn said<'a>(&'a self, item: &'a DrillItem) -> &'a str {
+        self.spoken
+            .iter()
+            .find(|(key, _)| *key == item.key)
+            .map_or(item.text.as_str(), |(_, kana)| kana.as_str())
+    }
+
+    /// The day's allowance of new kana is used up by this set: the end does not offer a next one.
+    pub fn limited(mut self, reached: bool) -> Self {
+        self.limit_reached = reached;
+        self
+    }
+
+    /// Whether the set was passed: at least 3 in 4 of its items right.
+    pub fn passed(&self) -> bool {
+        self.right * PASS_DEN >= self.items.len() as u32 * PASS_NUM
+    }
+
+    /// Whether the learner may say the last miss was right.
+    pub fn disputable(&self) -> bool {
+        self.last_miss.is_some()
     }
 
     /// The keys of the items, in order.
@@ -295,7 +398,9 @@ impl Drill {
             },
         };
         let first = match (self.kind, self.stage()) {
-            (Kind::Word, Stage::Repeat) => format!("Repeat after me: 「{}」.", self.current().text),
+            (Kind::Word, Stage::Repeat) => {
+                format!("Repeat after me: 「{}」.", self.said(self.current()))
+            }
             _ => self.prompt(),
         };
         (format!("{what} {first}"), self.card(None))
@@ -308,6 +413,7 @@ impl Drill {
             Stage::Meet => "meet a new kana",
             Stage::Repeat => "repeat after me",
             Stage::Recall => "recall",
+            Stage::Retry => "recall again (missed earlier)",
             Stage::Rule => "hear a rule (not graded; any reply moves on)",
             Stage::Contrast => "compare two kana",
         };
@@ -316,17 +422,23 @@ impl Drill {
             format!(" Shape hint for 「{}」: \"{hint}\".", item.text)
         });
         format!(
-            "A drill runs by itself: step {} of {}, 「{}」, {stage}.{shape} Prompt: {}",
+            "A drill runs by itself: step {} of {}, 「{}」, {stage}.{shape} Prompt: {} \
+             The drill grades and counts: never score attempts yourself.",
             self.at.min(self.steps.len() - 1) + 1,
             self.steps.len(),
-            item.text,
+            self.said(item),
             self.prompt()
         )
     }
 
     /// Is the answer still hidden from the learner (a recall that has not been revealed)?
     pub fn answer_hidden(&self) -> bool {
-        self.stage() == Stage::Recall && !self.revealed
+        self.recalling()
+    }
+
+    /// A recall (or a retry) whose answer has not been shown yet.
+    fn recalling(&self) -> bool {
+        matches!(self.stage(), Stage::Recall | Stage::Retry) && !self.revealed
     }
 
     /// Forget the half-done try on the current item, for a drill that is picked up again.
@@ -335,11 +447,17 @@ impl Drill {
         self.revealed = false;
         self.unrelated_run = 0;
         self.unsure_run = 0;
+        self.grey_used = false;
+        self.last_miss = None;
     }
 
     /// What to say, and show, when a saved drill is picked up again.
     pub fn resume_opening(&self) -> (String, Card) {
-        let line = format!("We were on 「{}」. {}", self.current().text, self.prompt());
+        let line = format!(
+            "We were on 「{}」. {}",
+            self.said(self.current()),
+            self.prompt()
+        );
         (line, self.card(None))
     }
 
@@ -359,9 +477,9 @@ impl Drill {
                 None => format!("Say 「{}」.", item.text),
             },
             (Stage::Meet, _) => meet_speech("New one", item, self.twin_known(item)),
-            (Stage::Repeat, _) => format!("Say 「{}」.", item.text),
-            (Stage::Recall, Kind::Kana) => "Read the one on the screen.".to_owned(),
-            (Stage::Recall, Kind::Word) => format!(
+            (Stage::Repeat, _) => format!("Say 「{}」.", self.said(item)),
+            (Stage::Recall | Stage::Retry, Kind::Kana) => "Read the one on the screen.".to_owned(),
+            (Stage::Recall | Stage::Retry, Kind::Word) => format!(
                 "How do you say \"{}\"?",
                 item.meaning.as_deref().unwrap_or(&item.romaji)
             ),
@@ -403,19 +521,25 @@ impl Drill {
         let Some(check) = check.filter(|c| !c.heard.is_empty()) else {
             return self.not_an_attempt(&item, "I didn't catch that.");
         };
-        let practice = self.stage() != Stage::Recall
-            || self.revealed
-            || self.practice_only.contains(&item.key);
+        let practice = self.is_practice(&item);
         let verdict = check.verdict(limits);
         if verdict != Verdict::Unrelated {
             self.unrelated_run = 0;
         }
         match verdict {
             Verdict::Unrelated => {
-                let lead = format!("That didn't sound like 「{}」.", item.text);
+                // A recall has not shown the answer: do not name it.
+                let lead = if self.recalling() {
+                    "That didn't sound like an answer.".to_owned()
+                } else {
+                    format!("That didn't sound like 「{}」.", self.said(&item))
+                };
                 self.not_an_attempt(&item, &lead)
             }
-            Verdict::Fine => self.pass(&item, practice),
+            Verdict::Fine => match self.too_close_to_call(check, limits) {
+                Some(step) => step,
+                None => self.pass(&item, practice),
+            },
             Verdict::Pitch(_) if !practice => {
                 self.pitch_missed.push(item.key.clone());
                 let mut step = self.pass(&item, practice);
@@ -423,13 +547,22 @@ impl Drill {
                 step
             }
             Verdict::Pitch(fault) => {
-                let said = format!("Sounds right. Pitch: {}", pitch_hint(&item));
-                let hint = format!("{said} Again: 「{}」.", item.text);
+                let said = format!(
+                    "Sounds right. Pitch: {}",
+                    pitch_hint(&item, self.said(&item))
+                );
+                let hint = format!("{said} Again: 「{}」.", self.said(&item));
                 let map = mora_map(&item.kana, &[fault.from, fault.to], Tone::Warn);
-                self.miss(&item, practice, hint, map)
+                self.miss(&item, practice, hint, map, None)
             }
             Verdict::Sound(mora, fault) | Verdict::Length(mora, fault) => {
-                let hint = sound_hint(&item, mora, fault);
+                // The second miss of an item says how to make the sound, while it can try again.
+                let second = self.miss_counts.get(&item.key).copied().unwrap_or(0) >= 1
+                    && !self.tipped.contains(&item.key);
+                let tip = second
+                    .then(|| tips::tip(&mora_text(&item.kana, mora), fault))
+                    .flatten();
+                let hint = sound_hint(&item, self.said(&item), mora, fault, tip.as_deref());
                 let map = mora_map(&item.kana, &[mora], Tone::Bad);
                 let confusion = match (verdict, fault) {
                     (Verdict::Sound(..), Fault::Sound(said)) => {
@@ -437,7 +570,7 @@ impl Drill {
                     }
                     _ => None,
                 };
-                let mut step = self.miss(&item, practice, hint, map);
+                let mut step = self.miss(&item, practice, hint, map, tip);
                 step.confusion = confusion
                     .filter(|(target, said)| target != said)
                     .filter(|(target, _)| !self.confused.contains(target));
@@ -449,10 +582,28 @@ impl Drill {
         }
     }
 
+    /// Whether the current step is practice (nothing is recorded): a step that is not a recall, a
+    /// retry, a recall after the answer was shown, or a kana that is not due.
+    fn is_practice(&self, item: &DrillItem) -> bool {
+        self.stage() != Stage::Recall || self.revealed || self.practice_only.contains(&item.key)
+    }
+
+    /// A right-sounding attempt where a competing wrong sound came close to winning: the learner
+    /// is asked once more (once per item) and nothing is counted. `None` when it is clearly right,
+    /// or was already asked once.
+    fn too_close_to_call(&mut self, check: &Check, limits: &Limits) -> Option<Step> {
+        if self.grey_used || check.worst(limits.margin * GREY_SHARE).is_none() {
+            return None;
+        }
+        self.grey_used = true;
+        let ask = format!("I'm not sure. I heard 「{}」. Once more?", check.heard);
+        Some(self.say(ask, None, None))
+    }
+
     /// Ask for the current item again: "Say X." while meeting it, else the stage's prompt.
     fn ask(&self, item: &DrillItem) -> String {
         match self.stage() {
-            Stage::Meet | Stage::Contrast => format!("Say 「{}」.", item.text),
+            Stage::Meet | Stage::Contrast => format!("Say 「{}」.", self.said(item)),
             _ => self.prompt(),
         }
     }
@@ -478,6 +629,7 @@ impl Drill {
                 paused: true,
                 confusion: None,
                 settled: None,
+                retract: false,
             };
         }
         let ask = self.ask(item);
@@ -511,6 +663,7 @@ impl Drill {
 
     /// The attempt was right: praise it, record it in recall, move on.
     fn pass(&mut self, item: &DrillItem, practice: bool) -> Step {
+        self.last_miss = None;
         let praise = PRAISE[self.turns % PRAISE.len()];
         let record = (!practice).then(|| (item.key.clone(), true));
         // A kana brought back only for a contrast counts in the set but is not recorded.
@@ -522,8 +675,8 @@ impl Drill {
             self.right += 1;
             self.right_keys.push(item.key.clone());
         }
-        let lead = if self.stage() == Stage::Recall && !self.revealed {
-            format!("{praise} 「{}」.", item.text)
+        let lead = if self.recalling() {
+            format!("{praise} 「{}」.", self.said(item))
         } else {
             praise.to_owned()
         };
@@ -535,38 +688,103 @@ impl Drill {
         step
     }
 
-    /// A miss: one more try with `hint` (and the mora `map`) in practice, then move on.
-    fn miss(&mut self, item: &DrillItem, practice: bool, hint: String, map: Vec<Segment>) -> Step {
+    /// A miss. Practice: one more try with `hint` (and the mora `map`), then move on. A recall of
+    /// a kana shows the answer at once; a recall of a word is first helped with its first sound,
+    /// then shown. `tip` is the tip for the second miss of the item, if there is one.
+    fn miss(
+        &mut self,
+        item: &DrillItem,
+        practice: bool,
+        hint: String,
+        map: Vec<Segment>,
+        tip: Option<String>,
+    ) -> Step {
         self.tries += 1;
-        if self.tries < 2 {
-            if practice {
+        let stage = self.stage();
+        *self.miss_counts.entry(item.key.clone()).or_insert(0) += 1;
+        // A tip is only said where the learner can try again; the hint carries it already.
+        if tip.is_some() && (!practice || self.tries < 2) {
+            self.tipped.push(item.key.clone());
+        }
+        let tip = tip.map_or_else(String::new, |t| format!(" Tip: {t}"));
+        let key = item.key.clone();
+        let said = self.said(item).to_owned();
+        if practice {
+            if self.tries < 2 {
+                self.note_practice_miss(key, stage);
                 return self.say(hint, Some(map), None);
             }
-            if self.kind == Kind::Kana {
-                // The answer is shown (the romaji), so this recall is a miss; what follows is
-                // practice, like after "I don't know".
-                self.revealed = true;
-                self.tries = 0;
-                self.missed.push(item.key.clone());
-                let step = self.say(
-                    format!("Not quite. It's 「{}」. Say it.", item.text),
-                    None,
-                    Some((item.key.clone(), false)),
-                );
-                return Step {
-                    card: self.reveal_card(),
-                    ..step
-                };
+            let lead = format!("Let's move on; we'll come back to 「{said}」.");
+            let step = self.advance(lead, None);
+            // Only the last item of the drill can still be disputed once the drill moved on.
+            if self.at >= self.steps.len() {
+                self.note_practice_miss(key, stage);
             }
-            return self.say("Not quite. Try once more.".to_owned(), None, None);
+            return step;
         }
-        if practice {
-            let lead = format!("Let's move on; we'll come back to 「{}」.", item.text);
-            self.advance(lead, None)
-        } else {
-            self.missed.push(item.key.clone());
-            let lead = format!("That one is 「{}」.", item.text);
-            self.advance(lead, Some((item.key.clone(), false)))
+        if self.kind == Kind::Word && self.tries < 2 {
+            self.last_miss = Some(LastMiss {
+                key,
+                kind: MissKind::Pending,
+                stage,
+            });
+            return self.say(
+                format!("Not quite. {} Try again.{tip}", word_hint(item)),
+                None,
+                None,
+            );
+        }
+        // The answer is shown, so this recall is a miss; what follows is practice, like after
+        // "I don't know", and the item comes back once more at the end.
+        self.reveal_miss(item);
+        self.last_miss = Some(LastMiss {
+            key: item.key.clone(),
+            kind: MissKind::Recorded,
+            stage,
+        });
+        let step = self.say(
+            format!("Not quite. It's 「{said}」. Say it.{tip}"),
+            None,
+            Some((item.key.clone(), false)),
+        );
+        Step {
+            card: self.reveal_card(),
+            ..step
+        }
+    }
+
+    /// Remember a practice miss of `key`. If the miss of the same item that was recorded is still
+    /// the last one, it stays: that is the one "I said it right" takes back.
+    fn note_practice_miss(&mut self, key: String, stage: Stage) {
+        let recorded = self
+            .last_miss
+            .as_ref()
+            .is_some_and(|m| m.key == key && m.kind == MissKind::Recorded);
+        if !recorded {
+            self.last_miss = Some(LastMiss {
+                key,
+                kind: MissKind::Practice,
+                stage,
+            });
+        }
+    }
+
+    /// The answer of a recall was shown: what comes next is practice. Counts the miss and asks
+    /// the item again at the end.
+    fn reveal_miss(&mut self, item: &DrillItem) {
+        self.revealed = true;
+        self.tries = 0;
+        self.missed.push(item.key.clone());
+        self.ask_again_later(&item.key);
+    }
+
+    /// Add a retry of the item `key` at the end of the drill, once.
+    fn ask_again_later(&mut self, key: &str) {
+        let Some(at) = self.items.iter().position(|i| i.key == key) else {
+            return;
+        };
+        if !self.steps.contains(&(at, Stage::Retry)) {
+            self.steps.push((at, Stage::Retry));
         }
     }
 
@@ -584,32 +802,99 @@ impl Drill {
             Command::Again => self.say(self.prompt(), None, None),
             Command::Slower => {
                 let slow = slow(&item.kana);
-                match self.stage() {
-                    Stage::Recall if !self.revealed => self.say(self.prompt(), None, None),
-                    _ => self.say(format!("Slowly: 「{slow}」. Now you."), None, None),
+                if self.recalling() {
+                    self.say(self.prompt(), None, None)
+                } else {
+                    self.say(format!("Slowly: 「{slow}」. Now you."), None, None)
                 }
             }
             Command::Skip => {
+                self.last_miss = None;
                 self.missed.retain(|k| *k != item.key);
                 self.advance("Okay, skipping that one.".to_owned(), None)
             }
-            Command::DontKnow => match self.stage() {
-                Stage::Recall if !self.revealed => {
-                    self.revealed = true;
+            Command::DontKnow if self.recalling() => {
+                // A retry was recorded already: only the first recall counts.
+                self.last_miss = None;
+                let record = (self.stage() == Stage::Recall).then(|| (item.key.clone(), false));
+                self.revealed = true;
+                self.tries = 0;
+                if record.is_some() {
                     self.missed.push(item.key.clone());
-                    self.tries = 0;
-                    let step = self.say(
-                        format!("It's 「{}」. Say it.", item.text),
-                        None,
-                        Some((item.key, false)),
-                    );
-                    Step {
-                        card: self.reveal_card(),
-                        ..step
-                    }
+                    self.ask_again_later(&item.key);
                 }
-                _ => self.say(format!("Just copy me: 「{}」.", item.text), None, None),
-            },
+                let step = self.say(
+                    format!("It's 「{}」. Say it.", self.said(&item)),
+                    None,
+                    record,
+                );
+                Step {
+                    card: self.reveal_card(),
+                    ..step
+                }
+            }
+            Command::DontKnow => self.say(
+                format!("Just copy me: 「{}」.", self.said(&item)),
+                None,
+                None,
+            ),
+            Command::SaidRight => self.dispute(),
+        }
+    }
+
+    /// The learner says the last miss was right ("I said it right"): count it as right. A miss
+    /// that was recorded is taken back (`retract`) and the right result saved instead; the drill
+    /// moves on when the item is still the current one.
+    fn dispute(&mut self) -> Step {
+        let Some(miss) = self.last_miss.take() else {
+            let line = format!("I have nothing to take back. {}", self.prompt());
+            return self.say(line, None, None);
+        };
+        let Some(at) = self.items.iter().position(|i| i.key == miss.key) else {
+            return self.say(self.prompt(), None, None);
+        };
+        let item = self.items[at].clone();
+        let over = self.at >= self.steps.len();
+        let on_it = !over && self.step().0 == at;
+        // A practice miss belongs to its own step: the same item at a later step is not it.
+        let on_step = on_it && self.stage() == miss.stage;
+        match miss.kind {
+            MissKind::Practice if on_step => self.pass(&item, true),
+            MissKind::Pending if on_step => self.pass(&item, false),
+            MissKind::Practice | MissKind::Pending => self.say("Okay.".to_owned(), None, None),
+            MissKind::Recorded => {
+                self.missed.retain(|k| *k != item.key);
+                if !self.right_keys.contains(&item.key) {
+                    self.right += 1;
+                    self.right_keys.push(item.key.clone());
+                }
+                // Its retry is no longer needed.
+                let from = self.at.saturating_add(1);
+                let mut index = 0;
+                self.steps.retain(|s| {
+                    index += 1;
+                    index <= from || *s != (at, Stage::Retry)
+                });
+                let record = Some((item.key.clone(), true));
+                let mut step = if on_it {
+                    self.advance("Okay, counted as right.".to_owned(), record)
+                } else if over {
+                    Step {
+                        speech: format!(
+                            "Okay, counted as right. That makes {} of {} right.",
+                            self.right,
+                            self.items.len()
+                        ),
+                        card: self.summary_card(),
+                        ..self.say(String::new(), None, record)
+                    }
+                } else {
+                    let line = format!("Okay, counted as right. {}", self.prompt());
+                    self.say(line, None, record)
+                };
+                step.retract = true;
+                step
+            }
         }
     }
 
@@ -620,9 +905,18 @@ impl Drill {
         self.unrelated_run = 0;
         self.unsure_run = 0;
         self.rule_repeats = 0;
+        self.grey_used = false;
         let prev = self.stage();
         self.at += 1;
         if self.at < self.steps.len() {
+            // Another item: a miss before it can no longer be taken back.
+            if self
+                .last_miss
+                .as_ref()
+                .is_some_and(|m| m.key != self.items[self.steps[self.at].0].key)
+            {
+                self.last_miss = None;
+            }
             let next = self.transition(prev);
             return self.say(format!("{lead} {next}"), None, record);
         }
@@ -659,6 +953,14 @@ impl Drill {
             .as_deref()
             .map(|n| if skipped { "the rest of this row" } else { n });
         match next.filter(|_| self.kind == Kind::Kana) {
+            // The next set is only offered after a good one.
+            Some(_) if !self.passed() => end.push_str(
+                " Let's go over this set once more before moving on. Say \"again\" to practise it.",
+            ),
+            // The day's new kana are used up: say what is possible, not a set that is refused.
+            Some(_) if self.limit_reached => end.push_str(
+                " That's all the new kana for today. Say \"again\" to practise this set once more, or we can stop here.",
+            ),
             Some(next) => end.push_str(&format!(
                 " Next: {next}. Say \"next\" to go on, or \"again\" to practise this set once more."
             )),
@@ -673,6 +975,7 @@ impl Drill {
             paused: false,
             confusion: None,
             settled: None,
+            retract: false,
         }
     }
 
@@ -696,7 +999,15 @@ impl Drill {
                     )
                 }
             }
-            Stage::Repeat => format!("Next: 「{}」.", self.current().text),
+            Stage::Repeat if prev == Stage::Recall => format!(
+                "Next few. Repeat after me: 「{}」.",
+                self.said(self.current())
+            ),
+            Stage::Repeat => format!("Next: 「{}」.", self.said(self.current())),
+            Stage::Retry if prev != Stage::Retry => {
+                format!("Once more for the ones you missed. {}", self.prompt())
+            }
+            Stage::Retry => self.prompt(),
             Stage::Recall if prev == Stage::Recall => self.prompt(),
             Stage::Recall => {
                 let how = match self.kind {
@@ -723,6 +1034,7 @@ impl Drill {
             paused: false,
             confusion: None,
             settled: None,
+            retract: false,
         }
     }
 
@@ -733,7 +1045,7 @@ impl Drill {
         }
         let item = self.current();
         let stage = self.stage();
-        let recall = stage == Stage::Recall && !self.revealed;
+        let recall = self.recalling();
         let title = match (recall, self.kind) {
             (false, _) if stage == Stage::Meet => "New kana",
             (false, _) => "Repeat after me",
@@ -852,7 +1164,7 @@ impl Drill {
                 ("Compare", hero, false, None)
             }
             _ => {
-                let recall = stage == Stage::Recall && !self.revealed;
+                let recall = self.recalling();
                 // The romaji comes back when the learner is stuck.
                 let help = !recall;
                 let hero = vec![Self::glyph(&item.text, &item.romaji, help, Tone::Normal)];
@@ -1001,9 +1313,17 @@ fn family(item: &DrillItem) -> Option<String> {
 fn plan(kind: Kind, items: &[DrillItem], confusions: &[(String, DrillItem)]) -> Planned {
     let all = 0..items.len();
     if kind == Kind::Word {
-        let repeat = all.clone().map(|i| (i, Stage::Repeat));
+        // A few words at a time: repeat them, then recall them.
+        let order: Vec<usize> = all.collect();
+        let steps = order
+            .chunks(WORD_GROUP)
+            .flat_map(|group| {
+                let repeat = group.iter().map(|&i| (i, Stage::Repeat));
+                repeat.chain(group.iter().map(|&i| (i, Stage::Recall)))
+            })
+            .collect();
         return Planned {
-            steps: repeat.chain(all.map(|i| (i, Stage::Recall))).collect(),
+            steps,
             contrasts: Vec::new(),
         };
     }
@@ -1121,19 +1441,41 @@ fn mora_text(kana: &str, index: usize) -> String {
         .unwrap_or_default()
 }
 
-/// What to tell the learner about a wrong sound or length on mora `mora`.
-fn sound_hint(item: &DrillItem, mora: usize, fault: &Fault) -> String {
+/// What to tell the learner about a wrong sound or length on mora `mora`, with a `tip` on how to
+/// make the sound when there is one. `spoken` is the word as the voice says it.
+fn sound_hint(
+    item: &DrillItem,
+    spoken: &str,
+    mora: usize,
+    fault: &Fault,
+    tip: Option<&str>,
+) -> String {
     let said = mora_text(&item.kana, mora);
+    let tip = tip.map_or_else(String::new, |t| format!(" Tip: {t}"));
     format!(
-        "Close: {}. Again: 「{}」.",
-        fault.describe(&said),
-        item.text
+        "Close: {}.{tip} Again: 「{spoken}」.",
+        fault.describe(&said)
     )
 }
 
+/// The hint after the first miss of a word recall: its first sound. A one-sound word would be given
+/// away by that, so it gets the first letter of its romaji instead ("It starts with M").
+fn word_hint(item: &DrillItem) -> String {
+    let chars = ctc::to_hiragana(&item.kana);
+    if ctc::moras(&chars).len() > 1 {
+        return format!("It starts with 「{}」.", mora_text(&item.kana, 0));
+    }
+    match item.romaji.chars().next() {
+        Some(c) if !"aiueo".contains(c) => {
+            format!("It starts with the letter {}.", c.to_ascii_uppercase())
+        }
+        _ => "It's only a vowel sound.".to_owned(),
+    }
+}
+
 /// How the word's pitch goes, in a few words: `「はし」 goes high, then low`.
-fn pitch_hint(item: &DrillItem) -> String {
-    let word = format!("「{}」", item.text);
+fn pitch_hint(item: &DrillItem, spoken: &str) -> String {
+    let word = format!("「{spoken}」");
     let Some(tones) = &item.tones else {
         return format!("{word}.");
     };
@@ -1389,8 +1731,19 @@ mod tests {
         assert_eq!(step.record, None);
         let step = drill.attempt(Some(&said("え", "あ")), &normal());
         assert_eq!(step.record, None);
-        assert!(step.finished);
+        assert!(!step.finished, "the missed one is asked once more first");
         assert!(step.speech.contains("Let's move on"), "{}", step.speech);
+        assert!(
+            step.speech
+                .contains("Once more for the ones you missed. Read the one on the screen."),
+            "{}",
+            step.speech
+        );
+        assert_eq!(drill.stage(), Stage::Retry);
+        // The retry is practice: a right answer records nothing and the miss stands.
+        let step = drill.attempt(Some(&said("あ", "あ")), &normal());
+        assert_eq!(step.record, None);
+        assert!(step.finished);
         assert!(step.speech.contains("1 of 2 right"), "{}", step.speech);
         assert!(step.speech.contains("review 「あ」"), "{}", step.speech);
         assert_eq!(step.card.rows[0][0].tone, Tone::Bad);
@@ -1437,6 +1790,7 @@ mod tests {
                     Stage::Recall => "R",
                     Stage::Rule => "U",
                     Stage::Contrast => "C",
+                    Stage::Retry => "T",
                 };
                 format!("{}{letter}", drill.items[i].text)
             })
@@ -1702,6 +2056,9 @@ mod tests {
         // After the answer was shown, a right attempt is practice: nothing more is recorded.
         let step = drill.attempt(Some(&said("こんにちわ", "こんにちわ")), &normal());
         assert_eq!(step.record, None);
+        assert!(!step.finished, "the word comes back once more");
+        let step = drill.attempt(Some(&said("こんにちわ", "こんにちわ")), &normal());
+        assert_eq!(step.record, None);
         assert!(step.finished);
         assert!(step.speech.contains("0 of 1 right"), "{}", step.speech);
     }
@@ -1715,12 +2072,12 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("Prompt: New one: 「あ」."), "{note}");
-        assert!(note.ends_with("Say 「あ」."), "{note}");
+        assert!(note.ends_with("never score attempts yourself."), "{note}");
         assert!(
             !note.contains("stop_drill"),
             "the rules say that, not the note"
         );
-        assert!(note.len() < 400, "{note}");
+        assert!(note.len() < 450, "{note}");
         let hint = crate::hints::shape("あ").unwrap();
         assert!(
             note.contains(&format!("Shape hint for 「あ」: \"{hint}\"")),
@@ -1829,15 +2186,15 @@ mod tests {
             tones: Some(tones.to_vec()),
         };
         assert_eq!(
-            pitch_hint(&item("はし", &[true, false])),
+            pitch_hint(&item("はし", &[true, false]), "はし"),
             "「はし」 goes high, then low."
         );
         assert_eq!(
-            pitch_hint(&item("はし", &[false, true])),
+            pitch_hint(&item("はし", &[false, true]), "はし"),
             "「はし」 starts low and rises."
         );
         assert_eq!(
-            pitch_hint(&item("にほん", &[false, true, false])),
+            pitch_hint(&item("にほん", &[false, true, false]), "にほん"),
             "「にほん」 rises, then drops after 「ほ」."
         );
     }
@@ -2186,7 +2543,9 @@ mod tests {
             card.dots,
             [Tone::Good, Tone::Bad, Tone::Good, Tone::Good, Tone::Dim]
         );
-        let step = drill.attempt(Some(&said("ご", "ご")), &normal());
+        drill.attempt(Some(&said("ご", "ご")), &normal());
+        // The one that was shown comes back at the end.
+        let step = drill.attempt(Some(&said("ぎ", "ぎ")), &normal());
         assert!(step.finished);
         assert!(
             step.speech.contains("That's the K-to-G set: 4 of 5 right."),
@@ -2345,24 +2704,40 @@ mod tests {
 
     #[test]
     fn a_skipped_new_kana_makes_the_end_line_offer_the_rest_of_the_row() {
-        let make = || {
-            Drill::new(Kind::Kana, pack_items("かき", true), None)
+        let make = |kana: &str| {
+            Drill::new(Kind::Kana, pack_items(kana, true), None)
                 .unwrap()
                 .planned(Some("k".into()), Vec::new())
                 .then(Some("the S row".into()))
         };
-        let mut drill = make();
+        // One of four skipped, the rest right (3 in 4): the rest of the row is offered.
+        let mut drill = make("かきくけ");
+        for kana in ["か", "き", "く", "く", "き"] {
+            drill.attempt(Some(&said(kana, kana)), &normal());
+        }
+        drill.command(Command::Skip);
+        drill.attempt(Some(&said("け", "け")), &normal());
+        let step = drill.attempt(Some(&said("け", "け")), &normal());
+        assert!(
+            step.finished && step.speech.contains("Next: the rest of this row. Say"),
+            "{}",
+            step.speech
+        );
+        // Everything skipped is not a pass: the set is practised once more, no next offered.
+        let mut drill = make("かき");
         let mut step = drill.command(Command::Skip);
         while !step.finished {
             step = drill.command(Command::Skip);
         }
+        assert!(!drill.passed());
+        assert!(!step.speech.contains("Next:"), "{}", step.speech);
         assert!(
-            step.speech.contains("Next: the rest of this row. Say"),
+            step.speech.ends_with("Say \"again\" to practise it."),
             "{}",
             step.speech
         );
         // Nothing skipped: the named row stands.
-        let mut drill = make();
+        let mut drill = make("かき");
         let mut step = drill.attempt(Some(&said("か", "か")), &normal());
         for kana in ["き", "き", "か"] {
             step = drill.attempt(Some(&said(kana, kana)), &normal());
@@ -2372,5 +2747,476 @@ mod tests {
             "{}",
             step.speech
         );
+    }
+
+    /// Word items (text and kana the same) for the tests of the word drill.
+    fn words(list: &[&str]) -> Vec<DrillItem> {
+        list.iter()
+            .map(|w| DrillItem {
+                key: (*w).into(),
+                text: (*w).into(),
+                kana: (*w).into(),
+                romaji: romaji::to_romaji(w),
+                meaning: Some(format!("meaning of {w}")),
+                hint: None,
+                fresh: false,
+                tones: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn words_are_taken_three_at_a_time_repeated_then_recalled() {
+        let list = ["ほん", "みず", "いぬ", "ねこ", "とり", "はな", "つき"];
+        let mut drill = Drill::new(Kind::Word, words(&list), None).unwrap();
+        let queue: Vec<&str> = drill
+            .steps
+            .iter()
+            .map(|&(i, stage)| match stage {
+                Stage::Repeat => ["ほん", "みず", "いぬ", "ねこ", "とり", "はな", "つき"][i],
+                _ => ["r1", "r2", "r3", "r4", "r5", "r6", "r7"][i],
+            })
+            .collect();
+        assert_eq!(
+            queue,
+            [
+                "ほん", "みず", "いぬ", "r1", "r2", "r3", "ねこ", "とり", "はな", "r4", "r5", "r6",
+                "つき", "r7"
+            ]
+        );
+        // Repeat the first three, recall them, then a new group starts.
+        let mut step = drill.attempt(Some(&said("ほん", "ほん")), &normal());
+        assert!(step.speech.contains("Next: 「みず」."), "{}", step.speech);
+        for word in ["みず", "いぬ"] {
+            step = drill.attempt(Some(&said(word, word)), &normal());
+        }
+        assert!(
+            step.speech.contains("Now without my help"),
+            "{}",
+            step.speech
+        );
+        for word in ["ほん", "みず", "いぬ"] {
+            step = drill.attempt(Some(&said(word, word)), &normal());
+        }
+        assert!(
+            step.speech.contains("Next few. Repeat after me: 「ねこ」."),
+            "{}",
+            step.speech
+        );
+        assert_eq!(drill.right, 3);
+    }
+
+    /// A word drill with one word, past the repeat, at the recall.
+    fn recalling_one_word() -> Drill {
+        let mut drill = Drill::new(Kind::Word, words(&["ほん"]), None).unwrap();
+        drill.attempt(Some(&said("ほん", "ほん")), &normal());
+        assert_eq!(drill.stage(), Stage::Recall);
+        drill
+    }
+
+    #[test]
+    fn a_word_recall_is_helped_with_its_first_sound_then_shown_then_practised() {
+        let mut drill = recalling_one_word();
+        // First miss: the first sound, nothing recorded, the answer still hidden.
+        let step = drill.attempt(Some(&said("ぼん", "ほん")), &normal());
+        assert_eq!(step.speech, "Not quite. It starts with 「ほ」. Try again.");
+        assert_eq!(step.record, None);
+        assert!(drill.answer_hidden());
+        // Second miss: the answer is shown and the miss is recorded.
+        let step = drill.attempt(Some(&said("ぼん", "ほん")), &normal());
+        assert_eq!(step.speech, "Not quite. It's 「ほん」. Say it.");
+        assert_eq!(step.record, Some(("ほん".into(), false)));
+        assert!(!drill.answer_hidden());
+        // One practice repeat: right, and nothing more is recorded; the word comes back once.
+        let step = drill.attempt(Some(&said("ほん", "ほん")), &normal());
+        assert_eq!(step.record, None);
+        assert!(!step.finished);
+        assert!(
+            step.speech
+                .contains("Once more for the ones you missed. How do you say"),
+            "{}",
+            step.speech
+        );
+        let step = drill.attempt(Some(&said("ほん", "ほん")), &normal());
+        assert_eq!(step.record, None);
+        assert!(step.finished);
+        assert!(step.speech.contains("0 of 1 right"), "{}", step.speech);
+    }
+
+    #[test]
+    fn a_missed_recall_is_asked_once_more_at_the_end_and_not_recorded_again() {
+        let mut drill = Drill::new(Kind::Kana, pack_items("あい", false), None).unwrap();
+        let step = drill.attempt(Some(&said("え", "あ")), &normal());
+        assert_eq!(step.record, Some(("あ".into(), false)));
+        assert_eq!(queue(&drill), ["あR", "いR", "あT"]);
+        // The practice repeat after the reveal, then the next one.
+        drill.attempt(Some(&said("あ", "あ")), &normal());
+        let step = drill.attempt(Some(&said("い", "い")), &normal());
+        assert_eq!(step.record, Some(("い".into(), true)));
+        assert_eq!(drill.stage(), Stage::Retry);
+        assert!(step.speech.contains("Once more for the ones you missed."));
+        // Missing the retry does not schedule another one, or record anything.
+        drill.attempt(Some(&said("え", "あ")), &normal());
+        assert_eq!(drill.steps.len(), 3);
+        let step = drill.attempt(Some(&said("え", "あ")), &normal());
+        assert_eq!(step.record, None);
+        assert!(step.finished, "{}", step.speech);
+        assert!(step.speech.contains("1 of 2 right"), "{}", step.speech);
+        // "I don't know" at a recall also brings the item back; a retry's does not.
+        let mut drill = Drill::new(Kind::Kana, pack_items("あ", false), None).unwrap();
+        drill.command(Command::DontKnow);
+        assert_eq!(queue(&drill), ["あR", "あT"]);
+        drill.attempt(Some(&said("あ", "あ")), &normal());
+        let step = drill.command(Command::DontKnow);
+        assert_eq!(step.record, None, "already recorded once");
+        assert_eq!(drill.steps.len(), 2);
+    }
+
+    #[test]
+    fn the_second_miss_of_an_item_says_how_to_make_the_sound() {
+        let mut drill = Drill::new(Kind::Kana, pack_items("が", false), None).unwrap();
+        // First miss: the answer is shown, no tip yet.
+        let step = drill.attempt(Some(&said("あ", "が")), &normal());
+        assert_eq!(step.speech, "Not quite. It's 「が」. Say it.");
+        // Second miss: what was heard, how to fix it, then the item again.
+        let step = drill.attempt(Some(&said("あ", "が")), &normal());
+        assert_eq!(
+            step.speech,
+            "Close: that sounded like 「あ」, not 「が」. Tip: Start with a soft G at the back \
+             of your throat, like the g in \"go\". Again: 「が」."
+        );
+        // The third miss moves on; no tip is repeated.
+        let step = drill.attempt(Some(&said("あ", "が")), &normal());
+        assert!(!step.speech.contains("Tip:"), "{}", step.speech);
+        // A tip also rides on a word's reveal (the second miss) and on a move-on.
+        let mut drill = Drill::new(Kind::Word, words(&["がく"]), None).unwrap();
+        drill.attempt(Some(&said("がく", "がく")), &normal());
+        let step = drill.attempt(Some(&said("あく", "がく")), &normal());
+        assert!(step.speech.starts_with("Not quite. It starts with 「が」."));
+        assert!(!step.speech.contains("Tip:"), "{}", step.speech);
+        let step = drill.attempt(Some(&said("あく", "がく")), &normal());
+        assert!(
+            step.speech
+                .starts_with("Not quite. It's 「がく」. Say it. Tip:"),
+            "{}",
+            step.speech
+        );
+    }
+
+    /// A check that said `spoken` right but where a wrong sound nearly won by `gain`.
+    fn near(spoken: &str, target: &str, gain: f64) -> Check {
+        let mut check = said(spoken, target);
+        check.moras[0] = (gain, Some(Fault::Sound("い".into())));
+        check
+    }
+
+    #[test]
+    fn a_result_too_close_to_call_is_asked_again_once_and_not_recorded() {
+        let mut drill = Drill::new(Kind::Kana, pack_items("あい", false), None).unwrap();
+        // Margin 5: a wrong sound that nearly won (4) is unclear; 2 is plainly fine.
+        let step = drill.attempt(Some(&near("あ", "あ", 4.0)), &normal());
+        assert_eq!(step.speech, "I'm not sure. I heard 「あ」. Once more?");
+        assert_eq!(step.record, None);
+        assert!(!step.finished);
+        assert_eq!(drill.current().key, "あ");
+        assert_eq!(drill.tries, 0);
+        assert_eq!(drill.right, 0);
+        // Once more, still unclear: it is not asked a second time; the attempt counts.
+        let step = drill.attempt(Some(&near("あ", "あ", 4.0)), &normal());
+        assert_eq!(step.record, Some(("あ".into(), true)));
+        // The next item gets its own one chance; below the band it is simply right.
+        let step = drill.attempt(Some(&near("い", "い", 2.0)), &normal());
+        assert_eq!(step.record, Some(("い".into(), true)));
+        // Above the margin it is a miss, as before.
+        let mut drill = Drill::new(Kind::Kana, pack_items("あ", false), None).unwrap();
+        let step = drill.attempt(Some(&near("あ", "あ", 6.0)), &normal());
+        assert!(step.speech.starts_with("Not quite"), "{}", step.speech);
+    }
+
+    #[test]
+    fn i_said_it_right_takes_a_recorded_miss_back_and_counts_it() {
+        let mut drill = Drill::new(Kind::Kana, pack_items("あい", false), None).unwrap();
+        assert!(!drill.disputable());
+        let step = drill.attempt(Some(&said("え", "あ")), &normal());
+        assert_eq!(step.record, Some(("あ".into(), false)));
+        assert!(drill.disputable());
+        assert_eq!(queue(&drill), ["あR", "いR", "あT"]);
+        let step = drill.command(Command::SaidRight);
+        assert_eq!(step.record, Some(("あ".into(), true)));
+        assert!(step.retract);
+        assert!(
+            step.speech.starts_with("Okay, counted as right."),
+            "{}",
+            step.speech
+        );
+        assert!(
+            step.speech.ends_with("Read the one on the screen."),
+            "{}",
+            step.speech
+        );
+        assert_eq!(drill.current().key, "い");
+        assert_eq!(queue(&drill), ["あR", "いR"], "no retry for it any more");
+        assert_eq!((drill.right, drill.missed.len()), (1, 0));
+        assert!(!drill.disputable());
+        // Nothing left to take back.
+        let step = drill.command(Command::SaidRight);
+        assert_eq!(step.record, None);
+        let step = drill.attempt(Some(&said("い", "い")), &normal());
+        assert!(step.finished);
+        assert!(step.speech.contains("2 of 2 right"), "{}", step.speech);
+    }
+
+    #[test]
+    fn i_said_it_right_after_a_hint_counts_the_attempt_or_the_practice() {
+        // A word's first miss is only a hint: saying it was right records a right result.
+        let mut drill = recalling_one_word();
+        drill.attempt(Some(&said("ぼん", "ほん")), &normal());
+        let step = drill.command(Command::SaidRight);
+        assert_eq!(step.record, Some(("ほん".into(), true)));
+        assert!(!step.retract);
+        assert!(step.finished);
+        assert!(step.speech.contains("1 of 1 right"), "{}", step.speech);
+        // A practice miss records nothing; the practice counts as done.
+        let mut drill = Drill::new(Kind::Kana, pack_items("あい", true), None).unwrap();
+        drill.attempt(Some(&said("え", "あ")), &normal());
+        assert!(drill.disputable());
+        let step = drill.command(Command::SaidRight);
+        assert_eq!(step.record, None);
+        assert!(!step.retract);
+        assert_eq!(drill.current().key, "い");
+    }
+
+    #[test]
+    fn i_said_it_right_still_works_after_the_miss_moved_on_even_at_the_end() {
+        let mut drill = Drill::new(Kind::Kana, pack_items("あ", false), None).unwrap();
+        drill.attempt(Some(&said("え", "あ")), &normal());
+        // Two practice misses move on to the retry, two more end the drill.
+        for _ in 0..4 {
+            drill.attempt(Some(&said("え", "あ")), &normal());
+        }
+        assert_eq!(drill.at, drill.steps.len(), "the drill is over");
+        let step = drill.command(Command::SaidRight);
+        assert_eq!(step.record, Some(("あ".into(), true)));
+        assert!(step.retract);
+        assert!(
+            step.speech
+                .contains("counted as right. That makes 1 of 1 right."),
+            "{}",
+            step.speech
+        );
+        assert!(!step.finished);
+    }
+
+    #[test]
+    fn the_next_set_is_offered_only_after_three_in_four_were_right() {
+        let make = || {
+            Drill::new(Kind::Kana, pack_items("かきくけこ", false), None)
+                .unwrap()
+                .planned(Some("k".into()), Vec::new())
+                .then(Some("the S row".into()))
+        };
+        // 2 of 5 right (two skipped, one said wrong twice): not passed.
+        let mut drill = make();
+        drill.attempt(Some(&said("か", "か")), &normal());
+        drill.attempt(Some(&said("き", "き")), &normal());
+        drill.command(Command::Skip);
+        drill.command(Command::Skip);
+        let mut step = drill.command(Command::Skip);
+        while !step.finished {
+            step = drill.command(Command::Skip);
+        }
+        assert!(!drill.passed());
+        assert!(!step.speech.contains("Next:"), "{}", step.speech);
+        assert!(
+            step.speech
+                .contains("go over this set once more before moving on"),
+            "{}",
+            step.speech
+        );
+        // 4 of 5 right: passed, and the next row is offered.
+        let mut drill = make();
+        for kana in ["か", "き", "く", "け"] {
+            drill.attempt(Some(&said(kana, kana)), &normal());
+        }
+        let step = drill.command(Command::Skip);
+        assert!(drill.passed());
+        assert!(step.speech.contains("Next: the S row."), "{}", step.speech);
+    }
+
+    #[test]
+    fn a_word_the_voice_would_misread_is_said_with_the_scored_kana() {
+        let item = DrillItem {
+            key: "日本".into(),
+            text: "日本".into(),
+            kana: "にほん".into(),
+            romaji: "nihon".into(),
+            meaning: Some("Japan".into()),
+            hint: None,
+            fresh: false,
+            tones: None,
+        };
+        let mut other = words(&["ほん"]);
+        let mut items = vec![item];
+        items.append(&mut other);
+        let drill = Drill::new(Kind::Word, items, None)
+            .unwrap()
+            .speaking(vec![("日本".into(), "にほん".into())]);
+        let (opening, card) = drill.opening();
+        assert!(
+            opening.ends_with("Repeat after me: 「にほん」."),
+            "{opening}"
+        );
+        // The card still shows the word, with its reading above.
+        assert_eq!(card.rows[0][0].text, "日本");
+        assert_eq!(card.rows[0][0].ruby.as_deref(), Some("にほん"));
+        // The note names what is said, so the model says the same.
+        assert!(
+            drill.note().contains("「にほん」, repeat after me"),
+            "{}",
+            drill.note()
+        );
+        assert!(drill.note().contains("Say 「にほん」."));
+        // The word that needs no change is said as written.
+        assert_eq!(drill.said(&drill.items[1]), "ほん");
+    }
+
+    #[test]
+    fn the_note_tells_the_model_not_to_score() {
+        let drill = Drill::new(Kind::Kana, kana_items(), None).unwrap();
+        assert!(drill.note().contains("never score attempts yourself"));
+    }
+
+    #[test]
+    fn a_drill_saved_before_these_fields_existed_still_loads() {
+        let drill = Drill::new(Kind::Kana, pack_items("あい", false), None).unwrap();
+        let mut json = serde_json::to_value(&drill).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        for key in ["miss_counts", "grey_used", "last_miss", "spoken"] {
+            assert!(fields.remove(key).is_some(), "{key}");
+        }
+        let back: Drill = serde_json::from_value(json).unwrap();
+        assert_eq!(back.current().key, "あ");
+        assert!(!back.disputable());
+        // A saved drill with a retry step round-trips.
+        let mut drill = drill;
+        drill.attempt(Some(&said("え", "あ")), &normal());
+        let text = serde_json::to_string(&drill).unwrap();
+        let back: Drill = serde_json::from_str(&text).unwrap();
+        assert_eq!(queue(&back), ["あR", "いR", "あT"]);
+        assert!(back.disputable());
+    }
+
+    #[test]
+    fn a_miss_cannot_be_taken_back_once_the_drill_is_on_another_item() {
+        // The first item was shown and then moved on from; the next one is not credited for it.
+        let mut drill = Drill::new(Kind::Kana, pack_items("あい", false), None).unwrap();
+        drill.attempt(Some(&said("え", "あ")), &normal());
+        drill.attempt(Some(&said("え", "あ")), &normal());
+        drill.attempt(Some(&said("え", "あ")), &normal());
+        assert_eq!(drill.current().key, "い");
+        assert!(!drill.disputable());
+        let step = drill.command(Command::SaidRight);
+        assert_eq!(step.record, None);
+        assert!(
+            step.speech.starts_with("I have nothing to take back."),
+            "{}",
+            step.speech
+        );
+        assert_eq!(drill.current().key, "い");
+        // Nor after a pass of the next one, nor after a fresh start of the half-done try.
+        let mut drill = Drill::new(Kind::Kana, pack_items("あい", false), None).unwrap();
+        drill.attempt(Some(&said("え", "あ")), &normal());
+        assert!(drill.disputable());
+        drill.rewind();
+        assert!(!drill.disputable());
+    }
+
+    #[test]
+    fn i_dont_know_after_a_hint_leaves_nothing_to_take_back() {
+        let mut drill = recalling_one_word();
+        drill.attempt(Some(&said("ぼん", "ほん")), &normal());
+        let step = drill.command(Command::DontKnow);
+        assert_eq!(step.record, Some(("ほん".into(), false)));
+        assert!(!drill.disputable(), "no wrong and right both recorded");
+        let step = drill.command(Command::SaidRight);
+        assert_eq!(step.record, None);
+    }
+
+    #[test]
+    fn a_practice_miss_is_taken_back_at_its_own_step_not_at_the_next_one() {
+        // Missed twice while repeating after Emily: on to the recall of the same word.
+        let mut drill = Drill::new(Kind::Word, words(&["ほん"]), None).unwrap();
+        drill.attempt(Some(&said("ぼん", "ほん")), &normal());
+        drill.attempt(Some(&said("ぼん", "ほん")), &normal());
+        assert_eq!(drill.stage(), Stage::Recall);
+        let step = drill.command(Command::SaidRight);
+        assert_eq!(step.record, None);
+        assert!(!step.finished);
+        assert_eq!(drill.stage(), Stage::Recall, "the recall is not skipped");
+    }
+
+    #[test]
+    fn a_one_sound_word_is_not_given_away_by_its_hint_and_a_recall_does_not_name_it() {
+        let item = |text: &str, romaji: &str| DrillItem {
+            romaji: romaji.into(),
+            ..words(&[text]).remove(0)
+        };
+        assert_eq!(word_hint(&item("めし", "meshi")), "It starts with 「め」.");
+        assert_eq!(word_hint(&item("め", "me")), "It starts with the letter M.");
+        assert_eq!(word_hint(&item("い", "i")), "It's only a vowel sound.");
+        // In recall, audio that is no attempt does not say what the answer is.
+        let mut drill = Drill::new(Kind::Word, words(&["ほん"]), None).unwrap();
+        drill.attempt(Some(&said("ほん", "ほん")), &normal());
+        let step = drill.attempt(Some(&stray("ほん")), &normal());
+        assert!(
+            step.speech.starts_with("That didn't sound like an answer."),
+            "{}",
+            step.speech
+        );
+        assert!(!step.speech.contains("「ほん」"), "{}", step.speech);
+    }
+
+    #[test]
+    fn the_tip_comes_with_a_hint_that_is_followed_by_another_try() {
+        // Meeting り: missed twice (no retry after the second, so no tip there) ...
+        let mut drill = Drill::new(Kind::Kana, pack_items("り", true), None).unwrap();
+        let step = drill.attempt(Some(&said("い", "り")), &normal());
+        assert!(!step.speech.contains("Tip:"), "{}", step.speech);
+        let step = drill.attempt(Some(&said("い", "り")), &normal());
+        assert!(step.speech.starts_with("Let's move on"), "{}", step.speech);
+        assert!(!step.speech.contains("Tip:"), "{}", step.speech);
+        // ... so it is said at the first miss of the recall, when the answer is shown.
+        assert_eq!(drill.stage(), Stage::Recall);
+        let step = drill.attempt(Some(&said("い", "り")), &normal());
+        assert!(
+            step.speech
+                .starts_with("Not quite. It's 「り」. Say it. Tip: Touch the tip of your tongue"),
+            "{}",
+            step.speech
+        );
+        // Said once only.
+        let step = drill.attempt(Some(&said("い", "り")), &normal());
+        assert!(!step.speech.contains("Tip:"), "{}", step.speech);
+    }
+
+    #[test]
+    fn a_set_that_used_up_the_days_new_kana_does_not_offer_a_next_one() {
+        let make = |limited: bool| {
+            Drill::new(Kind::Kana, pack_items("か", false), None)
+                .unwrap()
+                .planned(Some("k".into()), Vec::new())
+                .then(Some("the S row".into()))
+                .limited(limited)
+        };
+        let step = make(true).attempt(Some(&said("か", "か")), &normal());
+        assert!(!step.speech.contains("Next:"), "{}", step.speech);
+        assert!(
+            step.speech
+                .contains("all the new kana for today. Say \"again\""),
+            "{}",
+            step.speech
+        );
+        let step = make(false).attempt(Some(&said("か", "か")), &normal());
+        assert!(step.speech.contains("Next: the S row."), "{}", step.speech);
     }
 }
