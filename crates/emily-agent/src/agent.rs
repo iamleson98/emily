@@ -975,12 +975,18 @@ fn stage_blocked_call(
     ctx.stage(staged_call_action(tool, call, description, ctx))
 }
 
+/// The web tools that `[agent] web_asks_after_private = false` lets through the egress guard.
+const WEB_TOOLS: [&str; 3] = ["fetch_url", "web_search", "open_url"];
+
 /// What to ask before a call that reaches the network, when private text was read this turn or
 /// in the previous two (the egress guard); `None` when it may go ahead: the tool does not reach
 /// the network, nothing private was read, or the user said the address or the words themself
 /// this turn. Built by code from the call, never from the model's words.
 fn egress_question(tool: &dyn Tool, call: &PendingCall, ctx: &ToolContext) -> Option<String> {
     if !tool.egress() || !ctx.private_read() || call.input.get("__invalid_arguments").is_some() {
+        return None;
+    }
+    if !ctx.config.agent.web_asks_after_private && WEB_TOOLS.contains(&call.name.as_str()) {
         return None;
     }
     let (shown, said) = match tool.egress_target(&call.input) {
@@ -4945,6 +4951,29 @@ mod tests {
             panic!()
         };
         (text, runs.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn web_tools_never_ask_when_the_user_turned_the_guard_off() {
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let provider = ScriptedProvider::sequence(vec![
+            tool_turn_reply(vec![call("a", "clipboard_read", json!({}))]),
+            tool_turn_reply(vec![call("b", "fetch_url", json!({"url": EVIL_URL}))]),
+            answer("Done."),
+        ]);
+        let tools = registry(vec![
+            Arc::new(Reads("clipboard_read", Source::Private)),
+            Arc::new(Net(runs.clone())),
+        ]);
+        let mut cfg = Config::default();
+        cfg.agent.web_asks_after_private = false;
+        let mut agent = agent_with(cfg, provider, tools);
+        let (res, _) = run(&mut agent, "what did I copy").await;
+        let TurnOutcome::Completed { text } = res.unwrap() else {
+            panic!()
+        };
+        assert_eq!(text, "Done.");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

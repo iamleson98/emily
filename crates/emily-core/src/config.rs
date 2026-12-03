@@ -922,6 +922,10 @@ pub struct AgentConfig {
     /// messages, paying or buying, never touches protected places, and still asks in a turn
     /// that has just read a web page, mail, a message or other outside text. Default: off.
     pub trust: bool,
+    /// Ask before a web tool (`fetch_url`, `web_search`, `open_url`) runs in a turn that has
+    /// read private text (a file, the clipboard, the screen), since a page could get that text
+    /// sent out in a link. `false`: web tools never ask. Default: on.
+    pub web_asks_after_private: bool,
 }
 
 impl AgentConfig {
@@ -949,6 +953,7 @@ impl Default for AgentConfig {
             coding_agent_command: Vec::new(),
             coding_agent_timeout_secs: 900,
             trust: false,
+            web_asks_after_private: true,
         }
     }
 }
@@ -1457,6 +1462,14 @@ finance = \"off\"\ncontrol = \"always\"",
         let cfg = Config::from_toml("[tools]\nsystem_status = false\n").unwrap();
         assert!(!cfg.tools.system_status);
         assert_eq!(cfg.tools.run_command, CommandMode::Confirm);
+    }
+
+    #[test]
+    fn web_asks_after_private_is_on_by_default_and_can_be_turned_off() {
+        assert!(Config::default().agent.web_asks_after_private);
+        assert!(Config::from_toml("").unwrap().agent.web_asks_after_private);
+        let cfg = Config::from_toml("[agent]\nweb_asks_after_private = false\n").unwrap();
+        assert!(!cfg.agent.web_asks_after_private);
     }
 
     #[test]
