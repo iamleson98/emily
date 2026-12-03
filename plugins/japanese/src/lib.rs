@@ -1,40 +1,45 @@
-//! Emily's Japanese tutor (part 1): a plugin that teaches a complete beginner spoken Japanese.
+//! Emily's Japanese tutor: a plugin that teaches a complete beginner spoken Japanese.
 //!
-//! The model leads the lesson from the transcripts; this plugin supplies what it cannot know:
-//! a beginner path of words and kana from the Nihongo Path content pack, the reading and pitch
-//! accent of any text (VOICEVOX's dictionary), cards, spaced-repetition progress, and how Emily
-//! listens while practising.
+//! The model plans the lessons and writes the items (words, kanji, grammar: cards of text,
+//! reading and meaning); this plugin supplies what it cannot do from a transcript: it checks each
+//! reading against the voice's dictionary ([`items`]), keeps the items in a deck, schedules the
+//! reviews ([`srs`]), runs the drills with no model in the loop ([`engine`]), listens to how each
+//! sound was said ([`score`], [`grading`]) and tells Emily how to listen while practising. The
+//! kana are the one thing the plugin teaches by itself ([`kana`], [`curriculum`]).
 //!
 //! Everything goes through one tool, [`JapaneseTool`] (`japanese`): `start` returns the teaching
-//! rules and today's items and switches practice on (for kana, a `row` picks the row), `show` puts a word on the card, `lookup`
-//! searches the pack, `result` records an attempt, `stop` switches practice off. The tool and
-//! the [`JapanesePlugin`] share one [`Shared`] state, so the listening policy and the note for
-//! the model always match what the tool did.
+//! rules and the learner profile and switches practice on (kana lessons and the review start a
+//! drill at once), `drill` runs the cards the model wrote, `show` puts a word on the card,
+//! `result` records an attempt made by hand, `stop` switches practice off. The tool and the
+//! [`JapanesePlugin`] share one [`Shared`] state, so the listening policy and the note for the
+//! model always match what the tool did.
 //!
-//! Part 2: with the scoring model installed (`<models>/ja-scorer`, see [`score`]), `start`
-//! begins a [`drill`] that runs by itself. The plugin claims the learner's attempts and drill
-//! commands ([`heard`]), grades each attempt from the audio, says what to fix, and records the
-//! recall pass. Questions still go to the model, which the note keeps up to date.
+//! With the scoring model installed (`<models>/ja-scorer`, see [`score`]) a drill runs by
+//! itself: the plugin claims the learner's attempts and drill commands ([`heard`]), grades each
+//! attempt from the audio (English answers from the transcript), says what to fix, and records
+//! the recall pass. Questions still go to the model, which the note keeps up to date.
 //!
 //! Settings are in `[plugins.japanese]` (see [`Config`]). Without VOICEVOX installed the tutor
-//! still works: readings come from the pack and no pitch is shown.
+//! still works: nothing confirms a reading then, so such items are practised but not recorded,
+//! and no pitch is shown.
 #![warn(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod config;
-mod content;
-pub mod drill;
+mod curriculum;
+mod engine;
+mod grading;
 pub mod heard;
-mod hints;
+mod items;
+mod kana;
 mod profile;
-mod progress;
 mod reading;
 mod romaji;
-mod rows;
 mod saved;
 pub mod score;
 mod session;
-mod tips;
+mod srs;
+mod store;
 mod tool;
 mod voicecheck;
 
@@ -55,9 +60,9 @@ pub use config::{Config, Strictness};
 pub use reading::{Analyzer, VoicevoxAnalyzer};
 pub use tool::{JapaneseTool, TEACHING_RULES};
 
-use progress::Progress;
 use score::{Checker, Scorer};
 use session::Shared;
+use srs::Progress;
 
 /// What the tutor tells the app about itself: the Settings window is drawn from this. The
 /// limits are the ones [`Config::from_value`] checks.
@@ -139,8 +144,8 @@ pub struct JapanesePlugin {
 
 impl JapanesePlugin {
     /// Build the tutor from its context: parse `[plugins.japanese]` and open the progress file
-    /// in the plugin's data folder. Nothing heavy happens here: the content pack and VOICEVOX
-    /// load the first time they are needed.
+    /// in the plugin's data folder. Nothing heavy happens here: the kana table and VOICEVOX load
+    /// the first time they are needed.
     pub fn new(context: PluginContext) -> Result<Self> {
         let config = Config::from_value(context.config)?;
         let scorer = Scorer::new(&context.models_dir);
@@ -173,15 +178,17 @@ impl JapanesePlugin {
         let saved_path = progress_path.with_file_name("drill.json");
         let profile_path = progress_path.with_file_name("profile.json");
         let tuning_path = progress_path.with_file_name("tuning.json");
+        let deck_path = progress_path.with_file_name("deck.json");
         let shared = Shared::new(
             config,
-            content::pack(),
+            kana::table(),
             Progress::load(&progress_path),
             analyzer,
             checker,
             ui,
             today,
         )
+        .keeping_deck_at(deck_path)
         .keeping_drill_at(saved_path)
         .keeping_profile_at(profile_path)
         .keeping_tuning_at(tuning_path);
@@ -371,7 +378,7 @@ mod tests {
             models.path().to_path_buf(),
             VoiceStyle::parse("No.7/アナウンス"),
         );
-        let reading = reading::read("雨", Some(&analyzer), content::pack());
+        let reading = reading::read("雨", Some(&analyzer));
         assert_eq!(reading.kana, "あめ");
         assert_eq!(reading.romaji.as_deref(), Some("ame"));
         assert_eq!(reading.pitch().as_deref(), Some("high-low (A-me)"));

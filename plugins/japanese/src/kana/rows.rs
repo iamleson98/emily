@@ -1,6 +1,6 @@
 //! The kana rows a learner can ask for with `start focus=kana row=...`.
 //!
-//! Most names are the pack's own rows. The pack keeps all twenty dakuten kana in one row, which
+//! Most names are the kana table's own rows. The table keeps all twenty dakuten kana in one row, which
 //! is too many for one sitting, so the dakuten kana are also split by the plain kana they come
 //! from (が is か with two dots): `dakuten-k`, `dakuten-s`, `dakuten-t` and `dakuten-h`.
 //!
@@ -9,7 +9,7 @@
 //! before katakana existed keeps its meaning. The tool takes the plain name and a `script`.
 //! Katakana only has one more row, `long`: カー, ミー, ルー, for the long-vowel mark `ー`.
 
-use crate::content::Kana;
+use crate::kana::Kana;
 use crate::romaji;
 
 /// Which kana a learner is working on.
@@ -29,7 +29,7 @@ impl Script {
         }
     }
 
-    /// The script a kana kind of the pack belongs to.
+    /// The script a kana kind of the table belongs to.
     pub fn of_kana(kana: &Kana) -> Self {
         if kana.kind == "katakana" {
             Self::Katakana
@@ -136,7 +136,7 @@ pub fn is_marked_pair(a: &str, b: &str) -> bool {
     from(a, b) || from(b, a)
 }
 
-/// The finest row name `kana` belongs to: `dakuten-k` for が, `handakuten` for ぱ, else its pack
+/// The finest row name `kana` belongs to: `dakuten-k` for が, `handakuten` for ぱ, else its table
 /// row.
 pub fn group_of(kana: &Kana) -> String {
     let script = Script::of_kana(kana);
@@ -383,7 +383,7 @@ mod tests {
     use super::*;
 
     fn members(name: &str) -> String {
-        crate::content::pack()
+        crate::kana::table()
             .hiragana()
             .filter(|k| in_row(name, k))
             .map(|k| k.char.as_str())
@@ -391,7 +391,7 @@ mod tests {
     }
 
     fn katakana_members(name: &str) -> String {
-        crate::content::pack()
+        crate::kana::table()
             .kana()
             .filter(|k| in_row(name, k))
             .map(|k| k.char.as_str())
@@ -411,13 +411,13 @@ mod tests {
         assert_eq!(members("k"), "かきくけこ");
         assert!(members("long").is_empty());
         // Every kana is in the group it names, whichever script it is in.
-        let pack = crate::content::pack();
-        for kana in pack.kana() {
+        let table = crate::kana::table();
+        for kana in table.kana() {
             let group = group_of(kana);
             assert!(in_row(&group, kana), "{}", kana.char);
             assert_eq!(Script::of_row(&group), Script::of_kana(kana));
         }
-        let group = |c: &str| group_of(pack.kana().find(|k| k.char == c).unwrap());
+        let group = |c: &str| group_of(table.kana().find(|k| k.char == c).unwrap());
         assert_eq!(group("ガ"), "kata-dakuten-k");
         assert_eq!(group("ぱ"), "handakuten");
         assert_eq!(group("パ"), "kata-handakuten");
@@ -508,14 +508,14 @@ mod tests {
         }
         assert!(is_common_pair("さ", "ざ") && is_common_pair("が", "か"));
         assert!(!is_common_pair("あ", "い") && !is_common_pair("た", "た"));
-        let pack = crate::content::pack();
-        let group = |c: &str| group_of(pack.hiragana().find(|k| k.char == c).unwrap());
+        let table = crate::kana::table();
+        let group = |c: &str| group_of(table.hiragana().find(|k| k.char == c).unwrap());
         assert_eq!(group("が"), "dakuten-k");
         assert_eq!(group("ぢ"), "dakuten-t");
         assert_eq!(group("ぱ"), "handakuten");
         assert_eq!(group("か"), "k");
         // Every kana of a group is in the group it names.
-        for kana in pack.hiragana() {
+        for kana in table.hiragana() {
             assert!(in_row(&group_of(kana), kana), "{}", kana.char);
         }
     }

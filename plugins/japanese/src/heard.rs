@@ -6,7 +6,8 @@
 //! from the audio. A short reply written as plain English ("Okay.", "Thank you.") may really be
 //! a kana too: it is [`Heard::Unsure`], and the scorer decides.
 
-use crate::drill::{Command, DrillItem};
+use crate::engine::{Command, DrillItem};
+use crate::grading::text::{self, Judged};
 use crate::score::ctc;
 
 /// What the learner's turn was.
@@ -562,6 +563,26 @@ pub fn offer_answer(text: &str) -> Option<Offer> {
     }
 }
 
+/// The learner's answer to "Did you get it?": `Some(true)` for yes, `Some(false)` for no.
+pub fn self_report(text: &str) -> Option<bool> {
+    const YES: [&str; 7] = ["yes", "yeah", "yep", "i did", "got it", "correct", "right"];
+    const NO: [&str; 7] = [
+        "no",
+        "nope",
+        "not really",
+        "i didn't",
+        "didn't",
+        "i didnt",
+        "wrong",
+    ];
+    let phrase = words(text).join(" ");
+    if YES.contains(&phrase.as_str()) {
+        Some(true)
+    } else {
+        NO.contains(&phrase.as_str()).then_some(false)
+    }
+}
+
 /// Does the learner's short turn at a rule step look like an answer ("okay", "I understand")
 /// and not a question for the model? Four words or fewer, no question mark, no question word.
 pub fn is_acknowledgement(text: &str) -> bool {
@@ -580,9 +601,36 @@ pub fn is_acknowledgement(text: &str) -> bool {
     all.len() <= 4 && !text.contains('?') && !all.iter().any(talking)
 }
 
+/// The longest an English answer lasts, in words and in seconds of speech.
+const MAX_ANSWER_WORDS: usize = 8;
+const MAX_ANSWER_SECS: f32 = 8.0;
+
+/// A turn during an English answer: a short reply with no question in it is the answer
+/// (whatever it is; the grader decides), anything longer or a question is for the model.
+fn english_answer(words: &[String], text: &str, seconds: f32) -> Heard {
+    const QUESTION: [&str; 8] = [
+        "what", "why", "how", "who", "when", "where", "explain", "can",
+    ];
+    let asks = text.contains('?')
+        || words
+            .first()
+            .is_some_and(|w| QUESTION.contains(&w.as_str()));
+    if seconds > MAX_ANSWER_SECS || words.len() > MAX_ANSWER_WORDS || asks {
+        return Heard::Other;
+    }
+    Heard::Attempt
+}
+
 /// Classify a turn: `text` as recognised (with its `confidence`, if known), `seconds` of speech,
 /// during a drill on `item`.
 pub fn classify(text: &str, confidence: Option<f32>, seconds: f32, item: &DrillItem) -> Heard {
+    // An English answer is an answer even when it reads like a command or a question in
+    // Japanese ("no", "again", "who"): what the item means is not for the model.
+    if item.kind.spec().in_english
+        && text::judge(&item.accepted(), text, confidence) == Judged::Right
+    {
+        return Heard::Attempt;
+    }
     let all = words(text);
     let start = all
         .iter()
@@ -616,6 +664,9 @@ pub fn classify(text: &str, confidence: Option<f32>, seconds: f32, item: &DrillI
     }
     if starts_with_dont_know(&core, text) {
         return Heard::Command(Command::DontKnow);
+    }
+    if item.kind.spec().in_english {
+        return english_answer(&all, text, seconds);
     }
     if seconds > max_seconds(item) {
         return Heard::Other;
@@ -669,6 +720,7 @@ mod tests {
             hint: None,
             fresh: false,
             tones: None,
+            ..Default::default()
         }
     }
 
@@ -1069,5 +1121,40 @@ mod tests {
         ] {
             assert_eq!(offer_answer(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn an_english_answer_is_an_attempt_unless_it_is_a_command_or_a_question() {
+        let mut meaning = item("あめ", "ame");
+        meaning.kind = crate::items::Kind::Mean;
+        let heard = |text: &str, seconds: f32| classify(text, Some(0.9), seconds, &meaning);
+        assert_eq!(heard("rain", 1.0), Heard::Attempt);
+        assert_eq!(heard("I think it is the rain.", 2.5), Heard::Attempt);
+        assert_eq!(heard("Why is it written like that?", 2.0), Heard::Other);
+        assert_eq!(heard("How do you say rain?", 2.0), Heard::Other);
+        assert_eq!(heard("again", 1.0), Heard::Command(Command::Again));
+        // An answer that looks like a command or a question is still an answer.
+        let mut who = item("だれ", "dare");
+        who.kind = crate::items::Kind::Mean;
+        who.answers = vec!["who".into(), "next".into(), "again".into()];
+        for word in ["who", "next", "Again.", "Who is it?"] {
+            assert_eq!(
+                classify(word, Some(0.9), 1.0, &who),
+                Heard::Attempt,
+                "{word}"
+            );
+        }
+        assert_eq!(
+            classify("I don't know", Some(0.9), 1.0, &who),
+            Heard::Command(Command::DontKnow)
+        );
+        assert_eq!(
+            heard("I don't know", 1.5),
+            Heard::Command(Command::DontKnow)
+        );
+        assert_eq!(
+            heard("one two three four five six seven eight nine ten", 9.0),
+            Heard::Other
+        );
     }
 }

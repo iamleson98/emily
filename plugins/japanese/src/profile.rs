@@ -1,20 +1,27 @@
 //! What the tutor knows about the learner, kept in `profile.json` beside `progress.json`: which
-//! kana rows are known, whether shapes come before phrases, and the sounds they mix up.
+//! kana rows are known, how much else was taught and is due, whether shapes come before phrases,
+//! and the sounds they mix up. The model plans every lesson from this line.
 //!
 //! Only the preference is typed in by anyone; the rows and the confusions are worked out from the
 //! progress each time (see [`Profile::build`]) and written out so they can be read on their own.
 //! [`KnownKana`] answers "can the learner read this text yet?", which gates phrases and colours
 //! the kana on a word card.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use crate::content::Pack;
-use crate::progress::Progress;
-use crate::rows;
+use crate::items::{Deck, Topic, facet_key};
+use crate::kana::Table;
+use crate::kana::rows;
+use crate::srs::Progress;
+use crate::store;
+
+/// The most kanji the profile line lists.
+const MAX_GLYPHS: usize = 30;
 
 /// How one mora of a text looks to the learner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,10 +47,10 @@ pub struct KnownKana {
 const SMALL: &str = "っぁぃぅぇぉゃゅょゎッァィゥェォャュョヮー";
 
 impl KnownKana {
-    /// Every kana of the pack (hiragana or katakana) that has been practised.
-    pub fn from_progress(progress: &Progress, pack: &Pack) -> Self {
+    /// Every kana of the table (hiragana or katakana) that has been practised.
+    pub fn from_progress(progress: &Progress, table: &Table) -> Self {
         Self {
-            set: pack
+            set: table
                 .kana()
                 .filter(|k| progress.started(&k.char))
                 .map(|k| k.char.clone())
@@ -145,6 +152,121 @@ pub struct Confusion {
     pub count: u32,
 }
 
+/// What the learner was taught beyond kana, and how much of it is due.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taught {
+    /// Words and phrases practised.
+    pub words: usize,
+    /// Of those, how many are due.
+    pub words_due: usize,
+    /// Kanji practised (each has words that teach it).
+    pub kanji: usize,
+    /// Of those, how many are due.
+    pub kanji_due: usize,
+    /// The kanji themselves, the first few.
+    #[serde(default)]
+    pub glyphs: String,
+    /// Grammar points practised.
+    pub grammar: usize,
+    /// Of those, how many are due.
+    pub grammar_due: usize,
+    /// Everything that is due and can be asked, kana included.
+    pub due: usize,
+    /// The topics of the lesson taught last.
+    pub recent: Vec<String>,
+}
+
+impl Taught {
+    /// Count what the deck holds that the learner has practised (any of an item's kinds), and
+    /// what of it is due on `today`.
+    pub fn count(deck: &Deck, progress: &Progress, today: NaiveDate, due: usize) -> Self {
+        let mut taught = Self {
+            due,
+            recent: deck.recent().to_vec(),
+            ..Self::default()
+        };
+        let mut kanji: BTreeMap<&str, bool> = BTreeMap::new();
+        for item in deck.iter() {
+            let keys: Vec<String> = item
+                .kinds
+                .iter()
+                .map(|kind| facet_key(*kind, &item.text))
+                .collect();
+            if !keys.iter().any(|key| progress.started(key)) {
+                continue;
+            }
+            let due = keys.iter().any(|key| progress.is_due(key, today));
+            match item.topic() {
+                Topic::Word => {
+                    taught.words += 1;
+                    taught.words_due += usize::from(due);
+                }
+                Topic::Grammar => {
+                    taught.grammar += 1;
+                    taught.grammar_due += usize::from(due);
+                }
+                Topic::Kanji => {
+                    let due_before = kanji.entry(item.tag.as_deref().unwrap_or_default());
+                    *due_before.or_insert(false) |= due;
+                }
+            }
+        }
+        taught.kanji = kanji.len();
+        taught.glyphs = kanji
+            .keys()
+            .filter_map(|tag| tag.strip_prefix("kanji:"))
+            .flat_map(str::chars)
+            .take(MAX_GLYPHS)
+            .collect();
+        taught.kanji_due = kanji.values().filter(|due| **due).count();
+        taught
+    }
+
+    /// `kanji`, with the first of them: `kanji 食飲見`.
+    fn kanji_name(&self) -> String {
+        match self.glyphs.as_str() {
+            "" => "kanji".to_owned(),
+            glyphs => format!("kanji {glyphs}"),
+        }
+    }
+
+    /// What the line says about this: `taught 14 words (3 due), 2 kanji, 1 grammar`, how much
+    /// is due in all, and the topics taught last. Nothing for a learner with nothing taught.
+    fn parts(&self) -> Vec<String> {
+        let part = |n: usize, due: usize, name: &str| {
+            let due = if due > 0 {
+                format!(" ({due} due)")
+            } else {
+                String::new()
+            };
+            (n > 0).then(|| format!("{n} {name}{due}"))
+        };
+        let counts: Vec<String> = [
+            part(
+                self.words,
+                self.words_due,
+                if self.words == 1 { "word" } else { "words" },
+            ),
+            part(self.kanji, self.kanji_due, &self.kanji_name()),
+            part(self.grammar, self.grammar_due, "grammar"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut parts = Vec::new();
+        if !counts.is_empty() {
+            parts.push(format!("taught {}", counts.join(", ")));
+        }
+        if self.due > 0 {
+            parts.push(format!("{} due now", self.due));
+        }
+        if !self.recent.is_empty() {
+            parts.push(format!("last taught {}", self.recent.join(", ")));
+        }
+        parts
+    }
+}
+
 /// The learner, as far as the tutor knows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
@@ -156,6 +278,9 @@ pub struct Profile {
     /// The most frequent confusions, most frequent first.
     #[serde(default)]
     pub confusions: Vec<Confusion>,
+    /// What else was taught.
+    #[serde(default)]
+    pub taught: Taught,
 }
 
 fn yes() -> bool {
@@ -169,11 +294,11 @@ pub const NOTABLE: u32 = 2;
 
 impl Profile {
     /// The profile for `progress`, with the learner's preference.
-    pub fn build(progress: &Progress, pack: &Pack, shapes_before_phrases: bool) -> Self {
+    pub fn build(progress: &Progress, table: &Table, shapes_before_phrases: bool) -> Self {
         let known_rows = rows::sequence()
             .iter()
             .filter(|name| {
-                let mut kana = pack.kana().filter(|k| rows::in_row(name, k)).peekable();
+                let mut kana = table.kana().filter(|k| rows::in_row(name, k)).peekable();
                 kana.peek().is_some() && kana.all(|k| progress.started(&k.char))
             })
             .map(|name| (*name).to_owned())
@@ -192,7 +317,14 @@ impl Profile {
             known_rows,
             shapes_before_phrases,
             confusions,
+            taught: Taught::default(),
         }
+    }
+
+    /// The profile with what the deck holds counted in.
+    pub fn with_taught(mut self, taught: Taught) -> Self {
+        self.taught = taught;
+        self
     }
 
     /// The saved preference at `path`; shapes first when there is no file or it is unreadable.
@@ -203,16 +335,9 @@ impl Profile {
             .is_none_or(|profile| profile.shapes_before_phrases)
     }
 
-    /// Write the profile (temp file, then rename).
+    /// Write the profile.
     pub fn save(&self, path: &Path) {
-        let mut temp = path.as_os_str().to_owned();
-        temp.push(".tmp");
-        let temp = PathBuf::from(temp);
-        let result = serde_json::to_vec_pretty(self)
-            .map_err(std::io::Error::from)
-            .and_then(|bytes| fs::write(&temp, bytes))
-            .and_then(|()| fs::rename(&temp, path));
-        if let Err(error) = result {
+        if let Err(error) = store::save(path, self) {
             tracing::warn!(%error, "could not save the Japanese learner profile");
         }
     }
@@ -249,6 +374,7 @@ impl Profile {
         if !mixed.is_empty() {
             parts.push(format!("mixes up {}", mixed.join(", ")));
         }
+        parts.extend(self.taught.parts());
         format!("Learner: {}.", parts.join("; "))
     }
 }
@@ -318,7 +444,7 @@ mod tests {
 
     #[test]
     fn the_profile_lists_whole_rows_and_a_short_line() {
-        let pack = crate::content::pack();
+        let table = crate::kana::table();
         let mut progress = Progress::default();
         start(
             &mut progress,
@@ -330,14 +456,14 @@ mod tests {
             progress.confuse("だ", "た");
         }
         progress.confuse("す", "そ");
-        let profile = Profile::build(&progress, pack, true);
+        let profile = Profile::build(&progress, table, true);
         assert_eq!(profile.known_rows, ["vowels", "k", "s", "t", "n"]);
         assert_eq!(
             profile.line(),
             "Learner: knows rows vowels\u{2013}n; shapes before phrases; mixes up だ/た."
         );
         assert_eq!(profile.confusions[0].count, 3);
-        let line = Profile::build(&Progress::default(), pack, false).line();
+        let line = Profile::build(&Progress::default(), table, false).line();
         assert_eq!(line, "Learner: no kana rows known yet.");
         assert_eq!(
             compress(&["vowels".into(), "m".into(), "t".into()]),
@@ -350,7 +476,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
         assert!(Profile::load_preference(&path));
-        let profile = Profile::build(&Progress::default(), crate::content::pack(), false);
+        let profile = Profile::build(&Progress::default(), crate::kana::table(), false);
         profile.save(&path);
         assert!(!Profile::load_preference(&path));
         std::fs::write(&path, "not json").unwrap();
@@ -375,11 +501,11 @@ mod tests {
 
     #[test]
     fn the_profile_names_katakana_rows_apart_from_hiragana_rows() {
-        let pack = crate::content::pack();
+        let table = crate::kana::table();
         let mut progress = Progress::default();
         start(&mut progress, "あいうえお");
         start(&mut progress, "アイウエオカキクケコサシスセソ");
-        let profile = Profile::build(&progress, pack, true);
+        let profile = Profile::build(&progress, table, true);
         assert_eq!(
             profile.known_rows,
             ["vowels", "kata-vowels", "kata-k", "kata-s"]
@@ -391,12 +517,12 @@ mod tests {
         let mut only = Progress::default();
         start(&mut only, "アイウエオ");
         assert_eq!(
-            Profile::build(&only, pack, false).line(),
+            Profile::build(&only, table, false).line(),
             "Learner: knows katakana rows vowels."
         );
         // The known kana of the learner include katakana.
-        assert!(KnownKana::from_progress(&progress, pack).contains("ソ"));
-        assert!(!KnownKana::from_progress(&progress, pack).contains("そ"));
+        assert!(KnownKana::from_progress(&progress, table).contains("ソ"));
+        assert!(!KnownKana::from_progress(&progress, table).contains("そ"));
         // An old profile file (no katakana rows) is read as it was.
         let old: Profile = serde_json::from_str(r#"{"known_rows":["vowels","k"]}"#).unwrap();
         assert_eq!(

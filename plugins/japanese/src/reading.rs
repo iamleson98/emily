@@ -1,15 +1,14 @@
 //! What a card shows for a Japanese text: its reading in hiragana, romaji and pitch accent.
 //!
 //! With VOICEVOX installed, the reading and the accent come from its Open JTalk dictionary
-//! ([`VoicevoxAnalyzer`]). Without it (not installed, or it fails to load) the tutor falls back
-//! to the content pack's reading, or to the text itself, and shows no pitch. Reading never
-//! fails: a missing voice must not stop a lesson.
+//! ([`VoicevoxAnalyzer`]). Without it (not installed, or it fails to load) the tutor shows the
+//! text itself (turned into hiragana when it is kana) and no pitch. Reading never fails: a
+//! missing voice must not stop a lesson.
 
 use std::path::PathBuf;
 
 use emily_tts::voicevox::{self, VoiceStyle};
 
-use crate::content::Pack;
 use crate::romaji;
 
 /// One accent phrase as the analyzer reports it.
@@ -156,36 +155,15 @@ pub fn tones(count: usize, accent: usize) -> Vec<bool> {
 }
 
 /// The expected high/low pattern of a word whose reading `kana` has several moras and is ONE
-/// accent phrase of the same length in `analyzer`'s reading of `text`. `None` when the pitch
-/// cannot be told (no analyzer, several phrases, a different mora count): then none is checked.
-pub fn word_tones(analyzer: &dyn Analyzer, text: &str, kana: &str) -> Option<Vec<bool>> {
-    let analysis = analyzer.analyze(text).ok()?;
+/// accent phrase of the same length in `analysis`. `None` when the pitch cannot be told (several
+/// phrases, a different mora count): then none is checked.
+pub fn tones_for(analysis: &Analysis, kana: &str) -> Option<Vec<bool>> {
     let [phrase] = analysis.phrases.as_slice() else {
         return None;
     };
     let chars = crate::score::ctc::to_hiragana(kana);
     let count = crate::score::ctc::moras(&chars).len();
     (count >= 2 && phrase.moras.len() == count).then(|| tones(count, phrase.accent))
-}
-
-/// The kana to speak for `text` when the voice would read it another way than the pack's `kana`
-/// (日本 as にっぽん, the pack says にほん): the scorer grades `kana`, so the learner must hear
-/// it. `None` when the voice reads it the same way, when `text` is kana already, or when the
-/// voice cannot say.
-pub fn spoken_kana(analyzer: &dyn Analyzer, text: &str, kana: &str) -> Option<String> {
-    if romaji::is_kana(text) {
-        return None;
-    }
-    let analysis = analyzer.analyze(text).ok()?;
-    let voiced: String = analysis
-        .phrases
-        .iter()
-        .flat_map(|p| p.moras.iter())
-        .map(|m| romaji::hiragana(m))
-        .collect();
-    // A long vowel written ー or with its vowel (おう, おお) is one sound.
-    let sound = |s: &str| romaji::to_romaji(s).replace("ou", "oo").replace("ei", "ee");
-    (!voiced.is_empty() && sound(&voiced) != sound(kana)).then(|| kana.to_owned())
 }
 
 /// The romaji of each mora of a phrase (kana in hiragana). A small `っ` shows the consonant it
@@ -221,17 +199,16 @@ fn mora_romaji(kana: &[String]) -> Vec<String> {
     out
 }
 
-/// The reading of `text`: from `analyzer` when there is one and it works, else from the pack,
-/// else the text itself.
-pub fn read(text: &str, analyzer: Option<&dyn Analyzer>, pack: &Pack) -> Reading {
+/// The reading of `text`: from `analyzer` when there is one and it works, else the text itself.
+pub fn read(text: &str, analyzer: Option<&dyn Analyzer>) -> Reading {
     if let Some(analyzer) = analyzer {
         match analyzer.analyze(text) {
             Ok(analysis) if !analysis.phrases.is_empty() => return from_analysis(analysis),
             Ok(_) => {}
-            Err(error) => tracing::debug!(%error, "no VOICEVOX reading; using the pack"),
+            Err(error) => tracing::debug!(%error, "no VOICEVOX reading; using the text"),
         }
     }
-    fallback(text, pack)
+    fallback(text)
 }
 
 fn from_analysis(analysis: Analysis) -> Reading {
@@ -259,20 +236,13 @@ fn from_analysis(analysis: Analysis) -> Reading {
     }
 }
 
-/// No voice: the pack's reading for a pack word, else the text.
-fn fallback(text: &str, pack: &Pack) -> Reading {
+/// No voice: the text as its own reading when it is kana, else the text.
+fn fallback(text: &str) -> Reading {
     let text = text.trim();
-    let (kana, romaji) = match pack.find(text) {
-        Some(v) => {
-            let romaji = if v.romaji.is_empty() {
-                romaji::to_romaji(&v.reading)
-            } else {
-                v.romaji.clone()
-            };
-            (v.reading.clone(), Some(romaji))
-        }
-        None if romaji::is_kana(text) => (romaji::hiragana(text), Some(romaji::to_romaji(text))),
-        None => (text.to_owned(), None),
+    let (kana, romaji) = if romaji::is_kana(text) {
+        (romaji::hiragana(text), Some(romaji::to_romaji(text)))
+    } else {
+        (text.to_owned(), None)
     };
     Reading {
         kana,
@@ -306,6 +276,11 @@ pub(crate) mod fake {
                 "花" => vec![phrase(&["ハ", "ナ"], 2)],
                 "名前" => vec![phrase(&["ナ", "マ", "エ"], 3)],
                 "日本" => vec![phrase(&["ニ", "ッ", "ポ", "ン"], 2)],
+                "食べる" => vec![phrase(&["タ", "ベ", "ル"], 2)],
+                "食事" => vec![phrase(&["ショ", "ク", "ジ"], 1)],
+                "食う" => vec![phrase(&["ク", "ウ"], 1)],
+                "飲む" => vec![phrase(&["ノ", "ム"], 1)],
+                "肉" => vec![phrase(&["ニ", "ク"], 2)],
                 "先生" => vec![phrase(&["セ", "ン", "セ", "ー"], 3)],
                 "切手" => vec![phrase(&["キ", "ッ", "テ"], 1)],
                 "コーヒー" => vec![phrase(&["コ", "ー", "ヒ", "ー"], 3)],
@@ -327,7 +302,6 @@ pub(crate) mod fake {
 mod tests {
     use super::fake::Fake;
     use super::*;
-    use crate::content::pack;
 
     #[test]
     fn tones_follow_the_downstep() {
@@ -345,41 +319,24 @@ mod tests {
         assert!(tones(0, 0).is_empty());
     }
 
-    #[test]
-    fn word_tones_need_one_phrase_of_the_same_length() {
-        assert_eq!(word_tones(&Fake, "雨", "あめ"), Some(vec![true, false]));
-        assert_eq!(word_tones(&Fake, "橋", "はし"), Some(vec![false, true]));
-        assert_eq!(
-            word_tones(&Fake, "名前", "なまえ"),
-            Some(vec![false, true, true])
-        );
-        // another mora count, two phrases, one mora, an unknown word
-        assert_eq!(word_tones(&Fake, "雨", "あめあめ"), None);
-        assert_eq!(
-            word_tones(&Fake, "おはようございます", "おはようございます"),
-            None
-        );
-        assert_eq!(word_tones(&Fake, "謎", "なぞ"), None);
+    fn tones_of(text: &str, kana: &str) -> Option<Vec<bool>> {
+        tones_for(&Fake.analyze(text).ok()?, kana)
     }
 
     #[test]
-    fn the_voice_is_told_the_pack_reading_only_when_it_would_read_the_word_another_way() {
-        // The voice reads 日本 as にっぽん; the scorer grades にほん.
-        assert_eq!(
-            spoken_kana(&Fake, "日本", "にほん").as_deref(),
-            Some("にほん")
-        );
-        // Same sound, written another way (せんせい / せんせー): nothing to change.
-        assert_eq!(spoken_kana(&Fake, "先生", "せんせい"), None);
-        assert_eq!(spoken_kana(&Fake, "雨", "あめ"), None);
-        // Kana, and words the voice cannot read, are left alone.
-        assert_eq!(spoken_kana(&Fake, "あめ", "あめ"), None);
-        assert_eq!(spoken_kana(&Fake, "謎", "なぞ"), None);
+    fn word_tones_need_one_phrase_of_the_same_length() {
+        assert_eq!(tones_of("雨", "あめ"), Some(vec![true, false]));
+        assert_eq!(tones_of("橋", "はし"), Some(vec![false, true]));
+        assert_eq!(tones_of("名前", "なまえ"), Some(vec![false, true, true]));
+        // another mora count, two phrases, an unknown word
+        assert_eq!(tones_of("雨", "あめあめ"), None);
+        assert_eq!(tones_of("おはようございます", "おはようございます"), None);
+        assert_eq!(tones_of("謎", "なぞ"), None);
     }
 
     #[test]
     fn a_word_gets_its_reading_romaji_and_pitch() {
-        let r = read("雨", Some(&Fake), pack());
+        let r = read("雨", Some(&Fake));
         assert_eq!(r.kana, "あめ");
         assert_eq!(r.romaji.as_deref(), Some("ame"));
         assert_eq!(r.pitch().as_deref(), Some("high-low (A-me)"));
@@ -391,26 +348,26 @@ mod tests {
     #[test]
     fn heiban_and_nakadaka_words() {
         assert_eq!(
-            read("箸", Some(&Fake), pack()).pitch().as_deref(),
+            read("箸", Some(&Fake)).pitch().as_deref(),
             Some("high-low (HA-shi)")
         );
         assert_eq!(
-            read("橋", Some(&Fake), pack()).pitch().as_deref(),
+            read("橋", Some(&Fake)).pitch().as_deref(),
             Some("low-high (ha-SHI)")
         );
         assert_eq!(
-            read("名前", Some(&Fake), pack()).pitch().as_deref(),
+            read("名前", Some(&Fake)).pitch().as_deref(),
             Some("low-high (na-MAE)")
         );
     }
 
     #[test]
     fn small_tsu_and_long_marks_join_into_the_romaji() {
-        let r = read("切手", Some(&Fake), pack());
+        let r = read("切手", Some(&Fake));
         assert_eq!(r.kana, "きって");
         assert_eq!(r.romaji.as_deref(), Some("kitte"));
         assert_eq!(r.pitch().as_deref(), Some("high-low (KI-tte)"));
-        let coffee = read("コーヒー", Some(&Fake), pack());
+        let coffee = read("コーヒー", Some(&Fake));
         assert_eq!(coffee.kana, "こーひー");
         assert_eq!(coffee.romaji.as_deref(), Some("koohii"));
         assert_eq!(coffee.pitch().as_deref(), Some("low-high-low (ko-OHI-i)"));
@@ -418,7 +375,7 @@ mod tests {
 
     #[test]
     fn several_phrases_are_described_one_after_the_other() {
-        let r = read("おはようございます", Some(&Fake), pack());
+        let r = read("おはようございます", Some(&Fake));
         assert_eq!(r.phrases.len(), 2);
         assert_eq!(
             r.pitch().as_deref(),
@@ -428,31 +385,24 @@ mod tests {
     }
 
     #[test]
-    fn without_a_working_analyzer_the_pack_reading_is_used() {
-        let r = read("ありがとう", Some(&Fake), pack());
+    fn without_a_working_analyzer_kana_are_their_own_reading() {
+        let r = read("ありがとう", Some(&Fake));
         assert_eq!(r.kana, "ありがとう");
         assert_eq!(r.romaji.as_deref(), Some("arigatou"));
         assert!(!r.has_pitch());
         assert_eq!(r.pitch(), None);
         assert_eq!(r.credit, None);
-        let none = read("またあした", None, pack());
+        let none = read("またあした", None);
         assert_eq!(none.kana, "またあした");
-        assert_eq!(none.romaji.as_deref(), Some("mata ashita"));
-    }
-
-    #[test]
-    fn a_pack_word_with_kanji_shows_its_reading() {
-        let r = read("また明日", None, pack());
-        assert_eq!(r.kana, "またあした");
-        assert_eq!(r.romaji.as_deref(), Some("mata ashita"));
+        assert_eq!(none.romaji.as_deref(), Some("mataashita"));
     }
 
     #[test]
     fn unknown_text_is_shown_as_it_is_and_never_fails() {
-        let kanji = read("謎の言葉", None, pack());
+        let kanji = read("謎の言葉", None);
         assert_eq!(kanji.kana, "謎の言葉");
         assert_eq!(kanji.romaji, None);
-        let katakana = read("パパパ", None, pack());
+        let katakana = read("パパパ", None);
         assert_eq!(katakana.kana, "ぱぱぱ");
         assert_eq!(katakana.romaji.as_deref(), Some("papapa"));
     }

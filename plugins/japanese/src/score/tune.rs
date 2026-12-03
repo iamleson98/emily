@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ctc;
 use crate::romaji;
+use crate::store;
 
 /// The file format.
 const VERSION: u32 = 1;
@@ -164,31 +165,16 @@ fn push_kept(list: &mut Vec<f64>, gain: f64) {
 }
 
 impl Tuning {
-    /// Load `path`. A missing file is no tuning; one that does not parse is kept as
-    /// `<path>.bak` and tuning starts empty, so a bad file never blocks practice.
+    /// Load `path` (see [`store::load`]): a bad file is kept as `<path>.bak` and tuning starts
+    /// empty.
     pub fn load(path: &Path) -> Self {
-        let mut tuning = match fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
-                tracing::warn!(%error, "tuning file is corrupt; starting without tuning");
-                let mut backup = path.as_os_str().to_owned();
-                backup.push(".bak");
-                if let Err(error) = fs::rename(path, PathBuf::from(backup)) {
-                    tracing::warn!(%error, "could not keep a backup of the corrupt tuning file");
-                }
-                Self::default()
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
-            Err(error) => {
-                tracing::warn!(%error, "cannot read the tuning file");
-                Self::default()
-            }
-        };
+        let mut tuning: Self = store::load(path, "tuning");
         tuning.path = Some(path.to_owned());
         tuning
     }
 
-    /// Write the file (temp file, then rename); a tuning with nothing in it removes the file.
-    /// A tuning with no path (tests) saves nothing.
+    /// Write the file; a tuning with nothing in it removes the file. A tuning with no path
+    /// (tests) saves nothing.
     pub fn save(&self) -> io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -199,11 +185,7 @@ impl Tuning {
                 _ => Ok(()),
             };
         }
-        let mut temp = path.as_os_str().to_owned();
-        temp.push(".tmp");
-        let temp = PathBuf::from(temp);
-        fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(&temp, path)
+        store::save(path, self)
     }
 
     /// Nothing is tuned.

@@ -1,6 +1,6 @@
 [package]
 name = "emily-japanese"
-description = "Emily plugin: a Japanese tutor (words, kana, pitch accent) for complete beginners"
+description = "Emily plugin: a Japanese tutor (kana, words, kanji, pitch accent) for complete beginners"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

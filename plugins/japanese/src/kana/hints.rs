@@ -185,8 +185,8 @@ mod tests {
         assert!(shape("ツ").unwrap().contains("standing up"));
         assert!(shape("ミー").unwrap().contains("twice as long"));
         assert_eq!(shape("キョ"), None);
-        let pack = crate::content::pack();
-        let missing: Vec<&str> = pack
+        let table = crate::kana::table();
+        let missing: Vec<&str> = table
             .kana()
             .map(|k| k.char.as_str())
             .filter(|k| k.chars().count() == 1 && shape(k).is_none())

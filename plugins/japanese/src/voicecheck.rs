@@ -9,7 +9,7 @@
 
 use emily_plugin::{Card, Glyph, Tone};
 
-use crate::drill::Drill;
+use crate::engine::Drill;
 use crate::romaji;
 use crate::score::{Check, Tuning};
 
@@ -48,7 +48,7 @@ pub const NOTHING_LINE: &str = "I couldn't hear any of that, so nothing changed.
 /// Said after "reset my voice tuning".
 pub const RESET_LINE: &str = "Done, I've forgotten your voice tuning.";
 
-/// The whole sentences the voice check says again and again (see [`crate::drill::FIXED_LINES`]).
+/// The whole sentences the voice check says again and again (see [`crate::engine::FIXED_LINES`]).
 pub const FIXED_LINES: &[&str] = &[
     START_LINE,
     GOT_IT,

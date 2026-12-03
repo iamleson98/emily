@@ -7,12 +7,20 @@ use std::path::Path;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use crate::drill::Drill;
+use crate::engine::Drill;
 use crate::session::Focus;
+use crate::store;
+
+/// The layout of the saved drill now.
+pub const VERSION: u32 = 2;
 
 /// A drill with what it was about and the day it was saved.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Saved {
+    /// The layout of the file: a drill saved by another one is dropped (it costs at most a
+    /// resume the same day).
+    #[serde(default)]
+    pub version: u32,
     /// The drill as it stood.
     pub drill: Drill,
     /// What the practice was about.
@@ -27,8 +35,12 @@ impl Saved {
     /// Read the saved drill at `path`. A missing or unreadable file is no saved drill.
     pub fn load(path: &Path) -> Option<Self> {
         let text = fs::read_to_string(path).ok()?;
-        match serde_json::from_str(&text) {
-            Ok(saved) => Some(saved),
+        match serde_json::from_str::<Self>(&text) {
+            Ok(saved) if saved.version == VERSION => Some(saved),
+            Ok(_) => {
+                tracing::info!("the saved drill is from an older tutor: dropped");
+                None
+            }
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "the saved drill is unreadable");
                 None
@@ -36,16 +48,9 @@ impl Saved {
         }
     }
 
-    /// Write it to `path` (temp file, then rename).
+    /// Write it to `path`.
     pub fn store(&self, path: &Path) {
-        let mut temp = path.as_os_str().to_owned();
-        temp.push(".tmp");
-        let temp = std::path::PathBuf::from(temp);
-        let result = serde_json::to_vec(self)
-            .map_err(std::io::Error::from)
-            .and_then(|bytes| fs::write(&temp, bytes))
-            .and_then(|()| fs::rename(&temp, path));
-        if let Err(error) = result {
+        if let Err(error) = store::write(path, &serde_json::to_vec(self).unwrap_or_default()) {
             tracing::warn!(%error, "could not save the Japanese drill");
         }
     }
