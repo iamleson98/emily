@@ -1497,6 +1497,12 @@ impl Machine {
                         tracing::info!("no more speech; answering what was heard");
                         out.push(Action::CancelCapture);
                         self.answer_held(out);
+                    } else if self.barge_listening {
+                        // Something cut Emily off but nobody went on talking: a false barge-in,
+                        // not the end of the conversation. Keep listening for a follow-up.
+                        tracing::info!("no speech after a barge-in; still listening");
+                        out.push(Action::CancelCapture);
+                        self.false_barge_in(out);
                     } else {
                         tracing::info!(
                             from_barge_in = self.barge_listening,
@@ -5029,6 +5035,19 @@ mod tests {
         assert_eq!(s.m.phase, Phase::Idle, "{a:?}");
         assert!(!speaks(&a));
         assert!(a.contains(&Action::Cue(Cue::Cancelled)));
+    }
+
+    #[test]
+    fn silence_after_a_barge_in_keeps_the_conversation_going() {
+        let mut s = Sim::siri(AssistantMode::Wake);
+        s.through_a_reply();
+        s.barge(2000);
+        let a = s.at(12_000, Event::NoSpeechTimeout);
+        assert_eq!(s.m.phase, Phase::FollowUp { opened: false }, "{a:?}");
+        assert!(a.contains(&Action::CancelCapture), "{a:?}");
+        assert!(!a.contains(&Action::Cue(Cue::Cancelled)), "{a:?}");
+        assert!(!s.m.barge_listening);
+        assert_eq!(s.m.false_barge_ins, 1);
     }
 
     #[test]
