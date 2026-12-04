@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -437,6 +438,7 @@ fn labels_stay_short() {
 
 #[test]
 fn the_working_folder_stays_inside_the_workspace() {
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (tmp, ws) = workspace("rc-cwd");
     let plan = plan_check("cargo test", Some("sub"), &ws).unwrap();
     assert!(plan.cwd.ends_with("sub"));

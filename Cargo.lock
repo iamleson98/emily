@@ -2376,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "emily"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "emily-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "calamine",
@@ -2460,7 +2460,7 @@ dependencies = [
 
 [[package]]
 name = "emily-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "coreaudio-rs",
  "cpal",
@@ -2476,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "emily-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "keyring",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "emily-japanese"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2514,7 +2514,7 @@ dependencies = [
 
 [[package]]
 name = "emily-llm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "emily-core",
@@ -2531,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "emily-memory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -2553,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "emily-pdf-helper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2 0.6.2",
  "libc",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "emily-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "emily-agent",
  "futures",
@@ -2576,7 +2576,7 @@ dependencies = [
 
 [[package]]
 name = "emily-stt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "emily-core",
  "futures",
@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "emily-tts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bzip2 0.6.1",
  "emily-core",
@@ -2614,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "emily-voiceid"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "emily-audio",
@@ -2634,7 +2634,7 @@ dependencies = [
 
 [[package]]
 name = "emily-wake"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bzip2 0.6.1",
  "emily-audio",
