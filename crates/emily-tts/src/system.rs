@@ -191,12 +191,13 @@ impl SystemTts {
 
 /// The Windows speech script. It has no double quotes (so the command-line quoting cannot
 /// change it) and takes everything from environment variables: the text is read from a file,
-/// never put into the script.
+/// never put into the script. A voice that is not installed leaves the default
+/// voice speaking rather than failing.
 #[cfg(windows)]
 const SAPI_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
 Add-Type -AssemblyName System.Speech; \
 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-if ($env:EMILY_TTS_VOICE) { $s.SelectVoice($env:EMILY_TTS_VOICE) }; \
+if ($env:EMILY_TTS_VOICE) { try { $s.SelectVoice($env:EMILY_TTS_VOICE) } catch { } }; \
 $s.Rate = [int]$env:EMILY_TTS_RATE; \
 $f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(22050, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); \
 $s.SetOutputToWaveFile($env:EMILY_TTS_OUT, $f); \

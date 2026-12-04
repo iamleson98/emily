@@ -77,29 +77,29 @@ mod tests {
         v.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    /// An absolute path on this system (a drive letter on Windows).
+    const OUT: &str = if cfg!(windows) {
+        "C:/t/out.pdf"
+    } else {
+        "/t/out.pdf"
+    };
+
     #[test]
     fn a_good_command_line() {
         let j = parse(&a(&[
-            "in.html",
-            "/t/out.pdf",
-            "595",
-            "842",
-            "56.7",
-            "56.7",
-            "56.7",
-            "56.7",
+            "in.html", OUT, "595", "842", "56.7", "56.7", "56.7", "56.7",
         ]))
         .unwrap();
         assert_eq!(j.width, 595.0);
         assert_eq!(j.left, 56.7);
-        assert_eq!(j.output, PathBuf::from("/t/out.pdf"));
+        assert_eq!(j.output, PathBuf::from(OUT));
     }
 
     #[test]
     fn bad_command_lines_are_refused() {
         assert!(parse(&a(&["in.html"])).unwrap_err().contains("usage"));
         let bad =
-            |w: &str, t: &str| parse(&a(&["i", "/o", w, "842", t, "0", "0", "0"])).unwrap_err();
+            |w: &str, t: &str| parse(&a(&["i", OUT, w, "842", t, "0", "0", "0"])).unwrap_err();
         assert!(
             parse(&a(&["i", "out.pdf", "595", "842", "0", "0", "0", "0"]))
                 .unwrap_err()
@@ -110,7 +110,7 @@ mod tests {
         assert!(bad("10", "0").contains("72 to 14400"));
         assert!(bad("595", "-1").contains("negative"));
         assert!(
-            parse(&a(&["i", "/o", "595", "842", "0", "300", "0", "300"]))
+            parse(&a(&["i", OUT, "595", "842", "0", "300", "0", "300"]))
                 .unwrap_err()
                 .contains("no room")
         );

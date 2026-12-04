@@ -178,10 +178,15 @@ fn walk_and_search(
         {
             continue;
         }
-        let rel_text = rel.to_string_lossy();
+        // Always `/`, as the globs are written, whatever the platform.
+        let rel_text = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
         let Some(re) = regex else {
             if rows.len() < MAX_LISTED {
-                rows.push(rel_text.into_owned());
+                rows.push(rel_text);
             } else {
                 more += 1;
             }

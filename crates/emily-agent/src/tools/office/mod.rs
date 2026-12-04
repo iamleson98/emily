@@ -580,7 +580,11 @@ mod conversation_tests {
         assert!(e.contains("already exists"), "{e}");
         // Off limits stays off limits, and so does leaving the folder with `..`.
         for bad in [
-            "~/Library/x.docx",
+            if cfg!(windows) {
+                "~/AppData/x.docx"
+            } else {
+                "~/Library/x.docx"
+            },
             "~/.ssh/x.docx",
             "../x.docx",
             "/tmp/x.docx",

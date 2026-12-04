@@ -271,7 +271,10 @@ impl Disk {
     /// Mark this voice's folder as used now (its `.used` file), creating it if needed.
     fn touch(&self) {
         if std::fs::create_dir_all(&self.dir).is_ok() {
-            let _ = std::fs::write(self.dir.join(USED_MARK), b"");
+            // Set the time explicitly: rewriting an already empty file leaves its time alone on
+            // Windows.
+            let _ = std::fs::File::create(self.dir.join(USED_MARK))
+                .and_then(|mark| mark.set_modified(SystemTime::now()));
         }
     }
 

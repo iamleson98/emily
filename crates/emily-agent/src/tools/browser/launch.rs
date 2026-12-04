@@ -287,9 +287,11 @@ mod tests {
 
     #[test]
     fn the_profile_must_be_in_emilys_data_folder_or_a_temp_folder() {
-        let data = Path::new("/Users/u/Library/Application Support/emily");
-        let temp = Path::new("/var/folders/x/T");
-        let ok = |p: &str| check_profile_dir(Path::new(p), Some(data), temp).is_ok();
+        // A path with no drive is not absolute on Windows.
+        let abs = |p: &str| PathBuf::from(format!("{}{p}", if cfg!(windows) { "C:" } else { "" }));
+        let data = abs("/Users/u/Library/Application Support/emily");
+        let temp = abs("/var/folders/x/T");
+        let ok = |p: &str| check_profile_dir(&abs(p), Some(&data), &temp).is_ok();
         assert!(ok(
             "/Users/u/Library/Application Support/emily/browser-profile"
         ));
@@ -304,15 +306,10 @@ mod tests {
         ));
         assert!(!ok("/Users/u/Library/Application Support/emily"));
         assert!(!ok("/Users/u/Library/Application Support/emily-evil/x"));
-        assert!(!ok("relative/profile"));
-        assert!(check_profile_dir(Path::new("/tmp/x/y"), None, Path::new("/tmp/x")).is_ok());
+        assert!(check_profile_dir(Path::new("relative/profile"), Some(&data), &temp).is_err());
+        assert!(check_profile_dir(&abs("/tmp/x/y"), None, &abs("/tmp/x")).is_ok());
         assert!(
-            check_profile_dir(
-                Path::new("/home/u/.config/google-chrome"),
-                None,
-                Path::new("/tmp")
-            )
-            .is_err()
+            check_profile_dir(&abs("/home/u/.config/google-chrome"), None, &abs("/tmp")).is_err()
         );
     }
 

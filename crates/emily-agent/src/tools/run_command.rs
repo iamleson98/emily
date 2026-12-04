@@ -571,13 +571,13 @@ fn computer() -> &'static str {
 /// The tool description for this platform.
 fn description() -> String {
     if cfg!(windows) {
-        "Run a PowerShell command on the user's Windows PC (Windows PowerShell) and get its \
-         output. Read-only commands (listing, reading, searching, git status and the like) run \
-         at once; any other is staged (Emily asks the user herself, so do not ask or repeat \
-         the call). Dangerous commands (disk formatting, power control, switching Defender or \
-         the firewall off, deleting system or profile folders, running downloaded scripts, \
-         encoded commands) are always refused. For CPU, memory, disk or battery use \
-         system_status. Commands stop after 60 seconds."
+        "Run a PowerShell command on the user's Windows PC and get its output. Read-only \
+         commands (listing, reading, searching, git status etc.) run at once; any other is \
+         staged (Emily asks the user herself, so do not ask or repeat the call). Dangerous \
+         commands (disk formatting, power control, disabling Defender or the firewall, \
+         deleting system or user folders, running downloaded scripts, encoded commands) are \
+         always refused. For CPU, memory, disk or battery use \
+         system_status. Stops after 60 s."
             .into()
     } else {
         "Run a shell command on the user's Mac (zsh) and get its output. Read-only commands \
@@ -593,7 +593,7 @@ fn description() -> String {
 /// The description of the `command` argument.
 fn command_description() -> &'static str {
     if cfg!(windows) {
-        "The exact PowerShell command line."
+        "The exact command line."
     } else {
         "The exact shell command line."
     }

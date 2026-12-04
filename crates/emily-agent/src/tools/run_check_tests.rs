@@ -252,7 +252,7 @@ fn allowed_commands_become_plans() {
     let plan = plan_check("npx vitest run", None, &ws).unwrap();
     assert_eq!(plan.label, "npx vitest");
     assert!(
-        plan.program.ends_with("node_modules/.bin/vitest"),
+        Path::new(&plan.program).ends_with("node_modules/.bin/vitest"),
         "{}",
         plan.program
     );
@@ -415,9 +415,17 @@ fn a_virtualenv_is_preferred() {
         std::fs::write(ws.join(".venv/bin").join(f), "").unwrap();
     }
     let py = plan_check("python3 main.py", None, &ws).unwrap();
-    assert!(py.program.ends_with(".venv/bin/python3"), "{}", py.program);
+    assert!(
+        Path::new(&py.program).ends_with(".venv/bin/python3"),
+        "{}",
+        py.program
+    );
     let pt = plan_check("pytest -q", None, &ws).unwrap();
-    assert!(pt.program.ends_with(".venv/bin/pytest"), "{}", pt.program);
+    assert!(
+        Path::new(&pt.program).ends_with(".venv/bin/pytest"),
+        "{}",
+        pt.program
+    );
     // No venv: the bare name.
     let (_t, other) = workspace("rc-novenv");
     assert_eq!(
@@ -652,6 +660,8 @@ fn the_sandbox_profile_starts_from_deny_default() {
     }
 }
 
+// The profile text is for `sandbox-exec`: these two check macOS paths.
+#[cfg(target_os = "macos")]
 #[test]
 fn the_sandbox_profile_limits_reading_to_the_system_and_the_toolchains() {
     let p = sandbox_profile(&paths());
@@ -714,6 +724,7 @@ fn the_sandbox_profile_limits_reading_to_the_system_and_the_toolchains() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn the_sandbox_profile_limits_writing_and_protects_git() {
     let p = sandbox_profile(&paths());
