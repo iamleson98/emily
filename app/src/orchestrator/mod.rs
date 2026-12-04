@@ -4506,7 +4506,7 @@ mod tests {
             .expect("the turn winds down")
             .expect("no panic");
 
-        assert_eq!(last_reply(&agent).await, "One. [interrupted]");
+        assert_eq!(last_reply(&agent).await, "One.");
     }
 
     /// Counts the samples of every turn it is let hear.

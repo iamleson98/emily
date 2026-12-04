@@ -456,6 +456,10 @@ static UNCLOSED_FENCE: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)```.*$"));
 static SPECIAL_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?s)</?\s*[｜|]+\s*DSML[^<>]*>|</?\s*[｜|][^<>｜|]*[｜|][^<>]*>"));
 static DSML_TAIL: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)<\s*[｜|]+\s*DSML.*$"));
+/// Bracketed notes the model may copy from the history (`[interrupted]`, `[The user cut off
+/// your last reply; …]`): never words to say.
+static HISTORY_NOTE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\[\s*(?:interrupted|the user cut off[^\]]*)\s*\]"));
 static IMAGE: LazyLock<Regex> = LazyLock::new(|| re(r"!\[([^\]]*)\]\([^)]*\)"));
 static LINK: LazyLock<Regex> = LazyLock::new(|| re(r"\[([^\]]+)\]\([^)]*\)"));
 static REF_LINK: LazyLock<Regex> = LazyLock::new(|| re(r"\[([^\]]+)\]\[[^\]]*\]"));
@@ -544,6 +548,7 @@ pub const SCREEN_ONLY: char = '\u{2063}';
 pub fn sanitize_for_speech(text: &str) -> String {
     let text = DSML_TAIL.replace_all(text, "");
     let text = SPECIAL_TOKEN.replace_all(&text, "");
+    let text = HISTORY_NOTE.replace_all(&text, "");
     let text = FENCED.replace_all(
         &text,
         |caps: &regex::Captures<'_>| {
@@ -592,6 +597,24 @@ pub fn sanitize_for_speech(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copied_history_note_is_never_spoken() {
+        assert_eq!(sanitize_for_speech("Good job. [interrupted]"), "Good job.");
+        assert_eq!(sanitize_for_speech("[Interrupted] Next one."), "Next one.");
+        assert_eq!(sanitize_for_speech("[interrupted]"), "");
+        assert_eq!(
+            sanitize_for_speech(
+                "[The user cut off your last reply; they heard only the part shown] Sure."
+            ),
+            "Sure."
+        );
+        // Other brackets are left alone.
+        assert_eq!(
+            sanitize_for_speech("Say [a] then [b]."),
+            "Say [a] then [b]."
+        );
+    }
 
     #[test]
     fn special_token_markup_is_never_spoken() {

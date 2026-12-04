@@ -30,8 +30,11 @@ use crate::tools::{
 const RELEVANT_MEMORY_LIMIT: usize = 3;
 /// Put in front of the user's message when their answer dropped a pending action.
 const PENDING_CANCELLED_NOTE: &str = "[The pending action was cancelled]";
-/// Marker appended to a reply that was cut off by the user.
-const INTERRUPTED: &str = "[interrupted]";
+/// Stands in for a reply the user cut off before any of it was heard.
+const CUT_OFF_REPLY: &str = "…";
+/// Put in front of the user's next message after they cut a reply off. A marker inside the
+/// reply itself was copied by the model into later replies, and then spoken.
+const CUT_OFF_NOTE: &str = "[The user cut off your last reply; they heard only the part shown]";
 
 /// Something that happened during a turn, for the UI and the speech pipeline.
 #[derive(Debug, Clone, PartialEq)]
@@ -941,7 +944,7 @@ async fn run_loop_counting(
                     role: Role::User,
                     content: cancelled,
                 });
-                history.push(Message::assistant_text(INTERRUPTED));
+                history.push(Message::assistant_text(CUT_OFF_REPLY));
                 return Ok(LoopEnd::Cancelled {
                     partial_text: String::new(),
                 });
@@ -952,12 +955,13 @@ async fn run_loop_counting(
     Err(AgentError::tool("the model loop ended unexpectedly"))
 }
 
+/// What is kept of a reply the user cut off: the part they heard (see [`CUT_OFF_NOTE`]).
 fn interrupted_text(partial: &str) -> String {
     let partial = partial.trim();
     if partial.is_empty() {
-        INTERRUPTED.to_owned()
+        CUT_OFF_REPLY.to_owned()
     } else {
-        format!("{partial} {INTERRUPTED}")
+        partial.to_owned()
     }
 }
 
@@ -1501,6 +1505,8 @@ pub struct Agent {
     exchange_start: Option<usize>,
     /// Extra per-turn notes from outside the agent (plugins), after the background-task note.
     turn_notes: Option<Arc<dyn TurnNotes>>,
+    /// The last reply was cut off by the user: the next user turn carries [`CUT_OFF_NOTE`].
+    cut_off: bool,
     /// Text of the turns [`Agent::trim`] dropped from `history` during this session, oldest
     /// first, so that [`Agent::end_session`] still hands them to memory consolidation. Capped at
     /// [`ARCHIVE_MAX_CHARS`].
@@ -1571,6 +1577,7 @@ impl Agent {
             private_ring: VecDeque::new(),
             exchange_start: None,
             turn_notes: None,
+            cut_off: false,
             archive: Vec::new(),
             shown_memory_ids: HashSet::new(),
             turn_memory_ids: Vec::new(),
@@ -1629,7 +1636,8 @@ impl Agent {
     }
 
     /// Record that the user cut the last spoken reply short: replace the text of the final
-    /// assistant reply with what was actually spoken (`spoken_prefix`) plus `" [interrupted]"`.
+    /// assistant reply with what was actually spoken (`spoken_prefix`); the next user turn says
+    /// it was cut off ([`CUT_OFF_NOTE`]).
     ///
     /// Does nothing unless the last message is an assistant reply with text and no tool calls.
     pub fn mark_interrupted(&mut self, spoken_prefix: &str) {
@@ -1649,6 +1657,7 @@ impl Agent {
             return;
         }
         let new_text = interrupted_text(spoken_prefix);
+        self.cut_off = true;
         let mut replaced = false;
         last.content.retain_mut(|p| match p {
             ContentPart::Text { text } if !replaced => {
@@ -1685,6 +1694,8 @@ impl Agent {
         if exchange.is_empty() || ran_tools {
             return false;
         }
+        // The reply taken back was not heard; a cut-off note it carried belongs to the next turn.
+        self.cut_off = exchange[0].text().starts_with(CUT_OFF_NOTE);
         self.history.truncate(start);
         self.forget_turn_memories();
         self.exchange_start = None;
@@ -1749,6 +1760,7 @@ impl Agent {
     /// Forget the conversation and rebuild the system prompt on the next turn.
     pub fn reset(&mut self) {
         self.history.clear();
+        self.cut_off = false;
         self.archive.clear();
         self.shown_memory_ids.clear();
         self.session = None;
@@ -1834,7 +1846,7 @@ impl Agent {
     /// Run one user turn through the model/tool loop, streaming events to `events`.
     ///
     /// Honors `cancel` promptly (drops the stream, aborts tools). History is updated either way;
-    /// a cancelled reply is stored with its partial text plus `" [interrupted]"`. If the model call
+    /// a cancelled reply is stored with its partial text, and the next turn says it was cut off. If the model call
     /// fails, the turn is rolled back out of the history and the error is returned.
     pub async fn run_turn(
         &mut self,
@@ -1912,6 +1924,9 @@ impl Agent {
         }
         if cancelled_note {
             wrapped = format!("{PENDING_CANCELLED_NOTE}\n{wrapped}");
+        }
+        if std::mem::take(&mut self.cut_off) {
+            wrapped = format!("{CUT_OFF_NOTE}\n{wrapped}");
         }
 
         let turn_start = self.history.len();
@@ -2057,6 +2072,7 @@ impl Agent {
                 Ok(TurnOutcome::Completed { text })
             }
             Ok(LoopEnd::Cancelled { partial_text }) => {
+                self.cut_off = true;
                 self.trim();
                 Ok(TurnOutcome::Cancelled { partial_text })
             }
@@ -3120,7 +3136,7 @@ mod tests {
         );
         let h = agent.history();
         assert_eq!(h.len(), 2);
-        assert_eq!(h[1].text(), "Hello wor [interrupted]");
+        assert_eq!(h[1].text(), "Hello wor");
         assert_valid(h);
 
         let (res, _) = run(&mut agent, "again").await;
@@ -3145,7 +3161,7 @@ mod tests {
             }
         );
         let h = agent.history();
-        assert_eq!(h[1].text(), "One sec. [interrupted]");
+        assert_eq!(h[1].text(), "One sec.");
         assert!(h.iter().all(|m| {
             !m.content
                 .iter()
@@ -3201,7 +3217,7 @@ mod tests {
         );
         let h = agent.history();
         assert_eq!(h.len(), 4);
-        assert_eq!(h[3].text(), "[interrupted]");
+        assert_eq!(h[3].text(), CUT_OFF_REPLY);
         let ContentPart::ToolResult { is_error, .. } = &h[2].content[0] else {
             panic!("tool result expected")
         };
@@ -3226,7 +3242,7 @@ mod tests {
                 partial_text: String::new()
             }
         );
-        assert_eq!(agent.history()[1].text(), "[interrupted]");
+        assert_eq!(agent.history()[1].text(), CUT_OFF_REPLY);
         assert_valid(agent.history());
     }
 
@@ -5638,13 +5654,41 @@ mod tests {
         let mut agent = agent_with(Config::default(), provider, echo_registry());
         run(&mut agent, "q").await.0.unwrap();
         agent.mark_interrupted("  A long  ");
-        assert_eq!(
-            agent.history().last().unwrap().text(),
-            "A long [interrupted]"
-        );
+        assert_eq!(agent.history().last().unwrap().text(), "A long");
         agent.mark_interrupted("");
-        assert_eq!(agent.history().last().unwrap().text(), "[interrupted]");
+        assert_eq!(agent.history().last().unwrap().text(), CUT_OFF_REPLY);
         assert_valid(agent.history());
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_reply_is_noted_in_the_next_turn_once_and_never_in_the_reply() {
+        let provider = ScriptedProvider::sequence(vec![
+            answer("A long answer that was cut."),
+            answer("Sure."),
+            answer("Okay."),
+        ]);
+        let mut agent = agent_with(Config::default(), provider.clone(), echo_registry());
+        run(&mut agent, "q").await.0.unwrap();
+        agent.mark_interrupted("A long");
+        run(&mut agent, "next").await.0.unwrap();
+        run(&mut agent, "again").await.0.unwrap();
+        let users: Vec<String> = provider.requests()[2]
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(Message::text)
+            .collect();
+        let noted: Vec<&String> = users.iter().filter(|t| t.contains(CUT_OFF_NOTE)).collect();
+        assert_eq!(noted.len(), 1, "{users:?}");
+        assert!(noted[0].contains("next"), "{users:?}");
+        assert!(
+            provider.requests()[2]
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::Assistant)
+                .all(|m| !m.text().contains('[')),
+            "no marker inside a reply"
+        );
     }
 
     #[tokio::test]
@@ -5735,7 +5779,7 @@ mod tests {
         let m = agent.history().last().unwrap();
         assert_eq!(m.content.len(), 2);
         assert!(matches!(m.content[0], ContentPart::Thinking { .. }));
-        assert_eq!(m.text(), "one [interrupted]");
+        assert_eq!(m.text(), "one");
 
         // A tool_use tail is never touched.
         agent.history.push(Message::user_text("q2"));
