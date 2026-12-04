@@ -167,9 +167,11 @@ else
     sign=(codesign --force --sign -)
     signed="an ad-hoc signature"
 fi
-# Every executable inside the bundle first (same identity), then the bundle.
-"${sign[@]}" ${entitle[@]+"${entitle[@]}"} --identifier "$BUNDLE_ID" "$app/Contents/MacOS/emily"
+# Inside out, same identity: the helper, then emily, then the bundle. Signing emily counts as
+# signing the bundle, so the helper must already be signed (arm64 links it ad-hoc signed;
+# x86_64 does not).
 "${sign[@]}" --identifier "$BUNDLE_ID.pdf-helper" "$app/Contents/MacOS/emily-pdf-helper"
+"${sign[@]}" ${entitle[@]+"${entitle[@]}"} --identifier "$BUNDLE_ID" "$app/Contents/MacOS/emily"
 "${sign[@]}" ${entitle[@]+"${entitle[@]}"} --identifier "$BUNDLE_ID" "$app"
 codesign --verify --strict --verbose=1 "$app"
 
